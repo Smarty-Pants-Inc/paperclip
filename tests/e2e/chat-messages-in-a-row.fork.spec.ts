@@ -44,7 +44,7 @@ test.beforeAll(async ({ playwright }, info) => {
   companyId = company.id;
   prefix = company.issuePrefix;
   // One agent per case, so each case has a chat of its own.
-  for (const mode of Object.keys(OPENING)) {
+  for (const mode of [...Object.keys(OPENING), "as-a-reply-ends"]) {
     const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
       name: `Chat agent ${mode}`, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: realPi ? { provider: "pi_rpc", model: process.env.CHAT_ROWS_PI_MODEL ?? "paperclip/agent-default" } : { provider: "codex", model: "gpt-5.1-codex-mini" },
@@ -165,3 +165,42 @@ for (const mode of Object.keys(OPENING) as Array<keyof typeof OPENING>) {
     if (!realPi) expect(replies(seen.list)).toHaveLength(mode === "one-final" ? 1 : 2);
   });
 }
+
+// The reply is written, but its run is not closed yet and takes nothing in any more. The person sends two messages in that moment.
+// They wait for the next reply, and that one answers both: the second message does not wait for a reply of its own.
+test("two messages sent just as a reply ends are answered together in the next reply", async ({ page, request }) => {
+  test.skip(realPi, "this moment needs the scripted provider");
+  const agentId = agents["as-a-reply-ends"]!, second = `${SECOND} CHAT-ROWS-AFTER-A-REPLY`;
+  await page.goto(`/${prefix}/chats/${agentId}`);
+  await send(page, "Please reply with the word ALPHA. CHAT-ROWS-SLOW-TO-CLOSE");
+  const chat = async () => {
+    const value = await request.get(`/api/companies/${companyId}/chats/${agentId}`);
+    return value.ok() ? await value.json() as { id?: string } | null : null;
+  };
+  await expect.poll(async () => (await chat())?.id ?? null, { timeout: 60_000 }).not.toBeNull();
+  const chatId = lookupChatId = (await chat())!.id!;
+  const live = async () => await json(await request.get(`/api/issues/${chatId}/live-runs`)) as Array<{ id: string }>;
+  let first = "";
+  await expect.poll(async () => {
+    first = (await live())[0]?.id ?? first;
+    return first !== "" && REPLY.test(JSON.stringify(await json(await request.get(`/api/heartbeat-runs/${first}/events`))));
+  }, { timeout: 60_000 }).toBe(true);
+  await send(page, second);
+  await page.keyboard.insertText(THIRD);
+  await page.keyboard.press("Enter");
+  // Only then is it the moment this case is about: both messages are saved, and the first reply's run is still open.
+  await expect.poll(async () => (await comments(request, chatId)).filter((comment) => [second, THIRD].includes(comment.body)).length).toBe(2);
+  expect((await live()).map((run) => run.id), "the first reply's run is still open").toEqual([first]);
+
+  await expect.poll(async () => { const list = await comments(request, chatId); return WORDS.every((word) => answered(list, word) > 0); }, { timeout: 120_000 }).toBe(true);
+  let quietReads = 0;
+  await expect.poll(async () => {
+    const queue = await json(await request.get(`/api/issues/${chatId}/queued-comments`)) as { entries?: unknown[] };
+    return quietReads = (await live()).length === 0 && (queue.entries ?? []).length === 0 ? quietReads + 1 : 0;
+  }, { timeout: 120_000 }).toBeGreaterThanOrEqual(3);
+  const written = replies(await comments(request, chatId)).sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+    .map((comment) => comment.body.replace(/^Reply [^:]+: /, ""));
+  expect(written, "one reply for both messages").toEqual(["ALPHA", "KIWI + MANGO"]);
+  // The person sees that one reply, below both messages.
+  await expect(page.getByText(/: KIWI \+ MANGO$/).first()).toBeVisible();
+});

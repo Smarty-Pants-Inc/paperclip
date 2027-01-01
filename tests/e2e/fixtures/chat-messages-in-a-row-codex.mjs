@@ -11,13 +11,16 @@
 // access, and writes no file.
 // A turn opened by a message that carries CHAT-ROWS-ONE-FINAL works until it has taken in both KIWI and MANGO, then writes one
 // final naming them. A turn opened by CHAT-ROWS-TWO-FINALS writes a final as soon as KIWI has entered, then stays in the run
-// until MANGO has entered and writes a second final. Any other turn answers at once. CHAT_ROWS_HOLD_MS is only the longest
-// a turn waits for the steers it expects.
+// until MANGO has entered and writes a second final. A turn opened by CHAT-ROWS-SLOW-TO-CLOSE answers at once, then stays open for
+// CHAT_ROWS_CLOSE_MS and takes nothing in any more: whoever writes now writes just as a reply ends. The next turn, opened by
+// CHAT-ROWS-AFTER-A-REPLY, works until MANGO is in, too. Any other turn answers at once. CHAT_ROWS_HOLD_MS is only the longest a
+// turn waits for the steers it expects.
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
 const steerDelay = Number(process.env.CHAT_ROWS_STEER_DELAY_MS ?? 900);
 const holdMs = Number(process.env.CHAT_ROWS_HOLD_MS ?? 25_000);
+const closeMs = Number(process.env.CHAT_ROWS_CLOSE_MS ?? 6_000);
 const lookup = process.env.CHAT_ROWS_LOOKUP ?? "";
 if (process.argv.includes("--version")) { console.log("codex-cli 0.115.0 (chat-messages-in-a-row fixture)"); process.exit(0); }
 let threadId = `chat-rows-${randomUUID()}`;
@@ -56,7 +59,10 @@ function finalize(current) {
 // The turn takes nothing in any more, and it ends only when every final is written.
 function close(current) {
   current.working = false;
-  current.written = current.written.then(() => complete(current));
+  current.written = current.written.then(() => {
+    if (current.mode === "slow-to-close") current.timer = setTimeout(() => complete(current), closeMs);
+    else complete(current);
+  });
 }
 function complete(current) {
   if (turn !== current) return;
@@ -68,6 +74,7 @@ function complete(current) {
 // A steer was accepted: decide whether the scripted turn has what it waits for.
 function accepted(current) {
   if (current.mode === "one-final" && ["KIWI", "MANGO"].every((word) => taken(current).has(word))) finalize(current);
+  if (current.mode === "after-a-reply" && taken(current).has("MANGO")) finalize(current);
   if (current.mode === "two-finals" && current.part === 1 && taken(current).has("KIWI")) finalize(current);
   else if (current.mode === "two-finals" && current.part === 2 && taken(current).has("MANGO")) finalize(current);
 }
@@ -92,7 +99,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const input = JSON.stringify(request.params?.input ?? "");
     const hello = input.includes("Respond only with hello");
     const current = { id: randomUUID(),
-      mode: input.includes("CHAT-ROWS-ONE-FINAL") ? "one-final" : input.includes("CHAT-ROWS-TWO-FINALS") ? "two-finals" : "short",
+      mode: input.includes("CHAT-ROWS-ONE-FINAL") ? "one-final" : input.includes("CHAT-ROWS-TWO-FINALS") ? "two-finals"
+        : input.includes("CHAT-ROWS-AFTER-A-REPLY") ? "after-a-reply" : input.includes("CHAT-ROWS-SLOW-TO-CLOSE") ? "slow-to-close" : "short",
       opening: words(input), working: true, steers: [], taken: new Set(), part: 1, timer: null, written: Promise.resolve() };
     turn = current;
     send({ id, result: { turn: { id: current.id, status: "inProgress" } } });
@@ -104,7 +112,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     heard(current.id, `${current.id}:input:opening`);
     setTimeout(() => message(current.id, `${current.id}:m0:b0`, "Working on it.", "commentary"), 50);
-    current.timer = setTimeout(() => finalize(current), current.mode === "short" ? 1500 : holdMs);
+    const atOnce = ["short", "slow-to-close"].includes(current.mode) || (current.mode === "after-a-reply" && current.opening.includes("MANGO"));
+    current.timer = setTimeout(() => finalize(current), atOnce ? 1500 : holdMs);
   } else if (method === "turn/steer") {
     const current = turn;
     const text = (request.params?.input ?? []).map((item) => item.text ?? "").join("\n");
