@@ -3,17 +3,21 @@
  * Unit tests are off in CI. A test file counts as one when neither it nor its helpers start anything real: no database,
  * process or port. Pages rendered without a browser count as well. It's a rule and not a list, so a new file is off, too.
  * What still runs: integration and e2e tests, tests with something real in them, and the files named in
- * unit-gate-keep.json: guards that no integration test covers, and tests whose real start the rule can't see.
+ * unit-gate-keep.json: guards, pending reviews and tests whose real start the rule can't see.
  *
  * To bring them all back: PAPERCLIP_CI_UNIT_TESTS=on. The two older lists (unit-tests-off.json) follow it as well. Outside CI nothing is left out.
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const REAL = /[pP]ostgres|[dD]escribeDatabase|createTestDb|sandboxConversation|nativeRestartFixture|piCrashFixture|realDatabase|DATABASE_URL|realProcessIt|child_process|spawn\(|fork\(|execFile|supertest|createServer|listen\(0/;
+const supportTree = /^(?:scripts|\.github|tests)\//;
+// Support suites also start browsers, bundlers and fixture executables through
+// helpers. A type-only Playwright import is not enough.
+const SUPPORT_START = /(?:chromium|webkit|firefox)\.launch(?:PersistentContext)?\(|new OpenCodeServerDriver\(|from\s+["']esbuild["']|runChildProcess\(|node:worker_threads/;
 const SUPPORT = /(?:__tests__|[tT]est|[fF]ixture|[hH]elper|[hH]arness|[sS]upport)/;
 const IMPORT = /(?:from\s+|import\s+|(?:import|require)\s*\(\s*)['"](\.[^'"]+)['"]/g;
 
@@ -25,9 +29,17 @@ let off;
 /** The unit test files of the packages, as paths in the repository. */
 export function unitTestFiles() {
   if (off) return off;
-  const files = new Set(execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n"));
-  const { guards, realStarts } = JSON.parse(readFileSync(new URL("./unit-gate-keep.json", import.meta.url), "utf8"));
-  const keep = new Set([...guards, ...realStarts]);
+  off = excludedFiles().sort();
+  return off;
+}
+
+// The Node launcher has an explicit inventory. Do not read the whole test
+// tree on every policy step just to decide one file.
+/** @param {string[]} [candidates] */
+function excludedFiles(candidates) {
+  const files = new Set(execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\0"));
+  const { guards, realStarts, pendingReview } = JSON.parse(readFileSync(new URL("./unit-gate-keep.json", import.meta.url), "utf8"));
+  const keep = new Set([...guards, ...realStarts, ...pendingReview]);
   /** @type {Map<string, string>} */
   const texts = new Map();
   const text = (/** @type {string} */ file) => {
@@ -37,7 +49,7 @@ export function unitTestFiles() {
   const startsSomething = (/** @type {string} */ test) => {
     const seen = new Set([test]);
     for (const file of seen) {
-      if (REAL.test(text(file))) return true;
+      if (REAL.test(text(file)) || (supportTree.test(test) && SUPPORT_START.test(text(file)))) return true;
       for (const [, target] of text(file).matchAll(IMPORT)) {
         const wanted = path.posix.join(path.posix.dirname(file), target);
         const stem = wanted.replace(/\.[cm]?jsx?$/, "");
@@ -47,9 +59,41 @@ export function unitTestFiles() {
     }
     return false;
   };
-  off = [...files].filter((file) => /^(?:server|ui|cli|packages)\/.*\.test\.[cm]?[jt]sx?$/.test(file)
-    && !/\.(?:integration|e2e)\./.test(file) && !keep.has(file) && !startsSomething(file)).sort();
-  return off;
+  return (candidates ?? [...files]).filter((file) => files.has(file)
+    && /^(?:server|ui|cli|packages|scripts|\.github|tests)\/.*\.(?:test|node-test)\.[cm]?[jt]sx?$/.test(file)
+    && !file.startsWith("tests/e2e/") && !/\.(?:integration|e2e)\./.test(file)
+    && !keep.has(file) && !startsSomething(file));
+}
+
+/** Select explicit Node test paths, including quoted globs and package-relative paths.
+ * An empty result is allowed only for a nonempty inventory entirely on the off list.
+ * @param {string[]} args
+ */
+export function nodeTestArgs(args) {
+  if (!unitTestsOff()) return args;
+  /** @type {Map<string, string>} */
+  const files = new Map();
+  const takesValue = /^--(?:test-name-pattern|test-skip-pattern|test-reporter|test-reporter-destination|test-concurrency|test-timeout|test-shard|import|require)$/;
+  const expanded = args.flatMap((arg, index) => {
+    if (arg.startsWith("-") || takesValue.test(args[index - 1])) return [arg];
+    // Delegate glob syntax (including brace alternatives) to Node before
+    // checking the concrete filenames, not the literal pattern.
+    const matches = globSync(arg);
+    if (!matches.length) throw new Error("No Node tests match " + arg);
+    for (const file of matches) {
+      if (!/\.(?:test|spec|node-test)\.[cm]?[jt]sx?$/.test(file)) throw new Error("Expected explicit Node test paths or globs");
+      if (!statSync(file).isFile()) throw new Error("Not a Node test file: " + file);
+      files.set(file, path.relative(root, path.resolve(file)).split(path.sep).join("/"));
+    }
+    return matches;
+  });
+  if (!files.size) throw new Error("No Node test files requested");
+  const excluded = new Set(excludedFiles([...files.values()]));
+  const kept = expanded.filter(arg => !excluded.has(files.get(arg) ?? ""));
+  const empty = !kept.some(arg => files.has(arg));
+  console.error("[unit-gate] Node excluded " + excluded.size + " of " + files.size + "; intentionally-empty=" + empty);
+  if (empty) console.error("[unit-gate] All requested files are unit tests: " + [...excluded].join(", "));
+  return empty ? [] : kept;
 }
 
 /**

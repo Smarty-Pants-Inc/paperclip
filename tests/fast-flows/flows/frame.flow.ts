@@ -74,7 +74,12 @@ const backToTheTask: Steps = async (x) => {
   await signedOut(x, `/${x.prefix}/issues/${x.other.identifier}`);
   await signIn(x);
   await x.step('the task of the link', async () => { await x.browser.waitForURL(new RegExp(`^https?://[^/]+/${x.prefix}/issues/${x.other.identifier}`)); await expect(x.main.getByRole('heading', { name: x.other.title })).toBeVisible(); });
-  expect((await x.mine('/api/auth/get-session')).user.email).toBe(x.me.email);
+  // the browser itself says who is signed in; `mine` would ask with the sign-in from before
+  const who = await x.browser.evaluate(async () => {
+    const { user } = await (await fetch('/api/auth/get-session', { cache: 'no-store' })).json();
+    return { id: user?.id, email: user?.email };
+  });
+  expect(who).toEqual({ id: x.me.id, email: x.me.email });
 };
 
 // ---- the phone
@@ -111,14 +116,21 @@ const openFound: Steps = async (x) => {
   await x.step('opened with Return', async () => { await x.browser.keyboard.press('Enter'); await x.browser.waitForURL(new RegExp(x.other.identifier)); await x.see(x.other.title); await expect(palette(x)).toHaveCount(0); });
   expect(await x.stored(`/api/issues/${x.other.id}/comments`)).toEqual([]);
 };
+const HIDDEN = 'Onboarding salaries';
 const notFound: Steps = async (x) => {
   await x.go('/dashboard');
-  await x.step("somebody else's private project", async () => {
-    await expect(x.main).toContainText(x.agent.name); await x.browser.keyboard.press('Control+k'); await type(x, 'salaries');
+  // both projects have this word in their name: once the one is there, the other would be, too
+  await x.step('by a word of both, only the public project', async () => {
+    await expect(x.main).toContainText(x.agent.name); await x.browser.keyboard.press('Control+k'); await type(x, 'onboarding');
+    await expect(palette(x).getByRole('option', { name: x.project.name })).toBeVisible(); await expect(palette(x).getByRole('option', { name: new RegExp(HIDDEN) })).toHaveCount(0);
+  });
+  for (const query of ['salaries', HIDDEN]) await x.step(`nothing for ${query}`, async () => {
+    await type(x, query);
     await expect(palette(x).getByRole('option')).toHaveCount(1); await expect(palette(x).getByRole('option', { name: NAME.searchAll })).toBeVisible();
   });
   await x.step('closed', async () => { await x.browser.keyboard.press('Escape'); await expect(palette(x)).toHaveCount(0); });
-  expect((await x.stored(`/api/projects/${x.extra.hidden.id}`)).name).toBe('Salaries');
+  expect((await x.stored(`/api/projects/${x.extra.hidden.id}`)).name).toBe(HIDDEN);
+  expect((await x.mine(`/api/companies/${x.company.id}/projects`)).map((p: any) => p.id)).toEqual([x.project.id]);
 };
 
 const all = (does: Steps) => ({ owner: does, operator: does, viewer: does }), computer = ['computer'], phone = ['phone'];
@@ -133,5 +145,5 @@ export default [
   { name: 'phone: all other pages in the menu', covers: [...COVERS.phone, 'components/CoordinatorSidebar.tsx'], sizes: phone, roles: all(phoneMenu) },
   { name: 'search window: find by a word', covers: COVERS.search, roles: all(find) },
   { name: 'search window: open what is marked', covers: COVERS.search, roles: all(openFound) },
-  { name: "search window: somebody else's private project", covers: COVERS.search, roles: { operator: notFound, viewer: notFound }, prepare: async ({ admin, world }: Make) => ({ hidden: await admin.post(`/api/companies/${world.company.id}/projects`, { name: 'Salaries', visibility: 'private' }) }) },
+  { name: "search window: somebody else's private project", covers: COVERS.search, roles: { operator: notFound, viewer: notFound }, prepare: async ({ admin, world }: Make) => ({ hidden: await admin.post(`/api/companies/${world.company.id}/projects`, { name: HIDDEN, visibility: 'private' }) }) },
 ] satisfies PaperclipFlow[];

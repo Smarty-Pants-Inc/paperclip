@@ -7,7 +7,8 @@ A flow does what a person does in the app, in a real browser against the real se
 | `flows/<area>.flow.ts` | the flows, one file for each area |
 | `product.ts` | all that knows Paperclip: start the server, sign in, make a company, read what is stored |
 | `kit/` | everything else; nothing of Paperclip is in it |
-| `outside.mjs` | keeps the server on this machine: no call reaches the internet |
+| `outside.mjs` | keeps the server's own calls on this machine; `kit/main.ts` does the same for the browser |
+| `answers.mjs` | the agent that answers in Slack |
 | `plugins/` | two made-up plug-ins, for the pages of a plug-in |
 | `times.json` | measured seconds, for even shares |
 
@@ -38,6 +39,11 @@ In CI (`.github/workflows/fast-flows.yml`) one machine plans and starts the serv
 machine creates its own administrator, signs out after setup and signs back in to make its companies. The shared database has
 no accounts or sessions. Only the number of worlds is carried forward between rounds of `try`. Each machine runs a few flows
 to warm up, and then the time is taken.
+
+The workflow reports once per ready head alongside Count start, or again with the `count-again` label (also on drafts).
+A new head stops the previous report. **Which flows to run** uses the base revision's rules and explains when only docs,
+CI or unrelated tests changed. Uncertain changes run everything. A pull request uses 50 workers. Each landing gets its
+own full run with 50 workers.
 
 ```sh
 node run.ts make /tmp/state --machines 150                      # prints RUN and the run's number
@@ -70,7 +76,10 @@ Change one file, `flows/<area>.flow.ts`. Its default export is a list; a flow is
   returns stands in `x.extra`.
 - `x.go(path)` opens an address, `x.step(what, does)` is one thing the person does and the check of what they then see,
   `x.see(text)` finds text in the main part, `x.stored(path)` reads what the server holds.
-- Check both: what the person sees, and what is stored. Where a role may not do something: the person reads why, and nothing has changed.
+- Check both: what the person sees, and what is stored. Where a role may not do something: the person reads why, the server refuses the
+  same request past the page (`x.tries`), and nothing has changed.
+- What stands on every page (a menu, a title, the agent's name) says nothing about the page. Look for words that only its own part has, and
+  for the one thing that would be missing if it didn't work.
 - Find buttons and fields by the name a person reads. Those names stand once, in `NAME` at the top of the area's file.
 - What the app talks to outside is made up in `product.ts`: an app with four actions (`connectApp`), a Slack with one person in it
   (`connectSlack`, `Paula`), a program that calls from an address of its own (`Elsewhere`). The flows show that the app's own pages are

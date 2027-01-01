@@ -14,16 +14,26 @@ const COVERS = ['pages/AgentChat.tsx', 'pages/IssueDetail.tsx', 'components/Task
 const field = (x: X) => x.screen.getByRole('textbox', { name: NAME.message, ...visible }).last();
 const send = async (x: X, words: string) => { await field(x).fill(words); await button(x.screen, NAME.send).last().click(); };
 
+// the bubbles on the screen, with who speaks in each; what still stands in the field is none
+const bubbles = (x: X): Promise<string[]> => x.browser.evaluate(() => [...document.querySelectorAll<HTMLElement>('main [data-conversation-message]')].filter((b) => b.offsetParent).map((b) => `${b.dataset.conversationMessage}: ${/(Reply generation \d+: )?Hello Alpha/.exec(b.innerText)?.[0] ?? b.innerText}`));
+const chatOf = (x: X) => x.mine(`/api/companies/${x.company.id}/chats/${x.agent.id}`);
 const talk: Steps = async (x) => {
   await x.go(`/chats/${x.agent.id}`);
   await x.step('empty', () => x.see(NAME.empty));
-  await x.step('message', async () => { await send(x, 'Hello Alpha'); await expect(x.screen.getByText('Hello Alpha', visible).first()).toBeVisible(); });
-  await x.step('answer', () => expect(x.screen.getByText(/Reply generation \d+: Hello Alpha/, visible).first()).toBeVisible());
+  expect(await chatOf(x)).toBe(null);
+  await x.step('message', async () => {
+    await send(x, 'Hello Alpha'); await expect.poll(async () => (await bubbles(x))[0]).toBe('human: Hello Alpha');
+    await x.see('Hello Alpha');
+  });
+  const both = ['human: Hello Alpha', 'agent: Reply generation 0: Hello Alpha'];
+  await x.step('answer', async () => { await expect.poll(() => bubbles(x)).toEqual(both); await x.see(/Reply generation 0: Hello Alpha/); });
+  await x.step('the same after a reload', async () => { await x.browser.reload(); await expect.poll(() => bubbles(x)).toEqual(both); });
+  expect((await x.stored(`/api/issues/${(await chatOf(x)).id}/comments?order=asc`)).map((c: any) => [c.body, c.authorUserId, c.authorAgentId])).toEqual([['Hello Alpha', x.me.id, null], ['Reply generation 0: Hello Alpha', null, x.agent.id]]);
 };
 const refused: Steps = async (x) => {
   await x.go(`/chats/${x.agent.id}`);
   await x.step('empty', () => x.see(NAME.empty));
-  await x.step('refused, and says why', async () => { await send(x, 'Hello Alpha'); await readsWhy(x); expect((await x.stored(`/api/companies/${x.company.id}/heartbeat-runs`)).length).toBe(0); });
+  await x.step('refused, and says why', async () => { await send(x, 'Hello Alpha'); await readsWhy(x); expect(await bubbles(x)).toEqual([]); expect(await chatOf(x)).toBe(null); expect((await x.stored(`/api/companies/${x.company.id}/heartbeat-runs`)).length).toBe(0); });
 };
 
 // ---- while the agent works. The test agent does what the message tells it: "hold" works until it is stopped, "delayed" until a file is there.

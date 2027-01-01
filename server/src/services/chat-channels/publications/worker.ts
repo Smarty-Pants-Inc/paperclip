@@ -23,6 +23,7 @@ import type { EndpointRow, DbOrTransaction, RuntimeContext } from "../runtime-ty
 import { createChatPublicationReplacement } from "../publication-replacement.js";
 
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
+import { retryDeadlockedTransactionOnce } from "../../transient-lock-contention.js";
 
 import {
   stageReceiptReactionRemovals,
@@ -877,7 +878,19 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
               }
               const { authorizationActionId } = authorizationClaim;
               const receiptRemovalActionIds: string[] = [];
-              await db.transaction(async (tx) => {
+              // The provider has this message, so a lost write would hold back
+              // the conversation's later messages until an operator steps in.
+              // A deadlock victim rolled back completely: write it down again.
+              // This never sends the message again.
+              let recordingAttempts = 0;
+              await retryDeadlockedTransactionOnce(() => db.transaction(async (tx) => {
+                receiptRemovalActionIds.length = 0;
+                recordingAttempts += 1;
+                if (recordingAttempts > 1)
+                  logger.warn(
+                    { endpointId: publication.endpointId, publicationId: publication.id },
+                    "recording a sent chat publication again after a deadlock",
+                  );
                 await credentialLease.assertOwned(tx);
                 const committedAt = new Date();
                 await notifyChatPublicationWork(tx, publication);
@@ -908,6 +921,15 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                     "Chat publication ownership changed before commit",
                   );
                 }
+                // Connection before conversation, as in a run's Slack access check
+                // and in ingress. The rows inserted below lock the conversation
+                // through their foreign keys, so updating the connection only
+                // afterwards deadlocks with those transactions.
+                await tx
+                  .select({ id: chatEndpoints.id })
+                  .from(chatEndpoints)
+                  .where(eq(chatEndpoints.id, authorizationClaim.endpoint.id))
+                  .for("no key update");
                 if (freshSlackAnswer) await enqueueSlackProgressCompletion(tx, publication);
                 await stageSlackForm?.(tx);
                 if (telegramDraft) {
@@ -1126,7 +1148,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   )),
                 );
                 await credentialLease.assertOwned(tx);
-              });
+              }));
               // Receipt cleanup is non-critical provider I/O. Dispatch it
               // after the terminal reply and durable action commit so a
               // slow reaction endpoint cannot hold the publication lane.
