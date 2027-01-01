@@ -212,11 +212,17 @@ export function runRefusedBackup(run: { errorCode: string | null; error: string 
     /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
 }
 
+const CONVERSATION_FILES_UNREAD = /runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable(?<gone>: its_files_are_gone)?)$/;
+
 /** Fork: the start found the conversation's own files gone from its sandbox, or could not read them. Gone is gone. What could not be read is tried as often
- * as any run without progress; then a new conversation answers and says why, for else nobody ever would. */
-function conversationFilesGivenUp(run: { error: string | null; resultJson?: unknown }, consecutive: number): boolean {
-  const unread = /runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable(?<gone>: its_files_are_gone)?)$/.exec(currentRunFailureText(run) ?? "");
-  return unread !== null && (unread.groups?.gone !== undefined || consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE);
+ * as any run without progress, and only these failures count; then a new conversation answers and says why, for else nobody ever would. */
+async function conversationFilesGivenUp(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean | null> {
+  const unread = CONVERSATION_FILES_UNREAD.exec(currentRunFailureText(run) ?? "");
+  if (!unread) return null;
+  if (unread.groups?.gone !== undefined) return true;
+  const last = await tx.execute<{ error: string | null }>(sql`select error from heartbeat_runs where company_id = ${run.companyId}::uuid
+    and native_session_id = ${run.nativeSessionId}::uuid order by created_at desc limit ${FRESH_CONTINUATION_MAX_CONSECUTIVE + 1}`);
+  return last.length > FRESH_CONTINUATION_MAX_CONSECUTIVE && [...last].every(({ error }) => CONVERSATION_FILES_UNREAD.test(error ?? ""));
 }
 
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
@@ -1443,8 +1449,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (c) Hard consecutive non-progressing cap across hours and cadences.
   const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, now);
-  const filesGivenUp = conversationFilesGivenUp(run, consecutive);
-  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE && !filesGivenUp) {
+  // Null: its files had no part in this failure. False: they can still be read next time.
+  const filesGivenUp = await conversationFilesGivenUp(tx, run);
+  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE && filesGivenUp === null) {
     logger.warn(
       { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
       "Fresh continuation stopped: consecutive non-progressing continuation cap reached",
@@ -1554,7 +1561,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
   // A copy the new box is not authorized to restore cannot satisfy an exact
   // resume. Neither a transient read error nor another mismatch says this.
-  const refusedBackup = filesGivenUp || runRefusedBackup(run);
+  const refusedBackup = filesGivenUp === true || runRefusedBackup(run);
   const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const preTurnWriter = refusedBackup ? null : opening;

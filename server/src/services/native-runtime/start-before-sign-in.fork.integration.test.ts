@@ -2,7 +2,7 @@
 // signed in. That says nothing about the saved conversation: the run is tried again and goes on in the same one.
 // Real queue, PostgreSQL, executor and Runner; the sandbox provider is a stand-in at its plug-in's RPC edge.
 import { spawnSync } from "node:child_process";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
@@ -139,6 +139,23 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
+
+  // What says nothing about the save costs nobody the conversation, however often something else has failed before.
+  boxIt.each(["the server can't open its copy of the state once", "seven uploads are refused, and then two reads", "the sandbox hides the files once"])("the conversation goes on when %s", async fault => {
+    const first = await finishedTurn("model"), refuse = t.provider.refuse;
+    let uploads = fault.startsWith("seven") ? 7 : 0, reads = 2, once = true;
+    t.provider.refuse = transfer => transfer.to.endsWith("runtime-context.json") && uploads > 0 ? uploads-- > 0
+      : fault.startsWith("seven") && uploads === 0 && reads > 0 && transfer.from.endsWith("/codex-provider-state.json") ? (once = --reads > 0, true) : refuse(transfer);
+    if (fault.startsWith("the server")) t.provider.handedOut = async copy => { if (once && copy.endsWith("provider-state.json")) { once = false; await chmod(copy, 0); } };
+    if (fault.startsWith("the sandbox")) t.provider.answersCommand = args => once && args[0] === "-c" && /^test -f .*codex-provider-state\.json/s.test(args[1] ?? "") ? (once = false, { exitCode: 1 }) : undefined;
+    await t.say(WORDS); await t.drain();
+    for (let n = 1; n <= 40 && await t.heard(WORDS) === 0; n++) await pass(n);
+    process.stdout.write(`GOES ON, ${fault}: ${JSON.stringify({ reads, known: (await t.turns()).map(turn => turn.before), runs: (await t.runs()).map(r => [r.status.slice(0, 4), r.contextSnapshot?.forceFreshSession ?? false, r.error?.slice(-22)]) })}\n`);
+    expect(once, "it did happen").toBe(false);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 600_000);
 
   // Nobody may wait for ever: what can't be opened any more gives way to a new conversation.
   boxIt.each([["nothing", "the sandbox has lost its file"], ["model", "the sandbox has lost its file"], ["nothing", "every read is refused"], ["model", "every read is refused"]] as const)(

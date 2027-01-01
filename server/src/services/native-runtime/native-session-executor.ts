@@ -28263,7 +28263,7 @@ async function createRunnerdBackendWithinSessionClaim(
       logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       const refusal = remoteProviderStateUnreadable(error);
       // Fork: only the file's own bytes say something about the save. That it could not be fetched, for whatever reason, can pass.
-      const ownBytes = error instanceof Error && /^runner_remote_provider_state_unavailable: (?!sync_out_timeout$)/.test(error.message);
+      const ownBytes = error instanceof Error && /^runner_remote_provider_state_unavailable: (?:invalid_json|file_exceeds_16_mib)$/.test(error.message);
       if (transientReadRefused || (source === "host_preparation" && !ownBytes)) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
@@ -29121,6 +29121,8 @@ async function createRunnerdBackendWithinSessionClaim(
                         state = await inspectResumed();
                       }
                     }
+                    // Fork: a sandbox that was just woken can hide a file for a moment. It is asked once more.
+                    if (state.incompleteReason === "unavailable" && !state.readTimedOut) state = await inspectResumed();
                     if (
                       !state.complete ||
                       !state.runnerState ||
