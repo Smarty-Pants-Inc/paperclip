@@ -599,7 +599,7 @@ if (process.argv[2] === "--report-server") {
       // A run that waited too long for another server hands its message back only now.
       if (!kept) await db.transaction(tx => handBackRefusedWaiterMessages(tx as never, { run: run!, issueId }));
       expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution")))).toHaveLength(1);
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).toHaveLength(kept ? 0 : 1); // /new closes what was kept before it
       const board = await queue();
       await send(words[2]!); await look();
       const heard = inputs(live); next();
