@@ -5,7 +5,7 @@
  * repeat used to answer "replayed" with its result, which is empty: the agent read `null`, no error, and nothing was done.
  *
  * - The earlier call certainly never ran: the repeat runs. That is only so when Paperclip never got as far as sending it
- *   (its own rate limit included), or when the server refused it before running it (MCP answers 404 to an ended session,
+ *   (refused by a rule or the rate limit of its own included), or when the server refused it before running it (MCP answers 404 to an ended session,
  *   and forbids running that request).
  * - Slack writes have a record of their own (`chat_actions`), which knows what Slack refused: the repeat is told what it says.
  * - Anything else may have run (a mail, a payment, a GitHub entry): it is not sent again, and the agent reads the earlier error.
@@ -60,14 +60,18 @@ type EarlierCall = { status: string; policyDecision: string | null; approvalStat
 /** The provider refused these before running them, and the message asks for an explicit retry. */
 const REFUSED_BEFORE_RUNNING = new Set(["oauth_refreshed_retry_required", "credentials_refreshed_retry_required"]);
 
-/** `rate_limited` also stands for a provider's "too many requests": only the policy decision tells Paperclip's own limit. */
-export function refusedByOwnLimit(call: EarlierCall): boolean {
-  return call.status === "rate_limited" && call.policyDecision === "rate_limited";
+/**
+ * A rule or the rate limit of Paperclip's own refused it, so it never left. `rate_limited` also stands for a provider's
+ * "too many requests", and `denied` for an approval that did not come: only the policy decision tells them apart.
+ */
+export function refusedByOwnRule(call: EarlierCall): boolean {
+  return (call.status === "rate_limited" && call.policyDecision === "rate_limited")
+    || (call.status === "denied" && call.policyDecision === "deny");
 }
 
 export function earlierCallNeverRan(call: EarlierCall): boolean {
   if (call.approvalState !== "not_required") return false;
-  if (refusedByOwnLimit(call)) return true;
+  if (refusedByOwnRule(call)) return true;
   if (call.status !== "failed") return false;
   if (call.errorCode && REFUSED_BEFORE_RUNNING.has(call.errorCode)) return true;
   return (call.errorCode === "mcp_remote_status" && call.errorMessage === REMOTE_SESSION_EXPIRED_MESSAGE)
@@ -78,17 +82,20 @@ export const FAILED_CALL_NOT_REPEATED = "failed_call_not_repeated";
 
 /**
  * What an exact repeat of a call that failed or never ended, and may have run, reads instead of an empty result.
- * `approvalNow` is today's explanation when the limit is gone but the call needs an approval meanwhile: this row can't ask for one.
+ * `today` is what the rules say now: when the call needs an approval meanwhile, this row can't ask for one.
  */
-export function failedCallNotRepeatedMessage(call: EarlierCall, approvalNow: string | null = null): string | null {
+export function failedCallNotRepeatedMessage(call: EarlierCall, today: { decision: string; explanation: string } | null = null): string | null {
   if (["authorized", "executing"].includes(call.status) && call.approvalState === "not_required" && call.resultSummary == null) {
     return "This exact call was already sent in this run and has no result yet: it is still running, or it was cut off. It was NOT sent again, because it may go through. Look whether it did. If it did not, send it with changed arguments, for example one word more in its text.";
   }
-  if (refusedByOwnLimit(call) && approvalNow) {
-    return `This call was refused by Paperclip's own limit and was NOT sent. Now it needs an approval: ${approvalNow} Send it with changed arguments, for example one word more in its text; then the approval is asked for.`;
-  }
-  if (refusedByOwnLimit(call)) {
-    return `This call was refused by Paperclip's own limit and was NOT sent. The earlier error: ${call.errorMessage ?? "Tool access rate limit exceeded."} Send exactly the same call again later.`;
+  if (refusedByOwnRule(call)) {
+    const refused = `This call was refused by ${call.status === "denied" ? "a rule of Paperclip's own" : "Paperclip's own limit"} and was NOT sent.`;
+    if (today?.decision === "require_approval") {
+      return `${refused} Now it needs an approval: ${today.explanation} Send it with changed arguments, for example one word more in its text; then the approval is asked for.`;
+    }
+    const why = call.status === "denied" && today?.decision === "rate_limited" ? `Now Paperclip's own limit refuses it: ${today.explanation}`
+      : `The earlier error: ${call.errorMessage ?? "not recorded."}`;
+    return `${refused} ${why} Send exactly the same call again later.`;
   }
   if (call.status === "rate_limited") {
     return `This exact call was refused in this run with "too many requests" and was NOT sent again. The earlier error: ${

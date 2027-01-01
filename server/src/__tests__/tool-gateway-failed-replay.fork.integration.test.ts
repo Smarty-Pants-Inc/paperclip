@@ -171,6 +171,25 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     expect(f.server.state.saved).toEqual(["first note"]);
   }, 40_000);
 
+  it("runs once more when a rule of Paperclip's own had forbidden it and allows it by now, and names the rule while it still forbids it", async () => {
+    const f = await fixture();
+    const [rule] = await db.insert(toolPolicies).values({ companyId: f.companyId, name: "No saving", policyType: "block", priority: 0,
+      selectors: { riskLevel: "write" } }).returning();
+    const forbidden = await f.save("a note").catch((error: unknown) => error as { status: number; message: string; reasonCode: string });
+    expect(forbidden).toMatchObject({ status: 403 });
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 403, message: (forbidden as { message: string }).message });
+    await db.update(toolPolicies).set({ name: "Ask first", policyType: "require_approval" }).where(eq(toolPolicies.id, rule!.id));
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/was NOT sent\. Now it needs an approval.*changed arguments/s) });
+    await db.update(toolPolicies).set({ name: "Five an hour", policyType: "rate_limit", config: { rateLimit: { limit: 1, windowSeconds: 3600 } } }).where(eq(toolPolicies.id, rule!.id));
+    await f.save("another note");
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 429, message: expect.stringMatching(/was NOT sent.*same call again later/s) });
+    expect(f.server.state.saved).toEqual(["another note"]);
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, rule!.id));
+    await expect(f.save("a note")).resolves.toMatchObject({ status: "completed" });
+    await expect(f.save("a note")).resolves.toMatchObject({ status: "replayed" });
+    expect(f.server.state.saved).toEqual(["another note", "a note"]);
+  }, 40_000);
+
   it("never takes the other side's 'too many requests' for Paperclip's own limit, not even after that limit had refused it", async () => {
     const f = await fixture();
     await f.save("a note");
