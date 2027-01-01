@@ -187,6 +187,8 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     const { ackedSourceSeq } = await left();
     // The program and its arguments stand behind what the server's launch is told: marker, nonce, Runner, script and folder for diagnostics.
     // The shell ends a moment after that: a program that isn't in a session of its own yet would end with it.
+    // The old one is killed, but it holds the port until it is really gone.
+    await expect.poll(() => [...t.boxes.values()].reduce((alive, box) => alive + box.runners(), 0), { timeout: 30_000 }).toBe(0);
     await inBox(byItsOwnCommandLine ? { ...launch!, args: ["-c", 'setsid "$@" </dev/null >/dev/null 2>&1 & sleep 1', "test", ...launch!.args!.slice(8)] } : launch!);
     await expect.poll(async () => (await left()).outbox, { timeout: 30_000 }).toMatchObject([{ eventType: "runner.reconciled", sourceSeq: ackedSourceSeq + 1 }]);
     asleep();

@@ -202,6 +202,19 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
 
+  boxIt.each([[1, 2], [2, 3]] as const)("the conversation goes on in another sandbox when it shows no file after the save came in, %s times", async (times, runsInAll) => {
+    const first = await finishedTurn("model"), refuse = t.provider.refuse;
+    let asked = 0, broughtIn = false, hidden = 0;
+    t.provider.resume = () => asked++ === 0 ? "expired" : undefined as never;
+    t.provider.refuse = transfer => { broughtIn ||= transfer.direction === "in" && transfer.to.includes("/paperclip-runner/sessions/"); return refuse(transfer); };
+    t.provider.answersCommand = args => broughtIn && hidden < times && args[0] === "-c" && /^test -f [^]*base64/.test(args[1] ?? "") ? (hidden++, { exitCode: 1 }) : undefined;
+    const runs = await untilHeard(WORDS);
+    expect(hidden, "looks that found nothing").toBe(times);
+    expect(runs.map(r => r.nativeSessionId)).toEqual(Array.from({ length: runsInAll }, () => first.nativeSessionId));
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
   // The hard limit counts every failed start. It ends the retries, not the conversation.
   boxIt("after eight retries with failures of both kinds the task waits, and the next message goes on in the conversation", async () => {
     const first = await finishedTurn("model"), refuse = t.provider.refuse, NEXT = "Check May as well.";

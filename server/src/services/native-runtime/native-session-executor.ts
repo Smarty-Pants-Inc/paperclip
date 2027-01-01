@@ -29519,7 +29519,12 @@ async function createRunnerdBackendWithinSessionClaim(
       if (upload) await saveUploadFell(upload, uploaded, error);
       throw error;
     });
-    const restored = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState());
+    const look = () => measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState());
+    let restored = await look();
+    // Fork: a look that finds no file says nothing about the save that was just brought in. It is asked once more. Then this start ends, and the next
+    // one opens the same conversation.
+    if (restored.incompleteReason === "unavailable") restored = await look();
+    if (restored.incompleteReason === "unavailable") throw transientResumeProviderStateReadFailure = new Error("runner_harness_state_mismatch: resumed_unavailable");
     if (
       !restored.complete ||
       !restored.runnerState ||
