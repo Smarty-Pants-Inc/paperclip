@@ -30,12 +30,12 @@ jobs:
         run: |
           git clone -q --filter=blob:none --single-branch --branch "$LINE" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" line
           git -C line fetch -q origin "$GITHUB_SHA"
-          git -C line checkout -q FETCH_HEAD -- scripts/ci
+          git -C line checkout -q FETCH_HEAD -- scripts/ci/line-reds.mjs
       - id: compare
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN: '53077894067'
-          BEFORE: '53048120993'
+          RUN: '53118045246'
+          BEFORE: '53110105190'
           ACTION: ${{ github.event.action }}
         run: |
           args=(--run "$RUN" --line "$LINE" --state state.json)
@@ -123,7 +123,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 10
       matrix:
         machine: ${{ fromJSON(needs.narrow.outputs.machines) }}
     steps: *alone
