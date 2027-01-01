@@ -578,22 +578,28 @@ describe("a confirmation has one executing turn", () => {
     expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toHaveLength(since === "the Plan has changed" ? 1 : 0);
   }, 120_000);
 
-  it("her yes, her message and another member's wait, and one start gets no computer: all three come, his message in his name and her yes in hers", async () => {
+  it.each([1, 2])("her yes and her message wait behind another member's long answered one, and %s starts get no computer: hers come once, in her name, and nothing old comes back", async count => {
     const t = await scenario(false, 1, true);
-    await t.decide();
-    const before = (await t.turns()).length;
-    await t.message();
-    const blair = await t.other("Check April.");
-    let falls = 1;
-    t.hooks.beforeSelection = async () => { if (falls-- > 0) throw new Error("The sandbox didn't come up"); };
+    await t.other("Check April.");
     await t.settle("listed");
     await t.drain();
-    const turns = (await t.turns()).slice(before);
-    expect(turns.filter(turn => turn.text.includes(check) && turn.text.includes("And check June."))).toHaveLength(1);
-    expect(turns.some(turn => turn.text.includes("Check April."))).toBe(true);
-    const runs = (await t.runs()).filter(run => run.status === "succeeded");
-    expect(runs.some(run => run.responsibleUserId === blair)).toBe(true);
-    expect(runs.filter(run => (run.contextSnapshot?.confirmationTurns as { own?: string[] } | undefined)?.own?.length).map(run => run.responsibleUserId)).toEqual([t.person]);
+    const before = (await t.runs()).length;
+    const [busy] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, nativeIssueId: t.issueId, runtimeMode: "native", status: "running", invocationSource: "automation",
+      responsibleUserId: t.person, startedAt: new Date(), contextSnapshot: { issueId: t.issueId, taskId: t.issueId } }).returning();
+    await t.db.insert(nativeRunFinalizations).values({ companyId: t.companyId, issueId: t.issueId, runId: busy!.id, phase: "observed", controllerBootId: randomUUID(), leaseOwner: randomUUID(), leaseExpiresAt: sql`now() + interval '5 minutes'` });
+    await t.db.update(issues).set({ executionRunId: busy!.id, executionLockedAt: new Date() }).where(eq(issues.id, t.issueId));
+    await t.decide();
+    await t.message();
+    let falls: number = count;
+    t.hooks.beforeSelection = async () => { if (falls-- > 0) throw new Error("The sandbox didn't come up"); };
+    await t.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, busy!.id));
+    await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await t.db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, t.issueId));
+    await t.drain();
+    const brought = (await t.turns()).filter(turn => turn.text.includes(check));
+    expect(brought).toHaveLength(1);
+    expect(brought[0]?.text).toContain("And check June.");
+    expect((await t.runs()).slice(before).every(run => run.responsibleUserId === t.person)).toBe(true);
   }, 120_000);
 
   it.each(["its start waits", "its start fell", "its start fell and she writes", "its next try is due"])("a newer revision of the Plan needs a new yes: %s, and the older one starts nothing", async when => {

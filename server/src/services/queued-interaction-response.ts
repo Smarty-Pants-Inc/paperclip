@@ -228,21 +228,16 @@ export function confirmationStoppedByGiver(companyId: string, issueId: string) {
 const gotMessage = (run: SQL) => sql`(coalesce(${run}.context_snapshot->>'wakeCommentId' = said.id::text, false) OR coalesce(${run}.context_snapshot->'wakeCommentIds' ? said.id::text, false)
   OR coalesce(${run}.context_snapshot#>'{firstTurnQueuedInput,commentIds}' ? said.id::text, false) OR coalesce(${run}.result_json->'queuedSteeringAcknowledgements' ? said.id::text, false))`;
 /** What the person who gave this yes wrote after it, and what only a turn that failed was given. The yes's own start takes it along: without it, that
- * turn would act on the yes without its person's last word. `others`: what other people wrote that shared the failed turn. Their words work on
- * their own access, so they get a request of their own. */
-export async function laterWordsOwed(db: Pick<Db, "select">, input: { companyId: string; issueId: string; interactionId: string }): Promise<{ hers: string[]; others: { id: string; author: string }[] }> {
+ * turn would act on the yes without its person's last word. */
+export async function laterWordsOwed(db: Pick<Db, "select">, input: { companyId: string; issueId: string; interactionId: string }): Promise<string[]> {
   const { companyId, issueId, interactionId } = input;
-  const rows = await db.select({ id: sql<string>`said.id::text`, author: sql<string>`said.author_user_id`, giver: issueThreadInteractions.resolvedByUserId,
-    after: sql<boolean>`said.created_at > issue_thread_interactions.resolved_at` }).from(issueThreadInteractions).innerJoin(sql`issue_comments said`, sql`said.company_id = ${companyId} AND said.issue_id = ${issueId}
-    AND ${fromPerson}`).where(and(
+  const rows = await db.select({ id: sql<string>`said.id::text` }).from(issueThreadInteractions).innerJoin(sql`issue_comments said`, sql`said.company_id = ${companyId} AND said.issue_id = ${issueId}
+    AND ${fromPerson} AND said.author_user_id = issue_thread_interactions.resolved_by_user_id AND said.created_at > issue_thread_interactions.resolved_at`).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId), sql`issue_thread_interactions.id::text = ${interactionId}`, wakeBearingConfirmation,
     sql`EXISTS (SELECT 1 FROM heartbeat_runs fell WHERE fell.company_id = ${companyId} AND fell.context_snapshot->>'issueId' = ${issueId} AND fell.status IN ('failed', 'timed_out', 'interrupted') AND ${gotMessage(sql`fell`)})`,
     sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs taken WHERE taken.company_id = ${companyId} AND taken.context_snapshot->>'issueId' = ${issueId} AND taken.status IN ('queued', 'running', 'scheduled_retry', 'succeeded') AND ${gotMessage(sql`taken`)})`,
-    sql`NOT EXISTS (SELECT 1 FROM agent_wakeup_requests waiting WHERE waiting.company_id = ${companyId} AND waiting.status = 'deferred_issue_execution' AND waiting.payload->>'issueId' = ${issueId}
-      AND (waiting.payload->>'commentId' = said.id::text OR coalesce(waiting.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? said.id::text, false)))`,
   )).orderBy(sql`said.created_at`);
-  const hers = rows.filter(row => row.author === row.giver && row.after).map(row => row.id);
-  return { hers, others: hers.length ? rows.filter(row => row.author !== row.giver).map(({ id, author }) => ({ id, author })) : [] };
+  return rows.map(row => row.id);
 }
 /** The person who gave the yes has written since. `waits`: that message still waits for its turn, which takes the yes along. `heard`: a turn that got
  * the message, but not the yes, has ended well. So it can have changed or replaced the work already, and the yes may not come after it by itself. */
