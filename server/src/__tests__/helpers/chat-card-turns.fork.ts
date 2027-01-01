@@ -55,6 +55,7 @@ export function chatCardTurns() {
   let db: Db & { $client: { end(): Promise<void> } };
   let heartbeat: ReturnType<typeof heartbeatService>;
   let leave: () => Promise<void> = async () => undefined;
+  let beforeStart: ((runId: string) => Promise<void>) | undefined;
   let script: (turn: Turn) => Promise<void>;
   let turns: Array<{ runId: string; opening: string; read: string[]; steps: string[]; cancelled: boolean }>;
   let how: "a script" | "the card tool" = "a script";
@@ -197,6 +198,7 @@ export function chatCardTurns() {
     };
     return {
       descriptor: async () => {
+        await beforeStart?.(execution.binding.runId);
         const [run] = await db.select({ runnerInstanceId: heartbeatRuns.runnerInstanceId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, execution.binding.runId));
         sourceInstanceId = run!.runnerInstanceId!;
         return { kind: "mock", name: "chat-stand-in", version: "1", capabilities, runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
@@ -252,7 +254,9 @@ export function chatCardTurns() {
     return request(app);
   };
 
-  async function chat(conversation = true) {
+  /** onStart runs after preparation, before the server seals the first input. */
+  async function chat(conversation = true, onStart?: (runId: string) => Promise<void>) {
+    beforeStart = onStart;
     const { companyId } = environment.current;
     await db.insert(authUsers).values({ id: userId, name: "Robin Example", email: "robin@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" }).onConflictDoNothing();

@@ -32,9 +32,8 @@ export async function recordTurnEndedAtCard(db: Db, run: { companyId: string; ag
 }
 
 /**
- * What the agent's next turns on the task or in the chat are told, in their opening: while the card is open, and then with the first turn after it that
- * ends well. `settled` are the cards that the turn is told of for the last time if it does; its run keeps them (cardEndedTurnTold).
- * A card whose answer waits for another turn, or is held back by a person's Stop, counts as open. Only the newest cards are looked at: an older one no longer says what to do next.
+ * The opening can be prepared before a reserved answer is taken back. Say only what the server did.
+ * Save candidates for the last reminder (cardEndedTurnTold); check delivery and success on the next read.
  */
 export async function turnEndedAtCard(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; runId: string; interactionId: unknown }): Promise<{ notice: string; settled: string[] } | null> {
   const card = issueThreadInteractions;
@@ -52,35 +51,39 @@ export async function turnEndedAtCard(db: Pick<Db, "select">, input: { companyId
     .orderBy(desc(card.createdAt), desc(card.id)).limit(5);
   if (!newest.length) return null;
   const comesNow = typeof input.interactionId === "string" ? input.interactionId : "";
-  // Named with its table: in a select's own fields a bare "id" inside a subquery would be that of the subquery's table.
-  const ofCard = sql.raw('"issue_thread_interactions"."id"');
-  // A partial verdict wakes the agent with this card's ID but leaves the card pending.
-  // Only a closed or set-aside card can be over, and not while another turn still owes its answer.
-  const cards = await db.select({ id: card.id, title: card.title, open: sql<boolean>`
-      (${card.status} = 'pending' and not ${deferredInteractionCondition()})
-      or (${ofCard}::text <> ${comesNow}
-        and not exists (select 1 from ${issueQuestionResponseDeliveries} comes where comes.company_id = ${input.companyId}
-          and comes.interaction_id = ${ofCard} and comes.target_run_id = ${input.runId}::uuid)
-        and (exists (select 1 from ${issueQuestionResponseDeliveries} owed where owed.company_id = ${input.companyId}
-          and owed.interaction_id = ${ofCard} and owed.status not in ('delivered', 'failed'))
-        or exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
-          and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${ofCard}::text)))` })
-    .from(card).where(and(eq(card.companyId, input.companyId), inArray(card.id, newest.map(({ id }) => id)),
+  const delivery = issueQuestionResponseDeliveries;
+  const noAnswerOwed = sql`(${delivery.status} is null or ${delivery.status} in ('delivered', 'failed'))`;
+  // A partial verdict can wake the agent with the card's ID while the card is still pending.
+  const cards = await db.select({ id: card.id, title: card.title, settled: sql<boolean>`
+      (${card.status} <> 'pending' or ${deferredInteractionCondition()})
+      and (${card.id}::text = ${comesNow} or ${delivery.targetRunId} = ${input.runId}::uuid
+        or (${noAnswerOwed} and not exists (select 1 from agent_wakeup_requests waiting
+          where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
+            and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${card.id}::text)))` })
+    .from(card)
+    .leftJoin(delivery, and(eq(delivery.companyId, card.companyId), eq(delivery.interactionId, card.id)))
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, card.companyId), eq(heartbeatRuns.id, delivery.targetRunId)))
+    .where(and(eq(card.companyId, input.companyId), inArray(card.id, newest.map(({ id }) => id)),
       sql`exists (select 1 from heartbeat_run_events ended where ended.company_id = ${card.companyId} and ended.run_id = ${card.sourceRunId}
         and ended.event_type = ${TURN_ENDED_AT_CARD} and ended.payload->>'interactionId' = ${card.id}::text)`,
+      // An earlier success without the answer cannot retire the reminder, even after a later delivery.
       // Pi can finish an interrupted turn with a successful short reply. A missed Stop isn't an interruption.
       sql`not exists (select 1 from heartbeat_runs told where told.company_id = ${card.companyId} and told.agent_id = ${input.agentId}
         and told.context_snapshot->>'issueId' = ${input.issueId} and told.created_at > ${card.createdAt} and told.status = 'succeeded'
         and told.context_snapshot->'cardEndedTurnTold' @> jsonb_build_array(${card.id}::text)
+        and ${noAnswerOwed}
+        and (${delivery.targetRunId} is null or told.id = ${delivery.targetRunId} or told.created_at > ${heartbeatRuns.createdAt})
         and told.result_json#>>'{pauseTurnStop,requestedAt}' is null
         and not ${confirmedNativePersonStopSql({
           companyId: sql`told.company_id`, runId: sql`told.id`, status: sql`told.status`,
           runtimeMode: sql`told.runtime_mode`, resultJson: sql`told.result_json`,
         })})`)).orderBy(card.createdAt, card.id);
   if (!cards.length) return null;
-  const names = (rows: typeof cards) => rows.map(row => JSON.stringify((row.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
-  const open = cards.filter(row => row.open), settled = cards.filter(row => !row.open);
-  return { settled: settled.map(({ id }) => id), notice: "Paperclip note, not from the person: Paperclip ended your turn as soon as you had put up a card. Steps that you had planned after it may not have been done. "
-    + [settled.length ? `This is over: ${names(settled)}. Check which later steps are missing, and do those that still fit.` : "",
-      open.length ? `This is still open: ${names(open)}. Leave what depends on it.` : ""].filter(Boolean).join(" ") };
+  const names = cards.map(row => JSON.stringify((row.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
+  return {
+    settled: cards.filter(row => row.settled).map(row => row.id),
+    notice: `Paperclip note, not from the person: Paperclip ended your turn as soon as you had put up a card: ${names}. `
+      + "Steps that you had planned after it may not have been done. Check which are missing. "
+      + "Do those that don't depend on the card; do the others only once you have an answer that allows them.",
+  };
 }

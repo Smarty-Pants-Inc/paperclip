@@ -1,12 +1,13 @@
 // Fork: the server ends an agent's turn when its card goes up, and writes that turn's report itself. The report has to say so, and that later steps may
-// not have been done. The agent's next turns are told the same in their opening, long or short: while the card is open, and once more with its outcome.
+// not have been done. The agent's next turns are told the same in their opening, long or short: until an uninterrupted successful turn with the outcome.
 // Real PostgreSQL, heartbeat service, executor, card routes, answer service and run end; only the provider session is a stand-in (see the helper).
 // What the person does goes through the heartbeat service that knows the stand-in: a route has one of its own, whose run would need a real provider.
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions } from "@paperclipai/db";
 import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { withdrawIssueThreadInteractionAndNotify } from "../routes/issues.js";
+import { logActivity } from "../services/activity-log.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { contextCompactionService } from "../services/context-compaction.js";
@@ -21,7 +22,7 @@ import { describeEmbeddedPostgres, waitForCondition } from "./helpers/native-res
 
 const TITLE = "Dig the north bed?", ORDER = "Ask me whether you may dig the north bed, then tell the gardener.", PERSON = "chat-person";
 const REPORTED = "Paperclip ended this turn because a card waits for an answer. Later steps may not have been done; check them before going on.";
-const TOLD = "Paperclip ended your turn as soon as you had put up a card.", OPEN = "This is still open:", OVER = "This is over:";
+const TOLD = "Paperclip ended your turn as soon as you had put up a card";
 
 describeEmbeddedPostgres("a turn that the server ended at a card", () => {
   const t = chatCardTurns();
@@ -40,7 +41,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.ended();
   };
   /** What each turn is told in its opening. */
-  const told = () => t.turns().map(({ opening }) => !opening.includes(TOLD) ? "nothing" : [opening.includes(OPEN) ? "open" : "", opening.includes(OVER) ? "over" : ""].filter(Boolean).join(" and "));
+  const told = () => t.turns().map(({ opening }) => opening.includes(TOLD) ? "note" : "nothing");
   const taskAndCard = async (f: Task) => {
     const [task] = await t.db().select().from(issues).where(eq(issues.id, f.issueId));
     const [card] = await t.db().select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
@@ -96,7 +97,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await turn(f, 3);
     await f.send("One more thing.");
     await turn(f, 4);
-    expect(told(), await f.dump()).toEqual(["nothing", "over", "over", "nothing"]);
+    expect(told(), await f.dump()).toEqual(["nothing", "note", "note", "nothing"]);
   }, 180_000);
 
   it.each([
@@ -111,7 +112,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await turn(f, 3);
     await f.send("One more thing.");
     await turn(f, 4);
-    expect(told(), await f.dump()).toEqual(["nothing", "open", "over", "nothing"]);
+    expect(told(), await f.dump()).toEqual(["nothing", "note", "note", "nothing"]);
   }, 180_000);
 
   it("in a conversation that is kept, the next turn gets only what is new: that short opening tells it as well", async () => {
@@ -123,11 +124,28 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send("One more thing.");
     await turn(f, 5);
     const short = t.turns().map(({ opening }) => !("completionContract" in (JSON.parse(opening) as object)));
-    expect({ told: told(), short: short[2] }, await f.dump()).toEqual({ told: ["nothing", "open", "open", "over", "nothing"], short: true });
+    expect({ told: told(), short: short[2] }, await f.dump()).toEqual({ told: ["nothing", "note", "note", "note", "nothing"], short: true });
   }, 180_000);
 
-  it("a person's Stop holds their answer back and somebody else's turn ends well meanwhile: for that turn the card is still open, and the one that brings the answer is told", async () => {
-    const f = await t.chat(false), working = Promise.withResolvers<void>();
+  it("an unrelated message while permission is pending asks for independent steps now, and dependent steps only with permission", async () => {
+    const f = await cutOff([answersSomethingElse]);
+    await f.send("How deep?");
+    await turn(f, 2);
+    expect((await taskAndCard(f)).card.status).toBe("pending");
+    const opening = t.turns()[1]!.opening;
+    expect(opening).toContain(TITLE);
+    expect(opening).toContain("Do those that don't depend on the card; do the others only once you have an answer that allows them.");
+  }, 120_000);
+
+  // A timed-out question becomes a card. Stop holds its answer, then a colleague's turn ends well without it.
+  const heldAnswer = async (failOnAnswer = false, onReservation?: (task: Task) => Promise<void>) => {
+    const working = Promise.withResolvers<void>();
+    const f: Task = await t.chat(false, async runId => {
+      if (onReservation && t.turns().length === 3) {
+        expect(await delivery()).toMatchObject({ status: "reserved", targetRunId: runId });
+        await onReservation(f);
+      }
+    });
     await t.db().update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", lifecycleMode: "warm", idleTimeoutMs: 60_000 } }).where(eq(agents.id, f.agentId));
     t.play(async turn => {
       if (turn.number === 1) {
@@ -141,6 +159,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
       }
       if (turn.number === 2) { working.resolve(); await turn.read(); return; }
       await taken(turn);
+      if (failOnAnswer && turn.opening.includes("Which colour?: Blue")) throw new Error("provider lost after accepting the answer");
       await turn.final("Yes.");
       await rests(turn, "I wait.");
     });
@@ -157,18 +176,91 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.ended();
     // Somebody else writes. Their turn sees only that there is an answer.
     await t.db().insert(authUsers).values({ id: "colleague", name: "Sam Example", email: "sam@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
-    await t.db().insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: "colleague", membershipRole: "owner", status: "active" });
+    await t.db().insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: "colleague", membershipRole: "owner", status: "active" }).onConflictDoNothing();
     const [message] = await t.db().insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "colleague", body: "How is it going?" }).returning();
     await t.heartbeat().wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "colleague",
       payload: { issueId: f.issueId, commentId: message!.id }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
         commentId: message!.id, wakeCommentId: message!.id } });
     await turn(f, 3);
+    const delivery = async () => (await t.db().select().from(issueQuestionResponseDeliveries)
+      .where(eq(issueQuestionResponseDeliveries.interactionId, card.id)))[0]!;
+    return { f, delivery };
+  };
+  const bringsAnswer = () => t.turns().map(({ opening }) => opening.includes("Which colour?: Blue"));
+  const runAt = async (number: number) => (await t.db().select().from(heartbeatRuns)
+    .where(eq(heartbeatRuns.id, t.turns()[number - 1]!.runId)))[0]!;
+
+  it("a person's Stop holds their answer back and somebody else's turn ends well meanwhile: both that turn and the one bringing the answer are told", async () => {
+    const { f } = await heldAnswer();
     await f.send("Go on, please.");
     await turn(f, 4);
     await f.send("One more thing.");
     await turn(f, 5);
-    const brings = t.turns().map(({ opening }) => opening.includes("Which colour?: Blue"));
-    expect({ brings, told: told() }, await f.dump()).toEqual({ brings: [false, false, false, true, false], told: ["nothing", "open", "open", "over", "nothing"] });
+    expect({ brings: bringsAnswer(), told: told() }, await f.dump()).toEqual({ brings: [false, false, false, true, false], told: ["nothing", "note", "note", "note", "nothing"] });
+  }, 180_000);
+
+  it("blocking at provider startup takes the reservation back: neither opening guesses the outcome", async () => {
+    const { f, delivery } = await heldAnswer(false, async f => {
+      await t.person().patch(`/api/issues/${f.issueId}`).send({
+        status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the weather." },
+      }).expect(200);
+    });
+    await f.send("Go on, please.");
+    await turn(f, 4);
+    expect((await delivery()).status).toBe("held");
+    expect(t.turns()[3]!.opening).not.toContain("Blue");
+    await t.person().patch(`/api/issues/${f.issueId}`).send({ status: "in_progress" }).expect(200);
+    await f.ended();
+    await f.send("Now go on.");
+    await turn(f, 5);
+    expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: t.turns()[4]!.runId });
+    expect((await runAt(5)).status).toBe("succeeded");
+    await f.send("One more thing.");
+    await turn(f, 6);
+    expect(bringsAnswer()).toEqual([false, false, false, false, true, false]);
+    expect(told()).toEqual(["nothing", "note", "note", "note", "note", "nothing"]);
+    for (const { opening } of t.turns().slice(3, 5)) {
+      expect(opening).toContain("Which colour?");
+      expect(opening).not.toMatch(/This is (still open|over):/);
+    }
+  }, 180_000);
+
+  it.each(["succeeds", "fails"])("a successful turn without its reserved answer cannot clear the note when the delivery turn %s", async outcome => {
+    const { f, delivery } = await heldAnswer(outcome === "fails", async f => {
+      // Isolate the decision read by returnOvertaken from the board PATCH's loss of the execution lease.
+      await logActivity(t.db(), { companyId: f.companyId, actorType: "user", actorId: PERSON, action: "issue.updated",
+        entityType: "issue", entityId: f.issueId, details: { status: "blocked" } });
+    });
+    await f.send("Go on, please.");
+    await turn(f, 4);
+    expect((await runAt(4)).status).toBe("succeeded");
+    expect((await delivery()).status).toBe("held");
+    await f.send("Now go on.");
+    await turn(f, 5);
+    expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: t.turns()[4]!.runId });
+    expect((await runAt(5)).status).toBe(outcome === "fails" ? "failed" : "succeeded");
+    expect(bringsAnswer()).toEqual([false, false, false, false, true]);
+    await f.send("Continue.");
+    await turn(f, 6);
+    expect((await runAt(6)).status).toBe("succeeded");
+    await f.send("One more thing.");
+    await turn(f, 7);
+    expect(told()).toEqual(["nothing", "note", "note", "note", "note", outcome === "fails" ? "note" : "nothing", "nothing"]);
+  }, 180_000);
+
+  it("a failed turn that received the answer leaves the note for the next successful turn", async () => {
+    const { f, delivery } = await heldAnswer(true);
+    await f.send("Go on, please.");
+    await turn(f, 4);
+    expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: t.turns()[3]!.runId });
+    expect((await runAt(4)).status).toBe("failed");
+    await f.send("Continue.");
+    await turn(f, 5);
+    expect((await runAt(5)).status).toBe("succeeded");
+    await f.send("One more thing.");
+    await turn(f, 6);
+    expect(bringsAnswer()).toEqual([false, false, false, true, false, false]);
+    expect(told()).toEqual(["nothing", "note", "note", "note", "note", "nothing"]);
   }, 180_000);
 
   it("an agent that writes the report's words itself, without a card, brings nothing about: its next turn is told nothing", async () => {
@@ -217,7 +309,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
       after: false, cancelled: [true], cards: [{ kind: "request_confirmation", status: "pending" }], summary: `Waiting for ${TITLE}.`, inReport: true });
     await f.send("How deep?");
     await turn(f, 2);
-    expect(told()[1], await f.dump()).toMatch(/^(open|over)$/);
+    expect(told()[1], await f.dump()).toBe("note");
   }, 120_000);
 
   it("a partial verdict leaves the card open; only the last decision ends it", async () => {
@@ -256,7 +348,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send("Anything else?");
     await turn(f, 4);
     await f.settled();
-    expect(told()).toEqual(["nothing", "open", "over", "nothing"]);
+    expect(told()).toEqual(["nothing", "note", "note", "nothing"]);
   }, 120_000);
 
   it("Compact now submits no opening and leaves the dismissal note for the next message", async () => {
@@ -275,7 +367,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await turn(f, 4);
     await f.settled();
     expect({ marked: control!.contextSnapshot?.cardEndedTurnTold, told: told() }).toEqual({
-      marked: [], told: ["nothing", "nothing", "over", "nothing"],
+      marked: [], told: ["nothing", "nothing", "note", "nothing"],
     });
   }, 120_000);
 
@@ -331,7 +423,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send("Anything else?");
     await turn(f, 4);
     await f.settled();
-    expect(told()).toEqual(["nothing", "over", "over", "nothing"]);
+    expect(told()).toEqual(["nothing", "note", "note", "nothing"]);
   }, 180_000);
 
   it("the stored wait report gains only the cutoff line", async () => {
@@ -443,7 +535,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.settled();
     await f.send("How deep?");
     await turn(f, 2);
-    expect(told(), await f.dump()).toEqual(["nothing", "open"]);
+    expect(told(), await f.dump()).toEqual(["nothing", "note"]);
     expect(t.turns()[1]!.opening).toContain(TITLE);
   }, 120_000);
 
@@ -468,7 +560,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send("How deep?");
     await turn(f, 7);
     const opening = t.turns()[6]!.opening;
-    expect(told()[6]).toBe("open");
+    expect(told()[6]).toBe("note");
     expect(opening).toContain(TITLE);
     expect(opening).not.toContain("Old permission");
   }, 180_000);
