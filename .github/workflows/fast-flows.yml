@@ -6,7 +6,7 @@ name: Fast flows
 
 on:
   push:
-    branches: [future-line]
+    branches: ["ci/pictures/**"]
   pull_request:
     paths: ["tests/fast-flows/**", ".github/workflows/fast-flows.yml"]
 
@@ -164,7 +164,7 @@ jobs:
       contents: read
       actions: read
     env:
-      LINE: future-line
+      LINE: ci/pictures/line
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
