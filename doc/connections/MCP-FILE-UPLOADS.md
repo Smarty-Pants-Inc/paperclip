@@ -59,7 +59,8 @@ the app did not request a digest. With other bytes the app is asked anew. The
 app's opaque continuation state is sealed separately from the displayed
 question. Upload redactions stay in process: after eviction or restart a
 post-upload question cannot resume. The call says so, and the same call then
-starts over. File calls don't offer the optional durable MCP Tasks extension or
+starts over. If the server ended while it carried the answer, the outcome is
+unknown, as after any lost answer. File calls don't offer the optional durable MCP Tasks extension or
 relay side-channel progress and server requests. Stateless form questions
 and final results are screened before projection.
 
