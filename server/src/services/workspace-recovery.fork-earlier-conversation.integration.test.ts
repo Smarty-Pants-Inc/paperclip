@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts,
+import { authUsers, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts,
   storedObjectDeletions, toolApplications, toolConnections, toolInvocations, workspaceOperations } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { getStorageService } from "../storage/index.js";
@@ -795,6 +795,45 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const next = await fresh(f, options);
     expect(next.prompt).not.toContain(notice);
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  // The setting names people by their ids. Each of these turns works for "board".
+  const leaveOut = async <T>(value: string, what: () => Promise<T>) => {
+    await db.insert(authUsers).values(["board", "other"].map(id => ({ id, name: id, email: `${id}@example.test`, emailVerified: true,
+      createdAt: new Date(), updatedAt: new Date() }))).onConflictDoNothing();
+    vi.stubEnv("PAPERCLIP_EARLIER_CONVERSATION_LEAVE_OUT", value);
+    try { return await what(); } finally { vi.unstubAllEnvs(); }
+  };
+  const ON = ["", "  ", "other"], OFF = ["board", "other, board", "everybody", "other,boardd", "\"board\"", ","];
+
+  it.each([...ON.map(value => [value, "saved"]), ...OFF.map(value => [value, "ineligible"])])("keeps the cut conversation, or not, with the people left out: '%s' (%s)", async (value, outcome) => {
+    await leaveOut(value!, async () => {
+      const f = await cut();
+      expect(f.outcome).toBe(outcome);
+      const copies = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, f.runId), sql`${workspaceOperations.metadata} ? 'conversationObject'`));
+      expect(copies).toHaveLength(outcome === "saved" ? 1 : 0);
+      const next = await fresh(f);
+      if (outcome === "saved") expect(await readFile(next.file, "utf8")).toContain("violet");
+      else {
+        expect(next.prompt).not.toContain(notice);
+        expect(next.logs).toEqual([[{ runId: next.runId, reason: "ineligible" }, fileEvent]]);
+        await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      await next.cleanup();
+    });
+  });
+
+  it.each(["answered", "cut"])("gives a person left out nothing that was kept before: %s", async kind => {
+    const f = kind === "answered" ? await answered() : await cut();
+    const next = await leaveOut("board", () => fresh(f));
+    expect(next.prompt).not.toContain(notice);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "ineligible" }, fileEvent]]);
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    // That start falls. Once he's off the list, the next one gets what was kept.
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
+    const again = await leaveOut("other", () => fresh(f));
+    expect(again.prompt).toContain(again.file);
+    await again.cleanup();
   });
 
   it.each([["live", "unproven"], ["foreign", "mismatch"], ["session", "mismatch"], ["missing", "missing"],
