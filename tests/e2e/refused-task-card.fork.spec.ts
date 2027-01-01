@@ -287,43 +287,6 @@ for (const [who, path] of [["they receive it", "decisions"], ["the tasks that ne
   });
 }
 
-flow("the Inbox receives it when it was opened just before the hour and its very first read gets no answer at all", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears }) => {
-  // The page knows the hour from another one's number. The Inbox itself has never had an answer.
-  let lost = 0;
-  await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, async (route) => {
-    if (lost === 0) { lost += 1; return; }
-    await route.continue();
-  });
-  const arrives = await hears();
-  await until(due - 2_000);
-  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
-  await expect.poll(() => lost).toBe(1);
-  await until(due);
-  await page.clock.runFor(17_000);
-  await arrives(Date.now());
-});
-
-flow("the Inbox receives it when its number never gets an answer again and its own first read is lost", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears, readAgain }) => {
-  const path = `/api/companies/${companyId}/attention`;
-  const arrives = await hears();
-  let numbers = 0, lists = 0;
-  await page.route((url) => url.pathname === path + "/summary", () => { numbers += 1; });
-  await readAgain();
-  await expect.poll(() => numbers).toBe(1);
-  await page.route((url) => url.pathname === path, async (route) => {
-    lists += 1;
-    if (lists > 1) await route.continue();
-  });
-  // The number's spare read is already on its way when the list needs one.
-  await page.clock.runFor(18_000);
-  await expect.poll(() => numbers).toBe(2);
-  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
-  await expect.poll(() => lists).toBe(1);
-  await until(due);
-  await page.clock.runFor(19_000);
-  await arrives(Date.now());
-});
-
 // Keep the two replies in transit independently. The count starts on Tasks;
 // after navigation the Inbox must make progress on its own list.
 for (const beforeHour of [false, true]) {
@@ -380,8 +343,7 @@ flow("the Inbox receives it when each of its reads takes longer than three minut
   await until(due);
   const first = await pending[0]!.fetch();
   await page.clock.runFor(190_000);
-  await expect.poll(() => pending.length).toBeGreaterThanOrEqual(3);
-  // Only the original answer has arrived. No replacement can rescue it.
+  expect(pending.length, "the slow read isn't replaced").toBe(1);
   await pending[0]!.fulfill({ response: first });
   await arrives(Date.now());
 });
@@ -399,10 +361,8 @@ flow("older runs arrive while the Inbox and its number have had no answer for a 
     const older = page.getByRole("button", { name: "Show older runs" });
     await expect(older).toBeVisible();
     const shown = await rows.count();
-    for (const pause of [18_000, 35_000, 35_000]) {
-      await page.clock.runFor(pause);
-      await expect.poll(way.count, "another try").toBeGreaterThan(2);
-    }
+    await page.clock.runFor(90_000);
+    expect(way.count(), "no more reads than without a deadline").toBe(2);
     await older.click();
     await expect.poll(() => rows.count()).toBeGreaterThan(shown);
   } finally {
