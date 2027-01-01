@@ -331,8 +331,9 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
       .toEqual({ refused: 409, answered: null, status: "done", left: false });
   }, 180_000);
 
-  it.each(PLACES.flatMap(([place, chat]) => (["done", "waiting"] as const).map(end => [place, end, chat] as const)))(
-    "in %s a queued message ends %s: the answer promised its own turn gets it", async (_place, end, chat) => {
+  it.each(PLACES.flatMap(([place, chat]) => (["done", "waiting"] as const).flatMap(end =>
+    (["without looking", "after looking at the cards"] as const).map(look => [place, end, look, chat] as const))))(
+    "in %s a queued message ends %s %s: the answer promised its own turn gets it", async (_place, end, look, chat) => {
       const f = await t.chat(chat), answered = Promise.withResolvers<void>();
       let id = "";
       t.play(async turn => {
@@ -341,6 +342,7 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
           await answered.promise;
           await turn.final("Asked.");
         } else if (turn.number === 2) {
+          if (look === "after looking at the cards") await turn.look();
           await turn.final("Watered.");
           if (end === "waiting") await turn.waitFor(id, "Waiting for the colour.");
           else await turn.finish("Watered.");
@@ -361,6 +363,34 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
       expect((await given(f))[0]).toBe(t.turns()[2]);
       await heardOnce(f);
     }, 180_000);
+
+  it("seven answers behind a queued message each get a turn even though the note names only five", async () => {
+    const f = await t.chat(false), answered = Promise.withResolvers<void>();
+    const titles = Array.from({ length: 7 }, (_, i) => `Colour for bed ${i + 1}?`), ids: string[] = [];
+    t.play(async turn => {
+      if (turn.number === 1) {
+        for (const title of titles) ids.push((await turn.card("questions", title)).id);
+        await answered.promise;
+        await turn.final("Asked.");
+      } else await later(turn, false);
+    });
+    await f.send(ORDER);
+    try {
+      await until("all questions to stand", async () => ids.length === titles.length, f);
+      await f.send("Please water the beds.", { mode: "queue", runId: t.turns()[0]!.runId, revision: randomUUID(), state: "pending" });
+      for (const id of ids) await f.answer(id);
+    } finally { answered.resolve(); }
+    await until("the queued message to start", async () => t.turns().length >= 2, f);
+    await f.ended();
+    const message = t.turns()[1]!.opening;
+    expect(message).toContain("Please water the beds.");
+    const note = message.split("they have already answered these cards of yours:")[1]?.split("The answer comes")[0];
+    expect(titles.filter(title => note?.includes(title))).toEqual(titles.slice(0, 5));
+    const deliveries = t.turns().slice(2).map(turn => ids.filter(id => turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`)));
+    expect(deliveries, await f.dump()).toHaveLength(ids.length);
+    expect(deliveries).toEqual(expect.arrayContaining(ids.map(id => [id])));
+    expect(await f.waiting()).toBe(0);
+  }, 180_000);
 
   it("the asking turn fails after the answer: a later comment cannot take the promised turn", async () => {
     const f = await t.chat(false), answered = Promise.withResolvers<void>();

@@ -58,10 +58,12 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
     sql`exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
       and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${issueThreadInteractions.id}::text
       and waiting.payload#>>'{executionWait,reason}' is distinct from ${PERSON_STOP_ANSWER_HOLD})`,
-  )).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(5);
+  )).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id);
   if (!cards.length) return null;
-  const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
-  const note = `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
+  // Bound the notice, not the set of answers this turn must leave for later.
+  const names = cards.slice(0, 5).map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled"));
+  if (cards.length > names.length) names.push(`and ${cards.length - names.length} more`);
+  const note = `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names.join(", ")}. `
     + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
   return { note, cardIds: cards.map(card => card.id) };
 }

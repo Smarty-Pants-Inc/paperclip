@@ -24,7 +24,7 @@ export function consumedInteractionResponseExists(companyId: string, issueId: st
   // can unpack every context in a busy agent's history to find this task.
   return sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_run_events response_read
     JOIN (
-      SELECT id, company_id, agent_id, started_at, finished_at FROM heartbeat_runs
+      SELECT id, company_id, agent_id, started_at, finished_at, runner_profile_json FROM heartbeat_runs
       WHERE company_id = ${companyId} AND context_snapshot->>'issueId' = ${issueId}
         AND status = 'succeeded' AND started_at IS NOT NULL
         ${runId ? sql`AND id = ${runId}` : sql``}
@@ -42,6 +42,8 @@ export function consumedInteractionResponseExists(companyId: string, issueId: st
         OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
       AND (issue_thread_interactions.kind = 'connection_intent' OR consuming_run.id IS DISTINCT FROM issue_thread_interactions.source_run_id)
+      -- Listing the cards and replying to a different message does not consume an answer promised its own turn.
+      AND NOT coalesce((consuming_run.runner_profile_json #> '{nativeOpeningHumanResponses,deferred}') ? issue_thread_interactions.id::text, false)
       AND ${mayBeBroughtBy(sql.raw("consuming_run.id"))}
       AND response_read.created_at >= issue_thread_interactions.resolved_at
       AND response_read.created_at >= consuming_run.started_at
