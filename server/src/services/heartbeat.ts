@@ -4932,6 +4932,7 @@ export function heartbeatService(
               safeWakeComments,
               safeWakeCommentContext,
               paperclipWakePayload,
+              wakeCommentRevisions: preparedTaskAndEnvironment.taskContext.wakeCommentRevisions,
               providerExcerpts,
               acceptedPlanContinuationWake,
             },

@@ -482,6 +482,7 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "./native-turn-start-refusal.js";
+import { readTakenBackStart } from "./saved-input-comments.fork.js";
 import { piPlanEnvironment } from "./pi-plan-environment.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
@@ -20596,6 +20597,9 @@ async function executePaperclipNativeSessionAttempt(
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
+                // Fork: all that it was started for was taken back while the session opened. It ends as by a Stop of that person.
+                const takenBack = run ? await readTakenBackStart(tx as unknown as Db, run) : null;
+                if (run && takenBack && await settleStartupStop(tx as unknown as Db, run, takenBack)) return null;
                 // Resume itself can outlast a Reset. Serialize the last pointer check with
                 // the first dispatch, without holding any lock while opening the session.
                 if (preTurnRetrySession != null && !run?.resultJson?.firstTurnDispatchCommitted) {

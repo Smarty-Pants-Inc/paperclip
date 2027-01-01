@@ -104,6 +104,7 @@ import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
+import { letGoOfWithdrawnComments } from "./saved-input-comments.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -145,10 +146,15 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
  * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed.
  * Fork: so does a person's run on a blocked task that carries its wait through a failed preparation. */
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
+  return retryIsDue(run, coordinator, now)
+    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)));
+}
+
+/** The claim could take the run itself: no live lease, no process, no result, due. */
+function retryIsDue(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
     && coordinator.phase === "retryable_failure"
-    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)))
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -266,6 +272,11 @@ export async function claimNativeSessionResumptions(input: {
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
+      // Fork: what its person took back while it waited is not sent, and with nothing left the run ends, whatever its task waits for.
+      if (retryIsDue(run, coordinator, now) && await letGoOfWithdrawnComments(tx as unknown as Db, run, issue.id, now)) {
+        endedRunningRun = true;
+        return false;
+      }
       // A blocked task's stall notification, and a comment or an answered card on one, need the original admission check again.
       const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
         || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)));

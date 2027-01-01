@@ -2532,6 +2532,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
       deletedByRunId: issueComments.deletedByRunId,
       sourceTrust: issueComments.sourceTrust,
       createdAt: issueComments.createdAt,
+      updatedAt: issueComments.updatedAt,
     })
     .from(issueComments)
     .where(

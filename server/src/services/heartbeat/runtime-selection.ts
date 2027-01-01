@@ -7,6 +7,7 @@ import type { NativeSessionHandoffLoader } from "../native-runtime/native-sessio
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
+import { inputComments, readOutdatedInput, SAVED_INPUT_COMMENTS_KEY } from "../native-runtime/saved-input-comments.fork.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -239,6 +240,8 @@ export interface HeartbeatRuntimeSelectionInput {
     safeWakeComments: Parameters<typeof nativeCompletionRequestsWithSources>[0];
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
+    /** Fork: the wake's comments, each with the revision that the payload was made from. */
+    wakeCommentRevisions?: Record<string, string>;
     providerExcerpts?: ProviderExcerpts;
     acceptedPlanContinuationWake: boolean;
   };
@@ -533,8 +536,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
 }
 
 async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
-  const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, beforeRuntimeSelectionCommit, onAdapterEvent,
+  const { agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, beforeRuntimeSelectionCommit, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
+  // Fork: a comment in the saved input was taken back or changed since. The input is made anew here, as for a run that has none yet.
+  const outdated = input.session.persistedNativeExecutionInput && !input.recovery.nativeRestartRecovery ? await readOutdatedInput(db, input.run) : null;
+  const run = outdated ? outdated.without(input.run) : input.run;
   let runtimeSelectionCommitBarrier: Promise<void> | null = null;
   const awaitRuntimeSelectionCommitBarrier = () =>
     (runtimeSelectionCommitBarrier ??= beforeRuntimeSelectionCommit
@@ -584,7 +590,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     }
     return out;
   };
-  const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
+  const { persistedNativeExecutionInput: admittedInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
+  const persistedNativeExecutionInput = outdated ? null : admittedInput;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
@@ -844,7 +851,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       ]);
       const reseed = portable?.reseed;
       if (reseed && run.nativeSessionId && (!reseed.previousSessionId || run.nativeSessionId === reseed.previousSessionId ||
-          persistedNativeExecutionInput?.session.normalizedSessionId !== run.nativeSessionId)) {
+          admittedInput?.session.normalizedSessionId !== run.nativeSessionId)) {
         throw new Error("native_portable_reseed_session_already_attached");
       }
       const reseedPortableSession = Boolean(reseed);
@@ -991,7 +998,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     ]);
     // Fork: before anything is chosen from the newest turn, be sure that it can still be opened.
     const savedSessionId = run.nativeSessionId ?? taskResumeSessionId;
-    if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
+    if (savedSessionId && !isDotRun && !admittedInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
       const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
       await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
         createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise, signal: input.workspace.signal });
@@ -1673,7 +1680,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             .for("update")
             .limit(1),
         ]);
-        return rows[0] ?? null;
+        return rows[0] ? outdated?.without(rows[0]) ?? rows[0] : null;
       });
       if (!lockedRun) throw new Error("native_runtime_run_missing");
       // Cancellation and runtime selection serialize on this row. A
@@ -1798,6 +1805,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               [OPENING_HISTORY_KEY]: lockedProfile.nativeExecutionInput
                 ? lockedProfile[OPENING_HISTORY_KEY] ?? null
                 : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.history ?? null,
+              [SAVED_INPUT_COMMENTS_KEY]: lockedProfile.nativeExecutionInput
+                ? lockedProfile[SAVED_INPUT_COMMENTS_KEY] ?? null
+                : inputComments(input.task.wakeCommentRevisions, deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))),
               nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
                 : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
