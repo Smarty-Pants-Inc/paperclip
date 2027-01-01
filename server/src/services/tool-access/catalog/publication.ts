@@ -56,7 +56,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 type PublicationDependencies = {
   now: () => Date;
   audit: ToolAccessAudit;
-  getConnectionRow(idOrUid: string, companyId: string): Promise<typeof toolConnections.$inferSelect>;
+  getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   discoverTools: ToolCatalogDiscovery["discoverTools"];
   discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
   /** Fork: runs a refresh on a connection and the grant that belongs with it. Without it, discovery reads the grant itself. */
@@ -113,12 +113,14 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     credentialHeadersFor?: Pick<typeof toolConnections.$inferSelect, "config">;
   };
 
+  // Every read of a refresh names the company. A caller that has only an id gets it looked up once, here.
   async function refreshCatalog(
-    ref: ConnectionRef,
+    connection: string | ConnectionRef,
     actor?: ActorInfo,
     refreshOptions: RefreshOptions = {},
   ): Promise<ToolCatalogRefreshResult> {
     await actor?.managementContext?.reauthorize();
+    const ref = typeof connection === "string" ? await getConnectionRow(connection) : connection;
     return onMatchingRead(ref, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
   }
 

@@ -903,7 +903,7 @@ describeEmbeddedPostgres("assigned-MCP cache invalidation on transactional tool_
       enableCatalogEntriesByDefault: async () => undefined,
     });
 
-    await refreshCatalog({ id: connectionId, companyId }, undefined, { enableAllByDefault: false, skipDefaultProfileSync: true });
+    await refreshCatalog(connectionId, undefined, { enableAllByDefault: false, skipDefaultProfileSync: true });
 
     const t2 = await createAssignedMcpTools({
       gateway,

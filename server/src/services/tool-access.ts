@@ -1371,7 +1371,7 @@ export function toolAccessService(
       );
   }
 
-  async function getConnectionRow(idOrUid: string, companyId?: string, client: Pick<Db, "select"> = db) {
+  async function getConnectionRow(idOrUid: string, companyId?: string) {
     const identifier =
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
         idOrUid,
@@ -1381,7 +1381,7 @@ export function toolAccessService(
     const where = companyId
       ? and(identifier, eq(toolConnections.companyId, companyId))
       : identifier;
-    const [row] = await client.select().from(toolConnections).where(where);
+    const [row] = await db.select().from(toolConnections).where(where);
     if (!row) throw notFound("Tool connection not found");
     return row;
   }
@@ -6253,13 +6253,12 @@ export function toolAccessService(
 
     abandonFirstSignIn: firstSignInDrafts.abandonFirstSignIn,
 
-    // Fork: every read of a check and a refresh names the company. A route passes
-    // the connection it authorized; a caller that has only an id gets it looked up here.
+    // Fork: every read of a check names the company. A route passes the connection
+    // it authorized; a caller that has only an id gets it looked up here.
     checkHealth: async (connection: string | ConnectionRef, actor?: ActorInfo, options?: Parameters<typeof checkConnectionHealth>[2]) =>
       checkConnectionHealth(typeof connection === "string" ? await getConnectionRow(connection) : connection, actor, options),
 
-    refreshCatalog: async (connection: string | ConnectionRef, actor?: ActorInfo, options?: Parameters<typeof refreshCatalog>[2]) =>
-      refreshCatalog(typeof connection === "string" ? await getConnectionRow(connection) : connection, actor, options),
+    refreshCatalog,
 
     configureRailwaySsh: async (connectionId: string, companyId: string, input: ConfigureRailwaySsh, actor: ActorInfo): Promise<RailwaySshSetup | null> => {
       await actor.managementContext?.reauthorize();

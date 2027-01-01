@@ -238,8 +238,7 @@ describeDatabase("catalog publication", () => {
     const transaction = db.transaction.bind(db);
     let started!: (pid: number) => void;
     const begun = new Promise<number>(resolve => { started = resolve; });
-    // Fork: a refresh first reads the connection and its grant in a transaction that only reads. The one that publishes has to wait.
-    const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (operation, config) => config?.accessMode === "read only" ? transaction(operation, config) : transaction(async tx => {
+    const transactionSpy = vi.spyOn(db, "transaction").mockImplementation((async (operation, config) => transaction(async tx => {
       await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
       const [backend] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
       started(Number(backend.pid));

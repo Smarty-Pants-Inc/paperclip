@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import type { connectionGrants, toolConnections } from "@paperclipai/db";
+import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError } from "../../../errors.js";
 import type { ActorInfo } from "../types.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
@@ -76,36 +77,59 @@ export type MatchingRead = {
 };
 
 type Reads = {
-  getConnectionRow(idOrUid: string, companyId: string, client?: Pick<Db, "select">): Promise<Connection>;
-  readVaultGrant(connection: Connection, actor?: ActorInfo, client?: Pick<Db, "select">): Promise<Grant | null>;
-  readSharedGrant(connection: Connection, client?: Pick<Db, "select">): Promise<Grant | null>;
+  getConnectionRow(idOrUid: string, companyId: string): Promise<Connection>;
+  readVaultGrant(connection: Connection, actor?: ActorInfo): Promise<Grant | null>;
+  readSharedGrant(connection: Connection): Promise<Grant | null>;
 };
 
 /** The credential readers and discovery that use one matching read and no other grant. */
 export type MatchingReaders = { credentials: ConnectionCredentialAccess; discovery: ToolCatalogDiscovery };
 
 export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, readSharedGrant }: Reads, bind: (read: MatchingRead) => MatchingReaders) {
-  // An edit writes the connection and its grant in one transaction, so one
-  // snapshot holds both from before it or both from after it. The transaction
-  // only reads these rows and is over before a secret is resolved, a token
-  // refreshed or a server asked anything.
+  /**
+   * Which write each of these rows comes from: another value after every
+   * committed write of the connection or of one of its grants. One statement,
+   * so the rows are from one moment.
+   */
+  async function lastWrites(ref: ConnectionRef) {
+    const [rows] = await db.select({
+      lastWrites: sql<string>`md5(concat_ws(',', min(${toolConnections}.xmin::text), string_agg(${connectionGrants.id}::text || ':' || ${connectionGrants}.xmin::text, ',' order by ${connectionGrants.id})))`,
+    }).from(toolConnections)
+      .leftJoin(connectionGrants, and(eq(connectionGrants.companyId, toolConnections.companyId), eq(connectionGrants.connectionId, toolConnections.id)))
+      .where(and(eq(toolConnections.id, ref.id), eq(toolConnections.companyId, ref.companyId)));
+    return rows!.lastWrites;
+  }
+
+  async function readRows(ref: ConnectionRef, actor: ActorInfo | undefined) {
+    const connection = await getConnectionRow(ref.id, ref.companyId);
+    const select = async (caller: ActorInfo | undefined): Promise<Selection> => {
+      try {
+        return { grant: await readVaultGrant(connection, caller) };
+      } catch (refusal) {
+        if (refusal instanceof HttpError) return { refusal };
+        throw refusal;
+      }
+    };
+    return {
+      connection, sharedGrant: await readSharedGrant(connection),
+      forCaller: await select(actor), forNoCaller: await select(undefined),
+    };
+  }
+
+  // An edit writes the connection and its grant in one transaction. With no
+  // write between the two looks at their last writes, what is read in between
+  // is from one moment: both from before an edit or both from after it. Any
+  // write reads them again. No transaction is held for it, so the first one of
+  // a catalog refresh stays the one that publishes.
   async function readTogether(ref: ConnectionRef, actor: ActorInfo | undefined) {
-    return db.transaction(async (tx) => {
-      const client = tx as unknown as Db;
-      const connection = await getConnectionRow(ref.id, ref.companyId, client);
-      const select = async (caller: ActorInfo | undefined): Promise<Selection> => {
-        try {
-          return { grant: await readVaultGrant(connection, caller, client) };
-        } catch (refusal) {
-          if (refusal instanceof HttpError) return { refusal };
-          throw refusal;
-        }
-      };
-      return {
-        connection, sharedGrant: await readSharedGrant(connection, client),
-        forCaller: await select(actor), forNoCaller: await select(undefined),
-      };
-    }, { isolationLevel: "repeatable read", accessMode: "read only" });
+    let before = await lastWrites(ref);
+    for (let looks = 0; looks < MOST_STARTS; looks += 1) {
+      const stored = await readRows(ref, actor);
+      const after = await lastWrites(ref);
+      if (after === before) return stored;
+      before = after;
+    }
+    throw new ConnectionEditedDuringCheck();
   }
 
   const stateOf = (stored: Awaited<ReturnType<typeof readTogether>>) => [
@@ -163,8 +187,8 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
    */
   return async function withMatchingRead<T>(ref: ConnectionRef, actor: ActorInfo | undefined, check: (connection: Connection, readers: MatchingReaders) => Promise<T>): Promise<T> {
     for (let starts = 0; starts < MOST_STARTS; starts += 1) {
-      const read = await open(ref, actor);
       try {
+        const read = await open(ref, actor);
         return await check(read.connection, bind(read));
       } catch (error) {
         if (!(error instanceof ConnectionEditedDuringCheck)) throw error;

@@ -56,7 +56,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
   async function readVaultGrant(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
-    client: Pick<Db, "select"> = db,
   ): Promise<typeof connectionGrants.$inferSelect | null> {
     if (connection.credentialPolicy === "per_agent") {
       const agentId = actor?.actorType === "agent" ? actor.actorId : null;
@@ -67,12 +66,12 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       }
       // Discovery has no run identity in background/operator work. Use only
       // an unambiguous active agent grant; an agent caller must use its own.
-      const grants = await client.select().from(connectionGrants).where(and(
+      const grants = await db.select().from(connectionGrants).where(and(
         eq(connectionGrants.companyId, connection.companyId),
         eq(connectionGrants.connectionId, connection.id),
         eq(connectionGrants.kind, "agent"),
         eq(connectionGrants.status, "active"),
-        ...(agentId ? [agentGrantScope(client, agentId)] : []),
+        ...(agentId ? [agentGrantScope(db, agentId)] : []),
       )).limit(2);
       if (grants.length !== 1) {
         throw unprocessable(grants.length > 1
@@ -88,7 +87,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     const actorUserId =
       connectionActorUserId(actor);
     if (actorUserId) {
-      const [personal] = await client
+      const [personal] = await db
         .select()
         .from(connectionGrants)
         .where(
@@ -116,7 +115,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       // Background health/catalog checks have no acting user, but may safely
       // exercise that sole owner-bound grant without turning it into a shared
       // credential or making it available to a different caller.
-      const personalGrants = await client
+      const personalGrants = await db
         .select()
         .from(connectionGrants)
         .where(
@@ -140,7 +139,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         },
       );
     }
-    const [organization] = await client
+    const [organization] = await db
       .select()
       .from(connectionGrants)
       .where(
@@ -159,9 +158,8 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
   /** The active default organization grant: the one a shared connection's agent calls use. */
   async function readSharedGrant(
     connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
-    client: Pick<Db, "select"> = db,
   ): Promise<typeof connectionGrants.$inferSelect | null> {
-    const [grant] = await client.select().from(connectionGrants).where(and(
+    const [grant] = await db.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, connection.companyId),
       eq(connectionGrants.connectionId, connection.id),
       eq(connectionGrants.kind, "organization"),

@@ -398,9 +398,10 @@ async function prepareAgentCall(
 // What commits while one request is between its reads: `between` runs once,
 // when the request has its own copy of the connection and is about to read a
 // grant or a secret, after `reads` such reads if that is set. An edit may read
-// neither, so for one its write counts too. The listing after a sign-in starts
-// with a transaction that only reads: there it runs before that one.
-type Gap = { reader: "agent call" | "check" | "edit" | "listing"; copied: boolean; reads?: number; between: (() => Promise<void>) | null };
+// neither, so for one its write counts too. A check reads its connection and
+// grant together, between two looks at their last writes (`together`): nothing
+// runs in there, for the listing after a sign-in it runs before the first look.
+type Gap = { reader: "agent call" | "check" | "edit" | "listing"; copied: boolean; together?: boolean; reads?: number; between: (() => Promise<void>) | null };
 
 // A handle on the same database that runs `gap.between` there. Every read
 // still goes to the database; outside a transaction it starts when awaited.
@@ -423,6 +424,13 @@ function readingAcross(db: Db, gap: Gap): Db {
     await run();
   };
   const beforeReading = (table: unknown, fields?: Record<string, unknown>) => async () => {
+    if (fields && "lastWrites" in fields) {
+      if (!gap.together && (gap.reader === "edit" || gap.reader === "listing")) await overtake();
+      if (gap.together) gap.copied = true;
+      gap.together = !gap.together;
+      return;
+    }
+    if (gap.together) return;
     const wholeConnection = gap.reader === "agent call"
       ? Boolean(fields && "connection" in fields && "sourceTemplateKey" in fields)
       : table === toolConnections && !fields;
@@ -438,12 +446,9 @@ function readingAcross(db: Db, gap: Gap): Db {
         };
       }
       if (property === "transaction") {
-        // A check may read its connection and grant together, in a transaction that only reads.
-        return async (run: unknown, config?: { accessMode?: string }) => {
-          if (gap.reader === "edit" || (gap.reader === "listing" && config?.accessMode === "read only")) await overtake();
-          const result = await target.transaction(run, config);
-          if (config?.accessMode === "read only") gap.copied = true;
-          return result;
+        return async (run: unknown, config?: unknown) => {
+          if (gap.reader === "edit") await overtake();
+          return target.transaction(run, config);
         };
       }
       const value = target[property];
@@ -3024,28 +3029,32 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
   // A check and a refresh read the connection anew for each start, before a key
   // goes out and for the app's skills. Each of these reads names the company.
   describe("68: the reads of a check", () => {
-    // Notes the condition of every read of a connection in a check's own transaction.
-    const noting = (client: any, conditions: string[], noted = false): Db => new Proxy(client, {
-      get(target, property) {
-        if (property === "transaction") {
-          return (run: (tx: Db) => unknown, config?: { accessMode?: string }) =>
-            target.transaction((tx: Db) => run(config?.accessMode === "read only" ? noting(tx, conditions, true) : tx), config);
-        }
-        if (property === "select" && noted) {
-          return (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
-            const query = target.select(fields).from(table);
-            if (table !== toolConnections) return query;
-            return { where: (condition: unknown) => {
-              const read = query.where(condition);
-              conditions.push(read.toSQL().sql.split(" where ")[1] ?? "");
-              return read;
-            } };
-          } });
-        }
-        const value = target[property];
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
+    // Notes the condition of every read of a connection that a check makes with
+    // its grant, and of the looks at their last writes before and after it.
+    const noting = (client: any, conditions: string[]): Db => {
+      let together = false;
+      return new Proxy(client, {
+        get(target, property) {
+          if (property === "select") {
+            return (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+              const query = target.select(fields).from(table);
+              const look = Boolean(fields && "lastWrites" in fields);
+              if (look) together = !together;
+              if (!look && (!together || table !== toolConnections)) return query;
+              const where = query.where.bind(query);
+              query.where = (condition: unknown) => {
+                const read = where(condition);
+                conditions.push(read.toSQL().sql.split(" where ")[1] ?? "");
+                return read;
+              };
+              return query;
+            } });
+          }
+          const value = target[property];
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) as Db;
+    };
 
     it.each(["health-check", "catalog/refresh"] as const)("(%s) each names the company, also after an edit made it start again", async (route) => {
       const company = await createCompany(db);
@@ -3062,9 +3071,60 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         } };
         const checked = await request(toolAccessApp(readingAcross(noting(db, conditions), gap))).post(`/api/tool-connections/${connection.id}/${route}`).send({});
         expect({ status: checked.status, edited }).toEqual({ status: 200, edited: 200 });
-        // Two starts, and the look before the key goes out in each.
-        expect(conditions.length).toBeGreaterThanOrEqual(4);
+        // Two starts, and the look before the key goes out in each: every time one read between two looks.
+        expect(conditions.length).toBeGreaterThanOrEqual(12);
         expect(conditions.filter((condition) => !condition.includes('"tool_connections"."id" = ') || !condition.includes('"tool_connections"."company_id" = '))).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    // The edits land so that the connection and its grant look the same each time
+    // they are read, and yet are from two different moments. Their last writes differ.
+    it.each(["checkHealth", "refreshCatalog"] as const)("(%s) edits back and forth between its reads never mix one key with the other key's header", async (step) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const keys = { Old: synthetic(), New: synthetic() };
+        const secrets = { Old: await createSecretThroughRoute(db, company.id, keys.Old), New: await createSecretThroughRoute(db, company.id, keys.New) };
+        const naming = (which: keyof typeof keys) => ({
+          credentialRefs: [headerRef(secrets[which].id, HEADER_PATH, "Authorization", `${which} `)], credentialSecretRefs: [secretRef(secrets[which].id)],
+        });
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...naming("Old") });
+        const edits: number[] = [];
+        const edit = async (which: keyof typeof keys) => { edits.push((await patchConnection(db, connection.id, naming(which))).status); };
+        // The connection is always read with the old key and its grant with the new one: at the start of
+        // the check, and in both looks before its request, the one for the address and the one for the header.
+        const steps = [{ table: connectionGrants, edit: "New" }, ...[1, 2].flatMap(() => [{ table: toolConnections, edit: "Old" }, { table: connectionGrants, edit: "New" }] as const)] as const;
+        let at = 0, opened = false;
+        const overtaken = new Proxy(db as any, {
+          get(target, property) {
+            if (property === "select") {
+              return (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+                const query = target.select(fields).from(table);
+                const where = query.where.bind(query);
+                query.where = (condition: unknown) => {
+                  const read = where(condition);
+                  const then = read.then.bind(read);
+                  read.then = (resolve: any, reject: any) => (async () => {
+                    if (!fields && table === toolConnections) opened = true;
+                    if (!fields && opened && steps[at]?.table === table) await edit(steps[at++]!.edit);
+                  })().then(() => new Promise(then)).then(resolve, reject);
+                  return read;
+                };
+                return query;
+              } });
+            }
+            const value = target[property];
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }) as Db;
+        const before = remote.requestCount();
+        await toolAccessService(overtaken)[step]({ id: connection.id, companyId: company.id });
+        expect(edits).toEqual([200, 200, 200, 200, 200]);
+        const sent = remote.requestsSince(before).map((entry) => entry.headers.authorization);
+        expect(sent.length).toBeGreaterThan(0);
+        expect(sent.filter((value) => value !== `Old ${keys.Old}` && value !== `New ${keys.New}`)).toHaveLength(0);
       } finally {
         await remote.close();
       }
