@@ -106,6 +106,18 @@ describe("a start that compared its settings and ended before it worked", () => 
     hasExistingWorkspace: true, reuseRequested: true, workspaceReused: true, configSnapshotRefreshed: false, previousWorkspaceId: workspaceId, activeWorkspaceId: workspaceId });
   const authority = async (id: string) => readRemoteWorkspaceAuthority((await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id)))[0]!.metadata);
 
+  /** Saves a run's folder, ends the run, and lists the files that the next start gets in a sandbox of its own. */
+  async function savedFiles(t: Awaited<ReturnType<typeof task>>, runId: string, at: Awaited<ReturnType<Awaited<ReturnType<typeof t.start>>["prepare"]>>,
+    look?: (root: string) => Promise<void>) {
+    await saveRemoteWorkspace({ db, storage, workspace: at.workspace, runId, lease: at.lease, target: at.target, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const { remoteRoot } = await (await t.start({ runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: t.issueId })).prepare();
+    await look?.(remoteRoot);
+    return (await fs.readdir(remoteRoot, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile())
+      .map(entry => path.relative(remoteRoot, path.join(entry.parentPath, entry.name)))
+      .filter(file => !/^(?:\.git|\.paperclip-runtime)\/|^\.gitignore$/.test(file)).sort();
+  }
+
   it.each<[string, (issueId: string) => Partial<typeof heartbeatRuns.$inferInsert>]>([
     ["of a Runner", issueId => ({ runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: issueId })],
     ["whose runtime was not chosen yet", () => ({ runtimeMode: "legacy", executionStage: "preparing" })],
@@ -136,22 +148,47 @@ describe("a start that compared its settings and ended before it worked", () => 
 
   // Without a download address the server itself puts a message's attachment into the sandbox, before the launch is recorded.
   // A server that dies then never takes it away again. The next start may have the folder, but the file must not become part of it.
-  it("never saves an attachment that a start left behind when its server died before the launch", async () => {
-    const t = await task(), native = { runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: t.issueId } as const, start = await t.start(native);
-    await compare(t.issueId, t.workspaceId, start.runId);
-    const kept = await start.prepare(), sent = Buffer.from("a person's own page, for this one message");
-    const staged = await createRemoteAttachmentStager(kept.remoteRoot, kept.target.runner!)({ body: sent, contentType: "text/plain" });
-    expect(await fs.readFile(path.join(kept.remoteRoot, staged.workspaceRelativePath)), "the agent could read it").toEqual(sent);
-    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", finishedAt: new Date() }).where(eq(heartbeatRuns.id, start.runId));
-    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, kept.lease.id));
+  const sent = Buffer.from("a person's own page, for this one message"), native = { runtimeMode: "native", runtimeModeResolvedAt: new Date() } as const;
+  /** Where servers before this change put it: into the task's own files. */
+  const olderServer = async (root: string) => {
+    const at = path.join(".paperclip-inbound", `remote-${randomUUID()}`, "content.pdf");
+    await fs.mkdir(path.dirname(path.join(root, at)), { recursive: true, mode: 0o700 });
+    await fs.writeFile(path.join(root, at), sent, { mode: 0o600 });
+    return at;
+  };
+  const thisServer = async (root: string, runner: CommandManagedRuntimeRunner) =>
+    (await createRemoteAttachmentStager(root, runner)({ body: sent, contentType: "application/pdf" })).workspaceRelativePath;
 
-    const next = await t.start(native), again = await next.prepare(kept);
-    expect(again.remoteRoot, "the same folder, not a restored one").toBe(kept.remoteRoot);
-    await fs.writeFile(path.join(again.remoteRoot, "april.txt"), "checked\n");
-    await saveRemoteWorkspace({ db, storage, workspace: again.workspace, runId: next.runId, lease: again.lease, target: again.target, assertOwned: async () => undefined });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
+  it.each([["this server", thisServer], ["a server from before the update", olderServer]])(
+    "never saves an attachment that %s left behind when it died before the launch", async (_server, stage) => {
+      const t = await task(), start = await t.start({ ...native, nativeIssueId: t.issueId });
+      await compare(t.issueId, t.workspaceId, start.runId);
+      const kept = await start.prepare(), left = await stage(kept.remoteRoot, kept.target.runner!);
+      expect(await fs.readFile(path.join(kept.remoteRoot, left)), "the agent could read it").toEqual(sent);
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", finishedAt: new Date() }).where(eq(heartbeatRuns.id, start.runId));
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, kept.lease.id));
 
-    const { remoteRoot } = await (await t.start(native)).prepare();
-    expect((await fs.readdir(remoteRoot)).filter(name => ![".paperclip-runtime", ".gitignore"].includes(name)).sort()).toEqual(["april.txt", "march.txt"]);
+      const next = await t.start({ ...native, nativeIssueId: t.issueId }), again = await next.prepare(kept);
+      expect(again.remoteRoot, "the same folder, not a restored one").toBe(kept.remoteRoot);
+      await fs.writeFile(path.join(again.remoteRoot, "april.txt"), "checked\n");
+      // What the agent itself put beside the attachment is its work.
+      const note = path.join(".paperclip-inbound", "notes.txt");
+      await fs.mkdir(path.dirname(path.join(again.remoteRoot, note)), { recursive: true });
+      await fs.writeFile(path.join(again.remoteRoot, note), "page 2 is April\n");
+      const files = await savedFiles(t, next.runId, again);
+      expect(files).toEqual([note, "april.txt", "march.txt"].sort());
+    }, 60_000);
+
+  it("keeps an older attachment that somebody has committed", async () => {
+    const t = await task(), start = await t.start({ ...native, nativeIssueId: t.issueId }), prepared = await start.prepare();
+    const git = async (root: string, ...args: string[]) => (await exec("git", ["-C", root, "-c", "user.name=Worker", "-c", "user.email=worker@example.com", ...args])).stdout;
+    const left = await olderServer(prepared.remoteRoot), other = await olderServer(prepared.remoteRoot);
+    await git(prepared.remoteRoot, "init", "--quiet");
+    await git(prepared.remoteRoot, "add", "march.txt", left);
+    await git(prepared.remoteRoot, "commit", "--quiet", "-m", "March with its page");
+    const files = await savedFiles(t, start.runId, prepared, async root =>
+      expect(await git(root, "status", "--porcelain", "--untracked-files=no"), "nothing looks deleted").toBe(""));
+    expect(files).toContain(left);
+    expect(files).not.toContain(other);
   }, 60_000);
 });

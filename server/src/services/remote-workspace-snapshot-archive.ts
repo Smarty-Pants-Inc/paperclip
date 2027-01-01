@@ -583,8 +583,12 @@ export async function workspaceArchive(input: {
   }
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
     || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
+  // Fork: older servers put a message's attachment into the task's folder, and one that died before it took the file away left
+  // it there. It belongs to that one message, not to the task's files.
+  const leftAttachment = /^\.paperclip-inbound\/remote-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\/content(?:\.(?:png|jpg|gif|webp|pdf))?$/u;
   const walk = async (root: string, skipGit = false, statOnly = false) => {
     const entries: Entry[] = [];
+    let committed: Set<string> | undefined;
     // One bound for the whole walk, including nested directories. Reserve each
     // entry's position before hashing so completion order cannot change identity.
     const pending = new Set<Promise<void>>();
@@ -636,6 +640,12 @@ export async function workspaceArchive(input: {
             const tracked = inRepository ? await git(directory, ["ls-files", "-z", "--", name]) : "";
             if (!tracked) { excludedPaths.add(next); continue; }
           }
+        }
+        if (stat.isFile() && leftAttachment.test(next)) {
+          // What somebody has committed is part of the repository, and without it the restored copy would show it as deleted.
+          committed ??= new Set(await fs.lstat(path.join(root, ".git")).then(() => true, () => false)
+            ? (await git(root, ["ls-files", "-z", "--", ".paperclip-inbound"])).split("\0") : []);
+          if (!committed.has(next)) { excludedPaths.add(next); continue; }
         }
         if (stat.isSocket() || stat.isFIFO()) {
           // Runtime IPC endpoints have no portable file contents. Record the
