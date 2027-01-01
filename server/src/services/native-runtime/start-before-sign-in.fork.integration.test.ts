@@ -10,6 +10,7 @@ import { afterEach, expect } from "vitest";
 import { agents, environmentLeases, heartbeatRunEvents, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { RUNNER_STATE_LOOK } from "./runner-state-gone.fork.js";
@@ -18,7 +19,7 @@ const WORDS = "Check April too.";
 describeEmbeddedPostgres("a start that fails before its Runner has signed in", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   let failing = 0, failed = 0, refuses = (_to: string) => false, watch: ReturnType<typeof setInterval> | undefined;
   afterEach(async () => { clearInterval(watch); await t?.close(); });

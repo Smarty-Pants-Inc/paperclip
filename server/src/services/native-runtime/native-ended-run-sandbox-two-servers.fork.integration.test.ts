@@ -2,9 +2,7 @@
 // server: that one can go on for minutes with a Runner whose connection the stop has cut. Whatever it still asks the sandbox wakes it and
 // undoes the stop, and the task's next run waits. Two server processes that share the work, real queue, PostgreSQL, executor, Runner and
 // bridge; the sandbox provider and the model are stand-ins. An order is seen in the box itself, whichever server sent it.
-import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
-import type { ChildProcess } from "node:child_process";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { environmentLeases } from "@paperclipai/db";
@@ -21,18 +19,11 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
   /** What the servers sent into a box, what the provider's stops came to, and when a next run opened a box again. */
   const orders: { at: number; what: string }[] = [], opened: number[] = [];
   let stops: { from: number; undoneBy: string[] }[] = [];
-  const onCommand = (message: unknown) => {
-    const { process: child } = message as { process: ChildProcess };
-    process.nextTick(() => {
-      if (child.spawnfile === "nsenter") orders.push({ at: Date.now(), what: child.spawnargs.join(" ").replace(/^.*? -- /, "").replace(/\s+/g, " ").slice(-120) });
-    });
-  };
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, frozen: number[] = [];
   afterEach(async () => {
     for (const pid of frozen.splice(0)) try { process.kill(pid, "SIGCONT"); } catch { /* gone */ }
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
     await t?.close();
-    unsubscribe("child_process", onCommand);
   });
 
   /** The box's Runner neither answers nor ends. */
@@ -77,9 +68,11 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
     ["a newer review, the run's server dies", { review: true, runner: "orphan" }], ["a newer review, the Runner is starting", { review: true, runner: "starting" }],
   ] as [string, { review?: boolean; runner?: "silent" | "asked" | "orphan" | "starting"; own?: boolean }][])("the stop is not undone, and the next run starts: %s", async (_case, { review, runner, own }) => {
     orders.length = opened.length = 0;
-    subscribe("child_process", onCommand);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     t = await refusingSandboxTask(fixture);
+    t.provider.onBoxCommand = (command, args) => {
+      orders.push({ at: Date.now(), what: [command, ...args].join(" ").replace(/\s+/g, " ").slice(-120) });
+    };
     // As the provider does: a warm session keeps the target of its first run, and files that a stop left behind are saved from the folder
     // the box was opened with.
     t.provider.reopenRecordedFolder = true;
@@ -105,6 +98,7 @@ describeEmbeddedPostgres("the sandbox of a run that another server stops", () =>
       box.cut();
       await expect.poll(() => sent, { timeout: 30_000 }).toBe(true);
     }
+    expect(orders.length, "saw orders before the stop").toBeGreaterThan(0);
     providerStops(() => arrive());
 
     const from = Date.now();
