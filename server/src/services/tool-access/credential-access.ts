@@ -24,6 +24,8 @@ import type { createLegacyOAuthRefresh } from "./oauth/connection-refresh.js";
 import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
 import { credentialScope } from "./oauth/client-settings.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "./identifiers.js";
+import type { MatchingRead } from "./catalog/matching-read.js";
+import { ADDRESS_CHANGED_DURING_CALL, connectionAddressMoved } from "../connection-address-current.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -41,12 +43,17 @@ type CredentialAccessDependencies = {
   refreshOAuthGrantCredentials: ReturnType<typeof createOAuthGrantRefresh>;
 };
 
-export function createConnectionCredentialAccess(db: Db, { secrets, audit, vercel, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients }: CredentialAccessDependencies) {
+/**
+ * `read` binds the readers to the connection and grants one health check or
+ * catalog refresh read together (`createMatchingReads`). Without it, as for
+ * every other caller, each reader reads the grant when it needs it.
+ */
+export function createConnectionCredentialAccess(db: Db, { secrets, audit, vercel, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients }: CredentialAccessDependencies, read: MatchingRead | null = null) {
   const signAwsConnectionToken = (input: { companyId: string; connectionId: string; audience: string }) =>
     workloadIdentityService(db).signConnectionToken(input);
   const awsMcpMinter = sharedAwsMcpCredentialMinter(db, signAwsConnectionToken, awsMcpClients);
   const { resolveVercelCredentialHeaders, vercelGrantForConnection } = vercel;
-  async function vaultGrantForConnection(
+  async function readVaultGrant(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
   ): Promise<typeof connectionGrants.$inferSelect | null> {
@@ -148,6 +155,25 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     return null;
   }
 
+  /** The active default organization grant: the one a shared connection's agent calls use. */
+  async function readSharedGrant(
+    connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
+  ): Promise<typeof connectionGrants.$inferSelect | null> {
+    const [grant] = await db.select().from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, connection.companyId),
+      eq(connectionGrants.connectionId, connection.id),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, true),
+      eq(connectionGrants.status, "active"),
+    )).limit(1);
+    return grant ?? null;
+  }
+
+  const vaultGrantForConnection = async (connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) =>
+    read ? read.vaultGrant(actor) : readVaultGrant(connection, actor);
+  const sharedGrantForConnection = async (connection: typeof toolConnections.$inferSelect) =>
+    read ? read.sharedGrant : readSharedGrant(connection);
+
   /** Minted at call time for AWS's hosted MCP server; shares the gateway's token cache. */
   async function resolveAwsMcpHeaders(
     connection: typeof toolConnections.$inferSelect,
@@ -157,13 +183,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     // The same grant the gateway uses, so both share one cached token and a shared connection never reads
     // a personal key: a shared connection uses only its active default organization grant.
     const grant = connection.credentialPolicy === "shared"
-      ? (await db.select().from(connectionGrants).where(and(
-          eq(connectionGrants.companyId, connection.companyId),
-          eq(connectionGrants.connectionId, connection.id),
-          eq(connectionGrants.kind, "organization"),
-          eq(connectionGrants.isDefault, true),
-          eq(connectionGrants.status, "active"),
-        )).limit(1))[0] ?? null
+      ? await sharedGrantForConnection(connection)
       : await vaultGrantForConnection(connection, actor);
     try {
       return await resolveAwsMcpAuthorization({
@@ -267,8 +287,11 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
           forceRefresh: options.forceRefresh,
           actor,
         });
+        read?.useRefreshedGrant(grant);
       } else {
-        connection = await maybeRefreshOAuthCredentials(connection, actor);
+        const refreshed = await maybeRefreshOAuthCredentials(connection, actor);
+        if (refreshed !== connection) read?.assertSameConnection(refreshed);
+        connection = refreshed;
       }
     } catch (error) {
       const scope = credentialScope(connection);
@@ -386,6 +409,38 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     return headers;
   }
 
+  async function resolveCredentialHeadersHeldByGrant(
+    connection: typeof toolConnections.$inferSelect,
+    actor?: ActorInfo,
+  ): Promise<Record<string, string> | undefined> {
+    if (
+      connection.credentialPolicy !== "shared" || connection.authKind === "oauth" ||
+      connection.credentialSource === "vercel_connect" || isAwsMcpConnection(connection) ||
+      isGitHubAppConnection(connection) || Object.keys(oauthConfig(connection)).length > 0
+    ) return undefined;
+    const headerRefs = connection.credentialRefs.filter((ref) => ref.placement === "header");
+    if (headerRefs.length === 0) return undefined;
+    const grant = await sharedGrantForConnection(connection);
+    if (!grant) return resolveCredentialHeaders(connection, actor);
+    if (headerRefs.some((ref) => !connectionGrantCredentialRef(grant, ref))) {
+      // A credential of the connection's own that cannot be resolved is
+      // reported first, as it was before the grant was read.
+      await resolveCredentialHeaders(connection, actor);
+      throw unprocessable("A configured credential secret could not be resolved.", {
+        code: "mcp_remote_missing_secret", connectionId: connection.id,
+      });
+    }
+    // An agent call sends the secret and the version the grant's ref at each
+    // header's path selects, so this reader sends the same ones.
+    return resolveCredentialHeaders({
+      ...connection,
+      credentialRefs: connection.credentialRefs.map((ref) => {
+        const grantRef = ref.placement === "header" ? connectionGrantCredentialRef(grant, ref) : undefined;
+        return grantRef ? { ...ref, secretId: grantRef.secretId, version: grantRef.versionSelector ?? "latest" } : ref;
+      }),
+    }, actor);
+  }
+
   async function resolvedRemoteEndpoint(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
@@ -429,7 +484,23 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       badRequest(message, { code }),
     ).toString();
   }
-  return { vaultGrantForConnection, resolveCredentialHeaders, resolvedRemoteEndpoint };
+  // What a bound check resolves is used only while its read is still current.
+  const whileCurrent = <T>(resolve: () => Promise<T>): Promise<T> => read ? read.whileCurrent(resolve) : resolve();
+  // Without a read, as for app setup, the address is read again after the credential.
+  const atItsAddress = async <T>(connection: typeof toolConnections.$inferSelect, resolve: () => Promise<T>): Promise<T> => {
+    if (read) return read.whileCurrent(resolve);
+    const resolved = await resolve();
+    if (await connectionAddressMoved(db, connection)) {
+      throw unprocessable(ADDRESS_CHANGED_DURING_CALL.message, { code: ADDRESS_CHANGED_DURING_CALL.code, connectionId: connection.id });
+    }
+    return resolved;
+  };
+  return {
+    vaultGrantForConnection, readVaultGrant, readSharedGrant, whileCurrent,
+    resolveCredentialHeaders: (...args: Parameters<typeof resolveCredentialHeaders>) => atItsAddress(args[0], () => resolveCredentialHeaders(...args)),
+    resolveCredentialHeadersHeldByGrant: (...args: Parameters<typeof resolveCredentialHeadersHeldByGrant>) => atItsAddress(args[0], () => resolveCredentialHeadersHeldByGrant(...args)),
+    resolvedRemoteEndpoint: (...args: Parameters<typeof resolvedRemoteEndpoint>) => atItsAddress(args[0], () => resolvedRemoteEndpoint(...args)),
+  };
 }
 
 export type ConnectionCredentialAccess = ReturnType<typeof createConnectionCredentialAccess>;

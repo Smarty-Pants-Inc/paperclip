@@ -64,7 +64,7 @@ function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string 
     select 1 from issue_comments historical_comment
     where historical_comment.company_id = ${a}.company_id
       and historical_comment.issue_id = ${a}.issue_id
-      and historical_comment.created_at > ${a}.created_at
+      and historical_comment.created_at > ${byAddresseeOnly ? `greatest(${a}.created_at, ${a}.updated_at)` : `${a}.created_at`}
       and historical_comment.deleted_at is null
       and historical_comment.author_user_id is not null
       and historical_comment.author_agent_id is null
@@ -76,7 +76,15 @@ function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string 
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
       ${byAddresseeOnly ? `and historical_comment.author_user_id = ${a}.addressee_user_id` : ""}
+      and not ${anothersCommentOnComputerQuestionExpr(a, "historical_comment")}
   )))`;
+}
+
+/** A question from a person's own computer is answered by that person alone, so somebody else's comment leaves it current. */
+function anothersCommentOnComputerQuestionExpr(question: string, comment: string): string {
+  return `(${question}.addressee_user_id is not null and ${comment}.author_user_id <> ${question}.addressee_user_id
+      and exists (select 1 from muse_agent_bindings computer where computer.company_id = ${question}.company_id
+        and computer.agent_id = ${question}.created_by_agent_id and computer.kind = 'own_computer'))`;
 }
 
 /**
@@ -161,22 +169,32 @@ export function activeIssueInteractionCondition(input: {
 }
 
 /**
- * Fork: what stays in a person's own list. A question that names a person waits
- * for that person, so what somebody else writes on the task does not take it off.
- * In a chat with an agent the person writes about many things: there their own
- * next message does not take it off either. It leaves when it is answered,
- * withdrawn, dismissed or expired. Waiting, completion and closing rules keep
- * `activeIssueInteractionCondition`.
+ * Fork: an explicit false keeps even unaddressed questions in the Inbox after
+ * a comment. Without the field, a named question stays until the addressee
+ * comments on the task. Their comments from before the question was handed to
+ * them do not count (claim and transfer set updated_at). With true, any person's
+ * comment on a task has already expired the question. In a chat, a named question
+ * stays after any message.
+ * Waiting and completion still use activeIssueInteractionCondition.
  */
 export function listedForPersonCondition() {
-  const card = "issue_thread_interactions";
+  const historicalForAddressee = sql.raw(historicalQuestionExpr("issue_thread_interactions", true));
   return sql<boolean>`(coalesce(${activeIssueInteractionCondition()}, false) or (
     ${ordinaryQuestionCondition()}
-    and nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
     and ${issueThreadInteractions.dismissedAt} is null
-    and ((${sql.raw(historicalQuestionExpr(card, true))}) is not true or exists (
-      select 1 from issues chat where chat.id = ${sql.raw(card)}.issue_id and chat.conversation_agent_id is not null
-    ))
+    and exists (
+      select 1 from issues task
+      where task.id = issue_thread_interactions.issue_id
+        and task.company_id = issue_thread_interactions.company_id
+        and task.status not in ('done', 'cancelled')
+        and (
+          ${issueThreadInteractions.payload} @> '{"supersedeOnUserComment": false}'::jsonb
+          or (
+            nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
+            and (task.conversation_agent_id is not null or (${historicalForAddressee}) is not true)
+          )
+        )
+    )
   ))`;
 }
 

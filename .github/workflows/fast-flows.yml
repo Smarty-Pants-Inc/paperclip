@@ -1,0 +1,272 @@
+name: Fast flows
+
+# What people do in the app, in a real browser against the real server: every flow in tests/fast-flows, with every role and window
+# size. One machine builds the app and starts it once; up to 50 workers take shares
+# before the time is taken; the last one gives the verdict. For now it only reports: no merge waits for it.
+
+# Keep this report outside Count start: its reader must not count a red here as a suite failure.
+run-name: Fast flows ${{ github.event.pull_request.number || github.sha }}
+
+on:
+  push:
+    branches: [future-line]
+  pull_request:
+    types: [ready_for_review, labeled, synchronize]
+    branches: [future-line, test/fast-user-flows]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  # A new head cancels its predecessor even if it goes back to draft. Unrelated labels do not.
+  group: fast-flows-${{ github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  E2E_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+  STATE: /tmp/fast-flows-state
+  PLAYWRIGHT_BROWSERS_PATH: /tmp/fast-flows-browser
+
+jobs:
+  scope:
+    name: Which flows to run
+    # Same start events as count-start.yml, including an update that the merge queue keeps ready.
+    if: >-
+      github.repository == 'Smarty-Pants-Inc/paperclip' &&
+      (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.action == 'labeled' && github.event.label.name == 'count-again') ||
+      (!github.event.pull_request.draft && (github.event.action == 'ready_for_review' ||
+      (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]'))))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      skip: ${{ steps.earlier.outputs.skip || steps.choice.outputs.skip }}
+    steps:
+      - name: One report per ready head unless explicitly requested again
+        id: earlier
+        continue-on-error: true
+        if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          earlier="$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/runs" \
+            -f head_sha="$HEAD_SHA" -f per_page=100 --jq '
+              .workflow_runs[] | select(.path == ".github/workflows/fast-flows.yml"
+              and .display_title == "Fast flows " + env.NUMBER and .id < (env.GITHUB_RUN_ID | tonumber)
+              and .conclusion != "skipped") | [.id, .conclusion] | @tsv' | sort -rn)"
+          # Ignore empty reports. Do not reach past a cancelled or failed attempt for an older result.
+          while read -r id result; do
+            [[ "$result" == success || "$result" == failure ]] || break
+            verdict="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq -r '
+              def finished: .status == "completed" and (.conclusion == "success" or .conclusion == "failure");
+              # A missing package left no verdict to reuse on this head.
+              select(all(.[].jobs[].steps[]?; .name != "Record an undelivered package" or .conclusion != "failure"))
+              | .[].jobs[] | select(.name == "Fast flows" and finished)
+              | select(any(.steps[]?; finished and (.name == "Score flow results" or (.name | contains("tests/fast-flows/kit/sum.ts")))))
+              | "[\(.conclusion)](\(.html_url))"')"
+            if [[ -n "$verdict" ]]; then
+              echo "Nothing to run, because this head has a verdict: $verdict. Use count-again for a new run." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            [[ "$result" == success ]] || break
+          done <<< "$earlier"
+      # Only the merge's first parent supplies the program. Never run code from the change to decide what to omit.
+      - name: Read the merge and the base rules
+        if: github.event_name == 'pull_request' && steps.earlier.outputs.skip != 'true'
+        id: choice
+        continue-on-error: true
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git init -q --bare .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
+          git archive "$GITHUB_SHA^1" .github/scripts | tar -x -C "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/.github/scripts/fast-flows.mjs"
+      - name: Full run
+        if: steps.earlier.outputs.skip != 'true' && steps.choice.outcome != 'success'
+        run: |
+          echo "All flows: a landing or no reliable comparison with the base." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: Build and ${{ matrix.stage }}
+    strategy:
+      matrix:
+        stage: ["start once"]
+    needs: scope
+    if: needs.scope.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      run: ${{ steps.make.outputs.run }}
+      shares: ${{ steps.make.outputs.shares }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          version: 9.15.4
+      - name: Dependencies and shared builds
+        uses: ./.github/actions/setup-ci-dependencies
+      - name: The page as releases build it, the test tool and its browser
+        run: |
+          (cd tests/fast-flows && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install e2e-web install chromium) & tool=$!
+          node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir
+          wait $tool
+          node_modules/.bin/tsc -p tests/fast-flows/tsconfig.json
+        env:
+          NODE_ENV: production
+          E2E_TELEMETRY_DISABLED: "1"
+      - name: The plan and the server's first start
+        id: make
+        working-directory: tests/fast-flows
+        run: |
+          node run.ts make "$STATE" --machines 50 --workers 2
+          node -e '
+            const plan = require(process.argv[1]);
+            console.log("run=" + plan.run);
+            console.log("shares=" + JSON.stringify(plan.shares.map((_, i) => i + 1)));
+          ' "$STATE/plan.json" >> "$GITHUB_OUTPUT"
+      - name: Pack
+        run: tests/fast-flows/pack.sh "$RUNNER_TEMP/package.tar.zst" && ls -l "$RUNNER_TEMP/package.tar.zst"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: package
+          path: ${{ runner.temp }}/package.tar.zst
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: plan
+          path: ${{ env.STATE }}/plan.json
+          retention-days: 14
+
+  flows:
+    name: Flows ${{ matrix.share }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 50
+      matrix:
+        share: ${{ fromJSON(needs.prepare.outputs.shares) }}
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # Only the package transfer can repeat. Never unpack a partial file from an earlier attempt.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: package
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: again
+        if: steps.package.outcome == 'failure'
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/again
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: third
+        if: steps.again.outcome == 'failure'
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/third
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: fourth
+        if: steps.third.outcome == 'failure'
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/fourth
+      - name: Record an undelivered package
+        if: steps.fourth.outcome == 'failure'
+        env:
+          SHARE: ${{ matrix.share }}
+          RUN: ${{ needs.prepare.outputs.run }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          printf '{"run":"%s","shares":[%s],"notRun":"package","results":[]}\n' "$RUN" "$SHARE" > "$RUNNER_TEMP/results/share-$SHARE.result.json"
+          echo "Share $SHARE: not run, GitHub didn't deliver the package." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
+      - name: Unpack
+        env:
+          PACKAGE_DIR: >-
+            ${{ steps.package.outcome == 'success' && 'package' ||
+                steps.again.outcome == 'success' && 'again' ||
+                steps.third.outcome == 'success' && 'third' ||
+                steps.fourth.outcome == 'success' && 'fourth' }}
+        shell: bash
+        run: zstd -dc -T0 "$RUNNER_TEMP/$PACKAGE_DIR/package.tar.zst" | tar -x -C /
+      - name: The flows
+        working-directory: tests/fast-flows
+        run: node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "${{ needs.prepare.outputs.run }}" --share "${{ matrix.share }}" --measure
+      # the pictures of red flows only: a green one's are the same as the last time
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: result-${{ matrix.share }}
+          path: ${{ runner.temp }}/results/*.result.json
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: failure()
+        with:
+          name: red-${{ matrix.share }}
+          path: |
+            ${{ runner.temp }}/results/*.log
+            tests/fast-flows/.e2e/
+          include-hidden-files: true
+          retention-days: 14
+
+  verdict:
+    # As in fork-journeys.yml, GitHub expands the matrix name only when this job runs.
+    # An unrelated label or a duplicate ready event must not replace the last real Fast flows check.
+    name: Fast ${{ matrix.result }}
+    strategy:
+      matrix:
+        result: [flows]
+    needs: [prepare, flows]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fast-flows
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: result-*
+          path: ${{ runner.temp }}/results
+      - name: Score flow results
+        run: node -e 'import("./tests/fast-flows/kit/sum.ts").then((m) => process.exit(m.sum(...process.argv.slice(1))))' "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/results" "${{ needs.prepare.outputs.run }}"
