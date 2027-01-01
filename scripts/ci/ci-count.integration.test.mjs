@@ -24,8 +24,8 @@ const red = `  1) ${title}
 
 // Only GitHub stands in. The count reads a real checkout, fetches the jobs and their logs, and writes its verdict.
 const base = 'a'.repeat(40), head = 'b'.repeat(40);
-const gate = (files = []) => ({ name: 'Full-suite plan', conclusion: 'success',
-  log: 'ci-count: browser plan ' + JSON.stringify({ base, head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files }) + '\n' });
+const gate = (files = [], server = 'The whole suite runs: package.json.') => ({ name: 'Full-suite plan', conclusion: 'success',
+  log: server + '\nci-count: browser plan ' + JSON.stringify({ base, head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files }) + '\n' });
 
 function run(jobs, env = {}, files) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-count-'));
@@ -35,7 +35,7 @@ function run(jobs, env = {}, files) {
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const jobs = JSON.parse(process.env.JOBS);
 const files = JSON.parse(process.env.FILES || '[]');
-const base = '${base}', head = '${head}';
+const base = '${base}', head = '${head}', merge = 'c'.repeat(40);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
 if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion }, id) => console.log(JSON.stringify({ id, name, conclusion })));
 else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log ?? '');
@@ -43,7 +43,9 @@ else if (path.includes('/files?')) files.forEach(file => console.log(file));
 else if (path.endsWith('/pulls/1')) console.log(JSON.stringify({ head: { sha: head }, labels: process.env.FULL ? [{name:'full-ci'}] : [] }));
 else if (path.endsWith('/runs/42') && process.argv.includes('.head_sha')) console.log(head);
 else if (path.endsWith('/runs/42')) console.log(JSON.stringify({ event: process.env.EVENT || 'pull_request', path: '.github/workflows/count-start.yml',
-  pull_requests: [{ number: 1, base: { sha: base, ref: 'future-line' }, head: { sha: head } }] }));
+  referenced_workflows: [{path: 'example/project/.github/workflows/fix-line-ci.yml@' + merge, ref: 'refs/pull/1/merge', sha: merge}],
+  pull_requests: [{ number: 1, base: { sha: process.env.LIVE_BASE || base, ref: 'future-line' }, head: { sha: head } }] }));
+else if (path.endsWith('/git/commits/' + merge)) console.log(JSON.stringify({parents: [{sha:base}, {sha:process.env.MERGED_HEAD || head}]}));
 else if (path.includes('/compare/')) console.log(head);
 else throw new Error(path);
 `, { mode: 0o755 });
@@ -60,6 +62,8 @@ test('only the matching base plan can excuse a skipped browser job', () => {
   const skip = { name: job, conclusion: 'skipped' };
   const shard = { name: 'suite / e2e shard', conclusion: 'skipped' };
   assert.equal(run([gate(), skip, shard], {}, ['ui/src/App.tsx']).state, 'success');
+  assert.equal(run([gate(), skip, shard], { LIVE_BASE: 'd'.repeat(40) }, []).state, 'success');
+  assert.equal(run([gate(), skip, shard], { MERGED_HEAD: 'e'.repeat(40) }, []).state, 'pending');
   assert.equal(run([shard, { name: native, conclusion: 'success', log: green }]).state, 'pending');
   for (const plan of [undefined, { ...gate(), log: '' }, { ...gate(), conclusion: 'cancelled' },
     { ...gate(), log: gate().log.replace(base, head) }]) {
@@ -96,6 +100,7 @@ test('compare the gate inventory to distinct server files with results, not skip
     ].join('\n') },
     { name: native, conclusion: 'success', log: green },
   ];
+  jobs.push(shard);
   const result = run(jobs, {}, []);
   assert.equal(result.state, 'failure');
   assert.equal(result.server.chosen, 4);
@@ -114,7 +119,7 @@ test('compare the gate inventory to distinct server files with results, not skip
 test('a dedicated job can supply trace results; a skip without that result is red', () => {
   const files = ['retention', 'cancellation'].map(name => `server/src/services/provider-trace-${name}.integration.test.ts`);
   const rows = [
-    { ...gate(), log: gate().log + 'ci-count: server plan ' + JSON.stringify({ chosen: 2, held: 0, files }) + '\n' },
+    gate([], 'ci-count: server plan ' + JSON.stringify({ chosen: 2, held: 0, files })),
     { name: job, conclusion: 'skipped' },
     { name: 'suite / General tests (server (1/1))', conclusion: 'success',
       log: files.map(file => ' ↓ ' + file + ' (1 test | 1 skipped)').join('\n') },
@@ -142,7 +147,7 @@ test('a full run missing the own-server job is not green', () => {
 
 test('a known red cannot cover a config that failed to start', () => {
   const log = red + `##[error]${configs[1]} failed: missing binary\n` + ended(configs[1], 1) + configs.slice(2).map(name => ended(name)).join('');
-  const result = run([{ name: native, conclusion: 'failure', log }]);
+  const result = run([shard, { name: native, conclusion: 'failure', log }]);
   assert.equal(result.standing, 1);
   assert.equal(result.state, 'failure');
   assert.match(result.own[0].error, /missing binary/);
@@ -150,35 +155,85 @@ test('a known red cannot cover a config that failed to start', () => {
 
 test('a failed start with no exit line still counts against the run', () => {
   const log = red + `##[error]${configs[1]} failed: missing binary\n` + configs.slice(2).map(name => ended(name)).join('');
-  const result = run([{ name: native, conclusion: 'failure', log }]);
+  const result = run([shard, { name: native, conclusion: 'failure', log }]);
   assert.equal(result.standing, 1);
   assert.equal(result.state, 'failure');
 });
 
 test('a known red cannot cover a script cut short before the remaining configs', () => {
-  const result = run([{ name: 'suite / ' + native, conclusion: 'failure', log: red + '##[error]Process completed with exit code 137.\n' }]);
+  const result = run([shard, { name: 'suite / ' + native, conclusion: 'failure', log: red + '##[error]Process completed with exit code 137.\n' }]);
   assert.equal(result.standing, 1);
   assert.notEqual(result.state, 'success');
 });
 
 test('all four configs finished, with only a known red', () => {
   const log = red + configs.slice(1).map(name => ended(name)).join('');
-  const result = run([{ name: native, conclusion: 'failure', log }]);
+  const result = run([shard, { name: native, conclusion: 'failure', log }]);
   assert.equal(result.standing, 1);
   assert.equal(result.state, 'success');
 });
 
 test('a green called suite can skip test selection', () => {
-  assert.equal(run([{ name: 'suite / ' + native, conclusion: 'success', log: green },
+  assert.equal(run([shard, { name: 'suite / ' + native, conclusion: 'success', log: green },
     { name: 'suite / Select Vitest files', conclusion: 'skipped' }]).state, 'success');
 });
 
 test('even a green job needs a result for each distinct config', () => {
   const log = green.replace(configs[1], configs[0]);
-  assert.equal(run([{ name: native, conclusion: 'success', log }]).state, 'pending');
+  assert.equal(run([shard, { name: native, conclusion: 'success', log }]).state, 'pending');
 });
 
 test('no journeys are required when the full suite was not due', () => {
   assert.equal(run([{ name: job, conclusion: 'skipped' }], { FULL_CI: 'false' }).state, 'success');
   assert.equal(run([{ name: 'Is a run due', conclusion: 'success' }, { name: 'suite', conclusion: 'skipped' }]).state, 'success');
+});
+
+const one = 'server/src/first.test.ts';
+const list = files => 'ci-count: server plan ' + JSON.stringify({ chosen: files.length, held: 7, files }) + '\n';
+const lane = log => ({ name: 'suite / General tests (server (1/1))', conclusion: 'success', log });
+const own = { name: native, conclusion: 'success', log: green };
+const shard = { name: 'suite / e2e shard (1/1)', conclusion: 'success', log: '' };
+const planned = log => ({ name: 'suite / Full-suite plan', conclusion: 'success', log });
+const probe = (name, jobs, files) => test('probe: ' + name, () => assert.notEqual(run(jobs, {}, files).state, 'success'));
+probe('a tick, but every case skipped itself', [planned(list([one])), lane(` ✓ ${one} (2 tests | 2 skipped) 2ms`), own, shard], []);
+probe('the same in a changed file', [planned(list([one])), lane(` ✓ ${one} (2 tests | 2 skipped) 2ms`), own, shard], [one]);
+probe('the gate chose files, and its list is cut off', [planned('540 server test files are near the change or always run; 3031 wait for the landing and the night.\n'), lane(''), own, shard], []);
+probe('a server list although the change edits the workflow', [planned(list([one])), lane(` ✓ ${one} (2 tests)`), own, shard], ['.github/workflows/fix-line-ci.yml']);
+probe('no browser shard at all', [planned(list([one])), lane(` ✓ ${one} (2 tests)`), own], []);
+test('control: the same run, whole', () => assert.equal(run([planned(list([one])), lane(` ✓ ${one} (2 tests)`), own, shard], {}, []).state, 'success'));
+probe('missing one shard', [planned(list([one])), lane(` ✓ ${one} (2 tests)`), own, { ...shard, name: 'e2e shard (2/2)' }], []);
+probe('no gate output', [planned(''), own, shard], []);
+probe('shard absent in a manual run', [own]);
+probe('one shard twice cannot replace the other', [own, ...Array(2).fill({ ...shard, name: 'e2e shard (1/2)' })]);
+probe('suite failure before any case ran', [planned(list([one])), lane(` ❯ ${one} (15 tests | 15 skipped)`), own, shard], []);
+test('changed files disabled by the trusted CI test rule or base lists do not need results', () => {
+  const files = ['server/src/modules/wake-queue/application/fresh-issue-run.test.ts',
+    'packages/adapter-utils/src/execution-target.fork.test.ts', 'ui/src/App.deep-link-routing.test.tsx'];
+  const result = run([planned(list([files[0]])), own, shard], {}, files);
+  assert.equal(result.state, 'success');
+  assert.equal(result.server.chosen, 0);
+  assert.ok(result.server.omitted[0].includes(files[0]));
+});
+
+test('full shards prove both configs only after every required command finished', () => {
+  const files = ['tests/e2e/playwright.config.ts', 'tests/e2e/fork-journeys.playwright.config.ts'];
+  const gate = planned('The whole suite runs: label full-ci.');
+  const first = { ...shard, name: 'e2e shard (1/2)', log: ended('specs') + ended('journeys') };
+  const last = { ...shard, name: 'e2e shard (2/2)', log: first.log + ended('serial-journeys') };
+  const result = () => run([gate, own, first, last], { FULL: '1' }, files);
+  assert.equal(result().state, 'success');
+  last.log = first.log;
+  assert.deepEqual(result().notRun, [files[1]]);
+  first.log = ended('journeys');
+  assert.deepEqual(result().notRun, files);
+});
+
+test('a failed suite load with zero tests does not prove a changed file ran', () => {
+  const log = ` ❯ ${one} (0 test)\n FAIL  ${one} [ ${one} ]\nError: cannot load the suite\n`;
+  const result = run([planned(list([one])), { ...lane(log), conclusion: 'failure' }, own, shard], {}, [one]);
+  assert.deepEqual(result.notRun, [one]);
+  assert.equal(result.server.reallyRun, 0);
+  const full = run([planned('The whole suite runs: label full-ci.'), { ...lane(log), conclusion: 'failure' },
+    own, shard], { FULL: '1' }, [one]);
+  assert.deepEqual(full.notRun, [one]);
 });
