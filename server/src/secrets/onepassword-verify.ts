@@ -1,13 +1,15 @@
 import type { Db } from "@paperclipai/db";
 import { secretService } from "../services/secrets.js";
+import type { OnePasswordFieldIds } from "./onepassword/reference.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /**
  * Verifies a 1Password field with one read and returns its SHA-256, for an internal comparison with a local version's
- * `value_sha256`. Not routed; nothing is stored, and the value never leaves the provider's worker.
- * A matching digest shows that the field holds the same value, and does not mean that the field may be linked; a link
- * still makes its own checks.
+ * `value_sha256`, with the ids that 1Password returned. Not routed; nothing is stored, and the value never leaves the
+ * provider's worker.
+ * A matching digest shows that the field holds the same value, and does not mean that the field may be linked; whoever
+ * links it still refuses an item tagged as a service's own key (`carriesServiceTags`).
  *
  * - Without `pointer`: verifies the secret's stored reference (the secret must be a 1Password pointer).
  * - With `pointer`: verifies that pointer instead (the secret may still be local). `providerConfigId` must be this
@@ -29,7 +31,7 @@ export async function verifyPointerField(
     pointer?: { providerConfigId: string; externalRef: string };
   },
   db: Db | DbTransaction,
-): Promise<{ sha256: string }> {
-  const { sha256 } = await secretService(db).verifyPointerField(input);
-  return { sha256 };
+): Promise<{ sha256: string; ids: OnePasswordFieldIds; carriesServiceTags: boolean }> {
+  const { sha256, vaultId, itemId, sectionId, fieldId, carriesServiceTags } = await secretService(db).verifyPointerField(input);
+  return { sha256, ids: { vaultId, itemId, sectionId, fieldId }, carriesServiceTags };
 }

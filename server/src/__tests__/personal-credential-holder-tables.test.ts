@@ -25,6 +25,7 @@ const COUNTED_ELSEWHERE: Record<string, string> = {
   chat_slack_manager_grants: "its tokens are user-scope company_secrets owned by its user (slack/setup/manager-grants.ts), so that user is a holder through company_secrets",
   chat_slack_registrations: `the company's Slack app registration: secret_ids ${BY_ITS_OWN_SCOPE}; created_by_user_id is who set it up`,
   company_secret_versions: `the stored values of a secret: secret_id ${BY_ITS_OWN_SCOPE}; created_by_user_id is who wrote the version`,
+  company_secret_moves: `the record of a secret's switch to 1Password, with no secret material; secret_id ${BY_ITS_OWN_SCOPE}; the user ids are who switched it and back`,
   company_secret_proposals: "a proposed value: approval moves it into a company_secrets row (created_secret_id), which counts by its own scope, and clears it here (secret-proposals.ts); no run reads it",
   routine_triggers: `a trigger's secret: secret_id ${BY_ITS_OWN_SCOPE}; the user ids are who made or changed the trigger`,
   tailscale_connections: `secret_id ${BY_ITS_OWN_SCOPE}; created_by_user_id is who connected it`,

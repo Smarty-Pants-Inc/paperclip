@@ -21,6 +21,7 @@ export * from "./responsibility-dashboard.js";
 export * from "./responsibility-metrics.js";
 export * from "./responsibility-runs.js";
 export * from "./responsibility-status-reports.js";
+export * from "./secret-moves.js";
 export { COMPOSIO_SIGN_IN_LINK_MISSING, composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
 export { agentAdapterTypeSchema, optionalAgentAdapterTypeSchema } from "./adapter-type.js";
 export {

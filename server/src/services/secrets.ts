@@ -3885,12 +3885,14 @@ function createSecretService(db: Db | DbTransaction) {
             : conflict(SECRET_VERSION_STALE_CONFLICT);
         }
 
+        // A switched-off version stays off, such as a moved secret's old value or its 1Password pointer after the way back.
         await tx
           .update(companySecretVersions)
           .set({ status: "previous" })
           .where(and(
             eq(companySecretVersions.secretId, secret.id),
             ne(companySecretVersions.version, nextVersion),
+            eq(companySecretVersions.status, "current"),
           ));
         await tx
           .update(companySecretVersions)
@@ -5278,7 +5280,9 @@ function createSecretService(db: Db | DbTransaction) {
     const hasRemoteProvider = [...secretRows, ...userSecretRows].some(
       (row) => row.provider !== "local_encrypted" || Boolean(row.providerConfigId),
     );
-    if (hasRemoteProvider) {
+    // A version can be switched off, and another one put in use, between the two reads above. Without this batch each
+    // secret is read together with its version.
+    if (hasRemoteProvider || versionRows.some((row) => row.status === "disabled")) {
       return null;
     }
 

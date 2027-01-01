@@ -539,6 +539,76 @@ Creates a new version of the secret. Agents referencing `"version": "latest"`
 automatically get the new value on next heartbeat. Pin to a specific version
 when a bad `latest` rollout would affect many agents at once.
 
+A rotation never brings a switched-off version back, such as the old value of a secret that was switched to 1Password.
+
+## Switch A Stored Secret To 1Password
+
+User-only. Switches one company secret, in place, from Paperclip's own store to the 1Password field that holds the same
+value. The secret keeps its id, name and key, so everything that uses it goes on. From then on its value is changed in
+1Password.
+
+```
+POST /api/companies/{companyId}/secrets/{secretId}/moves
+{
+  "providerConfigId": "<1Password provider vault id>",
+  "externalRef": "op://<vaultId>/<itemId>/<fieldId>"
+}
+```
+
+The SHA-256 of the field must equal that of the stored value, and every rule for linking a field applies. Otherwise the
+request is refused and nothing changes. No value and no digest is returned. The field is read once more after the switch;
+if it then differs or can't be read, the secret uses its old value again and the request fails.
+
+The old value stays stored, switched off. Nothing deletes it while the secret exists.
+
+**What can be switched:** a secret that is bound to agents, projects, environments or plugins, the API key of an AI
+account, and the key of a routine's webhook trigger. Refused are, with a code in `details.code`:
+
+- an AI account's sign-in (`secret_move_renewed_sign_in`): Paperclip renews it and saves it again, which it can't do in
+  1Password;
+- the key of any other connection (`secret_move_connection_credential`): link the field as a secret of its own and choose
+  that one in the connection;
+- a secret that a feature saves itself (`secret_move_held_elsewhere`, `secret_move_system_owned`);
+- a secret used somewhere at a fixed version (`secret_move_pinned_version`);
+- a field that another secret is linked to (`secret_move_field_taken`).
+
+**After the switch**
+
+- An AI account is reconnected with the key that the field holds. Another key is refused: change it in 1Password first.
+- `POST /api/routine-triggers/{id}/rotate-secret` and `POST /api/secrets/{id}/rotate` are refused.
+
+### See Who Reads It
+
+```
+GET /api/companies/{companyId}/secrets/{secretId}/moves
+```
+
+Returns the secret's moves, the newest first. Each lists the places that read the secret: those it is bound to, and those
+that read it in the seven days before. `readAt` is a place's first recorded read of the version in use, `versionInUse`.
+
+Some places leave no such record. A trigger with the signing mode `none`, or one that is switched off, never reads its
+key. A plugin's reads are recorded as `plugin_worker`, not as `plugin`. The read-only inspection of an environment is not
+recorded. A person looks at such a place and confirms it:
+
+```
+POST /api/companies/{companyId}/secret-moves/{moveId}/confirmations
+{ "consumerType": "routine", "consumerId": "<routine id>", "configPath": "webhookSecret:<secret id>" }
+```
+
+A confirmation counts for the version in use at that moment. `allConsumersChecked` is true once every place has read that
+version or is confirmed for it.
+
+### Use The Old Value Again
+
+```
+POST /api/companies/{companyId}/secret-moves/{moveId}/rollback
+{ "reason": "optional" }
+```
+
+Works at any time and makes no call to 1Password: a copy of the old value becomes the secret's newest version, and the
+1Password pointer is switched off. A value that was changed in 1Password in the meantime is not copied. The secret can be
+switched again later, as a new move.
+
 ## Using Secrets in Agent Config
 
 Reference secrets in agent adapter config instead of inline values:

@@ -189,6 +189,9 @@ import {
   createSecretSchema,
   updateSecretSchema,
   rotateSecretSchema,
+  startSecretMoveSchema,
+  confirmSecretMoveConsumerSchema,
+  rollBackSecretMoveSchema,
   rotateUserSecretValueSchema,
   createUserSecretDefinitionSchema,
   updateUserSecretDefinitionSchema,
@@ -1749,6 +1752,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/secrets/remote-import/preview",
   "GET /api/secrets/{id}/usage",
   "GET /api/secrets/{id}/access-events",
+  "GET /api/companies/{companyId}/secrets/{secretId}/moves",
+  "POST /api/companies/{companyId}/secrets/{secretId}/moves",
+  "POST /api/companies/{companyId}/secret-moves/{moveId}/confirmations",
+  "POST /api/companies/{companyId}/secret-moves/{moveId}/rollback",
   "POST /api/health/dev-server/restart",
   "POST /api/issues/{issueId}/file-resources/availability",
   "GET /api/issues/{issueId}/file-resources/content",
@@ -6718,6 +6725,55 @@ registry.registerPath({
     body: jsonBody(rotateSecretSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/secrets/{secretId}/moves",
+  tags: ["secrets"],
+  summary: "List a secret's moves to 1Password",
+  description: "User-only. For each place that reads the secret: when it first read the version in use, or who confirmed it. No value is returned.",
+  request: { params: z.object({ companyId: z.string(), secretId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/secrets/{secretId}/moves",
+  tags: ["secrets"],
+  summary: "Switch a stored secret to its 1Password field, keeping its id",
+  description: "User-only. The field must already hold the same value, compared by SHA-256; otherwise nothing changes. The old value stays stored and switched off.",
+  request: {
+    params: z.object({ companyId: z.string(), secretId: z.string() }),
+    body: jsonBody(startSecretMoveSchema),
+  },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/secret-moves/{moveId}/confirmations",
+  tags: ["secrets"],
+  summary: "Confirm by hand that one place works with the version in use",
+  description: "User-only. For a place whose read leaves no record, or that has not read the secret since.",
+  request: {
+    params: z.object({ companyId: z.string(), moveId: z.string() }),
+    body: jsonBody(confirmSecretMoveConsumerSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/secret-moves/{moveId}/rollback",
+  tags: ["secrets"],
+  summary: "Use a switched secret's old value again",
+  description: "User-only. Makes a copy of the stored old value current and switches the 1Password pointer off. Makes no call to 1Password.",
+  request: {
+    params: z.object({ companyId: z.string(), moveId: z.string() }),
+    body: jsonBody(rollBackSecretMoveSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({

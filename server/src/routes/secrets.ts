@@ -8,9 +8,12 @@ import {
   createUserSecretValueSchema,
   remoteSecretImportPreviewSchema,
   remoteSecretImportSchema,
+  confirmSecretMoveConsumerSchema,
+  rollBackSecretMoveSchema,
   rotateSecretSchema,
   rotateUserSecretValueSchema,
   secretProviderConfigDiscoveryPreviewSchema,
+  startSecretMoveSchema,
   updateSecretProviderConfigSchema,
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
@@ -30,6 +33,7 @@ import { issueService } from "../services/issues.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
+import { secretMoveService } from "../services/secret-moves.js";
 import { assertCanResolveProposal } from "../services/secret-proposal-authorization.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 
@@ -118,6 +122,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   const heartbeat = deps.heartbeat ?? heartbeatService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const defaultProvider = getConfiguredSecretProvider();
+  const moves = secretMoveService(db);
 
   async function assertSecretCatalogReadAllowed(req: Parameters<typeof assertBoard>[0], companyId: string) {
     const decision = await access.decide({
@@ -1054,6 +1059,31 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     });
 
     res.json(rotated);
+  });
+
+  // Switching a stored secret to its 1Password field, in place. Only a person does this, never an agent; the service logs each step.
+  router.get("/companies/:companyId/secrets/:secretId/moves", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanySecretWrite(req, companyId);
+    res.json(await moves.list(companyId, req.params.secretId as string));
+  });
+
+  router.post("/companies/:companyId/secrets/:secretId/moves", validate(startSecretMoveSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanySecretWrite(req, companyId);
+    res.status(201).json(await moves.start(companyId, req.params.secretId as string, req.body, { userId: req.actor.userId ?? "board" }));
+  });
+
+  router.post("/companies/:companyId/secret-moves/:moveId/confirmations", validate(confirmSecretMoveConsumerSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanySecretWrite(req, companyId);
+    res.json(await moves.confirmConsumer(companyId, req.params.moveId as string, req.body, { userId: req.actor.userId ?? "board" }));
+  });
+
+  router.post("/companies/:companyId/secret-moves/:moveId/rollback", validate(rollBackSecretMoveSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanySecretWrite(req, companyId);
+    res.json(await moves.rollBack(companyId, req.params.moveId as string, req.body.reason ?? null, { userId: req.actor.userId ?? "board" }));
   });
 
   router.patch("/secrets/:id", validate(updateSecretSchema), async (req, res) => {

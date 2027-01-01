@@ -450,6 +450,11 @@ empty or holds only whitespace, is refused too. The stored reference is
 built from the ids verification returned. The import preview does not read
 items; an import's commit verifies each row.
 
+**Switching a stored secret.** A person can switch a secret from Paperclip's own store to the field that holds the same
+value, in place and with its id, and back: see
+[Switch A Stored Secret To 1Password](../api/secrets.md#switch-a-stored-secret-to-1password). The link's checks apply, and
+the field's SHA-256 must equal that of the stored value, which stays stored and switched off.
+
 **Resolution** reads the item and picks the field by its ids, never by a label:
 another field whose label equals the id is never served in its place, also once
 the linked field is gone (`not_found`). The value is used only if

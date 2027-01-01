@@ -53,6 +53,7 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
+import { verifyPointerField } from "../secrets/onepassword-verify.js";
 import { accountUsageSupported, probeAiConnectionUsage, usageMetadata } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
@@ -782,6 +783,20 @@ export function aiConnectionService(db: Db) {
       );
     const id = reconnect?.connection.id ?? randomUUID();
     const grantId = reconnect?.grant.id ?? randomUUID();
+    // A key that was switched to its 1Password field is changed there. Reconnecting then takes the key the field holds.
+    const [onePasswordKey] = reconnect && verifiedCredential
+      ? await db.select({ id: companySecrets.id }).from(companySecrets).where(and(
+          eq(companySecrets.companyId, companyId), eq(companySecrets.name, `ai-${grantId}`), eq(companySecrets.scope, "company"),
+          eq(companySecrets.provider, "onepassword"), eq(companySecrets.status, "active"),
+          inArray(companySecrets.id, reconnect.grant.credentialSecretRefs.map((ref) => ref.secretId)),
+        ))
+      : [];
+    if (onePasswordKey && (await verifyPointerField({ companyId, secretId: onePasswordKey.id }, db)).sha256
+      !== createHash("sha256").update(verifiedCredential).digest("hex")) {
+      throw unprocessable("This account's key is kept in 1Password. Change it there first, then reconnect with the same key.", {
+        code: "ai_connection_key_in_onepassword",
+      });
+    }
     const persist = () => withAccountHomeSecretMutationLock(undefined, companyId, () => db.transaction(async (tx) => {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, companyId);
       await managementContext?.reauthorize();
@@ -882,7 +897,10 @@ export function aiConnectionService(db: Db) {
           && version.revokedAt === null
           && version.fingerprintSha256 === fingerprint;
         const activeUnrevokedGrant = lockedGrant?.status === "active" && lockedGrant.revokedAt === null;
-        if (!activeUnrevokedGrant || secret?.status !== "active" || !currentVersionUsable)
+        // Nothing to write for a key in 1Password. The time of its last change tells every server to read the field anew.
+        if (onePasswordKey && secret?.status === "active")
+          await tx.update(companySecrets).set({ updatedAt: new Date() }).where(eq(companySecrets.id, secretId));
+        else if (!activeUnrevokedGrant || secret?.status !== "active" || !currentVersionUsable)
           await secrets.rotate(
             secretId,
             { value: verifiedCredential },

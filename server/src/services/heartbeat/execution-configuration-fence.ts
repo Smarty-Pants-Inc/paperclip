@@ -108,14 +108,14 @@ export async function runtimeSecretManifestVerdict(db: Db, companyId: string, ma
     const [secret] = await (lock ? secretQuery.for("share") : secretQuery);
     if (!secret) return { current: false, reason: "secret_deleted" };
     if (secret.deletedAt || secret.status !== "active") return { current: false, reason: "secret_inactive" };
+    // A newer version is in use. That the older one may be switched off since, as when its secret moved to 1Password, blocks nothing.
+    if (revision.versionSelector === "latest" && secret.latestVersion !== entry.version) return { current: false, reason: "version_changed" };
     const versionQuery = db.select({ id: companySecretVersions.id, status: companySecretVersions.status,
       revokedAt: companySecretVersions.revokedAt }).from(companySecretVersions)
       .where(and(eq(companySecretVersions.secretId, entry.secretId), eq(companySecretVersions.version, entry.version)));
     const [version] = await (lock ? versionQuery.for("share") : versionQuery);
     if (!version || version.revokedAt || ["disabled", "destroyed"].includes(version.status)) return { current: false, reason: "version_inactive" };
-    if (version.id !== revision.versionId || (revision.versionSelector === "latest" && secret.latestVersion !== entry.version)) {
-      return { current: false, reason: "version_changed" };
-    }
+    if (version.id !== revision.versionId) return { current: false, reason: "version_changed" };
     const admittedBinding = revision.binding;
     if (admittedBinding) {
       const table = admittedBinding.kind === "user" ? userSecretDeclarations : companySecretBindings;
