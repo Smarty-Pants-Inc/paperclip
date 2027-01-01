@@ -53,7 +53,7 @@ interface Subscription {
  *
  * No full glob syntax is supported — only trailing `*` after a `.` separator.
  */
-function matchesPattern(eventType: string, pattern: string): boolean {
+export function matchesPluginEventPattern(eventType: string, pattern: string): boolean {
   if (pattern === eventType) return true;
 
   // Trailing wildcard: "plugin.foo.*" → prefix is "plugin.foo."
@@ -86,7 +86,7 @@ function matchesPattern(eventType: string, pattern: string): boolean {
  *
  * Multiple filter fields are ANDed — all specified fields must match.
  */
-function passesFilter(event: PluginEvent, filter: EventFilter | null): boolean {
+export function pluginEventPassesFilter(event: PluginEvent, filter: EventFilter | null): boolean {
   if (!filter) return true;
 
   const payload = event.payload as Record<string, unknown> | null;
@@ -175,8 +175,8 @@ export function createPluginEventBus(): PluginEventBus {
 
     for (const [pluginId, subs] of registry) {
       for (const sub of subs) {
-        if (!matchesPattern(event.eventType, sub.eventPattern)) continue;
-        if (!passesFilter(event, sub.filter)) continue;
+        if (!matchesPluginEventPattern(event.eventType, sub.eventPattern)) continue;
+        if (!pluginEventPassesFilter(event, sub.filter)) continue;
 
         // Use Promise.resolve().then() so that synchronous throws from handlers
         // are also caught inside the promise chain. Calling
