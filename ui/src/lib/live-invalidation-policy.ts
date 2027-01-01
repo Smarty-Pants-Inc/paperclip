@@ -984,13 +984,14 @@ export function shouldReconcileOnInitialHealthyOpen(
       return false;
     }
   }
-  // A read started before the first subscription can miss a card, queue or
-  // email thread change in that gap. These reads reconcile again after the
+  // A read started before the first subscription can miss a card, queue,
+  // email thread or Smart change in that gap, also that access has ended. These reads reconcile again after the
   // in-flight read settles.
   if (query.state.fetchStatus === "fetching") {
     return startsWithQueryKey(queryKey, ["issues", "interactions"]) ||
       startsWithQueryKey(queryKey, ["issues", "queued-comments"]) ||
-      startsWithQueryKey(queryKey, ["email-thread"]);
+      startsWithQueryKey(queryKey, ["email-thread"]) ||
+      startsWithQueryKey(queryKey, ["smarts"]);
   }
   const updatedAt = query.state.dataUpdatedAt;
   if (

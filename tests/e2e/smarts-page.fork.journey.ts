@@ -467,8 +467,10 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
       await expect((await pinnedOf(list)).getByText(/Watering/)).toBeVisible();
       await send(owner.request, "DELETE", `projects/${project.id}/access-members/${annIn.id}`);
       for (const page of [list, found]) await expect(page.getByText(/Watering/)).toHaveCount(0, { timeout: 20_000 });
-      await expect(list.getByText(/Shade cloth/)).toHaveCount(0);
+      // A page that is still loading shows no title either: count again once each has its answer.
       await expect(list.getByRole("link", { name: /House rules/ })).toBeVisible();
+      await expect(found.getByRole("link", { name: /Seed list/ })).toBeVisible();
+      for (const page of [list, found]) await expect(page.getByText(/Watering|Shade cloth/)).toHaveCount(0);
       await found.close();
       annIn.id = (await join(ann.userId)).id;
       // The same when an open project is made private: the signal names no project.
@@ -482,11 +484,48 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
       told.length = 0;
       await send(owner.request, "PATCH", `projects/${shared.id}`, { visibility: "private" });
       await expect(page.getByText("Heap rota")).toHaveCount(0, { timeout: 20_000 });
+      await expect(page.getByRole("link", { name: /House rules/ })).toBeVisible();
+      await expect(page.getByText("Heap rota")).toHaveCount(0);
       expect(told.join("\n")).toContain("project.access_ended");
       expect(told.join("\n")).not.toContain(shared.id);
       await page.close();
       await list.close();
       await send(owner.request, "DELETE", `issues/${heap.issueId}/documents/${heap.documentKey}`);
+    });
+
+    await test.step("a name changed while the page is still loading is there without a reload", async () => {
+      const shared = await send(owner.request, "POST", `${scope}/projects`, { name: "Compost", status: "in_progress" });
+      const bins = await send(owner.request, "POST", `${scope}/smarts`, { title: "Bin rota", projectId: shared.id });
+      const page = await cat.context.newPage();
+      let connect!: () => void;
+      const mayConnect = new Promise<void>(resolve => { connect = resolve; });
+      let answer!: () => void;
+      const mayAnswer = new Promise<void>(resolve => { answer = resolve; });
+      // The list is read before the live connection is there, and its answer arrives after it.
+      await page.routeWebSocket("**/api/companies/*/events/ws", async socket => {
+        await mayConnect;
+        socket.connectToServer().onMessage(message => { socket.send(message); answer(); });
+      });
+      let asked!: () => void;
+      const firstAsked = new Promise<void>(resolve => { asked = resolve; });
+      await page.route("**/api/companies/*/smarts", async route => {
+        const response = await route.fetch();
+        asked();
+        await mayAnswer;
+        await route.fulfill({ response });
+      });
+      await page.goto(`${board}/smarts`);
+      await firstAsked;
+      await send(owner.request, "PATCH", `projects/${shared.id}`, { name: "Leaf mould" });
+      connect();
+      // Something the live connection brings, so that it is known to be open.
+      await expect.poll(async () => {
+        await send(owner.request, "PATCH", `issues/${task.id}`, { priority: "high" });
+        return Promise.race([mayAnswer.then(() => true), new Promise<boolean>(resolve => setTimeout(resolve, 200, false))]);
+      }, { timeout: 30_000 }).toBe(true);
+      await expect(page.getByRole("link", { name: /Bin rota.*Leaf mould/ })).toBeVisible({ timeout: 20_000 });
+      await page.close();
+      await send(owner.request, "DELETE", `issues/${bins.issueId}/documents/${bins.documentKey}`);
     });
 
     await test.step("whoever leaves the project loses its Smarts, also the person who made the first one", async () => {

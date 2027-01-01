@@ -109,7 +109,7 @@ const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
 /** Reads that can miss a change made before the socket subscribed while they were in flight. */
-const READ_AGAIN_AFTER_OPEN = [["issues", "detail"], ["issues", "runs"], ["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
+const READ_AGAIN_AFTER_OPEN = [["issues", "detail"], ["issues", "runs"], ["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"], ["smarts"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
