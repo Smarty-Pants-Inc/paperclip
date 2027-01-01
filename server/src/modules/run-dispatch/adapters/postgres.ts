@@ -70,6 +70,7 @@ import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js"
 import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
+import { pausedBlockedMonitorRetrySql } from "../../../services/blocked-monitor.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
   issueTreeControlService,
@@ -634,6 +635,7 @@ export function createPostgresRunDispatchAdapter(
       && allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
     const monitorAdmitted = readiness && !readiness.isDependencyReady
       ? await verifyIssueMonitorWake(dbOrTx, {
+          runId: input.runId,
           companyId: input.companyId,
           issueId,
           agentId: input.agentId,
@@ -695,6 +697,7 @@ export function createPostgresRunDispatchAdapter(
     const [row] = await db.select({ at: heartbeatRuns.scheduledRetryAt }).from(heartbeatRuns)
       .where(and(
         sql`${heartbeatRuns.status} = 'scheduled_retry'`,
+        sql`not ${pausedBlockedMonitorRetrySql()}`,
         sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
         input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined))
       .orderBy(asc(heartbeatRuns.scheduledRetryAt)).limit(1);
@@ -711,6 +714,7 @@ export function createPostgresRunDispatchAdapter(
       .where(
         and(
           sql`${heartbeatRuns.status} = 'scheduled_retry'`,
+          sql`not ${pausedBlockedMonitorRetrySql()}`,
           sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
           lte(heartbeatRuns.scheduledRetryAt, input.now),
           input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,
@@ -825,7 +829,7 @@ export function createPostgresRunDispatchAdapter(
     const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
       (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
         contextSnapshot: context, requestedByActorType: null })) ||
-      await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
+      await verifyIssueMonitorWake(dbOrTx, { runId: input.runId, companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
     )
       ? null : replacementReadiness;
     const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
@@ -1145,6 +1149,12 @@ export function createPostgresRunDispatchAdapter(
         factsResult.facts.retryReasonKind !== "native_safe_replacement";
 
       if (!gate.allowed && !isLegacyMissingIssueException) {
+        // A pause can also land between the due scan and this locked gate.
+        if (gate.errorCode === "agent_not_invokable" || gate.errorCode === ISSUE_PAUSED_ERROR_CODE) {
+          const [parked] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.id, run.id), pausedBlockedMonitorRetrySql()));
+          if (parked) return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+        }
         // A pending response can close the gate before dependency evaluation.
         const removalWait = gate.issueId && (gate.errorCode === "issue_dependencies_blocked" || gate.errorCode === "issue_waiting_for_response")
           ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;

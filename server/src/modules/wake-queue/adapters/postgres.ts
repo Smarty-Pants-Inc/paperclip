@@ -107,7 +107,7 @@ import { admitExplicitNativeContinuation } from "../../../services/explicit-nati
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { personRetryOwedQuestionIds } from "../../../services/fresh-continuation-retry-fold.js";
 import { taskRetryMutationAllowed, waitingPersonRetry } from "../../../services/task-retry.js";
-import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
+import { STATUS_ONLY_RECOVERY_GUARD_CONTEXT, withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
@@ -1835,9 +1835,32 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
       }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
+      // A waiting expiry notice can become an ordinary turn only for a
+      // person's actual message. An agent comment has a comment id too.
+      let context = input.mergedContextSnapshot;
+      const prior = current.contextSnapshot;
+      if ((current.status === "queued" || current.status === "scheduled_retry") &&
+          prior?.source === "issue.monitor.recovery" && prior.recoveryIntent === "status_only" && commentIds.length) {
+        const id = readNonEmptyString(input.payload?.commentId);
+        const [person] = input.requestedByActorType === "user" && input.requestedByActorId &&
+          coalescedIssueId && id && isUuidLike(id) && commentIds.includes(id)
+          ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, coalescedIssueId),
+              eq(issueComments.id, id), eq(issueComments.authorType, "user"),
+              eq(issueComments.authorUserId, input.requestedByActorId), isNull(issueComments.authorAgentId),
+              isNull(issueComments.createdByRunId), isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.deletedAt),
+            )).limit(1) : [];
+        context = { ...context };
+        if (person) {
+          for (const key of Object.keys(STATUS_ONLY_RECOVERY_GUARD_CONTEXT)) delete context[key];
+        } else {
+          // Keep the original scope across another retry of the notice.
+          Object.assign(context, STATUS_ONLY_RECOVERY_GUARD_CONTEXT, { source: prior.source });
+        }
+      }
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: withRunRedactionHistory(context, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),

@@ -42,6 +42,10 @@ export function withRecoveryContext<T extends Record<string, unknown>>(
 export function withRecoveryContext<T extends Record<string, unknown>>(
   input: T,
   workClass: RecoveryWorkClass,
+): WithoutRecoveryContext<T> | (WithoutRecoveryContext<T> & typeof STATUS_ONLY_RECOVERY_GUARD_CONTEXT);
+export function withRecoveryContext<T extends Record<string, unknown>>(
+  input: T,
+  workClass: RecoveryWorkClass,
 ): WithoutRecoveryContext<T> | (WithoutRecoveryContext<T> & typeof STATUS_ONLY_RECOVERY_GUARD_CONTEXT) {
   const scrubbed = scrubRecoveryContext(input);
   return workClass === "status_only"

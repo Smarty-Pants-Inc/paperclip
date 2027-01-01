@@ -265,6 +265,19 @@ describe("one-shot task events", () => {
     expect(await f.wakes()).toHaveLength(1);
   });
 
+  it("keeps a blocked booking's deadline and wakes only its owner when it arrives", async () => {
+    const f = await fixture(), watched = await f.add(1);
+    await f.book([watched.name]);
+    await f.release();
+    await issueService(db).update(f.issueId, { status: "blocked" });
+    await close(watched.id);
+    expect((await f.read()).monitorNextCheckAt?.toISOString()).toBe(f.nextCheckAt);
+    const at = new Date(f.nextCheckAt);
+    await Promise.all([db, second].map(conn => heartbeatService(conn).tickIssueMonitors(at)));
+    expect(await f.wakes()).toMatchObject([{ agentId: f.agentId, payload: { issueId: f.issueId } }]);
+    expect(await f.read()).toMatchObject({ status: "blocked", monitorNextCheckAt: null, monitorAttemptCount: 1 });
+  });
+
   // Optional private replay. Only service calls and synthetic rows reach the disposable database.
   const replayFile = process.env.MONITOR_REPLAY_TSV;
   if (replayFile) it("replays bookings and closures in last-turn order through two schedulers", async () => {

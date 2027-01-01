@@ -6,6 +6,7 @@ import { trackIdleWork } from "./task-admission.js";
 import { nativeCancellationOwnerCondition, notifyNativeCancellation, PAUSE_TURN_INTERRUPT_MS } from "./native-runtime/native-cancellation-delivery.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { parseObject } from "../adapters/utils.js";
+import { pendingBlockedMonitorRetrySql } from "./blocked-monitor.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -368,7 +369,7 @@ function neverStarted(run: QueuedRun) {
 /** The lifecycle stamp and the cancellation pass must agree: a kept comment is not
  * work stopped by this pause. Older promotions can prove the same link from the
  * stopped run's provider handback instead of the promotion's predecessor id. */
-export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
+const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
   and heartbeat_runs.started_at is null and heartbeat_runs.controller_boot_id is null
   and heartbeat_runs.controller_lease_expires_at is null and heartbeat_runs.process_pid is null
   and heartbeat_runs.execution_stage is null
@@ -388,13 +389,17 @@ export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
       and (prior.id::text = w.payload->>'promotedAfterPersonStopRunId'
         or prior.result_json->'personStopReadmitted'->>(message.id::text) = w.id::text))`;
 
+export function manualPauseKeepsRun() {
+  return or(manualPauseKeepsComment, pendingBlockedMonitorRetrySql());
+}
+
 /**
- * An ordinary company pause keeps unstarted runs. A manual pause keeps only another person's promoted
- * message after Stop. Neither takes a leased run. The ready step dispatches the same run on Resume.
+ * A manual pause keeps another person's promoted message after Stop and a
+ * blocked check still waiting to start. Neither takes a leased run.
  */
 async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions, direct = false): Promise<Set<string>> {
   if (!direct && !stop.preservePauseDeferred) return new Set();
-  const candidates = runs.filter(neverStarted);
+  const candidates = runs.filter(run => neverStarted(run) || run.status === "scheduled_retry");
   if (!candidates.length) return new Set();
   const pausing = await db.select({ id: agents.id, lifecycleState: agents.lifecycleState, lifecycleHolds: agents.lifecycleHolds,
     lifecycleOperation: agents.lifecycleOperation }).from(agents)
@@ -408,10 +413,10 @@ async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvoc
   }).map(agent => agent.id));
   const check = candidates.filter(run => manual.has(run.agentId));
   const promoted = check.length ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), manualPauseKeepsComment)) : [];
+    .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), manualPauseKeepsRun())) : [];
   const held = new Set(promoted.map(run => run.id));
   if (!stopping.size) return held; // The manual predicate already checked for a lease.
-  const kept = candidates.filter(run => stopping.has(run.agentId) || held.has(run.id));
+  const kept = candidates.filter(run => (stopping.has(run.agentId) && neverStarted(run)) || held.has(run.id));
   if (!kept.length) return new Set();
   const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
     .where(inArray(environmentLeases.heartbeatRunId, kept.map(run => run.id)))).map(row => row.runId));

@@ -3,7 +3,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, completionContracts, createDb, heartbeatRuns, issueRelations, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -221,6 +221,80 @@ describeEmbeddedPostgres("native task monitors", () => {
       .toMatchObject({ activeTask: { monitor: { status: "triggered", nextCheckAt: null, notes: value.monitor.notes, attemptCount: 1 } } });
     expect(await value.call(input)).toMatchObject({ replayed: true, monitor: { nextCheckAt: null, status: "triggered" } });
     expect((await value.read()).monitorNextCheckAt).toBeNull();
+  });
+
+  it.each([false, true])("a blocked owner can book one follow-up and yield without lifting the block (dependency: %s)", async dependency => {
+    const f = await fixture();
+    await f.call({ idempotencyKey: "first", monitor: f.monitor });
+    const scheduled = await f.read();
+    const runId = randomUUID(), { companyId, issueId, agentId } = f;
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "running", contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due",
+        nextCheckAt: f.monitor.nextCheckAt, monitorAttemptCount: 1 } });
+    const unblockDescriptor = { owner: "board" as const, action: "Approve deployment" };
+    await db.update(issues).set({ ...buildIssueMonitorTriggeredPatch({ issue: scheduled,
+      policy: normalizeIssueExecutionPolicy(scheduled.executionPolicy), triggeredAt: new Date() }),
+      status: "blocked", unblockDescriptor, executionRunId: runId, checkoutRunId: null,
+    }).where(eq(issues.id, issueId));
+    const [other] = await db.insert(issues).values({
+      companyId, title: "Another blocked task", status: "blocked", assigneeAgentId: agentId,
+    }).returning();
+    if (dependency) await db.insert(issueRelations).values({ companyId, issueId: other.id, relatedIssueId: issueId, type: "blocks" });
+    const authority = new PaperclipRunnerToolAuthority(db, { ...f.binding, runId });
+    const call = (args: Record<string, unknown>) => authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: args });
+    const nextCheckAt = new Date(Date.now() + 120_000).toISOString();
+    const monitor = { ...f.monitor, nextCheckAt };
+    await expect(call({ idempotencyKey: "other", taskId: other.id, monitor })).rejects.toThrow();
+    await expect(call({ idempotencyKey: "spent", monitor: { ...monitor, maxAttempts: 1 } })).rejects.toThrow();
+    await expect(call({ idempotencyKey: "quota", monitor: { ...monitor, serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME } })).rejects.toThrow();
+    await expect(call({ idempotencyKey: "escalate", monitor: { ...monitor, recoveryPolicy: "escalate_to_board" } })).rejects.toThrow();
+    const input = { idempotencyKey: "next", monitor };
+    expect(await call(input)).toMatchObject({ status: "blocked", replayed: false,
+      monitor: { status: "scheduled", nextCheckAt, attemptCount: 1, scheduledBy: "assignee" } });
+    expect(await call(input)).toMatchObject({ status: "blocked", replayed: true, monitor: { nextCheckAt } });
+    const result: PrpStructuredRunResult = {
+      schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Still deploying.",
+      completionClaim: { contractRevision: "test", objectiveSatisfied: false, criteria: [],
+        remainingWork: [{ description: "Verify deployment", blocksCompletion: true }] },
+      continuation: { kind: "monitor", summary: "Check again", idempotencyKey: "wait" },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [],
+    };
+    await expect(nativeCompletionFeedback(db, runId, result)).resolves.toContain("accepted");
+    const contractId = randomUUID(), resultId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(),
+      createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), completionContractId: contractId })
+      .where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+      serverFingerprint: randomUUID(), canonicalSha256: randomUUID(), schemaStatus: "accepted", resultJson: { result,
+        terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed",
+          reportedWorkDisposition: "yielded" } } });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "retryable_failure", resultId });
+    expect(await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true }))
+      .toMatchObject({ phase: "committed" });
+    expect(await f.read()).toMatchObject({ status: "blocked", unblockDescriptor, executionRunId: null,
+      checkoutRunId: null, monitorNextCheckAt: new Date(nextCheckAt), monitorAttemptCount: 1 });
+  });
+
+  it("does not give other blocked turns or a later board booking to the monitor tool", async () => {
+    const f = await fixture();
+    const at = new Date(f.monitor.nextCheckAt);
+    await db.update(issues).set({ status: "blocked", monitorLastTriggeredAt: new Date(), monitorAttemptCount: 1 })
+      .where(eq(issues.id, f.issueId));
+    await expect(f.call({ idempotencyKey: "not-a-check", monitor: f.monitor })).rejects.toThrow();
+    await db.update(heartbeatRuns).set({ contextSnapshot: {
+      issueId: f.issueId, source: "issue.monitor", wakeReason: "issue_monitor_due",
+    } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ monitorNextCheckAt: at, monitorScheduledBy: "board",
+      executionPolicy: { monitor: { ...f.monitor, scheduledBy: "board" } },
+    }).where(eq(issues.id, f.issueId));
+    await expect(f.call({ idempotencyKey: "clear-board", monitor: null })).rejects.toThrow();
+    await expect(f.call({ idempotencyKey: "replace-board", monitor: f.monitor })).rejects.toThrow();
+    expect(await f.read()).toMatchObject({ status: "blocked", monitorNextCheckAt: at, monitorScheduledBy: "board" });
   });
 
   it("keeps a cleared schedule cleared when a successor run retries the original key", async () => {

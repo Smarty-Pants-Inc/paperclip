@@ -58,6 +58,7 @@
     "tests/e2e/connection-reviews.spec.ts": 114950,
     "tests/e2e/coordinator-inbox-views.spec.ts": 18900,
     "tests/e2e/daytona-connector.spec.ts": 5500,
+    "tests/e2e/blocked-monitor-paused.fork.spec.ts": 90000,
     "tests/e2e/decisions-tab-strip-overflow.fork.spec.ts": 20000,
     "tests/e2e/disconnect-resilience.spec.ts": 112800,
     "tests/e2e/disconnect-write-recovery.spec.ts": 65350,

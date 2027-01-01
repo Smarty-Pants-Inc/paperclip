@@ -15,7 +15,7 @@ import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-fail
 import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
-import { manualOnly, manualPauseKeepsComment } from "./pause-turn-before-cancel.js";
+import { manualOnly, manualPauseKeepsRun } from "./pause-turn-before-cancel.js";
 
 const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
 
@@ -111,7 +111,7 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
           // A retained run must stay eligible for a later Stop's actual cause. In particular,
           // Raise budget needs to distinguish a budget cancellation from a manual pause.
           const result = sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`;
-          const kept = manualOnly(agent) ? manualPauseKeepsComment : sql`false`;
+          const kept = manualOnly(agent) ? manualPauseKeepsRun() : sql`false`;
           // An ordinary company pause can have left its stamp on this still-queued,
           // never-started run. Retire only that exact non-stop, never a cancellation.
           const retained = sql`case when ${result}->'pauseStop' = '{"holds":["company_paused"],"companyPauseReason":null}'::jsonb
