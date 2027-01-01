@@ -4,17 +4,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
-import { personRequestedStart } from "../services/refused-task-hold.fork.js";
+import { holdsPersonsMessage } from "../services/refused-task-hold.fork.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 
 vi.setConfig({ testTimeout: 60_000 });
-
-/** An agent's saved start, into which a person's message may have been merged. */
-const asksForPerson = (db: Db, companyId: string, agentId: string, id: string) =>
-  personRequestedStart(db, { id: randomUUID(), companyId }, { id, agentId, requestedByActorType: "agent", requestedByActorId: agentId, reason: "issue_commented", payload: {} }, null);
 
 describe("wakeup requests deferred recovery query plans", () => {
   let pg: EmbeddedPostgresTestDatabase;
@@ -235,14 +231,14 @@ describe("wakeup requests deferred recovery query plans", () => {
       (${foreign}, ${peer}, 'on_demand', 'coalesced', 'user', ${payload}::jsonb),
       (${companyId}, ${agentId}, 'on_demand', 'completed', 'user', ${payload}::jsonb),
       (${companyId}, ${agentId}, 'on_demand', 'coalesced', 'agent', ${payload}::jsonb)`);
-    expect(await asksForPerson(db, companyId, agentId, target)).toBe(false);
-    expect(await asksForPerson(db, foreign, peer, target)).toBe(true);
+    expect(await holdsPersonsMessage(db, companyId, target)).toBe(false);
+    expect(await holdsPersonsMessage(db, foreign, target)).toBe(true);
     for (const issueId of [undefined, randomUUID(), targetIssueId]) {
       const wakeId = randomUUID();
       await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, requested_by_actor_type, payload, requested_at)
         select ${companyId}, ${agentId}, 'on_demand', 'coalesced', 'user',
           ${JSON.stringify({ issueId, coalescedIntoWakeupRequestId: wakeId })}::jsonb, '2026-01-01' from generate_series(1, 2)`);
-      expect(await asksForPerson(db, companyId, agentId, wakeId)).toBe(true);
+      expect(await holdsPersonsMessage(db, companyId, wakeId)).toBe(true);
     }
   });
 
@@ -252,7 +248,7 @@ describe("wakeup requests deferred recovery query plans", () => {
       select ${companyId}, ${agentId}, 'on_demand', 'coalesced', 'user', jsonb_build_object('coalescedIntoWakeupRequestId', gen_random_uuid())
       from generate_series(1, 1500)`);
     await planDb.execute(sql`analyze agent_wakeup_requests`);
-    const { result, queries } = await captureClientQueries(planDb, () => asksForPerson(planDb, companyId, agentId, randomUUID()));
+    const { result, queries } = await captureClientQueries(planDb, () => holdsPersonsMessage(planDb, companyId, randomUUID()));
     expect(result).toBe(false);
     const read = queries.find(q => q.query.includes("coalescedIntoWakeupRequestId"))!;
     const [row] = await planDb.$client.unsafe(`explain (analyze, format json) ${read.query}`, read.params as never[]);

@@ -93,6 +93,18 @@ export async function saveStartForPerson(tx: Db, start: typeof agentWakeupReques
   await tx.insert(agentWakeupRequests).values({ ...start, status: "deferred_issue_execution" });
 }
 
+/** Whether a person's own message was merged into this saved start. */
+export async function holdsPersonsMessage(tx: Pick<Db, "select">, companyId: string, wakeId: string): Promise<boolean> {
+  // Any match suffices. Walk the company/agent/status index in agent order rather
+  // than narrowing by agent or payload issueId, which old receipts need not share.
+  const [merged] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "coalesced"),
+    eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${wakeId}`,
+  )).orderBy(agentWakeupRequests.agentId).limit(1);
+  return Boolean(merged);
+}
+
 type SavedStart = Pick<typeof agentWakeupRequests.$inferSelect,
   "id" | "agentId" | "requestedByActorType" | "requestedByActorId" | "reason" | "payload"> & { wakeReason?: unknown };
 
@@ -104,6 +116,7 @@ export async function personRequestedStart(db: Pick<Db, "select">, task: Pick<Ta
   const after = last?.review ? refusalTime(task.companyId, last.id) : null;
   const direct = await isPersonsStart(db, task, wake.requestedByActorType, wake.requestedByActorId, wake.payload, wake.reason, wake.wakeReason);
   if (direct && !after) return true;
+  if (!direct && !await holdsPersonsMessage(db, task.companyId, wake.id)) return false;
   const w = agentWakeupRequests;
   const candidates = await db.select({ id: w.id, reason: w.reason, payload: w.payload }).from(w).where(and(
     eq(w.companyId, task.companyId), eq(w.agentId, wake.agentId),
