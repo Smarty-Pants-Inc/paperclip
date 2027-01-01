@@ -295,6 +295,12 @@ export function genericConnectGuidance(
         body: "It asked us to authenticate but didn't offer a sign-in Paperclip can complete on its own. Add the key or headers its docs list below.",
         focus: "credentials",
       };
+    case "connection_key_not_accepted":
+      return {
+        title: "The app didn't accept this key",
+        body: "Nothing was changed: the old key stays in use. Check the new key and try again.",
+        focus: "credentials",
+      };
     case "oauth_dynamic_client_registration_failed":
       return dynamicClientRegistrationGuidance(details);
     case "oauth_dcr_response_invalid":
