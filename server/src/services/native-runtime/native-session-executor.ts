@@ -13112,7 +13112,7 @@ async function restoreInterruptedStartHarness(input: {
 }
 
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string,
-  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart = {}) {
+  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean; afterStop?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart = {}) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
   // Stop or lease loss during startup aborts this source, including before this
@@ -13120,7 +13120,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const startupSignal = nativeSessionStartups.get(execution.binding.runId)?.providerPackSourceAbort.signal;
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
-  const stop = completed ? undefined : startupSignal;
+  const stop = completed || limits.afterStop ? undefined : startupSignal;
   const back = await readLastSavedTurnPin(db, execution.binding);
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
     // The start that nobody confirmed can have saved itself since. That save holds its message, so the one before it is opened.
@@ -13390,6 +13390,23 @@ async function savedHarnessBackup(input: { db: Db; root: string; execution: Nati
     return null;
   }
   return verifyNativeHarnessBackupStreamed(copy);
+}
+
+/** Fork: whether the last save, as this server has it, is whole, before a close compares a start's own copy with it. Only a whole one can say
+ * that the new copy is older. The server's file can be damaged while the stored one is good: then that one is fetched first. A Stop that ended
+ * the start doesn't end this look. False: the store has no whole one either, and the new copy is the better one. */
+async function lastSaveIsWhole(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string }, lastSave: string): Promise<boolean> {
+  const whole = async () => await verifyNativeHarnessBackupStreamed({ ...input, recordRefusal: false }, [lastSave]) !== null;
+  if (await whole()) return true;
+  if (!durableNativeHarnessStorage() || !(await resumableNativeHarnessBackupManifests(input, [lastSave])).length) return false;
+  logger.warn({ runId: input.execution.binding.runId }, "A file of the server's own copy of the last save is damaged or missing; fetching the stored copy before a new one can take its place");
+  try {
+    await restoreDurableHarnessForExecution(input.db, input.execution, input.root, { ...interruptedStartDownloadLimits, replaceLocal: true, afterStop: true });
+  } catch (error) {
+    if (!isLostSave(error) && !isDamagedNativeHarnessBackup(error)) throw error;
+    return false;
+  }
+  return whole();
 }
 
 export function verifyNativeHarnessBackup(input: {
@@ -30298,11 +30315,11 @@ async function createRunnerdBackendWithinSessionClaim(
                 }
                 // Fork: a start that never had a turn added nothing. When the sandbox shows less of the conversation than its save has,
                 // the save stays as it is: the copy of an older version would take the last turn away, and nobody would be told.
-                // Only a save that is whole says so. In the place of a damaged one the new copy is the better one.
+                // Only a save that is whole says so. In the place of one that is damaged in the store, too, the new copy is the better one.
                 const lastSave = resolve(harnessBackupRoot(root), "current");
                 if (pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
-                  && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))
-                  && await verifyNativeHarnessBackupStreamed({ db: input.db, recordRefusal: false, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, [lastSave])) {
+                  && await lastSaveIsWhole({ db: input.db, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, lastSave)
+                  && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))) {
                   await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
                   return;
                 }
