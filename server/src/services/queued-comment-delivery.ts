@@ -426,10 +426,10 @@ function historyReadDeliveredSql(companyId: string, issueId: string, agentId: st
     or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, sql`and reading_run.status = 'succeeded' and ${handled}`)})`;
 }
 
-function historyReadSql(companyId: string, agentId: string, binding: SQL, condition: SQL, generationCondition: SQL = sql``) {
+function historyReadSql(companyId: string, agentId: string, binding: SQL, condition: SQL) {
   return sql`exists (select 1 from ${heartbeatRuns} reading_run
       cross join lateral (select 1 from ${heartbeatRunEvents} history_read
-        where ${taskHistoryReadRevisionSql(companyId, sql`reading_run.id`)} ${generationCondition}
+        where ${taskHistoryReadRevisionSql(companyId, sql`reading_run.id`)}
         limit 1) read_revision
       where reading_run.company_id = ${companyId} and ${binding}
         and reading_run.agent_id = ${agentId} ${condition}
@@ -456,11 +456,39 @@ export async function readByEarlierTurnCommentIds(tx: Pick<Db, "select">, input:
           and generation_event.event_type in ('session.started', 'session.resumed', 'session.reconciled')
           and generation_event.seq <= history_read.seq
         order by generation_event.seq desc limit 1) = ${generation.providerSessionId}` : sql``;
-  const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    inArray(issueComments.id, input.commentIds),
-    sql`(${historyReadSql(companyId, agentId, sql`reading_run.native_issue_id = ${issueId}`, notCurrent, generationCondition)}
-      or ${historyReadSql(companyId, agentId, sql`reading_run.context_snapshot->>'issueId' = ${issueId}`, notCurrent, generationCondition)})`));
+  // The task's runs and what each of them read are looked up once, then the
+  // messages are held against that. Asking per message walked every run of the
+  // task for each one. A read counts up to the revision it returned, and only
+  // once its run has ended after that revision, so the earlier of the two times
+  // is how far a message is known. Only the asked ids are cast to a time.
+  // Runs that ended before the oldest asked message stay closed: mostly the
+  // question is about one new message of a task with many runs.
+  const askedIds = sql`string_to_array(${input.commentIds.join(",")}, ',')`;
+  const taskRun = (binding: SQL) => sql`select task_run.id from ${heartbeatRuns} task_run
+    where task_run.company_id = ${companyId} and task_run.agent_id = ${agentId} and ${binding}`;
+  const known = sql`(
+    with task_runs as materialized (
+      ${taskRun(sql`task_run.native_issue_id = ${issueId}`)}
+      union ${taskRun(sql`task_run.context_snapshot->>'issueId' = ${issueId}`)}
+    ), history_reads as materialized (
+      select reading_run.finished_at, history_read.comments
+      from task_runs cross join lateral (select * from ${heartbeatRuns} own_run where own_run.id = task_runs.id offset 0) reading_run
+      cross join lateral (select read_event.seq, read_event.payload->'comments' as comments from ${heartbeatRunEvents} read_event
+        where read_event.company_id = ${companyId} and read_event.run_id = reading_run.id
+          and read_event.event_type = ${TASK_HISTORY_READ_EVENT} offset 0) history_read
+      where reading_run.finished_at >= (select min(date_trunc('milliseconds', asked.updated_at)) from ${issueComments} asked
+        where asked.company_id = ${companyId} and asked.issue_id = ${issueId} and asked.id = any(${askedIds}::uuid[]))
+        ${notCurrent} ${generationCondition}
+    )
+    select entry.key as comment_id, max(least(entry.value::timestamptz, history_reads.finished_at)) as known_until
+    from history_reads cross join lateral jsonb_each_text(case when jsonb_typeof(history_reads.comments) = 'object'
+      then history_reads.comments else '{}'::jsonb end) entry
+    where entry.value is not null and entry.key = any(${askedIds})
+    group by entry.key) known`;
+  const rows = await tx.select({ id: issueComments.id }).from(issueComments)
+    .innerJoin(known, sql`${issueComments.id} = known.comment_id::uuid`)
+    .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      sql`known.known_until >= date_trunc('milliseconds', ${issueComments.updatedAt})`));
   return new Set(rows.map(row => row.id));
 }
 
