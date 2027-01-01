@@ -218,6 +218,14 @@ gate's successful outputs, including its AWS admission. Attempt 2's
 triggering actor is `github-actions[bot]`, so `profile-ci` does not export
 that attempt. Later attempts are never re-run automatically.
 
+For a failed first `Count start` attempt, the same workflow uses the single-job
+API instead. It requires a hosted runner disconnect annotation, no other failure
+and no failed step in that job. GitHub also re-runs dependent jobs such as
+`verify`, not unrelated failed lanes. Only the current count of an open PR
+qualifies. To inspect a run without starting any jobs, use
+`COUNT_RUN_ID=<id> GITHUB_REPOSITORY=<owner/repo> node .github/scripts/count-runner-loss.mjs`
+with an authenticated GitHub CLI.
+
 The routing workflow also selects the CI scope. Middle PRs in a stack and PRs
 whose diff changes only release notes (`releases/v*.md` or
 `releases/beta/v*.md`) skip the build, test, and e2e lanes. The `policy` job

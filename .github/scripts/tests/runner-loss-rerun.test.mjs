@@ -292,7 +292,7 @@ test("summary cells cannot break the table", () => {
   assert.match(summary, /\| ci \/ a\\\|b \| no \| line one line \\\| two \|/);
 });
 
-test("workflow acts only on failed first attempts of the canonical PR workflow", () => {
+test("PR job acts only on failed first attempts of the canonical PR workflow", () => {
   const condition = workflow.match(/^ {4}if: >-\n((?: {6}.+\n)+)/m)?.[1].replace(/\s+/g, " ").trim();
   assert.equal(condition, [
     "github.repository == 'paperclipai/paperclip' &&",
@@ -302,7 +302,7 @@ test("workflow acts only on failed first attempts of the canonical PR workflow",
     "github.event.workflow_run.conclusion == 'failure' &&",
     "github.event.workflow_run.run_attempt == 1",
   ].join(" "));
-  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR\]\n {4}types: \[completed\]$/m);
+  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR, Count start\]\n {4}types: \[completed\]$/m);
   assert.match(workflow, /^ {2}group: ci-runner-loss-rerun-\$\{\{ github\.event\.workflow_run\.id \}\}$/m);
   const permissions = workflow.match(/^permissions:\n((?: {2}.+\n)+)/m)[1]
     .split("\n").filter((line) => /^ {2}[a-z-]+:/.test(line)).map((line) => line.trim());
@@ -310,8 +310,9 @@ test("workflow acts only on failed first attempts of the canonical PR workflow",
 });
 
 test("workflow runs only trusted default-branch code", () => {
-  assert.match(workflow, /ref: \$\{\{ github\.sha \}\}\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/scripts\n/);
+  const trustedCheckout = /uses: actions\/checkout@[a-f0-9]{40}[^\n]*\n {8}with:\n {10}ref: \$\{\{ github\.sha \}\}\n {10}persist-credentials: false\n {10}sparse-checkout: \.github\/scripts\n/g;
+  assert.equal([...workflow.matchAll(trustedCheckout)].length, 2);
   assert.doesNotMatch(workflow, /head_sha|head_branch|download-artifact|secrets\.|pull_request_target/);
-  assert.equal([...workflow.matchAll(/uses: /g)].length, 1);
+  assert.equal([...workflow.matchAll(/uses: /g)].length, 2);
   assert.match(workflow, /runs-on: ubuntu-latest/);
 });
