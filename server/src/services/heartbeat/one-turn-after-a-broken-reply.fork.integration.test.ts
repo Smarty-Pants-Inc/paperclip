@@ -363,7 +363,7 @@ describe("next chat turn after an interrupted reply", () => {
     expect(f.turns.slice(1).filter(t => answered.has(t.id)).length).toBeGreaterThanOrEqual(2);
   }, 60_000);
 
-  it("leaves the accepted card its own turn when a turn in between read it and did only its own part", async () => {
+  it("keeps the retry when a turn in between read the accepted card and did only its own part", async () => {
     const f = await chat();
     const question = await ask(f, 0), yes = await card(f, 0, undefined, true);
     (await f.turn(0)).finish("reply");
@@ -384,9 +384,9 @@ describe("next chat turn after an interrupted reply", () => {
       sql`${heartbeatRunEvents.payload}->>'interactionId' = ${yes}`))).length, deadline).toBeGreaterThan(0);
     own.finish("thanks");
     const starts = await f.drain();
-    // Reading the list doesn't use up the accepted card, so no retry has to come for its work.
-    expect(starts.slice(3)).toEqual([[], ["LIME", "BETA"]]);
-    expect((await f.runs()).find(r => r.id === f.turns[3]!.id)).toMatchObject({ status: "succeeded", contextSnapshot: { interactionId: yes } });
+    expect(starts.slice(3)).toEqual([["LIME", "BETA"], ["AUTO"]]);
+    // She wrote BETA after her yes. So that turn takes the accepted card along.
+    expect((await f.runs()).find(r => r.id === f.turns[3]!.id)?.contextSnapshot?.interactionIds).toContain(yes);
   }, 90_000);
 
   it("does not start anything else after Stop", async () => {

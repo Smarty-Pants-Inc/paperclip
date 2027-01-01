@@ -5,6 +5,7 @@ import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, 
 import { confirmedNativePersonStopSql } from "./stopped-accepted-confirmation.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { AUTOMATIC_CONTINUATION_WAKE_REASONS } from "./continuation-cause.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { currentConversationCommentCondition } from "./agent-conversations.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
@@ -287,11 +288,13 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
   const retried = sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_runs run JOIN agent_wakeup_requests pressed ON pressed.id = run.wakeup_request_id AND pressed.company_id = run.company_id
     WHERE run.id = ${runId} AND run.company_id = ${companyId} AND pressed.reason = 'task_retry' AND pressed.requested_by_actor_type = 'user'
       AND pressed.requested_by_actor_id = issue_thread_interactions.resolved_by_user_id AND pressed.requested_at > issue_thread_interactions.resolved_at)`;
-  // A failed turn's own repeat can fail before it has its cards. So look at the turns before it, too.
+  // A failed turn's own repeat can fail before it has its cards. So look at the turns before it, too. The server's sweeps name the turn that they
+  // continue in different fields.
   const repeated = personId && input.repeatsRunId ? sql<boolean>`EXISTS (WITH RECURSIVE tried AS (
       SELECT run.id, run.retry_of_run_id, run.context_snapshot, 1 AS n FROM heartbeat_runs run WHERE run.id = ${input.repeatsRunId} AND run.company_id = ${companyId}
       UNION ALL SELECT run.id, run.retry_of_run_id, run.context_snapshot, tried.n + 1 FROM heartbeat_runs run JOIN tried ON run.company_id = ${companyId} AND tried.n < 8
-        AND run.id::text = coalesce(tried.retry_of_run_id::text, tried.context_snapshot#>>'{nativeStatusRetry,sourceRunId}'))
+        AND run.id::text = coalesce(tried.retry_of_run_id::text, tried.context_snapshot->>'retryOfRunId', tried.context_snapshot#>>'{nativeStatusRetry,sourceRunId}',
+          CASE WHEN tried.context_snapshot->>'wakeReason' IN ${[...AUTOMATIC_CONTINUATION_WAKE_REASONS]} THEN tried.context_snapshot->>'previousRunId' END))
     SELECT 1 FROM tried WHERE ${namesCard(sql`tried`)}) AND NOT ${confirmationOvertaken(companyId, issueId, runId)}` : sql<boolean>`false`;
   const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, retried, repeated, past: confirmationHadItsTurn(companyId, issueId),
     gone: sql<boolean>`(${confirmationOfOlderPlan} OR ${confirmationIsOld} AND NOT ${live})`, old: confirmationIsOld,
@@ -313,6 +316,13 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
     AND said.issue_id = ${issueId} AND ${fromPerson} AND said.created_at > ${new Date(Math.min(...carried.map(Number))).toISOString()}::timestamptz`)
     .orderBy(sql`said.created_at DESC`).limit(12)).map(row => row.id).reverse();
   return turns;
+}
+
+/** The turn that this one repeats by itself, if so. Another turn can name one before it, too, but it doesn't continue that one's order. */
+export function repeatedRunId(context: Record<string, unknown>) {
+  const named = [context.retryOfRunId, record(context.nativeStatusRetry).sourceRunId,
+    (AUTOMATIC_CONTINUATION_WAKE_REASONS as readonly unknown[]).includes(context.wakeReason) ? context.previousRunId : null];
+  return named.find((id): id is string => typeof id === "string" && id.length > 0) ?? null;
 }
 
 /** The list of cards drops a result that it can't read, and then the card can't be handed over to a turn either. */

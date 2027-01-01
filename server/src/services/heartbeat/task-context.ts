@@ -11,7 +11,7 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation, submitsNoTaskOpening } from "../execution-continuation.js";
-import { confirmationTurns } from "../queued-interaction-response.js";
+import { confirmationTurns, repeatedRunId } from "../queued-interaction-response.js";
 import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
@@ -189,7 +189,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       // Read once: the opening names these cards and the continuation leaves the same ones out, whatever happens to their starts meanwhile.
       const turns = await confirmationTurns(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, mode: issueRef.workMode === "planning" && isConversation(issueContext) ? "standard" : issueRef.workMode,
         personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, commentIds,
-        repeatsRunId: readNonEmptyString(context.retryOfRunId) ?? readNonEmptyString(parseObject(context.nativeStatusRetry).sourceRunId),
+        repeatsRunId: repeatedRunId(context),
         ownIds: interactionId ? [interactionId, ...cards] : cards });
       // An accepted confirmation that this run takes along comes as its own turn would have brought it: a kept
       // conversation is given only what is new, and that start never told it. Other adapters get every decision in each turn's text.

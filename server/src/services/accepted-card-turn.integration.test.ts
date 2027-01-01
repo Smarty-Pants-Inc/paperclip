@@ -12,6 +12,7 @@ import { getStorageService } from "../storage/index.js";
 import { documentService } from "./documents.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { issueService } from "./issues.js";
+import { ASSIGNED_WORK_CONTINUATION_SOURCE } from "./recovery/assigned-work-sweep.js";
 import { confirmationTurns, readQueuedInteractionResponse } from "./queued-interaction-response.js";
 
 const leave = "Leave work that depends on those confirmations to their own turns.";
@@ -30,7 +31,8 @@ describe("a confirmation has one executing turn", () => {
     const { db, companyId, issueId, agentId, person } = t;
     if (chat) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: person, conversationState: "active" }).where(eq(issues.id, issueId));
     // A conversation that goes on is given only what is new, so nothing from its history stands in for a yes it never got.
-    if (kept) await t.send("Begin with February.");
+    // The fixture takes the finished task up again, so the server can add a turn of its own here.
+    if (kept) { await t.wake((await t.say("Begin with February.")).id); await t.drain(); }
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", invocationSource: "automation", responsibleUserId: person,
       startedAt: new Date(), contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } }).returning();
@@ -537,6 +539,23 @@ describe("a confirmation has one executing turn", () => {
       await t.drain();
     } else expect(await t.lines()).toEqual([]);
     expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["a card", "a Plan"])("the computer doesn't come up for %s's own turn and nobody writes: the sweep of assigned work starts it again, and that turn carries the yes out, once", async kind => {
+    const t = await scenario(false, 1, true);
+    const card = kind === "a Plan" ? await approvedPlan(t) : await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    // As assigned-work-sweep.ts sends it after one failure: it names the failed turn as the previous one, not as a retried one.
+    const sweepStarts = async () => t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed", requestedByActorType: "system",
+      payload: { issueId: t.issueId, mutation: "assigned_work_invariant" }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_continuation_needed", source: ASSIGNED_WORK_CONTINUATION_SOURCE,
+        assignedWorkViolation: "no_pending_path", previousRunId: (await t.runs()).at(-1)!.id } });
+    await sweepStarts();
+    await t.drain();
+    expect((await t.runs()).find(run => run.contextSnapshot?.source === ASSIGNED_WORK_CONTINUATION_SOURCE)).toMatchObject({ status: "succeeded", responsibleUserId: t.person, contextSnapshot: { confirmationTurns: { bring: [card.id] } } });
+    await sweepStarts();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
   }, 120_000);
 
   it.each(["nobody has said anything", "another member wrote", "a person pressed Stop"])("the server repeats the start that fell only while nobody has spoken: %s", async since => {
