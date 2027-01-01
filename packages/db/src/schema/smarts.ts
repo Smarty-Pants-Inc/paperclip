@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
-import { bigint, bigserial, check, customType, index, integer, numeric, pgTable, primaryKey, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { bigint, bigserial, check, customType, index, integer, numeric, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
+import { documentRevisions } from "./document_revisions.js";
 import { documents } from "./documents.js";
 import { issueAttachments } from "./issue_attachments.js";
 
@@ -18,6 +19,8 @@ export const smartDocuments = pgTable("smart_documents", {
   /** Who may write the first content: null, "granted" to one connection, or "done". */
   seedState: text("seed_state").$type<"granted" | "done">(),
   seedConnectionId: uuid("seed_connection_id"),
+  /** The page's last edit that a finished version was made of, or that turned out to change no word. */
+  finishedSeq: bigint("finished_seq", { mode: "bigint" }).notNull().default(sql`0`),
   createdByUserId: text("created_by_user_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
@@ -32,7 +35,9 @@ export const smartUpdates = pgTable("smart_updates", {
   part: text("part").notNull(),
   update: bytea("update").notNull(),
   sha256: bytea("sha256").notNull(),
-  actorUserId: text("actor_user_id").notNull(),
+  /** Who made it: a person, or an agent. Neither, if a plugin did: Paperclip's own documents name nobody then. */
+  actorUserId: text("actor_user_id"),
+  actorAgentId: uuid("actor_agent_id"),
   connectionId: uuid("connection_id").notNull(),
   opId: text("op_id").notNull(),
   yjsClientIds: numeric("yjs_client_ids").array().notNull(),
@@ -41,6 +46,7 @@ export const smartUpdates = pgTable("smart_updates", {
 }, (table) => ({
   onceUq: unique("smart_updates_once_uq").on(table.documentId, table.part, table.sha256),
   partSeqIdx: index("smart_updates_part_seq_idx").on(table.documentId, table.part, table.seq),
+  notBoth: check("smart_updates_not_both", sql`num_nonnulls(${table.actorUserId}, ${table.actorAgentId}) <= 1`),
 }));
 
 /** The newest whole copy of each part, made from the edits up to `upto_seq`: a shortcut for opening, never the only copy. */
@@ -83,4 +89,35 @@ export const smartWriter = pgTable("smart_writer", {
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
   oneRow: check("smart_writer_one_row", sql`${table.id} = 1`),
+}));
+
+/**
+ * A finished version: the draft up to one edit, as a whole copy and as text. The
+ * documents' process writes it with `body`; Paperclip's server then saves that
+ * text like any other write of a document and notes the revision.
+ */
+export const smartVersions = pgTable("smart_versions", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  documentId: uuid("document_id").notNull().references(() => smartDocuments.documentId, { onDelete: "cascade" }),
+  uptoSeq: bigint("upto_seq", { mode: "bigint" }).notNull(),
+  title: text("title").notNull(),
+  /** Null once it's saved: the revision has it. */
+  body: text("body"),
+  state: bytea("state").notNull(),
+  /** Whose version it is: the last person's who typed, or an agent's in one of its runs. */
+  byUserId: text("by_user_id"),
+  byAgentId: uuid("by_agent_id"),
+  /** No foreign key: the server may hold the run's row while it waits for the documents' process to write this one. */
+  byRunId: uuid("by_run_id"),
+  /** The agent's call that made it, so that the same call sent again finds it. */
+  callId: text("call_id"),
+  revisionId: uuid("revision_id").references(() => documentRevisions.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  /** One of what people typed up to an edit. An agent's own version may end at the same one: it holds only its change. */
+  onceUq: uniqueIndex("smart_versions_once_uq").on(table.documentId, table.uptoSeq).where(sql`${table.byAgentId} is null`),
+  callUq: uniqueIndex("smart_versions_call_uq").on(table.documentId, table.callId),
+  revisionIdx: index("smart_versions_revision_idx").on(table.revisionId),
+  notBoth: check("smart_versions_not_both", sql`num_nonnulls(${table.byUserId}, ${table.byAgentId}) <= 1`),
+  waitingIdx: index("smart_versions_waiting_idx").on(table.createdAt).where(sql`${table.revisionId} is null`),
 }));

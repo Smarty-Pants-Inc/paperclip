@@ -417,6 +417,8 @@ import {
 } from "./authz.js";
 import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
+import type { SmartsSupervisor } from "../smarts/supervisor.js";
+import { assertFinished, createSmartVersionSaver, NotFinished } from "../smarts/versions.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
@@ -4080,6 +4082,8 @@ export function issueRoutes(
     searchRateLimiter?: CompanySearchRateLimiter;
     pluginWorkerManager?: PluginWorkerManager;
     taskWatchdogEnqueueWakeup?: TaskWatchdogServiceDeps["enqueueWakeup"] | null;
+    /** The documents' process, in a server that runs it. */
+    smarts?: Pick<SmartsSupervisor, "whileFinished" | "saveVersionsBy">;
     recoveryActionEnqueueWakeup?: (
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
@@ -13727,6 +13731,161 @@ export function issueRoutes(
     async (req, res) => setIssueAnnotationCommentReaction(req, res, false),
   );
 
+  /** Everything that follows when somebody has written a document of a task, whichever way the text came in. */
+  async function afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore, lapsed }: {
+    issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>;
+    actor: ReturnType<typeof getActorInfo>;
+    result: Awaited<ReturnType<typeof documentsSvc.upsertIssueDocument>>;
+    referenceSummaryBefore: Awaited<ReturnType<typeof issueReferencesSvc.listIssueReferenceSummary>>;
+    /** The approvals of the old text, if they ended together with it. */
+    lapsed?: Parameters<typeof logExpiredRequestConfirmations>[0]["interactions"];
+  }) {
+    const doc = result.document;
+    const redirectedFromLockedDocument =
+      "redirectedFromLockedDocument" in result
+        ? result.redirectedFromLockedDocument
+        : null;
+    await issueReferencesSvc.syncDocument(doc.id);
+    await externalObjectsSvc.syncDocumentSafely(doc.id);
+    const referenceSummaryAfter =
+      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
+      referenceSummaryBefore,
+      referenceSummaryAfter,
+    );
+    const remappedAnnotations = result.created
+      ? []
+      : await documentAnnotationsSvc.remapOpenThreadsForDocument({
+          issueId: issue.id,
+          key: doc.key,
+          documentId: doc.id,
+          nextRevisionId: doc.latestRevisionId,
+          nextRevisionNumber: doc.latestRevisionNumber,
+          nextBody: doc.body,
+        });
+
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: result.created
+        ? "issue.document_created"
+        : "issue.document_updated",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        key: doc.key,
+        documentId: doc.id,
+        title: doc.title,
+        format: doc.format,
+        revisionNumber: doc.latestRevisionNumber,
+        redirectedFromLockedDocument,
+        ...summarizeIssueReferenceActivityDetails({
+          addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+          removedReferencedIssues: referenceDiff.removedReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+          currentReferencedIssues: referenceDiff.currentReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+        }),
+      },
+    });
+
+    for (const remap of remappedAnnotations) {
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.document_annotation_remapped",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          key: doc.key,
+          documentId: doc.id,
+          threadId: remap.thread.id,
+          revisionNumber: doc.latestRevisionNumber,
+          anchorState: remap.thread.anchorState,
+          anchorConfidence: remap.thread.anchorConfidence,
+          snapshotId: remap.snapshot.id,
+        },
+      });
+    }
+
+    if (!result.created) {
+      const expiredInteractions = lapsed ?? await issueThreadInteractionService(
+        db,
+      ).expireStaleRequestConfirmationsForIssueDocument(
+        issue,
+        {
+          id: doc.id,
+          key: doc.key,
+          latestRevisionId: doc.latestRevisionId,
+          latestRevisionNumber: doc.latestRevisionNumber,
+        },
+        {
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        },
+      );
+      await logExpiredRequestConfirmations({
+        issue,
+        interactions: expiredInteractions,
+        actor,
+        source: "issue.document_updated",
+      });
+      await queueExpiredInteractionReviewPathRecovery({
+        issue,
+        interactions: expiredInteractions,
+        actor,
+        source: "issue.document_updated",
+      });
+    }
+
+    await revalidateActiveSourceRecoveryAfterCommittedWrite({
+      issue,
+      trigger: "document",
+      actor,
+      documentChanged: true,
+    });
+  }
+
+  /**
+   * Locks a document. Locked is what people have in front of them: a Smart's draft becomes the text that agents read first, too.
+   * Throws NotFinished if that didn't work, and may in a moment. A page that can't be made into a text at all is locked with the
+   * text it has, or it could never be.
+   */
+  async function lockDocument(input: { issueId: string; key: string; lockedByAgentId: string | null; lockedByUserId: string | null }) {
+    const doc = await documentsSvc.getIssueDocumentByKey(input.issueId, input.key);
+    if (!doc?.smart || doc.lockedAt || !(await smartsAsSwitched(db, [doc]))[0]!.smart) return documentsSvc.lockIssueDocument(input);
+    const lock = async (never: boolean) => {
+      if (never) return documentsSvc.lockIssueDocument(input);
+      await assertFinished(db, doc.id); // before getting in line behind a save that takes long
+      return documentsSvc.lockIssueDocument({ ...input, check: assertFinished });
+    };
+    return opts.smarts ? opts.smarts.whileFinished(doc.id, lock) : lock(false);
+  }
+
+  opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId }, write) => {
+    const issue = await svc.getById(issueId);
+    if (!issue) return;
+    const referenceSummaryBefore = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const result = await write();
+    if (!result) return;
+    await afterIssueDocumentWrite({
+      issue, result, referenceSummaryBefore, lapsed: result.lapsed,
+      actor: { actorType: "user", actorId: userId, sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" },
+    });
+  }, logger));
+
   router.put(
     "/issues/:id/documents/:key",
     validate(upsertIssueDocumentSchema),
@@ -13776,122 +13935,8 @@ export function issueRoutes(
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
       });
+      await afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore });
       const doc = result.document;
-      const redirectedFromLockedDocument =
-        "redirectedFromLockedDocument" in result
-          ? result.redirectedFromLockedDocument
-          : null;
-      await issueReferencesSvc.syncDocument(doc.id);
-      await externalObjectsSvc.syncDocumentSafely(doc.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
-      const remappedAnnotations = result.created
-        ? []
-        : await documentAnnotationsSvc.remapOpenThreadsForDocument({
-            issueId: issue.id,
-            key: doc.key,
-            documentId: doc.id,
-            nextRevisionId: doc.latestRevisionId,
-            nextRevisionNumber: doc.latestRevisionNumber,
-            nextBody: doc.body,
-          });
-
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: result.created
-          ? "issue.document_created"
-          : "issue.document_updated",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          key: doc.key,
-          documentId: doc.id,
-          title: doc.title,
-          format: doc.format,
-          revisionNumber: doc.latestRevisionNumber,
-          redirectedFromLockedDocument,
-          ...summarizeIssueReferenceActivityDetails({
-            addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-            removedReferencedIssues: referenceDiff.removedReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-            currentReferencedIssues: referenceDiff.currentReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-          }),
-        },
-      });
-
-      for (const remap of remappedAnnotations) {
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "issue.document_annotation_remapped",
-          entityType: "issue",
-          entityId: issue.id,
-          details: {
-            key: doc.key,
-            documentId: doc.id,
-            threadId: remap.thread.id,
-            revisionNumber: doc.latestRevisionNumber,
-            anchorState: remap.thread.anchorState,
-            anchorConfidence: remap.thread.anchorConfidence,
-            snapshotId: remap.snapshot.id,
-          },
-        });
-      }
-
-      if (!result.created) {
-        const expiredInteractions = await issueThreadInteractionService(
-          db,
-        ).expireStaleRequestConfirmationsForIssueDocument(
-          issue,
-          {
-            id: doc.id,
-            key: doc.key,
-            latestRevisionId: doc.latestRevisionId,
-            latestRevisionNumber: doc.latestRevisionNumber,
-          },
-          {
-            agentId: actor.agentId,
-            userId: actor.actorType === "user" ? actor.actorId : null,
-          },
-        );
-        await logExpiredRequestConfirmations({
-          issue,
-          interactions: expiredInteractions,
-          actor,
-          source: "issue.document_updated",
-        });
-        await queueExpiredInteractionReviewPathRecovery({
-          issue,
-          interactions: expiredInteractions,
-          actor,
-          source: "issue.document_updated",
-        });
-      }
-
-      await revalidateActiveSourceRecoveryAfterCommittedWrite({
-        issue,
-        trigger: "document",
-        actor,
-        documentChanged: true,
-      });
 
       res.status(result.created ? 201 : 200).json(doc);
     },
@@ -13924,12 +13969,20 @@ export function issueRoutes(
     }
 
     const actor = getActorInfo(req);
-    const result = await documentsSvc.lockIssueDocument({
+    const result = await lockDocument({
       issueId: issue.id,
       key: keyParsed.data,
       lockedByAgentId: actor.agentId ?? null,
       lockedByUserId: actor.actorType === "user" ? actor.actorId : null,
+    }).catch((err) => {
+      if (err instanceof NotFinished) return null;
+      throw err;
     });
+    if (!result) {
+      res.setHeader("Retry-After", "2");
+      res.status(503).json({ code: "not-finished", error: "This document isn't locked yet: what was typed last isn't finished. Try again in a moment." });
+      return;
+    }
 
     if (result.changed) {
       await logActivity(db, {

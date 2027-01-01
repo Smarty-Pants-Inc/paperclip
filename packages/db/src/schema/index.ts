@@ -144,7 +144,7 @@ export { runnerApiResponseReservations } from "./runner_api_response_reservation
 export { issueAttachments } from "./issue_attachments.js";
 export { documents } from "./documents.js";
 export { documentRevisions } from "./document_revisions.js";
-export { smartDocuments, smartUpdates, smartSnapshots, smartFiles, smartWriter } from "./smarts.js";
+export { smartDocuments, smartUpdates, smartSnapshots, smartFiles, smartVersions, smartWriter } from "./smarts.js";
 export { issueDocuments } from "./issue_documents.js";
 export { summarySlots } from "./summary_slots.js";
 export { statusCards, statusCardUpdates } from "./status_cards.js";
