@@ -107,10 +107,40 @@ export function hasStoppedCommentDraft(draftKey: string, id: string): boolean {
   try { return readStoppedBody(draftKey, id) !== undefined; } catch { return false; }
 }
 
-function readStoppedBody(draftKey: string, id: string): string | undefined {
+/** True when this tab's own box holds the returned message: a Stop here put it in, or the draft was opened with it. */
+export function boxHasStoppedComment(draftKey: string, id: string): boolean {
+  return includedComments.get(draftKey)?.includes(id) === true;
+}
+
+function readStoppedRow(draftKey: string, id: string): { body: string; inThread: boolean } | undefined {
   if (heldElsewhere(localStorage, stoppedKey(draftKey, id))) return undefined;
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
-  return row?.id === id && typeof row.body === "string" ? row.body : undefined;
+  return row?.id === id && typeof row.body === "string" ? { body: row.body, inThread: row.inThread === true } : undefined;
+}
+
+const readStoppedBody = (draftKey: string, id: string) => readStoppedRow(draftKey, id)?.body;
+
+/** `inThread`: the server still has the message, so a tab that leaves it out of its box shows it in the thread.
+ * Without it this copy is the only one, and every tab's draft takes it in. */
+const stoppedRow = (id: string, body: string, inThread: boolean) => JSON.stringify({ id, body, ...(inThread ? { inThread } : {}) });
+
+/** The server no longer has these messages: a send that fails now leaves their copies here as the only ones. */
+export function keepOnlyStoppedCopies(draftKey: string, ids: readonly string[]) {
+  for (const id of ids) {
+    try {
+      const body = readStoppedBody(draftKey, id);
+      if (body !== undefined) localStorage.setItem(stoppedKey(draftKey, id), stoppedRow(id, body, false));
+    } catch { /* The copy itself is still there. */ }
+  }
+}
+
+// The drafts this page has read. Only the first read takes in a message that another tab's box has and the thread
+// shows, and only into a box with nothing of the person's own: never while they may be writing in it.
+const openedDrafts = new Set<string>();
+
+function hasOwnWords(draftKey: string, text: string, returned: readonly string[], pending: ComposerDraftSubmission | null): boolean {
+  return loadDraftAttachments(draftKey).some(file => !pending?.submittedAttachmentIds?.includes(file.attachmentId)) ||
+    (text.trim() !== "" && text.trim() !== returned.map(id => readStoppedBody(draftKey, id) ?? "").join("\n\n").trim());
 }
 
 /** Place returns by what the box holds when they arrive. Earlier returns still
@@ -190,6 +220,7 @@ export function restoreStoppedCommentDrafts(
   body: string,
   comments: readonly RestoredCommentDraft[],
   orderedIds: readonly string[] = comments.map(comment => comment.id),
+  inThread = false,
 ): { body: string; commentIds: string[]; insertedAt?: number } | null {
   try {
     // Do not replace a send whose delivery is still uncertain. Read directly so
@@ -200,9 +231,8 @@ export function restoreStoppedCommentDrafts(
     const added = new Map<string, string>();
     for (const comment of comments) {
       const key = stoppedKey(draftKey, comment.id);
-      const value = JSON.stringify({ id: comment.id, body: comment.body });
-      const previous = localStorage.getItem(key);
-      if (previous !== null && previous !== value) return null;
+      const value = stoppedRow(comment.id, comment.body, inThread);
+      if (localStorage.getItem(key) !== null && readStoppedBody(draftKey, comment.id) !== comment.body) return null;
       localStorage.setItem(key, value);
       if (localStorage.getItem(key) !== value) return null;
       added.set(comment.id, comment.body);
@@ -267,13 +297,15 @@ export function loadDraftIfAvailable(draftKey: string): string | null {
       const ids = new Set(existing);
       const added = new Map<string, string>();
       const prefix = stoppedPrefix(draftKey);
+      const takesFromThread = !openedDrafts.has(draftKey) && !hasOwnWords(draftKey, (body ?? "").slice(offset), existing, pending);
+      openedDrafts.add(draftKey);
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
         if (!key?.startsWith(prefix)) continue;
         const id = decodeURIComponent(key.slice(prefix.length));
         if (submitted.has(id) || ids.has(id) || key !== stoppedKey(draftKey, id)) continue;
-        const text = readStoppedBody(draftKey, id);
-        if (text) added.set(id, text);
+        const row = readStoppedRow(draftKey, id);
+        if (row?.body && (takesFromThread || !row.inThread)) added.set(id, row.body);
       }
       const received = readStoppedOrder(draftKey).filter(id => ids.has(id) || added.has(id));
       const order = mergeStoppedOrder([...ids], [...new Set([...received, ...added.keys()])]);

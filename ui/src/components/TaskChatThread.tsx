@@ -268,7 +268,7 @@ import { activityApi } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
-import { hasStoppedCommentDraft } from "@/lib/composer-draft";
+import { boxHasStoppedComment, hasStoppedCommentDraft } from "@/lib/composer-draft";
 import { retryTransientOnly } from "@/lib/query-client";
 import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
@@ -2306,12 +2306,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [issueId, nativeStopReturnedByRun, nativeTranscriptByRun, stopReturnedByRun, queryClient]);
   // Pi's Stop (Esc): the messages it hadn't taken go back into their author's input box, once. Several
   // people can stop one run, so each returned message goes to the person who wrote it, not to the run's
-  // first stopper. They go to the screen the Stop was pressed on, and after a reload to the browser whose
-  // box has them. Any other screen of the author's shows them in the thread, as not read: a second box's
-  // copy would outlast the person clearing or sending it from the first.
+  // first stopper. They go to the screen the Stop was pressed on. After a reload the browser whose box had
+  // them opens with them in its box, unless the person has words of their own there (loadDraftIfAvailable).
+  // Any other screen of the author's shows them in the thread, as not read: a second box's copy would
+  // outlast the person clearing or sending it from the first.
   const restoredStopCommentIds = useRef(new Set<string>());
-  const shownLiveRunIds = useRef(new Set<string>());
-  if (liveRun) shownLiveRunIds.current.add(liveRun.id);
   // The returned messages this screen itself put back in its box (the one line below reads them).
   const [restoredHere, setRestoredHere] = useState<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
@@ -2319,9 +2318,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const [runId, orderedIds] of stopReturnedByRun) {
       if (!onRestoreStoppedMessages || !currentUserId) continue;
       const pressedHere = wasRunStoppedInThisTab(runId);
-      if (shownLiveRunIds.current.has(runId) && !pressedHere) continue;
       const returned = orderedIds.filter(id => availableIds.has(id) && !restoredStopCommentIds.current.has(`${issueId}:${id}`) &&
-        (pressedHere || (draftKey != null && hasStoppedCommentDraft(draftKey, id))));
+        (pressedHere || (draftKey != null && boxHasStoppedComment(draftKey, id))));
       if (!returned.length) continue;
       // Track IDs, not runs: [a] arriving first must not complete receipt [a,b].
       const keys = returned.map(id => `${issueId}:${id}`);
@@ -2331,7 +2329,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         keys.forEach(key => restoredStopCommentIds.current.delete(key));
         setRestoredHere(current => new Set([...current].filter(id => !returned.includes(id))));
       };
-      void onRestoreStoppedMessages(returned, orderedIds).then(done => { if (!done) forget(); }, forget);
+      void onRestoreStoppedMessages(returned, pressedHere ? orderedIds : returned).then(done => { if (!done) forget(); }, forget);
     }
   }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages, draftKey]);
   // The one line that says so, for the person they went back to. It is drawn in the same paint as

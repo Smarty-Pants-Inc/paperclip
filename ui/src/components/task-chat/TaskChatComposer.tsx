@@ -717,11 +717,11 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments, orderedIds) => {
+    restoreStoppedMessages: (comments, orderedIds, inThread) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
       const pending = comments.filter(comment => !resubmittedCommentIds?.has(comment.id));
       if (!pending.length) return [];
-      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, pending, orderedIds);
+      const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, pending, orderedIds, inThread);
       if (!restored) return [];
       bodyRef.current = restored.body;
       // Into the editor now: a keystroke before React renders must edit this text, not replace it.

@@ -55,7 +55,7 @@ function isPreviousServerStopCause(cause: string | null | undefined) {
 import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNotice";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import { loadDraftSubmission, postedChatDelivery, type ChatSendDelivery } from "@/lib/composer-draft";
+import { keepOnlyStoppedCopies, loadDraftSubmission, postedChatDelivery, type ChatSendDelivery } from "@/lib/composer-draft";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -6422,8 +6422,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const composerDraftKey = chatDraftKey ?? `paperclip:issue-comment-draft:${issue?.id}`;
   // The box sends or cleared what a Stop had given back: now the message leaves the task, on every screen.
   const releaseStoppedMessages = useCallback(async (commentIds: readonly string[]) => {
-    await Promise.all(commentIds.map(id => issuesApi.deleteComment(issueId!, id).then(upsertCommentInCache).catch(() => undefined)));
-  }, [issueId, upsertCommentInCache]);
+    await Promise.all(commentIds.map(id => issuesApi.deleteComment(issueId!, id).then(comment => {
+      keepOnlyStoppedCopies(composerDraftKey, [id]);
+      return upsertCommentInCache(comment);
+    }).catch(() => undefined)));
+  }, [issueId, composerDraftKey, upsertCommentInCache]);
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, bodyFormat }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
@@ -7220,7 +7223,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     });
     // Missing text cannot complete a return. The caller retries individual IDs.
     if (comments.length !== ids.length || !comments.length) return false;
-    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
+    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds, true) ?? []);
     acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
     // Accepted IDs are hidden in the same paint as the box. The server keeps the message: it's the only copy that
     // another device of this person can show, until this box sends or clears the text (releaseStoppedMessages).
