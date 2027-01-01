@@ -1,4 +1,5 @@
 # Merge queue for the fix-line and future-line branches. Its checks are commit statuses posted for each PR head.
+# The future-line rules also take a build's own branch (build-19, build-19b) and channels, on the same conditions.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
@@ -7,6 +8,14 @@
 # `review` has not failed, unless it changes credential, secret or access-boundary code, by path or by a
 # title that names it (those always need `review` to pass first). A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
+#
+# Two ways in without a passed Paperclip Review, besides the label lane-b. The label alone opens neither:
+# - label let-in: a change below 5/5, or one that got no Paperclip Review, that has every yes. `review` and `ci-count`
+#   have to pass on its head, and whoever sets `review` has read the whole change and says so on the PR.
+# - a revert (label revert, a revert/ branch, a fleet write App): only `review`, set once a comparison shows that the
+#   line is then exactly as it was before the landing.
+# In both, `review` has to be set by hand, so by smarty-fleet-write. One that a workflow sets comes from
+# github-actions and opens neither.
 #
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
 # next serving build, so it takes only a fix that build's daily use needs; the label is set
@@ -17,9 +26,46 @@ queue_rules:
   # then dequeues the PR while that job is still running (#3057, 19:49Z Dec 20). 30 min covers a re-run with runner
   # wait. https://docs.mergify.com/merge-queue/failed-checks/ (read Dec 20).
   # `size` is reported on each head but no longer required: fork-growth accounting does not hold a fix.
-  # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
-  # lands on its own build and case, ahead of everything else.
+  # A revert (label revert, GitHub's revert branch, a fleet write App) lands on `review` alone, ahead of everything else.
   - name: fix-line-revert
+    batch_size: 1
+    checks_timeout: 30 min
+    merge_method: merge
+    queue_conditions:
+      - base = fix-line
+      - -draft
+      - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
+      # A PR that edits the check judging it (pr.yml, which starts its CI, the snapshots workflow or the test-layout
+      # script) never queues: the workflow runs from the PR's own copy, so the line's merger lands it by hand after
+      # reading the change.
+      - &check_edits_by_hand
+        and:
+          - '-files ~= ^\.github/workflows/pr\.yml$'
+          - '-files ~= ^\.github/workflows/fork-migration-snapshots\.yml$'
+          - '-files ~= ^scripts/ci/fork-test-layout\.mjs$'
+      - label = revert
+      - head ~= ^revert[-/]
+      - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
+      - check-success = @smarty-fleet-write/review
+    merge_conditions: []
+  - name: future-line-revert
+    batch_size: 1
+    checks_timeout: 30 min
+    merge_method: merge
+    queue_conditions:
+      - base ~= ^(future-line|channels|build-[0-9]+[a-z]?)$
+      - -draft
+      - -label = hold
+      - '-title ~= (?i)^\s*\[?wip\b'
+      - *check_edits_by_hand
+      - label = revert
+      - head ~= ^revert[-/]
+      - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
+      - check-success = @smarty-fleet-write/review
+    merge_conditions: []
+  - name: fix-line-solo
+    max_checks_retries: 1
     batch_size: 1
     checks_timeout: 30 min
     merge_method: merge
@@ -37,38 +83,11 @@ queue_rules:
               - check-success = review
               - check-success = ci-count
               - check-success = lane-b-release
-      - check-success = ci-count
-      - -draft
-      - -label = hold
-      - '-title ~= (?i)^\s*\[?wip\b'
-      # A PR that edits the check judging it (pr.yml, which starts its CI, the snapshots workflow or the test-layout
-      # script) never queues: the workflow runs from the PR's own copy, so the line's merger lands it by hand after
-      # reading the change.
-      - &check_edits_by_hand
-        and:
-          - '-files ~= ^\.github/workflows/pr\.yml$'
-          - '-files ~= ^\.github/workflows/fork-migration-snapshots\.yml$'
-          - '-files ~= ^scripts/ci/fork-test-layout\.mjs$'
-      - label = revert
-      - head ~= ^revert[-/]
-      - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
-      - check-success = @github-actions/image-build
-      # A revert lands on the review gate's verdict too (and Paperclip Review's, when labelled v2-review).
-      - check-success = review
-      - or:
-          - -label = v2-review
-          - *passed_review
-    merge_conditions: []
-  - name: fix-line-solo
-    max_checks_retries: 1
-    batch_size: 1
-    checks_timeout: 30 min
-    merge_method: merge
-    queue_conditions:
-      - base = fix-line
-      # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
-      # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
-      - *passed_review
+          - and:
+              - label = let-in
+              - -label = lane-b
+              - check-success = @smarty-fleet-write/review
+              - check-success = ci-count
       - check-success = ci-count
       - -draft
       - -label = hold
@@ -220,7 +239,7 @@ queue_rules:
     checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
-      - base = future-line
+      - base ~= ^(future-line|channels|build-[0-9]+[a-z]?)$
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
