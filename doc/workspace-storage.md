@@ -182,6 +182,53 @@ time, peak memory, and the latency of the unrelated requests. To compare two
 revisions, run it from a checkout of each. The result is synthetic: the store
 is on loopback without TLS, and sandbox transfer is excluded.
 
+### Full-save disk use and admission
+
+`PAPERCLIP_WORKSPACE_STREAM_UPLOAD=on` opts a server into one disk write
+for the ordinary multipart save. It is off by default. This is the remote
+snapshot path, not a merge into a live local working tree. The provider
+downloads one sealed archive into a private directory. A worker previews
+the encrypted envelope to check the capture receipt and get the exact
+digest for the upload journal. Rather than keep another file, it reads the
+same descriptor again, checking each block against the preview before
+encrypting it. It sends the existing format in 8 MiB parts, at most eight
+in flight, with the existing retries and Content-MD5 checks. Before
+completing the object it checks the whole encrypted digest again. This
+trades CPU and a second read for the avoided write. The worker lives until
+the upload settles, outside the shared file pool.
+
+The switch affects neither the archive format nor the journal, reader or
+transaction that changes the current snapshot. It can be switched off
+without migrating data, including after an interrupted upload. It skips
+objects at or below the 16 MiB multipart threshold and above 10,000 fixed
+parts; those keep file-backed uploads. A full sandbox disk can still require
+a verified local tree before capture. A local-disk object store still writes
+its durable object in addition to the download.
+
+`PAPERCLIP_LARGE_WORKSPACE_SAVE_CONCURRENCY` sets the independent limit per
+server process (default 1, 0 restores unlimited concurrency). Only downloads
+over 500,000,000 bytes wait; `PAPERCLIP_LARGE_WORKSPACE_SAVE_BYTES` changes that
+size. The FIFO starts after sandbox capture and
+unchanged-save detection; the slot lasts through verification and publication.
+A save that starts over whole downloads the whole archive in its own slot.
+The small archive beside a whole save needs none: the slot is free again once
+the whole save is committed. The comparison of the two takes a slot if its
+three objects are larger than that together.
+A read-only fallback uses the inventory size. Save timing
+records the wait in `admissionMs`. A waiting invocation gets no fresh clock:
+of 890 seconds from save start, reserve 157 for the work after admission.
+The remaining time caps provider download and storage work. A timeout fails
+the attempt; it neither overrides ownership nor discards the previous save.
+This is not a deadline for a database commit already underway, cleanup,
+sandbox capture before the size is known, or a later recovery attempt.
+
+To measure on Linux with disposable PostgreSQL and a loopback object store
+on tmpfs (6 GiB free), run
+`pnpm --filter @paperclipai/server exec tsx scripts/benchmark-workspace-save-io.ts`.
+The comparison includes downloading the same pre-captured 84,000-file
+folder each time and ends at verified upload. It counts Linux block writes
+by the server, not the sandbox, PostgreSQL or object store.
+
 Archive transfers that still stream on the server's thread use bounded 1 MiB
 filesystem stream buffers to reduce event-loop handoffs under background load.
 Reproduce that scheduling effect with:
@@ -826,7 +873,7 @@ seconds, the bytes written, the number of entries in the list and the three size
 |---|---|---|
 | `equal` | the same folder, file by file | |
 | `different` | not the same, also as an error in the server log | `sum`, or the damaged part: `delta`, `base`, `whole`, `git` |
-| `not_compared` | it says nothing about the pair and never counts as equal | `base_gone`, `delta_gone`, `whole_gone`, `no_room`, `process_ended`, `process_not_started`, `failed` |
+| `not_compared` | it says nothing about the pair and never counts as equal | `base_gone`, `delta_gone`, `whole_gone`, `no_room`, `no_slot`, `process_ended`, `process_not_started`, `failed` |
 | `left_out` | by lot, because too many waited | |
 
 One question counts them all, the trials without a delta too. A difference in the activity log

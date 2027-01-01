@@ -717,6 +717,7 @@ export interface EnvironmentDriverExecuteInput extends EnvironmentDriverLeaseInp
 export interface EnvironmentDriverSyncInput extends EnvironmentDriverLeaseInput {
   operations: PluginSyncOperation[];
   minimumTimeoutMs?: number;
+  maximumTimeoutMs?: number;
 }
 
 export interface EnvironmentDriverOpenDuplexChannelInput extends EnvironmentDriverLeaseInput {
@@ -2091,6 +2092,9 @@ function createSandboxEnvironmentDriver(
     method: "environmentSyncIn" | "environmentSyncOut",
     input: EnvironmentDriverSyncInput,
   ): Promise<PluginEnvironmentSyncResult> {
+    if (input.maximumTimeoutMs !== undefined && (method !== "environmentSyncOut" || !Number.isSafeInteger(input.maximumTimeoutMs)
+      || input.maximumTimeoutMs <= 0 || input.maximumTimeoutMs > MAX_SANDBOX_SYNC_TIMEOUT_MS
+      || input.maximumTimeoutMs < (input.minimumTimeoutMs ?? 0))) throw new RangeError("Invalid sandbox sync timeout");
     if (input.minimumTimeoutMs !== undefined && (!Number.isSafeInteger(input.minimumTimeoutMs)
       || input.minimumTimeoutMs <= 0 || input.minimumTimeoutMs > MAX_SANDBOX_SYNC_TIMEOUT_MS)) {
       throw new RangeError("Invalid sandbox sync timeout");
@@ -2110,7 +2114,7 @@ function createSandboxEnvironmentDriver(
     });
     const sanitizedConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
     if (method === "environmentSyncOut") {
-      sanitizedConfig.timeoutMs = Math.max(
+      const desiredTimeout = Math.max(
         SYNC_OUT_MIN_TIMEOUT_MS,
         typeof sanitizedConfig.timeoutMs === "number" && Number.isFinite(sanitizedConfig.timeoutMs)
           ? sanitizedConfig.timeoutMs : 0,
@@ -2119,6 +2123,11 @@ function createSandboxEnvironmentDriver(
           ? sanitizedConfig.bridgeRequestTimeoutMs : 0,
         input.minimumTimeoutMs ?? 0,
       );
+      // Only this call's copy. The RPC still has its normal cleanup margin.
+      sanitizedConfig.timeoutMs = Math.min(desiredTimeout, input.maximumTimeoutMs ?? Infinity);
+      if (input.maximumTimeoutMs !== undefined && typeof sanitizedConfig.bridgeRequestTimeoutMs === "number") {
+        sanitizedConfig.bridgeRequestTimeoutMs = Math.min(sanitizedConfig.bridgeRequestTimeoutMs, input.maximumTimeoutMs);
+      }
     }
     const rpcTimeoutMs = input.minimumTimeoutMs === undefined
       ? resolvePluginSandboxRpcTimeoutMs(sanitizedConfig)

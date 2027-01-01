@@ -29,6 +29,7 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
+import { admitWorkspaceSave, largeWorkspaceSaveBytes } from "./workspace-save-admission.js";
 import { loadRemoteWorkspaceSnapshotCompression, loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -1455,6 +1456,7 @@ export async function saveRemoteWorkspace(input: {
   const { operation } = reserved;
   type Captured = Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>>;
   let captured = null as (Captured & { whole?: () => Promise<Captured>; beside?: () => Promise<Captured>; deltaMs?: number; noDelta?: string }) | null;
+  let admission: Awaited<ReturnType<typeof admitWorkspaceSave>>;
   let publicationScratch: string | undefined;
   let failure: { code: string; cause?: string } | undefined;
   const timing: RemoteWorkspaceSaveTiming & { startedAt: number } = Object.assign(input.timing ?? {}, { startedAt: saveStarted });
@@ -1515,9 +1517,21 @@ export async function saveRemoteWorkspace(input: {
       if (named && await hasBase(asking, named)) base = named;
       else await dropWorkspaceSnapshotBase(input.db, { ...folder, snapshotId: snapshot.id });
     }
+    // A later full download can follow a smaller one in the same operation.
+    // Share the pending acquisition too: never queue behind our own slot.
+    let acquiring: ReturnType<typeof admitWorkspaceSave> | undefined;
+    const beforeDownload = async (bytes: number) => {
+      if (bytes <= largeWorkspaceSaveBytes()) return;
+      admission = await (acquiring ??= admitWorkspaceSave(bytes, saveStarted));
+      if (!admission) return;
+      timing.admissionMs = admission.waitMs;
+      await input.assertOwned();
+      return admission.downloadBudget();
+    };
+    if (existingUpload) await beforeDownload(existingUpload.byteSize);
     const capture = { remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
-      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }), operationId: operation.id, timing, checkedGit,
+      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }), operationId: operation.id, timing, checkedGit, beforeDownload,
       compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
         && await runBeganTurn(input.db, input.workspace.companyId, input.runId) };
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ ...capture,
@@ -1525,12 +1539,14 @@ export async function saveRemoteWorkspace(input: {
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     const uploadAndRead = async () => {
       await input.assertOwned();
+      admission?.check();
       const uploadStarted = performance.now();
       if (captured && reusable && !captured.whole && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
       if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
       const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
         companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
         manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
+        signal: admission?.signal, streamUpload: process.env.PAPERCLIP_WORKSPACE_STREAM_UPLOAD === "on",
         ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
       timing.uploadMs = Math.max(0, Math.round(performance.now() - uploadStarted));
       await input.assertOwned();
@@ -1539,7 +1555,7 @@ export async function saveRemoteWorkspace(input: {
       if (!publicationArchive) {
         publicationScratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-publication-"));
         publicationArchive = path.join(publicationScratch, "workspace.pcws");
-        await loadWorkspaceSnapshotArchive({ storage, reference: needed ? { ...saved, base: needed } : saved, targetPath: publicationArchive });
+        await loadWorkspaceSnapshotArchive({ storage, reference: needed ? { ...saved, base: needed } : saved, targetPath: publicationArchive, signal: admission?.signal });
       }
       const list = await readRemoteWorkspaceArchiveList(publicationArchive, saved.manifestDigest);
       // The base is asked for once more right before the save counts: this server can hold a copy of one that the store has lost.
@@ -1560,6 +1576,10 @@ export async function saveRemoteWorkspace(input: {
     });
     if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
       throw new Error("remote_workspace_repository_missing");
+    }
+    if (admission) {
+      await input.assertOwned();
+      admission.check();
     }
     // A stopped writer's second check is the last step before publication.
     if (input.stoppedWriter) {
@@ -1662,6 +1682,9 @@ export async function saveRemoteWorkspace(input: {
         if (rule && before && hasShrunk(size, before.metadata?.folder)) await keepBeforeShrink(tx, before);
       }
     });
+    // Post-commit work may need a separate slot. The caller still owns the
+    // downloaded file until cleanup, but no longer does bulk I/O with it.
+    admission?.release();
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
     if (boundary === "final" && captured && (captured.usedReadOnlyFallback
       || (typeof captured.sandboxAvailableBytes === "number" && captured.sandboxAvailableBytes < REUSABLE_SANDBOX_MIN_FREE_BYTES))) {
@@ -1686,6 +1709,7 @@ export async function saveRemoteWorkspace(input: {
     if (publicationScratch) await rm(publicationScratch, { recursive: true, force: true }).catch(() => undefined);
     try { await captured?.cleanup(); }
     catch { logger.warn({ runId: input.runId, operationId: operation.id }, "Remote workspace local archive cleanup failed"); }
+    admission?.release();
     const location = expected.location;
     const settle = () => settleSaveInvocation({ db: input.db, workspace: input.workspace, runId: input.runId, epoch: expected.epoch,
       location, operationId: operation.id, invocationId, failure,

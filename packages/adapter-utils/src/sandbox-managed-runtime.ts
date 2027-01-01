@@ -471,6 +471,8 @@ export function sandboxSyncMinimumTimeoutMs(byteSize?: number): number {
 
 export interface SandboxSyncOptions {
   minimumTimeoutMs?: number;
+  /** Remaining download budget after waiting for a workspace-save slot. */
+  maximumTimeoutMs?: number;
 }
 
 /** Scales a sandbox sync timeout from payload size, bounded at {@link MAX_SANDBOX_SYNC_TIMEOUT_MS}. */

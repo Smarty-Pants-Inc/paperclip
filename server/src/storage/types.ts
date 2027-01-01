@@ -1,6 +1,9 @@
 import type { StorageProvider as StorageProviderId } from "@paperclipai/shared";
 import type { Readable } from "node:stream";
 
+/** Ordered, replayable for one request at a time. The digest covers exactly bytes. */
+export interface UploadPart { bytes: Buffer; md5: string }
+
 export interface PutObjectInput {
   objectKey: string;
   signal?: AbortSignal;
@@ -15,6 +18,9 @@ export interface PutObjectInput {
    * parallel and be resent after a transient failure.
    */
   sourceFile?: string;
+  /** Alternative to sourceFile for a private stream: consecutive 8 MiB parts
+   * (last may be shorter). Consume this OR body, never both. */
+  sourceParts?: AsyncIterator<UploadPart>;
 }
 
 /**
@@ -120,7 +126,7 @@ export type PutFileInput = {
   namespace: string;
   originalFilename: string | null;
   contentType: string;
-} & ({ body: Buffer } | { body: Readable; byteSize: number; sha256: string; sourceFile?: string });
+} & ({ body: Buffer } | { body: Readable; byteSize: number; sha256: string; sourceFile?: string; sourceParts?: AsyncIterator<UploadPart> });
 
 export interface PutFileResult {
   provider: StorageProviderId;

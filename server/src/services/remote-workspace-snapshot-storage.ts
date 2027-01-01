@@ -1,4 +1,5 @@
 import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { workspaceUploadParts } from "../storage/workspace-upload-parts.js";
 import { decryptFileOffThread, digestFileOffThread, encryptFileOffThread, type FileDecryption } from "../storage/file-crypto-pool.js";
 import { isStorageUnavailableError, sendThroughStorageOutage, storageOutageWaitFor, waitOutStorageOutages } from "../storage/storage-unavailable.js";
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
@@ -288,7 +289,7 @@ export async function recoverWorkspaceSnapshotArchive(input: {
 export type WorkspaceSnapshotStorageTiming = {
   priorAttemptCheckMs?: number; encryptMs?: number; digestMs?: number; putMs?: number; verifyMs?: number;
   downloadMs?: number; decryptMs?: number; plaintextVerifyMs?: number; publishMs?: number; rebuildMs?: number;
-  bytes?: number; requests: StorageRequestStats;
+  bytes?: number; streamedBytes?: number; requests: StorageRequestStats;
 };
 
 export function newWorkspaceSnapshotStorageTiming(): WorkspaceSnapshotStorageTiming {
@@ -322,6 +323,8 @@ type WorkspaceSnapshotUpload = {
   timing?: WorkspaceSnapshotStorageTiming;
   verification?: "readback" | "upload";
   expectedArchive?: { sha256: string; byteSize: number };
+  /** Opt-in: send multipart uploads from the verified download, without a second file. */
+  streamUpload?: boolean;
 };
 
 /** Upload attempts are journaled before remote I/O. The caller owns publication. */
@@ -382,15 +385,23 @@ async function uploadWorkspaceSnapshotTimed(input: WorkspaceSnapshotUpload): Pro
 }
 
 /** Encrypts an archive under a key of its own, for a new object. */
-async function sealArchive(input: Pick<WorkspaceSnapshotUpload, "archivePath" | "manifestDigest" | "expectedArchive" | "timing" | "signal">,
-  identity: Pick<WorkspaceSnapshotRef, "id" | "companyId" | "workspaceId" | "generation" | "beside">, encrypted: string, format: string | null, before: Stats): Promise<UploadAttempt> {
+async function sealArchive(input: Pick<WorkspaceSnapshotUpload, "archivePath" | "manifestDigest" | "expectedArchive" | "streamUpload" | "timing" | "signal">,
+  identity: Pick<WorkspaceSnapshotRef, "id" | "companyId" | "workspaceId" | "generation" | "beside">, encrypted: string, format: string | null, before: Stats,
+  /** Gets the worker that sends the archive, if there is one. Whoever passes this closes it, once the upload has settled. */
+  sending?: { streamed?: ReturnType<typeof workspaceUploadParts> }): Promise<UploadAttempt> {
   const { beside: _, ...bound } = identity, dataKey = randomBytes(32), iv = randomBytes(12);
   // One read of the archive digests it, encrypts it and digests the stored
   // bytes, on a worker thread so the server's thread stays free. An unchanged
   // file identity since `before` replaces the separate digest pass.
-  const sealed = await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () => encryptFileOffThread({
-    source: input.archivePath, target: encrypted, prefix: Buffer.concat([MAGIC, iv]), key: dataKey, iv, aad: aad(identity),
-  }, input.signal));
+  const source = { source: input.archivePath, prefix: Buffer.concat([MAGIC, iv]), key: dataKey, iv, aad: aad(identity) };
+  // Only fixed-size multipart uploads. Tiny files and objects requiring
+  // more than 10,000 parts retain the file path and its resource bounds.
+  const size = before.size + source.prefix.length + 16;
+  if (sending && input.streamUpload && input.expectedArchive && before.isFile() && size > 16 * 1024 ** 2 && size <= 10_000 * 8 * 1024 ** 2) {
+    sending.streamed = workspaceUploadParts({ ...source, size: before.size }, input.signal);
+  }
+  const sealed = await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () =>
+    sending?.streamed ? sending.streamed.preview() : encryptFileOffThread({ ...source, target: encrypted }, input.signal));
   const after = await lstat(input.archivePath);
   if (!before.isFile() || before.isSymbolicLink() || sealed.plaintextBytes !== before.size || after.dev !== before.dev || after.ino !== before.ino
     || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) failure("archive_changed");
@@ -468,6 +479,7 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   const available = await timedStep(input.timing, "priorAttemptCheckMs", "storage.snapshot.prior_attempts", () => availableAttempt(attempts));
   if (available) return publish(available);
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-"));
+  const sending: { streamed?: ReturnType<typeof workspaceUploadParts> } = {};
   try {
     const encrypted = path.join(scratch, "archive.encrypted"), before = await lstat(input.archivePath);
     // The archive itself says its format and its expanded size. A compressed one past the limit is refused before
@@ -478,7 +490,8 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // Refused unless the row names the base, so a sandbox can't bring such a save in by itself.
     if (needsBase) await assertDeltaComplete(input, row!);
     else if (row!.baseSnapshotId) await dropWorkspaceSnapshotBase(input.db, input);
-    const attempt = await sealArchive(input, identity, encrypted, archive.format, before);
+    // A save that needs a base is small. Only a whole one is sent from the download itself.
+    const attempt = await sealArchive(input, identity, encrypted, archive.format, before, needsBase ? undefined : sending), { streamed } = sending;
     // Recheck after encryption, then bind admission to the unchanged ledger.
     // Remote I/O stays outside the row lock. An older upload completing after
     // this check can still win the pending-to-uploaded publication below.
@@ -508,14 +521,17 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     let stored: Awaited<ReturnType<StorageService["putFile"]>>;
     try {
       stored = await timedStep(input.timing, "putMs", "storage.snapshot.put", () => input.storage.putFile({ companyId: identity.companyId, namespace: "workspace-snapshots", objectKey: attempt.objectKey,
-        originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted, { highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }),
-        byteSize: attempt.byteSize, sha256: attempt.sha256, sourceFile: encrypted, signal: input.signal }));
+        originalFilename: null, contentType: "application/octet-stream",
+        ...(streamed ? { body: streamed.body, sourceParts: streamed.parts } :
+          { body: createReadStream(encrypted, { highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES }), sourceFile: encrypted }),
+        byteSize: attempt.byteSize, sha256: attempt.sha256, signal: input.signal }));
     } catch (error) {
       if (input.signal?.aborted) throw error;
       const saved = await getWorkspaceSnapshot(input.db, input);
       if (!saved || (!recapture && saved.manifestDigest !== input.manifestDigest)) throw error;
       await verifyTimed(saved); return saved;
     }
+    if (streamed && input.timing) input.timing.streamedBytes = attempt.byteSize;
     const uploaded = { schema: SCHEMA, ...identity, ...attempt } as WorkspaceSnapshotRef;
     // The backend checked every part of this upload against digests of these
     // exact bytes, so only its size needs confirming. Any other provider, and
@@ -528,7 +544,10 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
       if (recovered) return publish(recovered);
     }
     return await publish(attempt);
-  } finally { await rm(scratch, { recursive: true, force: true }); }
+  } finally {
+    await sending.streamed?.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 async function snapshotKey(ref: WorkspaceSnapshotRef, invalid?: string) {

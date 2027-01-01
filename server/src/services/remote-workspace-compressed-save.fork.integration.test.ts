@@ -1,5 +1,6 @@
 // test-budget:allow-standalone-db: saves, restores and saved-file reads need the real snapshot ledger and object store.
-import { execFile, spawn } from "node:child_process";
+import { execFile, fork, spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
@@ -154,11 +155,17 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   let diskFull = false;
   /** Alter an archive before the sandbox reports it, with a matching receipt. */
   let damaging: ((archive: Buffer) => Buffer) | null = null;
+  let onDownload: ((file: string, sandbox: string) => Promise<void>) | undefined;
+  const advertised = new Map<string, () => number>();
   const excludedCompanyIds: string[] = [];
   let beforeGet: ((key: string) => Promise<void>) | undefined;
   let s3: ReturnType<typeof createMaintenanceS3Boundary>;
   aroundEach(async run => {
     beforeGet = undefined;
+    onDownload = undefined;
+    advertised.clear();
+    vi.stubEnv("PAPERCLIP_WORKSPACE_STREAM_UPLOAD", undefined);
+    vi.stubEnv("PAPERCLIP_LARGE_WORKSPACE_SAVE_CONCURRENCY", undefined);
     s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key) });
     await withMaintenanceProvider(s3.server, async endpoint => {
       // The server's own store, for the callers that open it themselves.
@@ -220,6 +227,9 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
             return relative === excluded || relative.startsWith(`${excluded}/`);
           }) });
         if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
+        if (file.targetPath.endsWith("/workspace.pcws") && file.sourcePath.includes("/workspace-snapshots/")) {
+          await onDownload?.(file.targetPath, remoteCwd);
+        }
       }
       return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
     })) });
@@ -237,6 +247,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
         running.child.stdin?.on("error", () => undefined).end(input.stdin ?? "");
         const { stdout, stderr } = await running;
         const [, , helper, , staging] = args, captured = stdout.includes('"layout":"captured"');
+        const size = advertised.get(remoteCwd);
+        if (size && captured) return { ...receipt, stdout: JSON.stringify({ ...JSON.parse(stdout), byteSize: size() }), stderr, exitCode: 0 };
         if (!damaging || !captured || !helper?.endsWith("archive.cjs")) return { ...receipt, stdout, stderr, exitCode: 0 };
         const archivePath = path.join(staging!, "captured", "workspace.pcws");
         const bytes = damaging(await fs.readFile(archivePath));
@@ -377,6 +389,179 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       reference: (await getWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId }))! });
     return archivePath;
   };
+
+  // Unlike the small fixture, this loopback store accepts multipart writes
+  // and rejects missing or incorrect Content-MD5 on every part.
+  async function withMultipartStore(run: () => Promise<void>) {
+    const root = await fs.mkdtemp(path.join(directory, "multipart-"));
+    const child = fork(new URL("../../scripts/benchmark-workspace-snapshot-crypto.ts", import.meta.url),
+      ["--role=store", "--root=" + root], { execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")] });
+    const exited = once(child, "exit");
+    try {
+      const [{ port }] = await Promise.race([once(child, "message"), exited.then(() => { throw new Error("store stopped"); })]);
+      storage = createStorageService(createS3StorageProvider({ bucket: "bucket", region: "us-east-1",
+        endpoint: "http://127.0.0.1:" + port, forcePathStyle: true }));
+      await run();
+    } finally {
+      if (child.connected) child.send({ kind: "close" });
+      await exited;
+    }
+  }
+
+  it.each([1, 2])("admits %i large downloads, bypasses them for small work, and releases slots on failure", async capacity => {
+    if (capacity !== 1) vi.stubEnv("PAPERCLIP_LARGE_WORKSPACE_SAVE_CONCURRENCY", String(capacity));
+    const make = async () => {
+      ids.issue = randomUUID();
+      await db.insert(issues).values({ id: ids.issue, companyId: ids.company, title: "Independent folder", status: "in_progress", assigneeAgentId: ids.agent });
+      const run = await nextRun(), ready = await run.prepare();
+      await fs.writeFile(path.join(ready.root, "work"), "new");
+      return { ...ready, sandbox: run.remoteCwd };
+    };
+    const large = [];
+    for (let i = 0; i <= capacity; i++) large.push(await make());
+    const small = await make();
+    // A provider declares a large body but delivers a short one. The real
+    // transfer check must reject it and free the slot for the next caller.
+    const event = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(ready => { resolve = ready; });
+      return { promise, resolve };
+    };
+    const reported = event(), filled = event(), release = event();
+    const entered: string[] = [];
+    for (const { sandbox } of large) advertised.set(sandbox, () => 500_000_001);
+    const last = large.pop()!;
+    advertised.set(last.sandbox, () => { reported.resolve(); return 500_000_001; });
+    onDownload = async (_, sandbox) => {
+      if (!advertised.has(sandbox)) return;
+      entered.push(sandbox);
+      if (entered.length === capacity) filled.resolve();
+      await release.promise;
+    };
+    const saveLarge = (item: typeof last) => expect(item.save()).rejects.toThrow("remote_workspace_capture_transfer_mismatch");
+    const pending = large.map(saveLarge);
+    try {
+      await filled.promise;
+      pending.push(saveLarge(last));
+      await reported.promise;
+      expect(await small.save()).toMatchObject({ status: "committed" });
+      expect(entered).toHaveLength(capacity);
+    } finally {
+      release.resolve();
+      await Promise.all(pending);
+    }
+    expect(entered.at(-1)).toBe(last.sandbox);
+  }, 120_000);
+
+  it("refuses an expired large save before downloading it and releases the next save", async () => {
+    const run = await nextRun(), { root, save } = await run.prepare();
+    await fs.writeFile(path.join(root, "work"), "new");
+    const now = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now");
+    let downloads = 0;
+    advertised.set(run.remoteCwd, () => {
+      clock.mockImplementation(() => now() + 890_001);
+      return 500_000_001;
+    });
+    onDownload = async () => { downloads++; };
+    try {
+      await expect(save()).rejects.toThrow("remote_workspace_save_admission_timeout");
+      expect(downloads).toBe(0);
+    } finally { clock.mockRestore(); }
+    advertised.set(run.remoteCwd, () => 500_000_001);
+    await expect(save()).rejects.toThrow("remote_workspace_capture_transfer_mismatch");
+    expect(downloads).toBe(1);
+  }, 120_000);
+
+  it("streams a whole save, restores every entry with the old reader, and rolls the writer back", async () => {
+    await withMultipartStore(async () => {
+      const first = await nextRun(), a = await first.prepare();
+      await fs.mkdir(path.join(a.root, "empty + 雪"));
+      await fs.writeFile(path.join(a.root, "run #!.sh"), "#!/bin/sh\n", { mode: 0o751 });
+      await fs.symlink("run #!.sh", path.join(a.root, "link"));
+      await fs.writeFile(path.join(a.root, "binary"), randomBytes(18 * 1024 ** 2 + 7));
+      const expected = await tree(a.root);
+      const base = await a.save();
+      vi.stubEnv("PAPERCLIP_WORKSPACE_STREAM_UPLOAD", "on");
+      const b = await (await nextRun(first.workspaceId)).prepare();
+      expect(await tree(b.root)).toEqual(expected);
+      await fs.writeFile(path.join(b.root, "new"), "second");
+      const changed = await tree(b.root);
+      const streamed = await b.save();
+      expect(streamed).toMatchObject({ status: "committed", parentSnapshotId: base.id, format: PLAIN });
+      const [operation] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, streamed.sourceOperationId));
+      expect(operation?.metadata?.saveTiming).toMatchObject({ storage: { streamedBytes: streamed.byteSize } });
+      vi.stubEnv("PAPERCLIP_WORKSPACE_STREAM_UPLOAD", "off");
+      const c = await (await nextRun(first.workspaceId)).prepare();
+      expect(await tree(c.root)).toEqual(changed);
+      await fs.writeFile(path.join(c.root, "new"), "third");
+      expect(await c.save()).toMatchObject({ status: "committed", parentSnapshotId: streamed.id });
+    });
+  }, 120_000);
+
+  it.each(["damaged", "disk full", "lost owner", "stopped after upload", "interrupted transaction"] as const)(
+    "keeps the committed tree readable when a streamed save is %s", async failure => {
+      await withMultipartStore(async () => {
+        const first = await nextRun(), a = await first.prepare();
+        await fs.writeFile(path.join(a.root, "last good"), "complete");
+        const expected = await tree(a.root), prior = await a.save();
+        vi.stubEnv("PAPERCLIP_WORKSPACE_STREAM_UPLOAD", "on");
+        const second = await nextRun(first.workspaceId), b = await second.prepare();
+        await fs.writeFile(path.join(b.root, "new"), randomBytes(17 * 1024 ** 2));
+        let downloaded = false;
+        onDownload = async file => {
+          downloaded = true;
+          if (failure === "damaged") {
+            const handle = await fs.open(file, "r+");
+            try {
+              const last = (await handle.stat()).size - 1;
+              const { buffer } = await handle.read(Buffer.alloc(1), 0, 1, last);
+              await handle.write(Buffer.of(buffer[0]! ^ 1), 0, 1, last);
+            } finally { await handle.close(); }
+          }
+          if (failure === "disk full") throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+        };
+        if (failure === "interrupted transaction") {
+          // Abort the real transaction at its last write, after switching
+          // the pointer but before committing the old generation's retirement.
+          await db.execute(sql`create function interrupt_save() returns trigger language plpgsql as $$
+            begin raise exception 'publication interrupted'; end $$`);
+          await db.execute(sql`create trigger interrupt_save before update on execution_workspace_snapshots
+            for each row when (new.status = 'superseded') execute function interrupt_save()`);
+        }
+        let checks = 0;
+        const failed = b.save({ assertOwned: async () => {
+          if (!downloaded || ++checks !== 2) return;
+          if (failure === "lost owner") await setAuthority(first.workspaceId, { writerRunId: null });
+          if (failure === "stopped after upload") throw new Error("server stopped");
+        } });
+        if (failure === "interrupted transaction") {
+          try {
+            const error = await failed.then(() => null, (reason: Error) => reason);
+            expect(String(error?.cause ?? error)).toContain("publication interrupted");
+          } finally {
+            await db.execute(sql`drop trigger interrupt_save on execution_workspace_snapshots`);
+            await db.execute(sql`drop function interrupt_save()`);
+          }
+        } else {
+          await expect(failed).rejects.toThrow({
+            damaged: "remote_workspace_capture_transfer_mismatch", "disk full": "ENOSPC",
+            "lost owner": "remote_workspace_publication_fenced", "stopped after upload": "server stopped",
+          }[failure]);
+        }
+        expect(readRemoteWorkspaceAuthority((await workspaceRow(first.workspaceId)).metadata)?.snapshotId).toBe(prior.id);
+        expect((await snapshot(prior.id)).status).toBe("committed");
+        const targetDir = path.join(directory, randomUUID());
+        await restoreRemoteWorkspaceArchive({ archivePath: await load(first.workspaceId, prior.id), targetDir,
+          expectedManifestDigest: prior.manifestDigest! });
+        expect(await tree(targetDir)).toEqual(expected);
+        if (failure === "stopped after upload" || failure === "interrupted transaction") {
+          // The old server can finish the same journal, without the scratch file.
+          vi.stubEnv("PAPERCLIP_WORKSPACE_STREAM_UPLOAD", "off");
+          expect(await b.save()).toMatchObject({ status: "committed", parentSnapshotId: prior.id });
+        }
+      });
+    }, 120_000);
 
   it("restores the same folder from a compressed and an ordinary save, and every reader gives the same answer", async () => {
     const first = await nextRun(), { root, save } = await first.prepare();

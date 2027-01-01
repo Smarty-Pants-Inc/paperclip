@@ -6,7 +6,7 @@ import { createReadStream } from "node:fs";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import { addAbortSignal, PassThrough, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PutObjectInput, PutObjectReceipt } from "./types.js";
+import type { PutObjectInput, PutObjectReceipt, UploadPart } from "./types.js";
 import { withS3FailureDiagnostics } from "./s3-failure.js";
 import { cleanupStorageFailure, STORAGE_FAILURE_CLEANUP_MS } from "./failure-cleanup.js";
 import { digestFileOffThread } from "./file-crypto-pool.js";
@@ -230,8 +230,8 @@ const FILE_PART_SLICE_BYTES = 64 * 1024;
  * views of that buffer, one slice each time the request asks for more, so no
  * new buffer is made. Every read is kept in `reads`, so the buffer is not
  * reused while one runs. */
-function filePartBody(handle: FileHandle, target: Buffer, start: number, length: number, reads: Promise<unknown>[]) {
-  let part: Buffer | null = null, offset = 0, started = false, ended = false;
+function filePartBody(handle: FileHandle | undefined, target: Buffer, start: number, length: number, reads: Promise<unknown>[]) {
+  let part: Buffer | null = handle ? null : target, offset = 0, started = false, ended = false;
   const pushSlices = (stream: Readable) => {
     while (part && !ended) {
       if (offset >= part.length) { ended = true; stream.push(null); return; }
@@ -246,7 +246,7 @@ function filePartBody(handle: FileHandle, target: Buffer, start: number, length:
       if (part) { pushSlices(this); return; }
       if (started) return;
       started = true;
-      const reading = readFilePart(handle, target, start, length);
+      const reading = readFilePart(handle!, target, start, length);
       reads.push(reading.catch(() => undefined));
       reading.then(chunk => { part = chunk; pushSlices(this); }, error => this.destroy(error));
     },
@@ -350,7 +350,7 @@ export async function assertSourceFileSize(file: string, contentLength: number) 
  * limits the request rate, the part backs off with jitter and the upload
  * halves its parts in flight, once per round of throttled requests. */
 export async function putS3MultipartFile(
-  client: S3Client, bucket: string, key: string, input: PutObjectInput & { sourceFile: string },
+  client: S3Client, bucket: string, key: string, input: PutObjectInput & ({ sourceFile: string } | { sourceParts: AsyncIterator<UploadPart> }),
 ): Promise<PutObjectReceipt> {
   const file = input.sourceFile;
   const controller = new AbortController();
@@ -363,12 +363,12 @@ export async function putS3MultipartFile(
   let uploadId: string | undefined;
   let handle: FileHandle | undefined;
   try {
-    await assertSourceFileSize(file, input.contentLength);
+    if (file) await assertSourceFileSize(file, input.contentLength);
     controller.signal.throwIfAborted();
     const partSize = Math.max(bufferedPartSize, Math.ceil(input.contentLength / 10_000));
     const count = Math.ceil(input.contentLength / partSize);
     // Parts of the usual size are read into reused buffers through one handle.
-    if (partSize === bufferedPartSize) handle = await open(file, "r");
+    if (file && partSize === bufferedPartSize) handle = await open(file, "r");
     uploadId = (await sendThroughStorageOutage(() => withS3FailureDiagnostics("create_multipart_upload", () => client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, ContentType: input.contentType }), { abortSignal: controller.signal }), controller.signal), controller.signal)).UploadId;
     if (!uploadId) throw new Error("S3 did not return a multipart upload id");
     const id = uploadId;
@@ -377,29 +377,29 @@ export async function putS3MultipartFile(
     // only for requests sent after the previous one, so a burst of parallel
     // throttled parts halves the rate once rather than once per part.
     let concurrency = FILE_PART_CONCURRENCY, reductions = 0;
-    const partMd5 = (index: number) => fileRangeMd5(file, index * partSize, Math.min((index + 1) * partSize, input.contentLength) - 1, controller.signal);
+    const partMd5 = (index: number) => fileRangeMd5(file!, index * partSize, Math.min((index + 1) * partSize, input.contentLength) - 1, controller.signal);
     // The first round of parts is digested before any of them is sent. They
     // leave together, as they did when this thread digested them side by side,
     // so a rate limit still answers one burst rather than a trickle of requests.
     // Every digest of the round has ended, also a failed or cancelled one,
     // before a part goes on: none still reads the file when the upload settles.
-    const firstRound = Array.from({ length: Math.min(FILE_PART_CONCURRENCY, count) }, (_, index) => partMd5(index));
+    const firstRound = input.sourceParts ? [] : Array.from({ length: Math.min(FILE_PART_CONCURRENCY, count) }, (_, index) => partMd5(index));
     const firstRoundEnded = Promise.allSettled(firstRound);
-    const sendPart = async (index: number) => {
+    const sendPart = async (index: number, prepared?: UploadPart) => {
       const start = index * partSize, length = Math.min(partSize, input.contentLength - start), end = start + length - 1;
       if (index < firstRound.length) await firstRoundEnded;
-      const contentMd5 = await (firstRound[index] ?? partMd5(index));
-      const pooled = handle ? takeFilePartBuffer() : null;
+      const contentMd5 = prepared?.md5 ?? await (firstRound[index] ?? partMd5(index));
+      const pooled = !prepared && handle ? takeFilePartBuffer() : null;
       const reads: Promise<unknown>[] = [];
       let accepted = false, attempts = 0;
       try {
       for (let failures = 0, throttles = 0; ;) {
         controller.signal.throwIfAborted();
         attempts++;
-        // Each attempt reads the part from disk again, as the stream did.
-        const body = pooled
-          ? filePartBody(handle!, pooled, start, length, reads)
-          : createReadStream(file, { start, end, highWaterMark: 64 * 1024 });
+        // A streamed part stays in this slot through every retry.
+        const body = prepared ? filePartBody(undefined, prepared.bytes, start, length, reads)
+          : pooled ? filePartBody(handle, pooled, start, length, reads)
+          : createReadStream(file!, { start, end, highWaterMark: 64 * 1024 });
         const sentAfter = reductions;
         try {
           const result = await withS3FailureDiagnostics("upload_part", () => client.send(new UploadPartCommand({
@@ -436,8 +436,15 @@ export async function putS3MultipartFile(
     const worker = async (slot: number) => {
       while (next < count && slot < concurrency) {
         const index = next++;
-        try { await sendThroughStorageOutage(() => sendPart(index), controller.signal); }
-        catch (error) { if (!controller.signal.aborted) controller.abort(error); throw error; }
+        try {
+          // Claim the next index and its next part in the same synchronous
+          // turn. Async generators serialize pulls, even across upload slots.
+          const part = await input.sourceParts?.next();
+          if (part && (part.done || part.value.bytes.length !== Math.min(partSize, input.contentLength - index * partSize))) {
+            throw new Error("S3 upload source part does not match its declared size");
+          }
+          await sendThroughStorageOutage(() => sendPart(index, part?.value), controller.signal);
+        } catch (error) { if (!controller.signal.aborted) controller.abort(error); throw error; }
       }
     };
     // Wait for every sibling to settle before the multipart upload is aborted.
@@ -445,6 +452,7 @@ export async function putS3MultipartFile(
     const rejected = settled.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
     if (rejected) throw controller.signal.aborted && controller.signal.reason !== undefined ? controller.signal.reason : rejected.reason;
     controller.signal.throwIfAborted();
+    if (input.sourceParts && !(await input.sourceParts.next()).done) throw new Error("S3 upload source exceeds its declared size");
     await sendThroughStorageOutage(() => withS3FailureDiagnostics("complete_multipart_upload", () => client.send(new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: id, MultipartUpload: { Parts: parts } }), { abortSignal: controller.signal }), controller.signal), controller.signal);
     uploadId = undefined;
     return { integrity: "server_verified_md5" };

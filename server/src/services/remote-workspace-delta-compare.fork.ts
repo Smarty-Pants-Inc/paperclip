@@ -11,6 +11,7 @@ import { executionWorkspaceSnapshots as snapshots, type Db } from "@paperclipai/
 import { logger } from "../middleware/logger.js";
 import { loadWorkspaceDeltaSaves } from "../storage/config.js";
 import { recordOutcome, writeOnSave } from "./remote-workspace-delta-record.fork.js";
+import { admitWorkspaceSave } from "./workspace-save-admission.js";
 
 /** `bytes`: the size of the three objects together, as the store has them. `folderBytes`: what the folder's files add up to. */
 export type Pair = { companyId: string; workspaceId: string; saveId: string; besideId: string; bytes: number; folderBytes: number };
@@ -51,8 +52,13 @@ async function begins(db: Db, pair: Pair): Promise<boolean> {
 async function work() {
   working = true;
   for (let next = waiting.shift(); next; next = waiting.shift()) {
-    if (!await begins(next.db, next.pair)) continue;
-    const { bytes, folderBytes } = next.pair, began = performance.now(), comparison = await compareInOwnProcess(next.pair);
+    const { bytes, folderBytes } = next.pair;
+    // A comparison writes as much as a large save, so it takes one of the same slots, and no save runs beside it. It begins only with the slot:
+    // a pair that still waits for one is a pair that nobody has looked at.
+    const slot = await admitWorkspaceSave(bytes, performance.now()).catch(() => null), began = performance.now();
+    if (slot === null) { record(next.db, next.pair, { result: "not_compared", reason: "no_slot" }); continue; }
+    const comparison = await begins(next.db, next.pair).then(begun => begun ? compareInOwnProcess(next.pair) : null).finally(() => slot?.release());
+    if (!comparison) continue;
     record(next.db, next.pair, comparison);
     // It writes to the disk that the saves of this server need too: each object encrypted and not, one that looked damaged once more, and the
     // folder's Git objects. So the next pair waits until all of that is fair. Of a process that broke off nobody knows it, so the most is taken.

@@ -18,6 +18,7 @@ import { compareLater } from "./remote-workspace-delta-compare.fork.js";
 import { chooseDeltaBase, deltaRule } from "./remote-workspace-delta-save.fork.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
+import { admitWorkspaceSave } from "./workspace-save-admission.js";
 import { baseReference, beginWorkspaceSnapshot, besideReference, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 
 const exec = promisify(execFile), DAY = 86_400_000;
@@ -47,7 +48,7 @@ describe("a save that keeps only what has changed", () => {
   let db: typeof boxes.db;
   beforeAll(() => { ({ db } = boxes); });
   beforeEach(() => { for (const key of ["", "_COMPANIES", "_REPOSITORIES", "_MAX_SAVES", "_MAX_HOURS", "_COMPARE_MB_PER_SECOND"]) vi.stubEnv(SETTING + key, undefined);
-    vi.stubEnv(`${SETTING}_COMPARE`, "off");
+    vi.stubEnv(`${SETTING}_COMPARE`, "off"); vi.stubEnv("PAPERCLIP_LARGE_WORKSPACE_SAVE_BYTES", undefined);
     // The suite has the server's own cleanup on. A server that writes such saves has it off.
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION", "off"); });
 
@@ -327,6 +328,17 @@ describe("a save that keeps only what has changed", () => {
     list.files.push(["large.bin", large.length, createHash("sha256").update(large).digest("hex")]);
     const next = await turn(work, async root => { await fs.writeFile(path.join(root, "large.bin"), large); await fs.writeFile(baseListPath(root), JSON.stringify(list)); });
     expect(next).toMatchObject(WHOLE);
+    await opens(work);
+  }, 120_000);
+
+  /** Whether a large save would get the server's one slot at once. */
+  const slotIsFree = async () => { const slot = (await admitWorkspaceSave(Number.MAX_SAFE_INTEGER, performance.now()))!; slot.release(); return slot.waitMs < 1_000; };
+
+  it("starts over whole in the slot that it has already, where one large save at a time may use the disk", async () => {
+    // Here even the small archive counts as large, so this save has the only slot when it needs the whole one.
+    const work = await wholeSaved(), stored = await object(work.base.id); vi.stubEnv("PAPERCLIP_LARGE_WORKSPACE_SAVE_BYTES", "100"); let gone = false;
+    store.onRequest = async ({ method, at }) => { if (method === "PUT" && at === "stored" && !gone) { gone = true; await stored.remove(); } };
+    expect(await turn(work)).toMatchObject(WHOLE); expect(gone).toBe(true); expect(await slotIsFree()).toBe(true);
     await opens(work);
   }, 120_000);
 
@@ -786,6 +798,17 @@ describe("a save that keeps only what has changed", () => {
         // The next save of the same folder changes nothing about that.
         await run.end(); vi.stubEnv(`${SETTING}_COMPARE`, "off"); await turn(work); expect(await counted(work)).toContainEqual([result, result === "different" ? "delta" : null, 1]);
       }, 240_000);
+
+      it("in a slot of its own among the large saves, and the delta itself is laid without one", async () => {
+        const work = await wholeSaved("beside"); vi.stubEnv("PAPERCLIP_LARGE_WORKSPACE_SAVE_BYTES", "100"); let other: ReturnType<typeof admitWorkspaceSave> | undefined;
+        // Another large save waits behind this one. It gets the slot as soon as the whole save counts, and keeps it.
+        const row = await turn(work, undefined, { onStep: async step => { if (step === "half fetched") other ??= admitWorkspaceSave(200, performance.now()); } });
+        const slot = (await other)!; expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeDefined(); expect(outcome(row)).toBeUndefined();
+        compares(); compareLater(db, await pairOf(work, row)); await new Promise(resolve => setTimeout(resolve, 2_000));
+        expect(await processes(row.id)).toEqual([]); expect(beside(await save(row.id))!.compared).toBeUndefined(); expect(beside(await save(row.id))!.comparing).toBeUndefined();
+        slot.release(); expect(await compared(row.id)).toMatchObject({ result: "equal" });
+        await expect.poll(slotIsFree).toBe(true);
+      }, 180_000);
 
       it("in a process that ends with its server and leaves nothing on the disk", async () => {
         const work = await wholeSaved("beside"); compares(); const run = await work.start(work.box); await fs.writeFile(path.join(run.root, "turn.txt"), "one");

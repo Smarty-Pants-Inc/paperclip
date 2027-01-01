@@ -124,6 +124,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
           contentLength: byteSize,
           signal: input.signal,
           ...("sourceFile" in input && input.sourceFile ? { sourceFile: input.sourceFile } : {}),
+          ...("sourceParts" in input && input.sourceParts ? { sourceParts: input.sourceParts } : {}),
         });
       } catch (error) {
         await cleanupStorageFailure(signal => provider.deleteObject({ objectKey, signal }));

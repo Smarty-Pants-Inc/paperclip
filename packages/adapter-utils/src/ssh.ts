@@ -69,7 +69,7 @@ export function createSshCommandManagedRuntimeRunner(input: {
   return {
     ...(input.fileSync ? {
       syncIn: (operations, options) => transferSshWorkspaceFiles(input.spec, "in", operations, options?.minimumTimeoutMs),
-      syncOut: (operations, options) => transferSshWorkspaceFiles(input.spec, "out", operations, options?.minimumTimeoutMs),
+      syncOut: (operations, options) => transferSshWorkspaceFiles(input.spec, "out", operations, options?.minimumTimeoutMs, options?.maximumTimeoutMs),
     } satisfies Pick<CommandManagedRuntimeRunner, "syncIn" | "syncOut"> : {}),
     execute: async (commandInput): Promise<RunProcessResult> => {
       const startedAt = new Date().toISOString();
@@ -135,9 +135,11 @@ export function createSshCommandManagedRuntimeRunner(input: {
 }
 
 async function transferSshWorkspaceFiles(spec: SshRemoteExecutionSpec, direction: "in" | "out",
-  operations: SandboxSyncOperation[], minimumTimeoutMs = 300_000): Promise<SandboxSyncResult> {
-  if (!Number.isFinite(minimumTimeoutMs) || minimumTimeoutMs <= 0) throw new Error("Invalid SSH transfer timeout");
-  const timeoutMs = Math.min(MAX_SANDBOX_SYNC_TIMEOUT_MS, Math.max(300_000, minimumTimeoutMs));
+  operations: SandboxSyncOperation[], minimumTimeoutMs = 300_000, maximumTimeoutMs = MAX_SANDBOX_SYNC_TIMEOUT_MS): Promise<SandboxSyncResult> {
+  if (!Number.isFinite(minimumTimeoutMs) || minimumTimeoutMs <= 0 || !Number.isSafeInteger(maximumTimeoutMs) || maximumTimeoutMs <= 0) {
+    throw new Error("Invalid SSH transfer timeout");
+  }
+  const timeoutMs = Math.min(MAX_SANDBOX_SYNC_TIMEOUT_MS, maximumTimeoutMs, Math.max(300_000, minimumTimeoutMs));
   for (const operation of operations) {
     if (operation.postUploadCommands?.length || operation.files.some(file => file.kind !== "file")) {
       throw new Error("SSH workspace transport supports archive files only");

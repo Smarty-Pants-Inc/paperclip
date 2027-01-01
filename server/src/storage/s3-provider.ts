@@ -370,6 +370,9 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async putObject(input) {
       const key = buildKey(prefix, input.objectKey);
       const sourceFile = input.sourceFile;
+      if (input.sourceParts) {
+        return putS3MultipartFile(fileClient, bucket, key, { ...input, sourceParts: input.sourceParts });
+      }
       if (sourceFile && input.contentLength > 16 * 1024 * 1024) {
         return putS3MultipartFile(fileClient, bucket, key, { ...input, sourceFile });
       }

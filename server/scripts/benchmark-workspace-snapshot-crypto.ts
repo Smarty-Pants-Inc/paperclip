@@ -71,6 +71,7 @@ async function store() {
   const root = option("root", "");
   const objects = new Map<string, { parts: Array<{ file: string; size: number }>; size: number; etag: string }>();
   const uploads = new Map<string, Map<number, { file: string; size: number; etag: string }>>();
+  const uploadKeys = new Map<string, string>();
   const receive = async (request: IncomingMessage, file: string) => {
     const digest = createHash("md5"); let size = 0;
     const output = createWriteStream(file);
@@ -83,8 +84,18 @@ async function store() {
     .end(`<Error><Code>${code}</Code><Message>${code}</Message></Error>`);
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url!, "http://store"), key = url.pathname, uploadId = url.searchParams.get("uploadId");
+    if (request.method === "GET" && url.searchParams.has("uploads")) {
+      // The next writer reclaims any multipart attempt left by a crash.
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const matches = [...uploadKeys].filter(([, name]) => name.startsWith(prefix));
+      response.end("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>" + matches.map(([id, name]) =>
+        `<Upload><Key>${name.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</Key><UploadId>${id}</UploadId></Upload>`
+      ).join("") + "</ListMultipartUploadsResult>");
+      return;
+    }
     if (request.method === "POST" && url.searchParams.has("uploads")) {
       const id = randomUUID(); uploads.set(id, new Map());
+      uploadKeys.set(id, decodeURIComponent(key.slice(key.indexOf("/", 1) + 1)));
       response.end(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`); return;
     }
     if (request.method === "PUT") {
@@ -103,13 +114,13 @@ async function store() {
       const numbers = [...body.matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map(match => Number(match[1]));
       const parts = numbers.map(number => saved.get(number)!);
       if (parts.some(part => !part) || numbers.length !== saved.size) { reject(response, 400, "InvalidPart"); return; }
-      uploads.delete(uploadId);
+      uploads.delete(uploadId); uploadKeys.delete(uploadId);
       objects.set(key, { parts, size: parts.reduce((total, part) => total + part.size, 0), etag: `"${uploadId}"` });
       response.end("<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>"); return;
     }
     if (request.method === "DELETE") {
       for (const part of [...(uploadId ? uploads.get(uploadId)?.values() ?? [] : []), ...(uploadId ? [] : objects.get(key)?.parts ?? [])]) await fs.rm(part.file, { force: true });
-      if (uploadId) uploads.delete(uploadId); else objects.delete(key);
+      if (uploadId) { uploads.delete(uploadId); uploadKeys.delete(uploadId); } else objects.delete(key);
       response.writeHead(204).end(); return;
     }
     const object = objects.get(key);

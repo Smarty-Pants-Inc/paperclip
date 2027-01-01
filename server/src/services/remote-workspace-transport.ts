@@ -37,9 +37,11 @@ export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport:
   | (Extract<AdapterExecutionTarget, { transport: "ssh" }> & { runner: CommandManagedRuntimeRunner });
 
 async function transferArchive(target: RemoteWorkspaceTarget, direction: "syncIn" | "syncOut",
-  operations: SandboxSyncOperation[], byteSize: number) {
+  operations: SandboxSyncOperation[], byteSize: number, maximumTimeoutMs?: number) {
   if (!Number.isSafeInteger(byteSize) || byteSize <= 0) throw new Error("remote_workspace_archive_size_invalid");
-  return target.runner![direction]!(operations, { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) });
+  const minimumTimeoutMs = sandboxSyncMinimumTimeoutMs(byteSize);
+  return target.runner![direction]!(operations, maximumTimeoutMs === undefined ? { minimumTimeoutMs }
+    : { minimumTimeoutMs: Math.min(minimumTimeoutMs, maximumTimeoutMs), maximumTimeoutMs });
 }
 
 const checkoutConfiguredRefScript = String.raw`if(input.ref){const remoteRef=input.ref.replace(/^refs\/heads\//,'');
@@ -940,6 +942,8 @@ export async function cleanupRemoteWorkspaceArchive(input: {
 export type RemoteWorkspaceSavePhaseTiming = {
   /** Archive helper install plus in-sandbox capture. */
   captureMs?: number;
+  /** Time waiting for this server's large-save slot. */
+  admissionMs?: number;
   /** Provider download of the captured archive. */
   transferMs?: number;
   /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
@@ -971,6 +975,7 @@ export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
 }
 
 export async function captureRemoteWorkspaceArchive(input: {
+  beforeDownload?: (bytes: number) => Promise<number | undefined>;
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   /** What the parent save's capture checked in its Git repositories (savedWorkspaceGitCheck). Without it everything is checked. */
   checkedGit?: WorkspaceGitCheck | null;
@@ -1055,6 +1060,7 @@ const READONLY_VERIFY_MAX_ATTEMPTS = 3;
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
+  beforeDownload?: (bytes: number) => Promise<number | undefined>;
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string;
 }) {
   if (!/^[a-f0-9-]{36}$/.test(input.operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -1072,6 +1078,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   let stage: "inspect" | "transfer" | "verify" | "archive" = "inspect";
   try {
     const before = await inspect();
+    const downloadBudget = await input.beforeDownload?.(before.byteSize);
     const stageTimeoutMs = readonlyCaptureStageTimeoutMs(before);
     const inspectForVerify = async () => {
       for (let attempt = 1; ; attempt++) {
@@ -1090,7 +1097,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
     stage = "transfer";
     await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
       files: [{ kind: "directory", sourcePath: input.remoteCwd, targetPath: copy,
-        followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize));
+        followSymlinks: false, preserveSourceEntries: true, exclude: before.exclude }] }], Math.max(1, before.byteSize), downloadBudget);
     stage = "verify";
     const copyVerificationSignal = AbortSignal.timeout(stageTimeoutMs);
     const received = await readWorkspaceInventory(copy, true, copyVerificationSignal);
@@ -1257,7 +1264,7 @@ ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays a
   if (!input.delta?.base || !delta?.name || !/^delta-[a-f0-9-]{36}\.pcws$/.test(delta.name) || !delta.sha256 || !/^[a-f0-9]{64}$/.test(delta.sha256)
     || !Number.isSafeInteger(delta.byteSize) || delta.byteSize! <= 0) return { ...await whole(), ...work };
   const { name, sha256, byteSize } = delta as { name: string; sha256: string; byteSize: number };
-  const small = (signal?: AbortSignal) => fetchCapturedArchive({ ...input, timing: input.delta!.beside ? {} : timing }, path.posix.join(staged.directory, name),
+  const small = (signal?: AbortSignal) => fetchCapturedArchive({ ...input, ...(input.delta!.beside ? { timing: {}, beforeDownload: undefined } : { timing }) }, path.posix.join(staged.directory, name),
     { ...receipt, sha256, byteSize }, gitCheck, sandboxAvailableBytes, signal);
   return input.delta.beside ? { ...await whole(), ...work, beside: small } : { ...await small(), ...work, whole };
 }
@@ -1265,6 +1272,7 @@ ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays a
 async function fetchCapturedArchive(input: SaveCapture, sandboxArchive: string, receipt: CapturedWorkspaceReceipt, gitCheck: WorkspaceGitCheck | null,
   sandboxAvailableBytes: number | undefined, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  const downloadBudget = await input.beforeDownload?.(receipt.byteSize);
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
   const archivePath = path.join(root, "workspace.pcws");
   let transfer: Promise<unknown> | undefined;
@@ -1272,7 +1280,7 @@ async function fetchCapturedArchive(input: SaveCapture, sandboxArchive: string, 
     const transferStarted = performance.now();
     transfer = transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
       files: [{ kind: "file", sourcePath: sandboxArchive, targetPath: archivePath }],
-    }], receipt.byteSize);
+    }], receipt.byteSize, downloadBudget);
     await untilAborted(transfer, signal);
     if (input.timing) Object.assign(input.timing, { transferMs: (input.timing.transferMs ?? 0) + elapsedSince(transferStarted), byteSize: receipt.byteSize });
     const transferred = await lstat(archivePath);

@@ -700,6 +700,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
                       lease: input.lease!,
                       operations,
                       ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
+                      ...(options?.maximumTimeoutMs === undefined ? {} : { maximumTimeoutMs: options.maximumTimeoutMs }),
                     }),
                 }
               : {}),
