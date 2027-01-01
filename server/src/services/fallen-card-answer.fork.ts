@@ -6,6 +6,8 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 import { isRunCutByPause } from "./governance-pause-stop.js";
 import { NATIVE_TURN_START_REFUSED } from "./native-runtime/native-turn-start-refusal.js";
 import { custodyParts } from "./question-response-delivery.js";
+import { userStopBoundaryAt } from "./run-cancellation.js";
+import { personStopPressedAt } from "./saved-receipt-authority.js";
 
 /**
  * Fork: a person answered a card, and the run that should have brought the answer ended before the agent could hear it. The answer is
@@ -138,6 +140,17 @@ export async function holdFallenAnswersAtStop(tx: Tx, stopped: Task & { runId: s
   for (const answer of await owedAnswers(tx, stopped, stopped.runId)) if (answer.answeredAt! <= at) await hold(tx, stopped, answer, at);
 }
 
+/** When the Stop was pressed that holds this answer. Held only since the handover, it would stay behind for a message that its person had
+ * written in between and that still waits. */
+async function stoppedAt(tx: Tx, task: Task, answer: OwedAnswer) {
+  const byStop = record(answer.wake.payload).heldByPersonStop, runId = typeof byStop === "string" ? byStop : answer.fallen?.id;
+  const [stopped] = runId ? await tx.select({ id: run.id, status: run.status, finishedAt: run.finishedAt, resultJson: run.resultJson }).from(run)
+    .where(and(eq(run.companyId, task.companyId), sql`${run.id}::text = ${runId}`)) : [];
+  const pressedAt = stopped ? personStopPressedAt(stopped, answer.answeredBy) ?? NaN : NaN;
+  const at = Number.isFinite(pressedAt) ? new Date(pressedAt) : stopped && userStopBoundaryAt(stopped);
+  return at ? new Date(Math.max(at.getTime(), answer.answeredAt!.getTime())) : new Date();
+}
+
 /** The task goes to somebody else. What a Stop had held in the way of the server before this one, or had left with the stopped run, is held on the
  * card's delivery first: that goes along with the task (answerCustody.reproject), and no turn is given it before its person writes. */
 export async function holdStoppedAnswersAtHandOver(tx: Tx, task: { companyId: string; issueId: string; agentId: string | null }) {
@@ -146,7 +159,7 @@ export async function holdStoppedAnswersAtHandOver(tx: Tx, task: { companyId: st
   for (const answer of await owedAnswers(tx, from)) {
     const result = record(answer.fallen?.resultJson), legacy = record(answer.wake.payload).heldByPersonStop !== undefined;
     if (legacy || (answer.fallen?.status === "cancelled" && (result.personStop || result.personStopHeld || result.cancelledByUserId || ["user", "board"].includes(String(result.cancelledByActorType)))))
-      await hold(tx, from, answer, new Date());
+      await hold(tx, from, answer, await stoppedAt(tx, from, answer));
   }
 }
 

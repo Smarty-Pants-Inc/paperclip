@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, onTestFinished } from "vitest";
-import { agents, agentWakeupRequests, chatEndpoints, chatIdentityLinks, companies, createDb, environmentLeases, heartbeatRuns, issueComments,
+import { agents, agentWakeupRequests, authUsers, chatEndpoints, chatIdentityLinks, companies, companyMemberships, createDb, environmentLeases, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { runningProcesses } from "../../adapters/index.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
@@ -64,7 +64,7 @@ describeEmbeddedPostgres("a message that a refused run carried after a Stop", ()
 
     const heartbeat = heartbeatService(db);
     slack.wakeup.mockImplementation(heartbeat.wakeup);
-    async function comment(author: "owner-user" | "agent") {
+    async function comment(author: "owner-user" | "agent" | "colleague") {
       const [row] = await db.insert(issueComments).values({ companyId, issueId, body: "Only the summary, please.",
         ...(author === "agent" ? { authorType: "agent" as const, authorAgentId: replacementAgentId } : { authorType: "user" as const, authorUserId: author }) }).returning();
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -95,7 +95,7 @@ describeEmbeddedPostgres("a message that a refused run carried after a Stop", ()
       await Promise.all(servers.flatMap(server => [heartbeatService(server).resumeDeferredExecutionReceipts({ companyId }),
         heartbeatService(server).resumeDeferredExecutionReceipts({ companyId })]));
     }
-    return { companyId, agentId, issueId, runId, slack, stop, hold, send, refuse, runs, receiptOf, resume };
+    return { companyId, agentId, issueId, runId, slack, stop, hold, send, comment, refuse, runs, receiptOf, resume };
   }
 
   it.each(SOURCES.filter(source => source !== "unlinked sender"))("starts the agent again once for a message from: %s", async source => {
@@ -141,6 +141,35 @@ describeEmbeddedPostgres("a message that a refused run carried after a Stop", ()
     await t.resume();
     expect((await t.runs()).map(run => run.id)).toEqual([refused.id]);
   }, 60_000);
+
+  it.each(["runId", "sourceRunId"])("answers a colleague's message from before the Stop once, when the files of the stopped turn had held its start (the hold names it as %s), and their own Stop still wins", async named => {
+    for (const own of [false, true]) {
+      const t = await stoppedTask();
+      await t.stop(new Date(Date.now() - 30_000));
+      await db.insert(authUsers).values({ id: "colleague", name: "Colleague", email: "colleague@example.com", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId: t.companyId, principalType: "user", principalId: "colleague", status: "active", membershipRole: "owner" });
+      const message = await t.comment("colleague"), pressedAt = new Date(message.createdAt.getTime() + 1);
+      await t.stop(pressedAt);
+      const mark = (userId: string) => db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ personStop: {
+        requestedAt: pressedAt.toISOString(), userId, lastPressedAt: pressedAt.toISOString(), lastUserId: userId, byUser: { [userId]: pressedAt.toISOString() } } })}::jsonb` }).where(eq(heartbeatRuns.id, t.runId));
+      await mark("owner-user");
+      // The stopped run's end lets the message start, and notes whose Stop it had waited behind (claimDeferredWakeForPromotion).
+      await db.update(agentWakeupRequests).set({ reason: "issue_execution_promoted", payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ promotedAfterPersonStopRunId: t.runId })}::jsonb` })
+        .where(eq(agentWakeupRequests.id, (await t.receiptOf(message.id)).id));
+      await t.hold();
+      if (named === "sourceRunId") await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'runId' || ${JSON.stringify({ sourceRunId: t.runId })}::jsonb` })
+        .where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+      const refused = await t.refuse();
+      expect(await t.receiptOf(message.id)).toMatchObject({ status: "deferred_issue_execution", runId: null, requestedByActorId: "colleague" });
+      if (own) await mark("colleague");
+      const other = createDb(h.connectionString);
+      onTestFinished(() => other.$client.end());
+      await t.resume([db, other]);
+      await t.resume([db, other]);
+      const next = (await t.runs()).filter(run => run.id !== refused.id);
+      expect(next.map(run => extractWakeCommentIds(run.contextSnapshot))).toEqual(own ? [] : [[message.id]]);
+    }
+  }, 120_000);
 
   it.each(["linked person", "unlinked sender", "person in an agent's wake"] as Source[])("does not save a message another run already received from: %s", async source => {
     const t = await stoppedTask();

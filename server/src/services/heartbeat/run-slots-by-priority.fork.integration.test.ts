@@ -1121,12 +1121,13 @@ describe("a free place goes to the most important waiting task", () => {
     expect(s.started).toEqual([better.runId, older.runId, other.runId]);
   });
 
-  it("takes no turn from the longest wait for a guaranteed start on a full server", async () => {
+  it.each([["that began by itself", undefined], ["that a person asked for", "issue_commented"]])("takes no turn from the longest wait for a guaranteed start %s on a full server", async (_who, asked) => {
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
     const s = server(1), [busy] = await works(1);
     const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 1 } } });
-    const own = await waits("medium", { agentId });
-    await s.drain();
+    const own = await waits("medium", { agentId, asked });
+    if (asked) await s.queue.startNextQueuedRunForAgent(agentId).then(s.settle);
+    else await s.drain();
     expect(s.started).toEqual([own.runId]);
     const oldest = await waits("low"), first = await waits("critical"), second = await waits("critical");
     await s.ends(own.runId);

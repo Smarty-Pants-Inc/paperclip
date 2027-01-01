@@ -75,12 +75,12 @@ async function stopped(word: string, options: { chat?: boolean; unsteered?: bool
   if (options.unsteered) await db.transaction(tx => returnQueuedStopInput(tx, { ...scope, agentId, id: runId }, { userId, pressedAt }));
   else await settleProviderReturnedStopInput(db, run, [interactionId]);
 
-  async function send(to = agentId, by = userId) {
+  async function send(to = agentId, by = userId, at = new Date()) {
     return db.transaction(async tx => {
       await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
-      const [comment] = await tx.insert(issueComments).values({ ...scope, authorType: "user", authorUserId: by, body: "Please continue" }).returning();
+      const [comment] = await tx.insert(issueComments).values({ ...scope, authorType: "user", authorUserId: by, body: "Please continue", createdAt: at }).returning();
       const [wake] = await tx.insert(wakes).values({ companyId, agentId: to, source: "issue", reason: "issue_commented", status: "queued",
-        requestedByActorType: "user", requestedByActorId: by, payload: { issueId, commentId: comment.id } }).returning();
+        requestedByActorType: "user", requestedByActorId: by, requestedAt: at, payload: { issueId, commentId: comment.id } }).returning();
       const store = createFreshIssueRunStore(tx, companyId);
       const admitted = await store.insertQueuedRun({ agentId: to, scopeKind: "issue", issueId, invocationSource: "issue", triggerDetail: "comment",
         responsibleUserId: userId, wakeupRequestId: wake.id, retryOfRunId: null, sessionIdBefore: null, continuationAttempt: 0,
@@ -729,13 +729,17 @@ describe("Stop-held question answers", () => {
     expect((await f.start((await f.send(next)).id, next))?.match(new RegExp(word, "g"))).toHaveLength(1);
   });
 
-  it.each([["the page", "it names the stopped run", "MEDLARS"], ["/assign", "it names the stopped run", "QUINCES"], ["the page", "its wake is bound to the stopped run", "LOQUATS"],
-    ["/handoff", "its wake is bound to the stopped run", "ROWANS"]])("10: an answer that the server before this one held goes along with %s, before its person wrote again: %s", async (way, how, word) => {
+  it.each([["the page", "it names the stopped run", "before its person wrote again", "MEDLARS"], ["/assign", "it names the stopped run", "before its person wrote again", "QUINCES"],
+    ["the page", "its wake is bound to the stopped run", "before its person wrote again", "LOQUATS"], ["/handoff", "its wake is bound to the stopped run", "before its person wrote again", "ROWANS"],
+    ["/assign", "it names the stopped run", "while its person's message waits", "DAMSONS"], ["/handoff", "its wake is bound to the stopped run", "while its person's message waits", "BULLACES"],
+  ])("10: an answer that the server before this one held goes along with %s: %s, %s", async (way, how, when, word) => {
     const f = await stopped(word, { unsteered: true }), next = id(), wake = and(eq(wakes.companyId, f.companyId), eq(wakes.idempotencyKey, `question-response:${f.interactionId}`));
     const [stop] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.status, "cancelled"))), bound = how.includes("bound");
     await db.update(wakes).set({ status: "cancelled", finishedAt: new Date(), runId: bound ? stop.id : null,
       payload: sql`(${wakes.payload} - 'executionWait') || ${JSON.stringify(bound ? {} : { heldByPersonStop: stop.id })}::jsonb` }).where(wake);
     await db.update(deliveries).set({ status: "fallback_queued", deliveryMode: "wake_fallback", heldAt: null, answeringUserId: null }).where(eq(deliveries.interactionId, f.interactionId));
+    const written = when.startsWith("while") ? new Date() : undefined;
+    if (written) await new Promise(resolve => setTimeout(resolve, 20));
     await f.worker(next);
     const by = { companyId: f.companyId, companyName: word, companyPrefix: word, agentIdentityPolicy: "open_local_profiles" as const, principalType: "user" as const,
       userId: f.userId, agentId: null, agentName: null, agentRole: null, actorProfile: null, scopes: null, isInstanceAdmin: true, responsibleUserId: f.userId };
@@ -743,7 +747,7 @@ describe("Stop-held question answers", () => {
     await (way === "the page" ? f.reassign(next) : way === "/assign" ? assignTask(db, f.issueId, by, { assigneeAgentId: next }, { heartbeat })
       : handoffTask(db, f.issueId, by, { assignee: next }, undefined, { heartbeat }));
     expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
-    expect((await f.start((await f.send(next)).id, next))?.match(new RegExp(word, "g"))).toHaveLength(1);
+    expect((await f.start((await f.send(next, f.userId, written)).id, next))?.match(new RegExp(word, "g"))).toHaveLength(1);
   });
 
   it("10: deleting the questioner is refused, and the card and its saved answer stay held", async () => {
