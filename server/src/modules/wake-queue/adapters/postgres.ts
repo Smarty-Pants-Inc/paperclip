@@ -27,8 +27,9 @@ import { notifyNativeStatusReassessment } from "../../../services/native-status-
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
+import { hasAcknowledgedNativeRunStopReceipt, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/run-failure-cause.js";
+import { stoppedFollowerDidNoProviderWork } from "../../../services/native-runtime/stopped-follower.js";
 import { emptyStartupStop } from "../../../services/native-runtime/startup-stop-release.fork.js";
 import { notifyEnvironmentCleanup } from "../../../services/environment-cleanup-notifications.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
@@ -1565,6 +1566,15 @@ async function recordNativeTerminalRecoveryIfNeeded(
     const [agent] = await tx.select({ lifecycleState: agents.lifecycleState }).from(agents)
       .where(and(eq(agents.id, run.agentId), eq(agents.companyId, issue.companyId)));
     if (agent && !["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return false;
+  } else if (!supersededReview && run.status === "cancelled" && run.resultJson?.firstTurnDispatchCommitted !== true
+    && hasAcknowledgedNativeRunStopReceipt(run)) {
+    // Fork: the server stopped startup before any turn. Keep the stopped start as the
+    // conversation's last owner instead of replacing its checkpoint marker with a hold.
+    // Once the session is open, the Stop can't say that no turn followed. The Runner's own journal can.
+    const cancellation = readRunCancellation(run.resultJson);
+    if (cancellation?.expected && cancellation.initiator.type === "system"
+      && (parseObject(run.resultJson?.nativeCancellation).beforeProviderTurn === true
+        || await stoppedFollowerDidNoProviderWork(tx, { companyId: run.companyId, runId: run.id }))) return false;
   }
   if (await hasActiveAcceptedNativeSuccessResult(tx, { companyId: issue.companyId, issueId: issue.id, runId: run.id })) {
     return false;

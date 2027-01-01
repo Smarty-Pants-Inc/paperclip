@@ -250,6 +250,7 @@ export async function stopActiveConversationWork(
 
     return {
       authorized: true as const,
+      userId: authorization.userId,
       activeRuns,
       cancelledWakeups: cancelledWakeups.length,
       cancelledInboundActions: cancelledInbound.length,
@@ -271,6 +272,9 @@ export async function stopActiveConversationWork(
       try {
         await input.heartbeat.cancelRun(run.id, reason, {
           errorCode: "cancelled",
+          // Fork: this is a person's Stop, as from a Slack session (slack/session-stop.ts). Without a name it reads as the
+          // server's own cancellation, and the server then starts the stopped request again.
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: prepared.userId },
         });
         stoppedRuns += 1;
       } catch (error) {
