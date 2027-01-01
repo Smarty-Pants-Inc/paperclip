@@ -1021,6 +1021,31 @@ export async function workspaceArchive(input: {
           });
           await git(restoredRepo, [...scratchRefs, "pack-refs", "--all"]);
         }
+        // The list of stashes is the reflog of refs/stash and nothing else, so this one reflog is saved, byte for byte. Git passes
+        // over lines in it that make no sense. A file that is no list, or far too long for one, stays out and refuses nothing.
+        if (/ refs\/stash$/mu.test(refs)) {
+          const lines: Buffer[] = []; let size = 0;
+          const listed = await readStableFile(path.join(sourceCommon, "logs", "refs", "stash"), async bytes => {
+            size += bytes.length; if (size > 4 * 1024 * 1024) fail("unsupported_entry");
+            lines.push(Buffer.from(bytes));
+          }, false).then(() => true, () => false);
+          check();
+          if (listed) {
+            await fs.mkdir(path.join(destination, "logs", "refs"), { recursive: true, mode: 0o700 });
+            await fs.writeFile(path.join(destination, "logs", "refs", "stash"), Buffer.concat(lines), { mode: 0o600 });
+          }
+          // Only that list names the older stashes. The clone of a repository that borrows objects packs what a reference names and
+          // leaves them out, so they are fetched from the source. One that the source itself has lost doesn't keep the others away.
+          const borrows = await fs.stat(path.join(await gitStatePath(repo, "objects"), "info", "alternates")).then(file => file.size > 0, () => false);
+          if (listed && borrows && !offline) {
+            // Git's own "no" is about these stashes. A command that was stopped says nothing about them, and the save fails as usual.
+            const unlessStopped = (error: { code?: unknown }) => { if (typeof error?.code !== "number") throw error; return null; };
+            const take = (stashes: string[]) => git(restoredRepo, ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules",
+              "--no-write-fetch-head", "--no-auto-maintenance", "--stdin", "--", repo], `${stashes.join("\n")}\n`).catch(unlessStopped);
+            const stashes = (await git(repo, ["rev-list", "--walk-reflogs", "refs/stash"]).catch(unlessStopped))?.split("\n").filter(Boolean) ?? [];
+            if (stashes.length && await take(stashes) === null) for (const stash of stashes) await take([stash]);
+          }
+        }
         const operation = await assertGitOperationComplete(repo);
         for (const entry of operation?.metadata ?? []) {
           if (await gitStateHash(restoredRepo, entry.name) !== entry.sha256) failChanged("git_state", "sha256", relative);

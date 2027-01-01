@@ -52,9 +52,39 @@ describe.skipIf(process.platform === "win32")("the refs of a saved repository", 
     },
     "a stash": async workspace => {
       await git(root, "clone", "--quiet", await origin(), workspace);
-      await fs.writeFile(path.join(workspace, "work.txt"), "stashed\n");
-      await git(workspace, "stash");
+      await stash(workspace, "only");
     },
+    "three stashes": async workspace => {
+      await git(root, "clone", "--quiet", await origin(), workspace);
+      await stash(workspace, "oldest", "middle", "newest");
+    },
+    "three stashes in a shallow clone": async workspace => {
+      await git(root, "clone", "--quiet", "--depth=1", "--no-single-branch", `file://${await origin()}`, workspace);
+      await stash(workspace, "oldest", "middle", "newest");
+    },
+    "three stashes in a linked worktree": async workspace => {
+      await git(await origin(), "worktree", "add", "--quiet", "-b", "linked", workspace);
+      await stash(workspace, "oldest", "middle", "newest");
+    },
+    "three stashes among borrowed objects": async workspace => {
+      await git(root, "clone", "--quiet", "--shared", await origin(), workspace);
+      await stash(workspace, "oldest", "middle", "newest");
+      await git(workspace, "gc", "--quiet");
+    },
+  };
+
+  const stash = async (workspace: string, ...names: string[]) => {
+    for (const name of names) {
+      await fs.writeFile(path.join(workspace, "work.txt"), `${name}\n`);
+      await fs.writeFile(path.join(workspace, `${name}.txt`), `untracked ${name}\n`);
+      await git(workspace, "stash", "push", "--quiet", "--include-untracked", "-m", name);
+    }
+  };
+  /** What an agent sees of the work it put aside: the list, and every stash in it with its changes. */
+  const stashes = async (repository: string) => {
+    const list = await git(repository, "stash", "list", "--format=%gd %H %gs");
+    return [list, ...await Promise.all(list.split("\n").filter(Boolean)
+      .map(line => git(repository, "stash", "show", "--include-untracked", "--patch", line.split(" ")[0]!)))];
   };
 
   const state = (repository: string) => Promise.all([["for-each-ref"], ["show-ref", "--dereference"], ["rev-parse", "HEAD"],
@@ -66,19 +96,20 @@ describe.skipIf(process.platform === "win32")("the refs of a saved repository", 
     await shapes[shape]!(workspace);
     // A save keeps a remote only by an address that another machine can reach, too.
     await git(workspace, "config", "remote.origin.url", "https://example.invalid/team/repository.git");
-    // Work after the clone has its own reflog, which a save has never kept.
+    // Work after the clone has its own reflog, which a save doesn't keep. It keeps only the list of stashes.
     await commit(workspace, "local");
-    const before = await state(workspace), reflog = await git(workspace, "reflog", "show", "--all");
+    const before = await state(workspace), aside = await stashes(workspace), reflog = await git(workspace, "reflog", "show", "--all");
     expect(before[1]).toContain("refs/tags/v1.0^{}");
 
     const { manifestDigest } = await archive("capture", workspace, saved);
     await archive("restore", saved, restored, manifestDigest);
 
     expect(await state(restored)).toEqual(before);
+    expect(await stashes(restored)).toEqual(aside);
     await git(restored, "fsck", "--full", "--strict");
     const names = await fs.readdir(path.join(restored, ".git"), { recursive: true, withFileTypes: true });
     const files = names.filter(entry => entry.isFile()).map(entry => path.relative(path.join(restored, ".git"), path.join(entry.parentPath, entry.name)));
-    expect(files.filter(file => /^(?:refs|logs)\//u.test(file))).toEqual([]);
+    expect(files.filter(file => /^(?:refs|logs)\//u.test(file))).toEqual(aside.length > 1 ? ["logs/refs/stash"] : []);
     expect(files).toContain("packed-refs");
     // The save reads the agent's repository and changes nothing in it.
     expect(await state(workspace)).toEqual(before);
@@ -90,5 +121,77 @@ describe.skipIf(process.platform === "win32")("the refs of a saved repository", 
     const next = path.join(root, "next.pcws"), again = path.join(root, "again"), later = await state(restored);
     await archive("restore", next, again, (await archive("capture", restored, next)).manifestDigest);
     expect(await state(again)).toEqual(later);
+    expect(await stashes(again)).toEqual(aside);
+  }, 60_000);
+
+  const roundTrip = async (workspace: string) => {
+    const saved = path.join(root, "workspace.pcws"), restored = path.join(root, "restored");
+    await archive("restore", saved, restored, (await archive("capture", workspace, saved)).manifestDigest);
+    return restored;
+  };
+
+  it("lets an agent take back an older stash, drop one and put more work aside", async () => {
+    const workspace = path.join(root, "workspace");
+    await shapes["three stashes"]!(workspace);
+    await git(workspace, "config", "remote.origin.url", "https://example.invalid/team/repository.git");
+    const restored = await roundTrip(workspace);
+    await git(restored, "stash", "drop", "--quiet", "stash@{0}");
+    await git(restored, "stash", "pop", "--quiet", "stash@{1}");
+    expect(await fs.readFile(path.join(restored, "work.txt"), "utf8")).toBe("oldest\n");
+    expect(await fs.readFile(path.join(restored, "oldest.txt"), "utf8")).toBe("untracked oldest\n");
+    await stash(restored, "later");
+    expect(await git(restored, "stash", "list", "--format=%gs")).toBe("On main: later\nOn main: middle\n");
+  }, 60_000);
+
+  const unknown = "12".repeat(20);
+  const damages: Record<string, { damage: (list: string) => Promise<unknown>; left: string[] }> = {
+    "an empty list": { damage: list => fs.writeFile(list, ""), left: [] },
+    "bytes that are no list": { damage: list => fs.writeFile(list, Buffer.from(Array.from({ length: 4096 }, (_, at) => at * 167 % 256))), left: [] },
+    "a last line that was cut off": { damage: async list => fs.truncate(list, (await fs.stat(list)).size - 30), left: ["middle", "oldest"] },
+    "a line that makes no sense": { damage: async list => {
+      const lines = (await fs.readFile(list, "utf8")).split("\n");
+      await fs.writeFile(list, [lines[0], "nonsense", ...lines.slice(2)].join("\n"));
+    }, left: ["newest", "oldest"] },
+    "a stash that is nowhere": { damage: async list => {
+      const lines = (await fs.readFile(list, "utf8")).split("\n");
+      await fs.writeFile(list, [lines[0], lines[1]!.replace(/ [0-9a-f]{40} /u, ` ${unknown} `), ...lines.slice(2)].join("\n"));
+    }, left: ["newest", "oldest"] },
+    "no list": { damage: list => fs.rm(list), left: [] },
+    "a folder in its place": { damage: async list => { await fs.rm(list); await fs.mkdir(list); }, left: [] },
+    "a link to another file": { damage: async list => {
+      await fs.rename(list, path.join(root, "elsewhere")); await fs.symlink(path.join(root, "elsewhere"), list);
+    }, left: [] },
+    "a pipe in its place": { damage: async list => { await fs.rm(list); await execute("mkfifo", [list]); }, left: [] },
+    "a list of more than 4 MiB": { damage: list => fs.appendFile(list, "x".repeat(4 * 1024 * 1024)), left: [] },
+  };
+  for (const shape of ["three stashes", "three stashes among borrowed objects"]) {
+    it.each(Object.keys(damages))(`saves ${shape} with %s`, async name => {
+      const workspace = path.join(root, "workspace"), { damage, left } = damages[name]!;
+      await shapes[shape]!(workspace);
+      await git(workspace, "config", "remote.origin.url", "https://example.invalid/team/repository.git");
+      const before = await state(workspace);
+      await damage(path.join(workspace, ".git/logs/refs/stash"));
+      const restored = await roundTrip(workspace);
+      expect(await state(restored)).toEqual(before);
+      expect((await git(restored, "stash", "list", "--format=%gs")).split("\n").filter(Boolean)).toEqual(left.map(text => `On main: ${text}`));
+      // The newest stash has a reference of its own, so it can be taken back without the list, too.
+      await git(restored, "stash", "apply", "--quiet", "refs/stash");
+      expect(await fs.readFile(path.join(restored, "work.txt"), "utf8")).toBe("newest\n");
+    }, 60_000);
+  }
+
+  it("keeps the other stashes when the source has lost the files of one", async () => {
+    const workspace = path.join(root, "workspace");
+    await shapes["three stashes"]!(workspace);
+    await git(workspace, "config", "remote.origin.url", "https://example.invalid/team/repository.git");
+    // All objects but the changed file of the middle stash move to another store, from which the workspace borrows them.
+    const lost = (await git(workspace, "rev-parse", "stash@{1}:work.txt")).trim(), objects = path.join(workspace, ".git/objects");
+    await fs.rm(path.join(objects, lost.slice(0, 2), lost.slice(2)));
+    await fs.cp(objects, path.join(root, "store"), { recursive: true });
+    for (const name of await fs.readdir(objects)) if (/^[0-9a-f]{2}$/u.test(name)) await fs.rm(path.join(objects, name), { recursive: true });
+    await fs.writeFile(path.join(objects, "info/alternates"), `${path.join(root, "store")}\n`);
+    const restored = await roundTrip(workspace);
+    for (const [at, text] of [[0, "newest"], [2, "oldest"]] as const)
+      expect(await git(restored, "show", `stash@{${at}}:work.txt`)).toBe(`${text}\n`);
   }, 60_000);
 });
