@@ -37,11 +37,14 @@ export function toolReviewInterruptionService(db: Db, onSettled: (input: {
               request.updatedAt.getTime() !== row.updatedAt.getTime()) return null;
             const completed = ["succeeded", "failed", "denied", "timed_out", "rate_limited", "cancelled"].includes(invocation.status);
             const status = invocation.status === "succeeded" ? "executed" as const : "failed" as const;
-            const errorCode = completed ? invocation.errorCode : "tool_execution_outcome_unknown";
+            const unsent = invocation.policyExplanation?.mcpFiles && invocation.policyExplanation.mcpFileAction === "not_run";
+            const errorCode = completed ? invocation.errorCode : unsent ? "mcp_file_dispatch_interrupted" : "tool_execution_outcome_unknown";
             const errorMessage = completed ? invocation.errorMessage
+              : unsent ? "Interrupted before dispatch. The action did not run."
               : "Execution was interrupted; the external outcome is unknown. Inspect the provider before retrying.";
             if (!completed) {
               await tx.update(toolInvocations).set({ status: "failed", errorCode, errorMessage,
+                ...(unsent ? { idempotencyKey: null } : {}),
                 completedAt: now, updatedAt: now }).where(eq(toolInvocations.id, row.invocationId));
             }
             await tx.update(toolActionRequests).set({ status, resolvedAt: invocation.completedAt ?? now, updatedAt: now })

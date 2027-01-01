@@ -69,14 +69,19 @@ and final results are screened before projection.
 For a write, the bytes of each named file are part of which call it is:
 
 - Changing the bytes at the same path or attachment ID makes a new call.
-  Before returning an approved success, Paperclip checks the current bytes.
+  Before returning an approved success, Paperclip checks the current bytes
+  and the same task-wide hold used at dispatch. If another agent's identical
+  attempt is unresolved, the caller gets a warning, not the older success or
+  anything from the other agent's response.
   A new call must pass current policy, including a new review if required.
 - Repeating a successful write in the same run with the same arguments and
   bytes can replay the saved answer. The order of named fields does not matter.
 - A failure marked `mcpFileAction: "not_run"` permits a new attempt under
-  current policy. For example, a pending review that expired before dispatch,
-  an attachment that could not be reopened as reviewed, a broken first offer
-  and a store refusal do not authorize a transfer. Fix the cause first.
+  current policy. A paused connection or action, or a lapsed sign-in at the
+  local dispatch check, can stop an attempt before the first request or
+  while a form answer waits. Restore access before trying again. An expired
+  review, failure to reopen the approved bytes, a broken first offer and a
+  store refusal can also leave the action unsent.
   An abandoned unsigned review can expire after the signing grace period,
   including when a different agent takes over.
 - A question from the app continues the same signed review. If an allowed
@@ -97,6 +102,19 @@ The gateway serializes the check and the recording of the call in one short
 database transaction. It checks again before dispatch, including when an
 existing signed review runs. It does not share results or approvals between
 agents. No database lock is held while waiting for approval or sending bytes.
+
+The invocation starts with `mcpFileAction: "not_run"`. Before any
+`tools/call` that can act on uploaded bytes, the gateway must save
+`"unknown"` on that executing invocation. If it cannot save the change,
+it does not send. Only an app reply that requests further input switches
+that mark back. A refusal, retry or restart does not reset it. A saved
+success is the receipt; the mark governs incomplete and failed calls.
+
+After ten minutes an interrupted review can settle through the review sweep.
+For an allowed call, the next identical request can retire an abandoned claim
+after the same interval. Both require a saved `not_run` for a new attempt.
+A delayed worker cannot send on a retired claim. A crash between saving
+`unknown` and sending can still require checking the app.
 
 After upload, sending a person's answer or a retry state can run the action.
 If the app does not confirm the outcome, the gateway spends that answer and
@@ -135,6 +153,9 @@ the code, but not 5xx messages. Read the warning even without a code prefix.
 
 | What happened | Code | Did the action run? |
 | --- | --- | --- |
+| The local lookup refused the paused connection, unavailable action or expired organization sign-in | `mcp_remote_connection_disabled`, `tool_not_found`, `organization_authorization_required` | No. Restore access first. |
+| The dispatch mark could not be saved | `mcp_file_dispatch_not_saved` | No request was sent at this step. |
+| An interrupted attempt still had a saved `not_run` | `mcp_file_dispatch_interrupted` | No |
 | The run stopped before the repeat | `mcp_file_stopped` | No |
 | The file no longer matches the reviewed copy | `mcp_file_changed` | No |
 | The store refused the file, or was not reachable | `mcp_file_transfer_failed` | No |
@@ -147,7 +168,7 @@ the code, but not 5xx messages. Read the warning even without a code prefix.
 | The repeat, or a later call of the same upload, got no answer (including Stop or deadline), a malformed one, an HTTP error, or a JSON-RPC error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
 | The app returns `isError: true` | `tool_error` for an allowed call or one run with `approvedActionRequestId`; `tool_execution_failed` when the server executes on approval | No before upload. Not known after upload. |
 | The answer may not reach the agent, or could not be saved | `prompt_injection_blocked`, `tool_execution_failed` | Not known. Paperclip never repeats the call. |
-| A review is interrupted during execution | `tool_execution_outcome_unknown` | Not known. The stale-review sweep reports it. |
+| A review is interrupted without proof of non-execution | `tool_execution_outcome_unknown` | Not known. The stale-review sweep reports it. |
 | An identical call is held | `failed_call_not_repeated` | It was not sent again. Check the earlier attempt in the app. |
 
 For `tool_error`, the assigned tool shows `assigned_tool_error:` unless the

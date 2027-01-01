@@ -1,7 +1,7 @@
 import { and, asc, eq, gt, isNotNull, lte, or, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import { toolActionRequests, toolInvocations, type Db } from "@paperclipai/db";
-import { undispatchedFileReview } from "./mcp-file-call-guard.js";
+import { releaseUnsentFileKey } from "./mcp-file-call-guard.js";
 import { writeToolReviewChange } from "./tool-review-work-notifications.js";
 import { TOOL_APPROVAL_CONNECTION_REQUIRED } from "./tool-approval-connection.js";
 
@@ -67,7 +67,7 @@ export function toolReviewExpiryService(db: Db, onExpired: (input: {
               eq(toolActionRequests.updatedAt, row.updatedAt),
             )).returning({ id: toolActionRequests.id });
           if (!updated) return false;
-          await tx.update(toolInvocations).set({ ...undispatchedFileReview(), status: "failed", errorCode, errorMessage,
+          await tx.update(toolInvocations).set({ ...releaseUnsentFileKey(), status: "failed", errorCode, errorMessage,
             completedAt: now, updatedAt: now }).where(eq(toolInvocations.id, row.invocationId));
           return true;
         });

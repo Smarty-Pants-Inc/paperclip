@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { toolActionRequests, toolInvocations, type Db } from "@paperclipai/db";
-import { undispatchedFileReview } from "./mcp-file-call-guard.js";
+import { releaseUnsentFileKey } from "./mcp-file-call-guard.js";
 import type { ToolRedactedValueSummary } from "@paperclipai/shared";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { TOOL_APPROVAL_CONNECTION_MESSAGE, TOOL_APPROVAL_CONNECTION_REQUIRED } from "./tool-approval-connection.js";
@@ -97,7 +97,7 @@ export async function startToolInvocation(db: Db, invocationId: string, claim?: 
       request.updatedAt.getTime() !== claim.claimedAt.getTime()) return false;
     if ((claim.enforceDeadline || invocation.errorCode === TOOL_APPROVAL_CONNECTION_REQUIRED) && request.expiresAt && request.expiresAt <= now) {
       await notifyToolReviewChange(tx, request.companyId);
-      await tx.update(toolInvocations).set({ ...undispatchedFileReview(), status: "failed", errorCode: "action_expired",
+      await tx.update(toolInvocations).set({ ...releaseUnsentFileKey(), status: "failed", errorCode: "action_expired",
         errorMessage: "The action deadline passed before execution.", completedAt: now, updatedAt: now })
         .where(eq(toolInvocations.id, invocationId));
       await tx.update(toolActionRequests).set({ status: "expired", resolvedAt: now, updatedAt: now })
