@@ -1016,8 +1016,9 @@ export async function workspaceArchive(input: {
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
         const operation = await assertGitOperationComplete(repo);
-        const [index, config, shallow, sparse, statusOut, refsOut, headOut] = await Promise.all([
-          git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).then(v => v.trim()),
+        const [[format, index], config, shallow, sparse, statusOut, refsOut, headOut] = await Promise.all([
+          git(repo, ["rev-parse", "--show-object-format", "--path-format=absolute", "--git-path", "index"])
+            .then(answer => [answer.slice(0, answer.indexOf("\n")), answer.slice(answer.indexOf("\n") + 1).trim()] as const),
           settings ? Promise.resolve(settings) : portableGitSettings(repo),
           gitStateHash(repo, "shallow"),
           gitStateHash(repo, "info/sparse-checkout"),
@@ -1030,12 +1031,16 @@ export async function workspaceArchive(input: {
           git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])),
         ]);
         const partial = config.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
-        const [indexHash, stored] = await Promise.all([
-          hashFile(index).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error)),
+        const [indexSays, stored] = await Promise.all([
+          // An agent's editor or a program of the sandbox asks for the status at any moment, and Git then writes down the new
+          // times of the files that it looked at. So the index counts by what it says, as in gitIndexDigest, and byte for byte
+          // only where that can't be told.
+          fs.readFile(index).then(bytes => gitIndexDigest(bytes, format) ?? crypto.createHash("sha256").update(bytes).digest("hex"),
+            (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error)),
           shallow || partial ? gitObjectFiles(repo) : Promise.resolve(null),
         ]);
         const objectFiles = stored?.files.map(file => [file.path, file.identity]) ?? null;
-        return { state: JSON.stringify([statusOut, refsOut, headOut, indexHash, config, shallow, sparse, objectFiles, operation, fence]),
+        return { state: JSON.stringify([statusOut, refsOut, headOut, indexSays, config, shallow, sparse, objectFiles, operation, fence]),
           objects: stored?.objects ?? "", times: new Map(stored?.files.map(file => [file.path, file.times])) };
       };
       // Git gives a pack or an object a new time without changing it: to compare a sparse index with a file outside the chosen

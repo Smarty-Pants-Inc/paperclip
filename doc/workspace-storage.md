@@ -268,6 +268,8 @@ capture gets the record of its parent snapshot as an argument:
 - A record holds only for the bytes that are in the archive. Git and the archive read the copy at different times, so the
   copy is hashed before and after the checks, and the archive's own list must name the same content. Otherwise the capture
   is refused as changed (`check=git_copy`), like a workspace that changed while it was read.
+- What only looks like a change refuses nothing: an index that says the same with new file times (any `git status` by
+  another program writes one), and an object file with a new time that still holds the bytes that were copied.
 - If anything wrote to the copy during the checks, even the same bytes, the save goes on without a record of that
   repository, and the next one checks it again. Git itself does that to a repository with a sparse index, because it
   makes the lists of the folders that the index leaves out. So such a copy is checked before it is listed and archived.
