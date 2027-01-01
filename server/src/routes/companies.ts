@@ -82,6 +82,7 @@ import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess, maySetReservedRuns } from "./authz.js";
 import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
+import { asSharedContentCaller } from "../services/owner-only-shared-content.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
 //   • application/json — the original inline body `{ source, target, ... }`,
@@ -683,7 +684,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const importBody = companyPortabilityImportSchema.parse(rawImportBody);
         assertImportTargetAccess(req, importBody.target);
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
-        const result = await portability.importBundle(importBody, boardUserId, {
+        // A large import goes on after the answer, and reading an uploaded package can lose the request's context.
+        const result = await asSharedContentCaller(req.actor, () => portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
           ...(maySetReservedRuns(req) ? {} : { dropReservedRuns: true }), // Fork
           // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
@@ -693,7 +695,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
               for (const agentId of agentIds) await assertMayControlPrimaryAgent(db, req, { companyId, agentId });
             },
           } : {}),
-        });
+        }));
         // The import is committed. Settlement (hooks) runs before the
         // best-effort audit entry so a logging failure cannot make a
         // committed import read as failed — or, on the transfer path, release

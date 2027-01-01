@@ -12,6 +12,7 @@ import type { Db } from "@paperclipai/db";
 import { chatEndpointResources, chatEndpoints, toolConnections } from "@paperclipai/db";
 import type { ChatSdkCallbackEvent, ChatSdkMessageCallbackEvent } from "../../chat-sdk-runtime.js";
 import type { ReactionEvent } from "chat";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 
 type PhotonEventsOptions = PhotonInteractionResponsesOptions & {
   runtimeCallbackRecord: (endpointId: string, context: RuntimeContext, statuses: EndpointRow["status"][]) => Promise<EndpointRecord | null>;
@@ -95,14 +96,14 @@ export function createPhotonEvents(db: Db, options: PhotonEventsOptions) {
         })
         .where(eq(chatEndpoints.id, endpointId));
       if (fatal)
-        await tx
+        await asServerUpkeep("chat channels", () => tx
           .update(toolConnections)
           .set({
             enabled: false,
             healthStatus: "error",
             healthMessage: message,
           })
-          .where(eq(toolConnections.id, endpoint.connectionId));
+          .where(eq(toolConnections.id, endpoint.connectionId)));
       return { kind: "recorded" as const };
     });
     // Retirement is queued outside the receiver callback to avoid self-joining.

@@ -15,6 +15,7 @@ import { assertSkillSnapshotPath, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_F
 import { protectedVersions } from "./skill-version-pins.js";
 import { readPinnedCatalogSkillFiles } from "./skills-catalog.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 type Page = { companyId?: string; after?: string; id?: string; limit?: number; signal?: AbortSignal };
 type Conversion = Page & { apply?: boolean; writersStopped?: boolean; settleUnavailableSources?: boolean };
@@ -369,5 +370,5 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
     }
     return { inspected: versions.length, after: versions.at(-1)?.id ?? null, results };
   }
-  return { installations, eligibility, verifyVersions };
+  return { installations: (options?: Conversion) => asServerUpkeep("skill packages", () => installations(options)), eligibility, verifyVersions };
 }

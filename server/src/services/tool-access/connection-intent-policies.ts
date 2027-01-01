@@ -9,6 +9,7 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import type { ToolAccessMutationDb } from "./types.js";
+import { asServerUpkeep } from "../owner-only-shared-content.js";
 
 /**
  * The policy types a connection-intent grant writes: an approval policy for an
@@ -154,7 +155,7 @@ export async function deleteConnectionIntentPolicies(
       sql`(${toolPolicies.selectors}->>'catalogEntryId') = any(${sql.param([...input.catalogEntryIds])}::text[])`,
     );
   }
-  await client.delete(toolPolicies).where(and(...conditions));
+  await asServerUpkeep("access that a card grants", () => client.delete(toolPolicies).where(and(...conditions)));
 }
 
 // Fork: the policy records the connection and agent, not a credential id. Before dropping
@@ -174,14 +175,14 @@ export async function retireConnectionIntentGrants(
     and d.agent_id::text = ${toolPolicies.config}->>'agentId')`;
   const served = sql`(g.kind = 'organization' or g.subject_agent_id::text = ${toolPolicies.config}->>'agentId' or ${delegated})`;
   const ending = sql`g.id = any(${sql.param(grantIds)}::uuid[])`;
-  await client.delete(toolPolicies).where(and(
+  await asServerUpkeep("access that a card grants", () => client.delete(toolPolicies).where(and(
     eq(toolPolicies.companyId, companyId),
     inArray(toolPolicies.policyType, REVERSIBLE_INTENT_POLICY_TYPES),
     sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
     Array.isArray(delegates) ? sql`${toolPolicies.config}->>'agentId' = any(${sql.param(delegates)}::text[])` : undefined,
     sql`exists (${matches} and ${ending} and ${delegates ? delegated : served})`,
     sql`not exists (${matches} and not (${ending}) and g.status = 'active' and ${served})`,
-  ));
+  )));
 }
 
 async function loadCatalogEntriesById(
@@ -272,10 +273,10 @@ export async function syncConnectionIntentPoliciesForProfile(
     .map((policy) => policy.id);
 
   if (stalePolicyIds.length > 0) {
-    await client.delete(toolPolicies).where(and(
+    await asServerUpkeep("access that a card grants", () => client.delete(toolPolicies).where(and(
       eq(toolPolicies.companyId, companyId),
       inArray(toolPolicies.id, stalePolicyIds),
-    ));
+    )));
   }
 }
 
@@ -381,9 +382,9 @@ export async function deleteOrphanedConnectionIntentPolicies(
     .map((policy) => policy.id);
 
   if (orphanedIds.length > 0) {
-    await client.delete(toolPolicies).where(and(
+    await asServerUpkeep("access that a card grants", () => client.delete(toolPolicies).where(and(
       eq(toolPolicies.companyId, companyId),
       inArray(toolPolicies.id, orphanedIds),
-    ));
+    )));
   }
 }

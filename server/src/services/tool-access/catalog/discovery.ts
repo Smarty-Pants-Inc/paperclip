@@ -70,6 +70,7 @@ import { listPluginConnectionTools, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "..
 import { findPluginWorkerUnavailableError } from "../../plugin-worker-unavailable-error.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { googleWorkspaceServicesUnavailable, unsupportedToolConnectionTransport } from "./failures.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 
 const URL_CREDENTIAL_PARAMETER = /token|secret|passw|api[-_]?key|^key$|auth|signature|^sig$|session|credential/i;
 
@@ -136,8 +137,8 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       if (!probe.ok && probe.authFailure === "unauthenticated" && isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)) {
         const grant = await vaultGrantForConnection(connection, actor);
         if (grant) {
-          await db.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: now() })
-            .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, connection.companyId)));
+          await asServerUpkeep("sign-in renewal", () => db.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: now() })
+            .where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, connection.companyId))));
         }
       }
     }
@@ -407,7 +408,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       ) {
         const grant = await vaultGrantForConnection(connection, actor);
         if (grant) {
-          await db
+          await asServerUpkeep("sign-in renewal", () => db
             .update(connectionGrants)
             .set({ status: "needs_reauthorization", updatedAt: now() })
             .where(
@@ -415,7 +416,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
                 eq(connectionGrants.id, grant.id),
                 eq(connectionGrants.companyId, connection.companyId),
               ),
-            );
+            ));
         }
       }
     }
@@ -493,7 +494,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
             // Refuses a sign-in server that may not receive this connection's
             // tokens, and records an accepted one so later use still matches.
             const credentialDestinations = await destinationsAfterDiscovery(tx, locked, nextConfig);
-            await tx
+            await asServerUpkeep("action lists", () => tx
               .update(toolConnections)
               .set({
                 credentialDestinations,
@@ -505,7 +506,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
                 transportConfig: nextConfig,
                 updatedAt: new Date(),
               })
-              .where(eq(toolConnections.id, locked.id));
+              .where(eq(toolConnections.id, locked.id)));
           });
         }
         throw unprocessable("This app needs you to sign in.", {
@@ -580,7 +581,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     // of an OAuth token alone never enables the additional capability surface.
     if (connection.config.railwayApiStatus !== apiStatus || connection.config.railwayApiMessage !== apiMessage) {
       const nextConfig = { ...connection.config, railwayApiStatus: apiStatus, railwayApiMessage: apiMessage };
-      await db.update(toolConnections).set({ config: nextConfig, transportConfig: nextConfig, updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+      await asServerUpkeep("action lists", () => db.update(toolConnections).set({ config: nextConfig, transportConfig: nextConfig, updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId))));
       connection.config = nextConfig;
       connection.transportConfig = nextConfig;
     }

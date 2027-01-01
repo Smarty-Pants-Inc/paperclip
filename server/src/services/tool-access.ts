@@ -179,6 +179,7 @@ import { appWithPaperclipCloudConnectorAvailability, createPaperclipCloudConnect
 import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
+import { mayChangeSharedContent, sharedContentRefusal, withKeptAccess, withStartingAccess } from "./owner-only-shared-content.js";
 
 type ToolAccessServiceOptions = {
   deploymentMode?: DeploymentMode;
@@ -2689,7 +2690,7 @@ export function toolAccessService(
             ? { mcpAgentAccessConfigured: true }
             : {}),
         }
-      : {};
+      : await withStartingAccess(db, companyId, {});
     const retainedCustomMcpHasSavedProfile = Boolean(
       !galleryEntry
       && retainedConnection
@@ -5288,6 +5289,8 @@ export function toolAccessService(
       actor?: ActorInfo,
     ): Promise<ToolExampleInstallResult> => {
       const definition = findExample(exampleId);
+      // An example is for the whole company from its first step on.
+      if (!await mayChangeSharedContent(db, companyId)) throw sharedContentRefusal("which connections the whole company shares");
       const blocker = localStdioInstallBlocker();
       if (blocker) throw unprocessable(blocker);
       await assertLocalStdioCanBeEnabled("local_stdio", true);
@@ -5726,7 +5729,7 @@ export function toolAccessService(
       if (transport === "chat_sdk" || transport === "voice")
         throw unprocessable("Chat and voice connections cannot be created here");
       const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? {},
+        await withStartingAccess(db, companyId, input.config ?? input.transportConfig ?? {}),
       );
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
@@ -5885,7 +5888,7 @@ export function toolAccessService(
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
       const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? existing.config,
+        withKeptAccess(existing.config, input.config ?? input.transportConfig ?? existing.config),
       );
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);

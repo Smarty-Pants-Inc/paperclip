@@ -82,6 +82,7 @@ import {
   AGENTMAIL_EVENTS,
   type AgentmailMessage,
 } from "./agentmail-api.js";
+import { mayChangeSharedContent } from "./owner-only-shared-content.js";
 
 export type EmailActor = {
   managementContext?: ConnectionManagementContext;
@@ -718,6 +719,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       await actor.managementContext?.reauthorize();
       const applicationId = input.applicationId ?? randomUUID();
       const connectionId = randomUUID();
+      const forEverybody = await mayChangeSharedContent(db, companyId);
       await db.transaction(async (tx) => {
         if (input.applicationId) {
           const [app] = await tx
@@ -798,7 +800,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         });
         await tx.insert(toolProfileBindings).values([
           { companyId, profileId, targetType: "agent", targetId: agent.id },
-          { companyId, profileId, targetType: "company", targetId: companyId },
+          ...(forEverybody ? [{ companyId, profileId, targetType: "company" as const, targetId: companyId }] : []),
         ]);
       });
       endpoint = await getEndpoint(input.idempotencyKey);

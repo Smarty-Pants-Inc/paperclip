@@ -293,6 +293,8 @@ import {
   type EmbeddedPostgresSupervisor,
   type SupervisedEmbeddedPostgres,
 } from "./embedded-postgres-supervisor.js";
+import { asServerUpkeep } from "./services/owner-only-shared-content.js";
+import { guardSharedContentWrites } from "./services/shared-content-write-guard.js";
 
 type BetterAuthSessionUser = {
   id: string;
@@ -845,6 +847,7 @@ async function startServerWithDatabaseTeardown(
     await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeRunEventsDb(db, 5), closeAccountingDb(db, 5), closeDedicatedDbConnections(db, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
+  for (const handle of new Set([db, pluginMigrationDb])) guardSharedContentWrites(handle as any);
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
   // Split-process coordination tables are outside the migration sequence.
@@ -942,13 +945,13 @@ async function startServerWithDatabaseTeardown(
   if (accessBackfill.agentMembershipsInserted > 0 || accessBackfill.humanGrantsInserted > 0) {
     logger.info(accessBackfill, "Backfilled principal access compatibility records");
   }
-  const toolOAuthBackfill = await backfillLegacyToolOAuthTokens(db as any);
+  const toolOAuthBackfill = await asServerUpkeep("startup repairs", () => backfillLegacyToolOAuthTokens(db as any));
   if (toolOAuthBackfill.sanitizedConnections > 0 || toolOAuthBackfill.migratedConnections > 0) {
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
   }
-  const recordedDestinations = await recordExistingCredentialDestinations(db as any);
+  const recordedDestinations = await asServerUpkeep("startup repairs", () => recordExistingCredentialDestinations(db as any));
   logger.info(recordedDestinations, "Recorded the addresses saved connection credentials belong to");
-  const taggedConnectionTokens = await tagConnectionOAuthTokenSecrets(db as any);
+  const taggedConnectionTokens = await asServerUpkeep("startup repairs", () => tagConnectionOAuthTokenSecrets(db as any));
   if (taggedConnectionTokens > 0) {
     logger.info({ taggedConnectionTokens }, "Labelled connection OAuth tokens as server-only secrets");
   }

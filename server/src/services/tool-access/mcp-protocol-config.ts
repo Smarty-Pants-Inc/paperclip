@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolConnections } from "@paperclipai/db";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import { asServerUpkeep } from "../owner-only-shared-content.js";
 
 /** What MCP negotiation learns about a server and saves on its connection. */
 export type McpNegotiationFields = {
@@ -24,7 +25,7 @@ export async function saveMcpNegotiation(
   if (Object.keys(fields).length === 0) return null;
   const patch = JSON.stringify(fields);
   const negotiatedUrl = typeof connection.config.url === "string" ? connection.config.url : null;
-  const [row] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+  const [row] = await asServerUpkeep("action lists", () => withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
     db
       .update(toolConnections)
       .set({
@@ -40,6 +41,6 @@ export async function saveMcpNegotiation(
           : sql`${toolConnections.config}->>'url' = ${negotiatedUrl}`,
       ))
       .returning({ config: toolConnections.config, transportConfig: toolConnections.transportConfig }),
-  );
+  ));
   return row ?? null;
 }

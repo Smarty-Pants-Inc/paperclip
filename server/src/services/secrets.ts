@@ -130,6 +130,7 @@ import {
   assertAccountHomeCacheDirStillValid,
   withAccountHomeSecretMutationLock,
 } from "@paperclipai/adapter-codex-local/server";
+import { assertMayChangeSharedConnection } from "./shared-content-write-guard.js";
 
 function latestDate(a: Date | null, b: Date | null): Date | null {
   if (!a) return b;
@@ -3697,6 +3698,7 @@ function createSecretService(db: Db | DbTransaction) {
   ) {
     const secret = await getById(secretId);
     if (!secret) throw notFound("Secret not found");
+    await assertMayChangeSharedConnection(db as Db, secret.companyId, { secretId });
     if (secret.status !== "active") throw unprocessable("Cannot rotate a non-active secret");
     if (input.expectedLatestVersion !== undefined && secret.latestVersion !== input.expectedLatestVersion) {
       throw conflict(SECRET_VERSION_STALE_CONFLICT);

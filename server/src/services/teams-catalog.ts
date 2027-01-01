@@ -30,6 +30,7 @@ import { companyPortabilityService } from "./company-portability.js";
 import { companySkillService } from "./company-skills.js";
 import { logActivity } from "./activity-log.js";
 import { normalizePortablePath } from "./portable-path.js";
+import { mayChangeSharedContent, sharedContentRefusal } from "./owner-only-shared-content.js";
 
 type CatalogManifestFile = CatalogManifest;
 
@@ -913,6 +914,10 @@ export function teamsCatalogService(db: Db) {
     if (prepared.errors.length > 0) {
       throw unprocessable(`Catalog team source preparation failed: ${prepared.errors.join("; ")}`);
     }
+
+    // These skills come after the team, and a skill that fails there is only a warning.
+    if (prepared.skillPreparations.some((skill) => skill.action === "catalog_install_required" || skill.action === "external_import_required")
+      && !await mayChangeSharedContent(db, companyId)) throw sharedContentRefusal("the company's skills");
 
     const defaultAdapterType = defaultSafeCatalogAdapterType();
     const importInput: CompanyPortabilityImport = {

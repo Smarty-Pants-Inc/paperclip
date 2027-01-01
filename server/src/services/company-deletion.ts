@@ -77,6 +77,7 @@ import {
   routineRevisions,
   routines,
 } from "@paperclipai/db";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 function isLateCompanyActivityForeignKey(error: unknown): boolean {
   const seen = new Set<unknown>();
@@ -206,7 +207,7 @@ export async function claimCompaniesForDeletion(db: Pick<Db, "transaction">, ids
 
 export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
   if (!(await claimCompanyForDeletion(db, id))) return null;
-  return tearDownAndDeleteCompany(db, id, actorUserId);
+  return asServerUpkeep("company deletion", () => tearDownAndDeleteCompany(db, id, actorUserId));
 }
 
 async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string | null) {

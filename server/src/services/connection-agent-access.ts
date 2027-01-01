@@ -6,11 +6,18 @@ import { conflict } from "../errors.js";
 import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { logActivity } from "./activity-log.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 type AccessTools = NonNullable<ConnectionIntentInteraction["payload"]["accessRequest"]>["tools"];
 
-/** Called inside the caller's transaction after identity and installation checks. */
-export async function grantConnectionAgentTools(db: Db, input: {
+/**
+ * Called inside the caller's transaction after identity and installation checks. The profile and the rules that it writes are
+ * the server's own, for this agent only, and never outrank a rule that holds or stops an action.
+ */
+export const grantConnectionAgentTools = (db: Db, input: Parameters<typeof grantAgentTools>[1]) =>
+  asServerUpkeep("access that a card grants", () => grantAgentTools(db, input));
+
+async function grantAgentTools(db: Db, input: {
   connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "applicationId">;
   agentId: string;
   userId: string;

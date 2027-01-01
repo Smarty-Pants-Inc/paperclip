@@ -28,6 +28,7 @@ import { actorBinding } from "../actor.js";
 import { assertOAuthRedirectConstraints, randomOauthToken, base64UrlSha256 } from "./authorization-constraints.js";
 import type { createPersonalConnectionIdentity } from "../connections/personal-identity.js";
 import { connectionRemovedOrSignInCancelled } from "../connections/first-sign-in.js";
+import { assertMayChangeSharedConnection } from "../../shared-content-write-guard.js";
 
 type Dependencies = {
   now: () => Date;
@@ -131,6 +132,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     const authorizationSubjectUserId =
       fixedPersonalIdentity?.subjectUserId ?? input.subjectUserId;
     const authorizationSubjectAgentId = input.subjectAgentId ?? await retainedSubjectAgentId(connection);
+    // The account of the whole company: say no here, before the person agrees to anything at the provider.
+    if (!authorizationSubjectUserId && !authorizationSubjectAgentId) await assertMayChangeSharedConnection(db, companyId, { connectionId: connection.id });
     const workspaceDraftBinding = {
       companyId, connectionId: connection.id,
       actorType: starterBinding.actorType, actorId: starterBinding.actorId,

@@ -45,6 +45,8 @@ import { agyAccountStatus, assignedAgyAccount, listAgyAccounts, setAgyCreditsOff
 import { agyAssignments } from "../services/agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
+import { mayChangeSharedContent, sharedContentRefusal } from "../services/owner-only-shared-content.js";
+import { assertMayChangeSharedConnection } from "../services/shared-content-write-guard.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -133,6 +135,9 @@ export async function assertAiConnectionCreateAccess(
   }
   if (membership?.membershipRole === "viewer")
     throw forbidden("Viewers cannot create AI connections");
+  // An account for all agents: say no here, before the person signs in at the provider.
+  if (input.connectionId) await assertMayChangeSharedConnection(db, companyId, { connectionId: input.connectionId });
+  else if (input.allAgents && !await mayChangeSharedContent(db, companyId)) throw sharedContentRefusal("which connections the whole company shares");
   return userId;
 }
 

@@ -334,6 +334,7 @@ import { chatWebhookBodyParser } from "./middleware/chat-webhook-body.js";
 import { postHogRequestContextMiddlewareForEnv } from "./services/posthog-direct/request-context.js";
 import * as serverTelemetry from "./telemetry.js";
 import { createChatWebhookDiagnostics } from "./services/chat-webhook-diagnostics.js";
+import { sharedContentRequestCaller } from "./services/owner-only-shared-content.js";
 
 type UiMode = "none" | "static" | "vite-dev";
 const FEEDBACK_EXPORT_FLUSH_INTERVAL_MS = 5_000;
@@ -807,6 +808,7 @@ export async function createApp(
   app.use(liveRunCallLastBoundary);
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);
+  app.use(sharedContentRequestCaller);
   app.use("/api/auth", passwordAuthGuard({ disabled: opts.passwordAuthDisabled ?? isPasswordAuthDisabled() }));
   app.use("/api/auth", authRoutes(db));
   if (opts.betterAuthHandler) {

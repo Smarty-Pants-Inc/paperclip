@@ -75,6 +75,7 @@ import {
 import { buildManagedAndLegacyDrainTargets } from "./github-connection-events-scopes.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { logger } from "../middleware/logger.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export {
   connectionEventLeaseBackoffMs,
@@ -482,7 +483,7 @@ export function githubConnectionEventService(
         }).where(eq(connectionEventDeliveries.id, locked!.id));
         if (event.event === "pull_request") await applyPullRequestEvent(database, companyId, normalizedEvent, postCommitEffects);
         if (event.event === "installation" || event.event === "installation_repositories") {
-          for (const binding of bindings) await applyInstallationEvent(database, binding, normalizedEvent);
+          for (const binding of bindings) await asServerUpkeep("GitHub access", () => applyInstallationEvent(database, binding, normalizedEvent));
         } else {
           const touchedAt = now();
           for (const binding of bindings) {

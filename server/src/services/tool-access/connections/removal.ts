@@ -36,6 +36,7 @@ import { secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
 import { createToolRuntimeSupervisor } from "../../tool-runtime-supervisor.js";
 import { vercelConnectIntegrationStatus, vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
+import { assertMayChangeSharedConnection } from "../../shared-content-write-guard.js";
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -202,6 +203,7 @@ async function removeConnection(
   ): Promise<ToolConnectionRemovalResult> {
     await actor?.managementContext?.reauthorize();
     const connection = await getConnectionRow(connectionId, companyId);
+    await assertMayChangeSharedConnection(db, connection.companyId, { connectionId: connection.id });
     const retirement = await withPhotonConnectionRetirement(db, connection.id, connection.companyId,
       () => removeConnectionUnlocked(connectionId, companyId, actor), connectionActorUserId(actor), actor?.managementContext);
     if (retirement.handled) return retirement.value;

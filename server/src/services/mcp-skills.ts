@@ -27,6 +27,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export type McpSkillRow = typeof toolMcpSkills.$inferSelect;
 type Actor = { actorType: "agent" | "user" | "system" | "plugin"; actorId: string; agentId?: string | null; runId?: string | null };
@@ -196,7 +197,7 @@ export function mcpSkillsService(db: Db) {
   }
 
   return {
-    applyEntry,
+    applyEntry: (...input: Parameters<typeof applyEntry>) => asServerUpkeep("action lists", () => applyEntry(...input)),
 
     /** Reconcile a full `skills/list` result for one connection. */
     async reconcileListing(connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">, entries: unknown[], actor?: Actor) {
@@ -213,18 +214,18 @@ export function mcpSkillsService(db: Db) {
 
     /** A skill whose content failed verification is never used and needs review again. */
     async markVerificationFailed(row: McpSkillRow, actor: Actor, detail: string) {
-      const [updated] = await db.update(toolMcpSkills).set({
+      const [updated] = await asServerUpkeep("action lists", () => db.update(toolMcpSkills).set({
         status: "unavailable", statusReason: "verification_failed",
         approvedManifestDigest: null, allowedToolsApproved: false, updatedAt: now(),
-      }).where(eq(toolMcpSkills.id, row.id)).returning();
+      }).where(eq(toolMcpSkills.id, row.id)).returning());
       if (updated) await audit(updated, row.status === "approved" ? "tool_mcp_skill.approval_revoked" : "tool_mcp_skill.changed", actor, { reason: "verification_failed", detail });
       return updated ?? null;
     },
 
     async markRemoved(row: McpSkillRow, actor: Actor) {
-      const [updated] = await db.update(toolMcpSkills).set({
+      const [updated] = await asServerUpkeep("action lists", () => db.update(toolMcpSkills).set({
         status: "unavailable", statusReason: "removed", approvedManifestDigest: null, allowedToolsApproved: false, updatedAt: now(),
-      }).where(eq(toolMcpSkills.id, row.id)).returning();
+      }).where(eq(toolMcpSkills.id, row.id)).returning());
       if (updated) await audit(updated, row.status === "approved" ? "tool_mcp_skill.approval_revoked" : "tool_mcp_skill.changed", actor, { reason: "removed" });
       return updated ?? null;
     },

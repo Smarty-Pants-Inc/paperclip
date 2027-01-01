@@ -59,6 +59,7 @@ import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 import { defaultEntraTokenCache } from "./microsoft-foundry/entra-token-cache.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -675,7 +676,12 @@ export function aiConnectionService(db: Db) {
     }
     return value;
   }
-  async function save(
+  /** A sign-in with a browser code saves after the request that began it: for the person who began it. */
+  async function save(...input: Parameters<typeof saveVerified>): ReturnType<typeof saveVerified> {
+    const starter = input[6]?.saveForStarter;
+    return starter ? starter(() => saveVerified(...input)) : saveVerified(...input);
+  }
+  async function saveVerified(
     companyId: string,
     userId: string,
     input: CreateAiConnection | AiConnectionLoginIntent,
@@ -1208,7 +1214,7 @@ export function aiConnectionService(db: Db) {
       }
     }
     onRecoveryStarted?.();
-    await secretService(tx).rotate(ref.secretId, { value: pending.value, preserveAiSessionEpoch: true }, { userId: row.grant.subjectUserId });
+    await asServerUpkeep("sign-in renewal", () => secretService(tx).rotate(ref.secretId, { value: pending.value, preserveAiSessionEpoch: true }, { userId: row.grant.subjectUserId }));
     // Automatic rotation changes secret revision, not the grant mutation marker
     // used to fence reconnect attempts. Ownership and access are unchanged.
     await logActivity(tx, { companyId: row.connection.companyId, actorType: "system", actorId: "quota_recovery",
@@ -1328,8 +1334,8 @@ export function aiConnectionService(db: Db) {
         // database commit. Save its working replacement instead of revoking it.
         recovered = await recoverQuotaCredentialInTransaction(tx as unknown as Db, { connection, grant }, value) !== null;
         if (recovered) return;
-        await tx.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: new Date() })
-          .where(eq(connectionGrants.id, grant.id));
+        await asServerUpkeep("sign-in renewal", () => tx.update(connectionGrants).set({ status: "needs_reauthorization", updatedAt: new Date() })
+          .where(eq(connectionGrants.id, grant.id)));
         await tx.update(toolConnections).set({ healthStatus: "error", healthMessage: "Sign in again to restore this AI connection.", updatedAt: new Date() })
           .where(eq(toolConnections.id, connection.id));
         await logActivity(tx as unknown as Db, {
@@ -1427,7 +1433,7 @@ export function aiConnectionService(db: Db) {
           grantUpdatedAt: grant.updatedAt.getTime(), versionSelector: ref.versionSelector ?? "latest" };
         // Persist the rotated token even if the quota deadline expires after the
         // successful exchange; losing it would strand all subsequent executions.
-        await secretService(tx).rotate(ref.secretId, { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
+        await asServerUpkeep("sign-in renewal", () => secretService(tx).rotate(ref.secretId, { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId }));
         await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "quota",
           action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: row.connection.id,
           details: { provider: "openai", grantId: grant.id } });

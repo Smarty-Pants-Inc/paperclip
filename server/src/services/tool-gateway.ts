@@ -361,6 +361,7 @@ import { connectionHoldsOtherPartyData } from "./tool-access/activity/call-text-
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 import { buildHumanizedActionPreview } from "./tool-action-preview.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export { buildHumanizedActionPreview };
 
@@ -6065,6 +6066,9 @@ export function createToolGatewayService(
     }
   }
 
+  const renewed = (...input: Parameters<typeof maybeRefreshPaperclipCloudGrant>) =>
+    asServerUpkeep("sign-in renewal", () => maybeRefreshPaperclipCloudGrant(...input));
+
   async function maybeRefreshPaperclipCloudGrant(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -6535,7 +6539,7 @@ export function createToolGatewayService(
           );
         }
         const externalCredential = connection.externalCredential;
-        const updateGrant = () =>
+        const updateGrant = () => asServerUpkeep("sign-in renewal", () =>
           db
             .update(connectionGrants)
             .set({
@@ -6555,7 +6559,7 @@ export function createToolGatewayService(
                 eq(connectionGrants.companyId, connection.companyId),
                 eq(connectionGrants.connectionId, connection.id),
               ),
-            );
+            ));
         if (grant.status === "active" && grant.revokedAt === null) {
           await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
         } else {
@@ -6570,7 +6574,7 @@ export function createToolGatewayService(
           error instanceof VercelConnectClientError &&
           error.code === "vercel_connect_authorization_required"
         ) {
-          await db
+          await asServerUpkeep("sign-in renewal", () => db
             .update(connectionGrants)
             .set({
               status: "needs_reauthorization",
@@ -6581,7 +6585,7 @@ export function createToolGatewayService(
                 eq(connectionGrants.id, grant.id),
                 eq(connectionGrants.companyId, connection.companyId),
               ),
-            );
+            ));
           const responsibleUserId =
             grant.kind === "user"
               ? grant.subjectUserId
@@ -6636,7 +6640,7 @@ export function createToolGatewayService(
     ) {
       // Compatibility fallback for isolated service consumers. The production
       // app supplies tool-access's lease/CAS refresher below.
-      grant = await maybeRefreshPaperclipCloudGrant(
+      grant = await renewed(
         session,
         connection,
         grant,

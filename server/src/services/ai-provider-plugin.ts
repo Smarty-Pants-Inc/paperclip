@@ -54,6 +54,7 @@ import {
 } from "./ai-provider-plugin-fast-response.js";
 import type { ManagedConfigEnv } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { asServerUpkeep, begunByServerOrOwner, ownerOnlySharedContentEnabled } from "./owner-only-shared-content.js";
 
 export {
   invalidateAiProviderCatalogCache,
@@ -208,6 +209,8 @@ export function aiProviderPluginService(
         let createdInstall = false;
 
         if (!connection) {
+          // With owner-only shared content it starts with everybody or not at all: it waits for the server or an owner.
+          if (!await begunByServerOrOwner(tx as unknown as Db, companyId)) return { ensured: null, disabledPointer: null };
           const applicationKey = `app-gallery:${slug}`;
           await tx
             .insert(toolApplications)
@@ -362,7 +365,8 @@ export function aiProviderPluginService(
           };
         }
 
-        if (createdConnection || connection.uid === managedUid) {
+        // With owner-only shared content a share that an owner has taken back stays taken back.
+        if (createdConnection || connection.uid === managedUid && !ownerOnlySharedContentEnabled()) {
           const insertedInstalls = await tx
             .insert(toolConnectionInstalls)
             .values({
@@ -439,7 +443,7 @@ export function aiProviderPluginService(
       if (!workerManager.isRunning(plugin.id)) continue;
       try {
         const catalogState = await fetchCatalog(plugin.id);
-        await ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState);
+        await asServerUpkeep("plugin connections", () => ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState));
       } catch (error) {
         logger.warn(
           { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
@@ -465,7 +469,7 @@ export function aiProviderPluginService(
       .where(ne(companies.status, "archived"));
     for (const company of activeCompanies) {
       try {
-        await ensureManagedConnection(company.id, plugin.pluginKey, descriptor, catalogState);
+        await asServerUpkeep("plugin connections", () => ensureManagedConnection(company.id, plugin.pluginKey, descriptor, catalogState));
       } catch (error) {
         logger.warn(
           { companyId: company.id, pluginKey, ...boundedErrorFields(error) },

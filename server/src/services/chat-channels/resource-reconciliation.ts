@@ -21,6 +21,8 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import type { CredentialMutationLeaseGuard, chatCredentialMutationLease } from "../chat-credential-mutation-lease.js";
 import type { ChatProviderInventoryResult, ChatProviderResourceInventoryItem } from "../chat-provider-inventory.js";
 import type { ChatProviderLifecycleEffect } from "../chat-provider-lifecycle.js";
+import { asServerUpkeep } from "../owner-only-shared-content.js";
+import { connected } from "../shared-content-write-guard.js";
 
 type EndpointRow = typeof chatEndpoints.$inferSelect;
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -559,18 +561,18 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                   .where(eq(toolConnections.id, currentEndpoint.connectionId))
                   .for("update")
                   .limit(1);
-                await tx
+                const switchedOn = await connected(tx as unknown as Db, { id: currentEndpoint.connectionId, companyId: currentEndpoint.companyId });
+                await asServerUpkeep("chat channels", () => tx
                   .update(toolConnections)
                   .set({
-                    ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
-                    ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+                    ...(!currentConnection || currentConnection.status !== "active" || currentConnection.enabled !== true ? switchedOn : {}),
                     ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
                     healthMessage: "Connected",
                     lastError: null,
                     healthCheckedAt: now,
                     updatedAt: now,
                   })
-                  .where(eq(toolConnections.id, currentEndpoint.connectionId));
+                  .where(eq(toolConnections.id, currentEndpoint.connectionId)));
               }
             } else {
               await notifyChatEndpointConfiguration(tx, currentEndpoint);
@@ -590,7 +592,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                 })
                 .where(eq(chatEndpoints.id, currentEndpoint.id));
               await notifyChatConnectionHealth(tx, currentEndpoint);
-              await tx
+              await asServerUpkeep("chat channels", () => tx
                 .update(toolConnections)
                 .set({
                   status: "disabled",
@@ -602,7 +604,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                   healthCheckedAt: now,
                   updatedAt: now,
                 })
-                .where(eq(toolConnections.id, currentEndpoint.connectionId));
+                .where(eq(toolConnections.id, currentEndpoint.connectionId)));
               await tx
                 .update(chatEndpointResources)
                 .set({ availability: "unavailable", updatedAt: now })

@@ -25,6 +25,7 @@ import type { createConnectionCredentialValidation } from "./credential-validati
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
 import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
+import { assertMayChangeSharedConnection } from "../../shared-content-write-guard.js";
 type GrantDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   assertSecretRefs: ReturnType<typeof createConnectionCredentialValidation>;
@@ -557,6 +558,7 @@ replaceConnectionGrantMembers: async (
         )
         .limit(1);
       if (!currentGrant) throw notFound("Connection grant not found");
+      if (currentGrant.kind === "organization") await assertMayChangeSharedConnection(db, connection.companyId, { connectionId: connection.id });
       let providerRevocation = "not_applicable";
       const providerAccessRemoval = await managedGoogleAccess.prepare(connection, [currentGrant], actor, {
         grantId: currentGrant.id,

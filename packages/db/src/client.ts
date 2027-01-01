@@ -731,6 +731,12 @@ export async function closeAccountingDb(db: Db, timeoutSeconds: number): Promise
   await accountingPool.close(db, timeoutSeconds);
 }
 
+const furtherHandlePreparations = new WeakMap<object, (handle: Db) => void>();
+/** Runs `prepare` on every further handle that `db` opens from now on: its dedicated connections and its private pools. */
+export function prepareFurtherDbHandles(db: Db, prepare: (handle: Db) => void): void {
+  furtherHandlePreparations.set(db, prepare);
+}
+
 export function createDb(url: string, options?: DatabaseClientOptions) {
   const envOptions = databaseClientOptionsFromEnv();
   const resolved = resolveDatabaseClientOptions(
@@ -795,6 +801,11 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   registerPool(healthPool, PRIVATE_POOL_MAX_CONNECTIONS.health, "paperclip-health");
   registerPool(runEventsPool, PRIVATE_POOL_MAX_CONNECTIONS.runEvents, "paperclip-run-events");
   registerPool(accountingPool, PRIVATE_POOL_MAX_CONNECTIONS.accounting, "paperclip-accounting");
+  const prepare = owner ? furtherHandlePreparations.get(owner) : undefined;
+  if (prepare) {
+    furtherHandlePreparations.set(db, prepare);
+    prepare(db);
+  }
   return db;
 }
 

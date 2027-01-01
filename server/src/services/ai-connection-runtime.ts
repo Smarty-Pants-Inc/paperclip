@@ -47,6 +47,7 @@ import {
   startFoundryEntraInferenceProxy,
   type EntraTokenCache,
 } from "./microsoft-foundry/index.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -857,8 +858,8 @@ export async function prepareManagedAiRuntime(
                   // the exact selected generation may replace itself; a reconnect,
                   // rotation, grant remap or concurrent refresh wins over this run.
                   if (sanitizeAntigravityCredential(current) !== originalCredential) return;
-                  await secretService(tx).rotate(ref.secretId,
-                    { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
+                  await asServerUpkeep("sign-in renewal", () => secretService(tx).rotate(ref.secretId,
+                    { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId }));
                   return;
                 }
                 const destination = path.join(
@@ -875,11 +876,11 @@ export async function prepareManagedAiRuntime(
                         errorLabel: "AI account refresh",
                       });
                 if (decision !== 10) return;
-                await secretService(tx).rotate(
+                await asServerUpkeep("sign-in renewal", () => secretService(tx).rotate(
                   ref.secretId,
                   { value: refreshed, preserveAiSessionEpoch: true },
                   { userId: grant.subjectUserId },
-                );
+                ));
                 // Keep grant.updatedAt for explicit account/access changes.
                 // The rotated secret revision invalidates quota caches without
                 // rejecting an otherwise valid in-flight reconnect.

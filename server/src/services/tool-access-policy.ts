@@ -77,6 +77,7 @@ import {
   readCachedToolConnectionPolicyById,
   readCachedToolProfileEntriesByProfileIds,
 } from "./tool-access-read-cache.js";
+import { ownersStatement } from "./shared-content-write-guard.js";
 
 class RejectedInvocationAdmission extends Error {
   constructor(readonly decision: ToolAccessDecision) {
@@ -1733,11 +1734,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
 
       const now = new Date();
-      await tx.execute(sql`UPDATE tool_policies
+      await ownersStatement(tx as unknown as Db, companyId, "the order of the company's tool rules", () => tx.execute(sql`UPDATE tool_policies
         SET priority = (requested.ordinality * 100)::integer, updated_at = ${now.toISOString()}
         FROM jsonb_array_elements_text(${JSON.stringify(uniquePolicyIds)}::jsonb)
           WITH ORDINALITY AS requested(id, ordinality)
-        WHERE tool_policies.company_id = ${companyId} AND tool_policies.id = requested.id::uuid`);
+        WHERE tool_policies.company_id = ${companyId} AND tool_policies.id = requested.id::uuid`));
       return tx
         .select()
         .from(toolPolicies)

@@ -19,6 +19,7 @@ import { pluginConnectorLegacyAccess, toolConnections, type Db } from "@papercli
 import { pluginAppSlug } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { LEGACY_PLUGIN_TOOLS_APP_SLUG, loadPluginAppCatalog } from "./plugin-app-catalog.js";
+import { asServerUpkeep, begunByServerOrOwner } from "./owner-only-shared-content.js";
 
 /** A claim older than this belongs to a server that stopped mid-way. */
 const STALE_CLAIM_MS = 10 * 60_000;
@@ -29,7 +30,11 @@ const STALE_CLAIM_MS = 10 * 60_000;
  * and retried the next time the plugin's worker starts (boot, enable,
  * upgrade, reload or restart).
  */
-export async function completeLegacyPluginToolAccess(db: Db, pluginKey?: string): Promise<number> {
+export function completeLegacyPluginToolAccess(db: Db, pluginKey?: string): Promise<number> {
+  return asServerUpkeep("plugin connections", () => keepLegacyPluginToolAccess(db, pluginKey));
+}
+
+async function keepLegacyPluginToolAccess(db: Db, pluginKey?: string): Promise<number> {
   const pending = await db
     .select()
     .from(pluginConnectorLegacyAccess)
@@ -45,6 +50,8 @@ export async function completeLegacyPluginToolAccess(db: Db, pluginKey?: string)
   for (const row of pending) {
     const slug = pluginAppSlug(row.pluginKey, LEGACY_PLUGIN_TOOLS_APP_SLUG);
     if (!catalog.definitions.some((candidate) => candidate.slug === slug)) continue;
+    // Set off by somebody who isn't an owner: it waits for the plugin's next start.
+    if (!await begunByServerOrOwner(db, row.companyId)) continue;
     const [claimed] = await db
       .update(pluginConnectorLegacyAccess)
       .set({ claimedAt: new Date() })

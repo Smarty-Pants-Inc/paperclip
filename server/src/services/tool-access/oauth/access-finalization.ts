@@ -16,6 +16,7 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { mayChangeSharedContent } from "../../owner-only-shared-content.js";
 
 type Dependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
@@ -411,6 +412,11 @@ async function finalizeOAuthAccess(
           )
         : [],
     );
+    // Nobody chose who gets it. Without the right to share it, it keeps the agents it has.
+    const shares = await db.select({ targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+      .from(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.companyId, companyId), eq(toolConnectionInstalls.connectionId, connection.id)));
+    const defaultAccess: FinishToolApp["access"] = shares.some((share) => share.targetType === "company") || await mayChangeSharedContent(db, companyId)
+      ? "all_agents" : { agentIds: shares.map((share) => share.targetId) };
     const finished = await finishGalleryAppConnection(
       companyId,
       connection.id,
@@ -421,12 +427,12 @@ async function finalizeOAuthAccess(
           .map((entry) => entry.id),
         access: setupAccess ?? (requestingAgentId
           ? { agentIds: [requestingAgentId] }
-          : "all_agents"),
+          : defaultAccess),
         preserveExistingAccess: Boolean(requestingAgentId),
       },
       actor,
     );
-    if (!setupAccess) await db
+    if (!setupAccess && (requestingAgentId || defaultAccess === "all_agents")) await db
       .insert(toolConnectionInstalls)
       .values({
         companyId,
