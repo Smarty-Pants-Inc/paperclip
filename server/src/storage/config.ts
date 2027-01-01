@@ -59,6 +59,8 @@ export interface WorkspaceDeltaSaveConfig {
   maxAgeMs: number;
   /** With `beside`: whether this server reads each pair back and compares it. */
   compares: boolean;
+  /** So much a comparison may write to this server's disk, on average. After each one the next waits that long. */
+  compareBytesPerSecond: number;
 }
 
 export function loadWorkspaceDeltaSaves(env: NodeJS.ProcessEnv = process.env): WorkspaceDeltaSaveConfig {
@@ -75,7 +77,8 @@ export function loadWorkspaceDeltaSaves(env: NodeJS.ProcessEnv = process.env): W
   if (repositories.some(item => item !== "*" && !/^[^/\s]+\/[^/\s]+$/.test(item))) throw new Error(`${name}_REPOSITORIES must be comma-separated owner/name, or *`);
   const compares = env[`${name}_COMPARE`]?.trim() ?? "on";
   if (compares !== "on" && compares !== "off") throw new Error(`${name}_COMPARE must be on or off`);
-  return { mode, companyIds, repositories, compares: compares === "on", maxSaves: whole("MAX_SAVES", 10, 100), maxAgeMs: whole("MAX_HOURS", 24, 47) * 3_600_000 };
+  return { mode, companyIds, repositories, compares: compares === "on", compareBytesPerSecond: whole("COMPARE_MB_PER_SECOND", 10, 1_000) * 1_000_000,
+    maxSaves: whole("MAX_SAVES", 10, 100), maxAgeMs: whole("MAX_HOURS", 24, 47) * 3_600_000 };
 }
 
 export interface StorageConfig {
