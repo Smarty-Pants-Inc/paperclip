@@ -27,7 +27,7 @@ export async function assertAgentDeletesNoTaskRecord(tx: Pick<Db, "select">, tas
   for (const [kind, lookup] of Object.entries(lookups)) if ((await lookup()).length > 0) kept.push(kind);
   if (kept.length === 0) return;
   throw forbidden(
-    "Only a person who is signed in can delete a task that already has messages, cards, files, documents, work products or runs, because that erases its record. Cancel the task instead: that keeps everything.",
+    "This account can't delete a task that already has messages, cards, files, documents, work products or runs, because that erases its record. Cancel the task instead: that keeps everything.",
     { code: "task_record_kept", kept },
   );
 }

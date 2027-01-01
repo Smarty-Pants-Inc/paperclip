@@ -76,7 +76,7 @@ child.on("exit", (code) => process.exit(code ?? 0));
 
 /** A signed-in person's own cookies. Each call names a fixed label; a failure reports only that label and the HTTP
  * status, never the path (which can hold an invite token), a cookie or the answer's body. */
-export function client(base: string, name: string) {
+function client(base: string, name: string) {
   const cookies = new Map<string, string>();
   return async function req<T = any>(label: string, method: string, url: string, body?: unknown): Promise<T> {
     let res: Response;
