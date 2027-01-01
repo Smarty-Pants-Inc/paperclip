@@ -82,7 +82,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { OVERTAKEN_BY_PERSON, confirmationOfOlderPlan, confirmationWrittenAfter, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
+import { OVERTAKEN_BY_PERSON, confirmationOfOlderPlan, confirmationStoppedByGiver, confirmationWrittenOver, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
 import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
 import { heardBlockedQuestion, scopeWaitingAnswer, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
@@ -825,7 +825,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
       const confirmation = payload.interactionStatus === "accepted" && ["request_confirmation", "request_checkbox_confirmation"].includes(response.source.interactionKind);
       if (confirmation) {
-        const [card] = await tx.select({ older: confirmationOfOlderPlan, overtaken: confirmationWrittenAfter }).from(issueThreadInteractions)
+        const [card] = await tx.select({ older: confirmationOfOlderPlan, overtaken: sql<boolean>`(${confirmationWrittenOver(companyId, issueId, "heard")} OR ${confirmationStoppedByGiver(companyId, issueId)})` }).from(issueThreadInteractions)
           .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, response.source.interactionId)));
         if (card?.older) return null;
         if (card?.overtaken) return "overtaken";
@@ -964,7 +964,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     async leaveOvertakenConfirmation({ companyId, issueId, wakeId, agentId, interactionId, now }) {
       if (!await this.cancelDeferredWake({ companyId, wakeId, agentId, reason: OVERTAKEN_BY_PERSON, now })) return;
       await tellConfirmationEnded(tx, { companyId, issueId, interactionId,
-        line: "Your yes wasn't carried out: you wrote after it, and the task was then completed. Write here if it should still be done." });
+        line: "Your yes wasn't carried out: you wrote or pressed Stop after it, and the task was then completed. Write here if it should still be done." });
     },
 
     async reopenIssue({ companyId, issueId, status = "todo", confirmationId }) {

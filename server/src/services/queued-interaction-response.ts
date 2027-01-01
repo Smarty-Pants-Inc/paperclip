@@ -140,7 +140,8 @@ export function settledConfirmation(companyId: string, issueId: string) {
       AND settled.finished_at >= issue_thread_interactions.resolved_at))`;
 }
 
-const namesCard = (run: SQL) => sql`(${run}.context_snapshot->>'interactionId' = issue_thread_interactions.id::text
+// Never NULL: most runs name no card, and NOT of an unknown would drop them.
+const namesCard = (run: SQL) => sql`(coalesce(${run}.context_snapshot->>'interactionId' = issue_thread_interactions.id::text, false)
   OR coalesce(${run}.context_snapshot->'interactionIds' ? issue_thread_interactions.id::text, false))`;
 
 /** A run has brought the card, a turn has used it up, or the person has called it off: by a Stop of a run that brought it, by Cancelled or by
@@ -208,6 +209,32 @@ const lastStopAt = (companyId: string, issueId: string) => sql`(SELECT max(coale
   FROM heartbeat_runs stopped WHERE stopped.company_id = ${companyId} AND stopped.context_snapshot->>'issueId' = ${issueId}
     AND (stopped.result_json->'personStop' IS NOT NULL OR stopped.result_json->>'cancelledByActorType' IN ('user', 'board'))
     AND stopped.result_json#>>'{cancellation,source}' IS DISTINCT FROM 'queued_message')`;
+/** The person who gave the yes pressed Stop on a turn of the task after it. As with an answer to a question, that holds it until this person's next
+ * step (holdStoppedAnswers), and another person's Stop doesn't. */
+export function confirmationStoppedByGiver(companyId: string, issueId: string) {
+  const giver = sql`issue_thread_interactions.resolved_by_user_id`;
+  return sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_runs stopped WHERE stopped.company_id = ${companyId} AND stopped.context_snapshot->>'issueId' = ${issueId}
+    AND stopped.result_json#>>'{cancellation,source}' IS DISTINCT FROM 'queued_message' AND greatest(
+      (stopped.result_json#>>ARRAY['personStop', 'byUser', ${giver}])::timestamptz,
+      CASE WHEN stopped.result_json#>>'{personStop,lastUserId}' = ${giver} THEN (stopped.result_json#>>'{personStop,lastPressedAt}')::timestamptz END,
+      CASE WHEN stopped.result_json#>>'{personStop,userId}' = ${giver} THEN (stopped.result_json#>>'{personStop,requestedAt}')::timestamptz END,
+      CASE WHEN stopped.result_json->>'cancelledByUserId' = ${giver} THEN coalesce((stopped.result_json#>>'{cancellation,recordedAt}')::timestamptz, stopped.finished_at) END
+    ) > issue_thread_interactions.resolved_at)`;
+}
+/** The person who gave the yes has written since. `waits`: that message still waits for its turn, which takes the yes along. `heard`: a turn that didn't
+ * have the yes has ended well after it. So it can have changed or replaced the work already, and the yes may not come after it by itself. */
+export function confirmationWrittenOver(companyId: string, issueId: string, how: "waits" | "heard") {
+  return sql<boolean>`EXISTS (SELECT 1 FROM issue_comments said WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND ${fromPerson}
+    AND said.author_user_id = issue_thread_interactions.resolved_by_user_id AND said.created_at > issue_thread_interactions.resolved_at AND ${how === "waits"
+      ? sql`EXISTS (SELECT 1 FROM agent_wakeup_requests waiting WHERE waiting.company_id = ${companyId} AND waiting.status = 'deferred_issue_execution' AND waiting.run_id IS NULL
+          AND waiting.payload->>'issueId' = ${issueId} AND waiting.payload->'preDispatchInputOnly' IS DISTINCT FROM 'true'::jsonb
+          AND (waiting.payload->>'commentId' = said.id::text OR coalesce(waiting.payload->'wakeCommentIds' ? said.id::text, false)
+            OR coalesce(waiting.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? said.id::text, false)))`
+      : sql`EXISTS (SELECT 1 FROM heartbeat_runs hearing WHERE hearing.company_id = ${companyId} AND hearing.context_snapshot->>'issueId' = ${issueId} AND hearing.status = 'succeeded'
+          AND hearing.finished_at > said.created_at AND hearing.context_snapshot->>'contextCompactionRequestId' IS NULL AND hearing.context_snapshot->>'goalControlRequestId' IS NULL
+          AND hearing.context_snapshot->'resumeSessionGoalHeartbeat' IS DISTINCT FROM 'true'::jsonb AND NOT ${namesCard(sql`hearing`)})`})`;
+}
+
 /** When a person last wrote on the task, stopped a turn of it or closed it. */
 const lastWordAt = (companyId: string, issueId: string) => sql`greatest(
   (SELECT max(said.created_at) FROM issue_comments said WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND ${fromPerson}),
@@ -220,11 +247,6 @@ export function confirmationOvertaken(companyId: string, issueId: string, runId?
   return sql<boolean>`coalesce(${lastWordAt(companyId, issueId)} > greatest(issue_thread_interactions.resolved_at, (SELECT max(had.created_at) FROM heartbeat_runs had
     WHERE had.company_id = ${companyId} AND had.context_snapshot->>'issueId' = ${issueId} AND ${namesCard(sql`had`)} ${runId ? sql`AND had.id <> ${runId}` : sql``})), false)`;
 }
-/** The person who gave the yes wrote after it. */
-export const confirmationWrittenAfter = sql<boolean>`EXISTS (SELECT 1 FROM issue_comments said WHERE said.company_id = issue_thread_interactions.company_id
-  AND said.issue_id = issue_thread_interactions.issue_id AND said.author_user_id = issue_thread_interactions.resolved_by_user_id AND ${fromPerson}
-  AND said.created_at > issue_thread_interactions.resolved_at)`;
-
 /** What an opening run is told about each accepted confirmation of its task. A card in none of the lists is given as any other decision. */
 export type ConfirmationTurns = {
   /** This run was started for it, or an earlier attempt of this run had it. */
@@ -243,8 +265,8 @@ export type ConfirmationTurns = {
 
 /**
  * Each run records its answer on its context, and a card it takes along on `interactionIds`. A yes that isn't this run's own comes along
- * - with a message that its person wrote after it, whether its own start fell or still waits: that message can change or end the work, and has to be
- *   read together with the yes, before any turn of the yes's own;
+ * - with the next step of the person who gave it, a message written after it or a Retry, whether its own start fell or still waits: a message can
+ *   change or end the work, and has to be read together with the yes, before any turn of the yes's own;
  * - with the server's own repeat of the start that fell, while nobody has said anything since.
  * Nothing else sets it off: no other person's message, no agent's, and no other automatic turn. After seven days nothing takes it along. `personId`
  * is whom the run works for (null: it carries out none).
@@ -262,13 +284,16 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
   const word = personId && input.commentIds?.length ? sql<boolean>`EXISTS (SELECT 1 FROM issue_comments said
     WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND said.id IN ${input.commentIds} AND said.author_user_id = ${personId} AND ${fromPerson}
       AND said.created_at > issue_thread_interactions.resolved_at)` : sql<boolean>`false`;
+  const retried = sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_runs run JOIN agent_wakeup_requests pressed ON pressed.id = run.wakeup_request_id AND pressed.company_id = run.company_id
+    WHERE run.id = ${runId} AND run.company_id = ${companyId} AND pressed.reason = 'task_retry' AND pressed.requested_by_actor_type = 'user'
+      AND pressed.requested_by_actor_id = issue_thread_interactions.resolved_by_user_id AND pressed.requested_at > issue_thread_interactions.resolved_at)`;
   // A failed turn's own repeat can fail before it has its cards. So look at the turns before it, too.
   const repeated = personId && input.repeatsRunId ? sql<boolean>`EXISTS (WITH RECURSIVE tried AS (
       SELECT run.id, run.retry_of_run_id, run.context_snapshot, 1 AS n FROM heartbeat_runs run WHERE run.id = ${input.repeatsRunId} AND run.company_id = ${companyId}
       UNION ALL SELECT run.id, run.retry_of_run_id, run.context_snapshot, tried.n + 1 FROM heartbeat_runs run JOIN tried ON run.company_id = ${companyId} AND tried.n < 8
         AND run.id::text = coalesce(tried.retry_of_run_id::text, tried.context_snapshot#>>'{nativeStatusRetry,sourceRunId}'))
     SELECT 1 FROM tried WHERE ${namesCard(sql`tried`)}) AND NOT ${confirmationOvertaken(companyId, issueId, runId)}` : sql<boolean>`false`;
-  const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, repeated, past: confirmationHadItsTurn(companyId, issueId),
+  const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, retried, repeated, past: confirmationHadItsTurn(companyId, issueId),
     gone: sql<boolean>`(${confirmationOfOlderPlan} OR ${confirmationIsOld} AND NOT ${live})`, old: confirmationIsOld,
     fell: confirmationStartFell(companyId, issueId, false), heard: confirmationStartFell(companyId, issueId, true), askedIn: confirmationAskedIn, worksFor: confirmationWorksFor,
   }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
@@ -279,7 +304,7 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
     if (input.ownIds.includes(card.id)) take("own");
     else if (row.past || row.gone || row.heard && !row.fell) turns.past.push(card.id);
     else if (!row.live && !row.fell) continue;
-    else if (!row.old && (row.word && card.resolvedByUserId === personId && !row.running
+    else if (!row.old && ((row.word || row.retried) && card.resolvedByUserId === personId && !row.running
       || !row.live && row.repeated && [card.resolvedByUserId, row.worksFor].includes(personId))
       && confirmationIsReadable(card) && modeCarries(input.mode, row.askedIn, card)) take("bring");
     else turns[row.live ? "later" : "held"].push(card.id);
@@ -303,13 +328,16 @@ export async function confirmationStartEnded(db: Pick<Db, "select">, run: { id: 
   if (typeof issueId !== "string" || typeof interactionId !== "string" || context.interactionStatus !== "accepted"
     || !["issue.interaction.accept", "issue.interaction_continuation_recovery"].includes(String(context.source))) return null;
   const [card] = await db.select({ older: confirmationOfOlderPlan, past: confirmationHadItsTurn(run.companyId, issueId, run.id),
-    stopped: sql<boolean>`coalesce(${lastStopAt(run.companyId, issueId)} > issue_thread_interactions.resolved_at, false)` }).from(issueThreadInteractions).where(and(
+    stopped: confirmationStoppedByGiver(run.companyId, issueId), heard: confirmationWrittenOver(run.companyId, issueId, "heard"), waits: confirmationWrittenOver(run.companyId, issueId, "waits") }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, interactionId), wakeBearingConfirmation));
   return card?.older ? { reason: "Cancelled because the Plan has a newer revision than the one that was approved; the new one needs a new approval",
       line: "Your yes wasn't carried out: the Plan has changed since. The new version needs a new yes." }
     : card?.past ? { reason: "Cancelled because the approved work has had its turn, or a person has called it off", line: null }
-    : card?.stopped ? { reason: "Cancelled because a person pressed Stop after this approval; it waits for a new message",
-      line: "Your yes wasn't carried out: somebody pressed Stop after it. Write here if it should still be done." } : null;
+    : card?.waits ? { reason: "Cancelled because the person wrote after this approval; that message's turn takes it along", line: null }
+    : card?.stopped ? { reason: "Cancelled because the person pressed Stop after this approval; it waits for that person's next step",
+      line: "Your yes waits: you pressed Stop after it. Write here if it should go on." }
+    : card?.heard ? { reason: "Cancelled because the person wrote after this approval, and another turn has answered since; it waits for that person's next step",
+      line: "Your yes waits: you have written something since. Write here if it should still be done." } : null;
 }
 
 /** One line on the task for a yes whose own start ended without a turn, so that it doesn't vanish without a word. */

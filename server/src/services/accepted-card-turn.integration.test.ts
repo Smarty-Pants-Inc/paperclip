@@ -19,7 +19,7 @@ const check = "First read what the previous turn did.";
 const reopened = "Reopened to carry out your yes";
 const past = "Don't start their work again unless a newer message asks for it.";
 const waits = "Say in your reply that it still waits for";
-const lastWord = "They have the last word.";
+const lastWord = "it has the last word.";
 
 // The fixture records actual provider openings from Runner. Seed the boundary left by
 // the interrupted turn, not the decision, its wake, the successor, or its prompt.
@@ -259,7 +259,7 @@ describe("a confirmation has one executing turn", () => {
     await t.settle("listed");
     await t.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date(), error: "The start fell" }).where(eq(agentWakeupRequests.id, (await a.wake()).id));
     await t.drain();
-    const given = async () => (await t.turns()).map(turn => /This turn owns these accepted confirmations: ([^.]+)\./.exec(turn.text)?.[1] ?? null);
+    const given = async () => (await t.turns()).map(turn => /(?:This turn owns these accepted confirmations|that work hasn't been carried out): ([^.]+)\./.exec(turn.text)?.[1] ?? null);
     expect(await given()).toEqual([b.id]);
     expect((await t.turns())[0]?.text).toContain(waits);
     await t.message();
@@ -267,8 +267,8 @@ describe("a confirmation has one executing turn", () => {
     expect(await given()).toEqual([b.id, a.id]);
   }, 120_000);
 
-  it("she presses Stop, says yes, and only then that turn ends; or somebody sends a waiting entry now: the yes's own turn goes at once", async () => {
-    for (const how of ["Stop, then yes", "send now"]) {
+  it.each(["Stop, then yes", "send now"])("%s: a yes after the Stop, or sent now, isn't held, and its own turn goes at once", async how => {
+    {
       const t = await scenario(false, 1, true);
       const pressed = new Date(Date.now() - 1_000);
       const card = await t.decide();
@@ -448,7 +448,8 @@ describe("a confirmation has one executing turn", () => {
     const [hers, ...more] = (await t.turns()).slice(before);
     // The fixture takes a finished task up again, so the server can add a turn of its own. It has nothing of the yes.
     expect(more.filter(turn => turn.text.includes(check) || turn.text.includes(leave))).toEqual([]);
-    for (const part of [words, check, card.id, lastWord, said.id]) expect(hers?.text).toContain(part);
+    for (const part of [words, check, card.id, lastWord]) expect(hers?.text).toContain(part);
+    expect(hers?.text).not.toContain("This turn owns these accepted confirmations");
     expect(hers?.text).not.toContain(leave);
     expect((await t.runs()).slice(runs).filter(run => run.contextSnapshot?.interactionId === card.id)).toEqual([]);
     expect(await t.notes()).toHaveLength(0);
@@ -463,7 +464,7 @@ describe("a confirmation has one executing turn", () => {
     await t.heartbeat.drainActiveRunExecutions();
     expect(await t.status()).toBe("done");
     expect(await t.notes()).toHaveLength(0);
-    expect(await t.lines()).toEqual([expect.stringContaining("you wrote after it")]);
+    expect(await t.lines()).toEqual([expect.stringContaining("you wrote or pressed Stop after it")]);
     const before = (await t.turns()).length;
     await t.db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, t.issueId));
     await t.message();
@@ -472,16 +473,27 @@ describe("a confirmation has one executing turn", () => {
     expect((await card.wake()).status).toBe("cancelled");
   }, 120_000);
 
-  it("her later message went into the turn that worked, and the task stays open: the yes's own turn names that message as the last word", async () => {
-    const t = await scenario(false, 1, true);
-    const card = await t.decide();
-    const said = await t.say("Only March, please.");
-    await t.settle("listed");
-    await t.drain();
-    const own = (await t.turns()).at(-1)!;
-    expect((await t.runs()).at(-1)?.contextSnapshot?.interactionId).toBe(card.id);
-    for (const part of [check, lastWord, said.id]) expect(own.text).toContain(part);
-  }, 120_000);
+  it("her later message went into the turn that worked, and the task stays open: the yes's own start doesn't come after it, one line says so, and her next message or her Retry brings the yes", async () => {
+    for (const next of ["message", "Retry"]) {
+      const t = await scenario(false, 1, true);
+      const card = await t.decide();
+      await t.say("I'd rather have something else: only March, please.");
+      await t.settle("listed");
+      const before = (await t.turns()).length;
+      await t.drain();
+      await t.age(card.id);
+      await t.sweep();
+      expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toEqual([]);
+      expect(await t.lines()).toEqual([expect.stringContaining("you have written something since")]);
+      if (next === "message") await t.message();
+      else await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "on_demand", triggerDetail: "manual", reason: "task_retry", requestedByActorType: "user", requestedByActorId: t.person,
+        status: "completed", payload: { issueId: t.issueId } }).returning().then(async ([pressed]) => {
+          const [run] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "queued", invocationSource: "on_demand", responsibleUserId: t.person, wakeupRequestId: pressed!.id, contextSnapshot: { issueId: t.issueId } }).returning();
+          expect(await confirmationTurns(t.db, { companyId: t.companyId, issueId: t.issueId, runId: run!.id, personId: t.person, mode: "standard", ownIds: [] })).toMatchObject({ bring: [card.id] });
+        });
+      if (next === "message") { await t.drain(); expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1); }
+    }
+  }, 180_000);
 
   it.each(["its start waits", "its start fell", "its start fell and she writes", "its next try is due"])("a newer revision of the Plan needs a new yes: %s, and the older one starts nothing", async when => {
     const t = await scenario(false, 1, true);
@@ -509,7 +521,7 @@ describe("a confirmation has one executing turn", () => {
     expect((await t.runs()).slice(runs).filter(run => run.contextSnapshot?.interactionId === plan.id && run.status !== "cancelled")).toEqual([]);
   }, 120_000);
 
-  it.each(["she", "another member"])("%s presses Stop on the turn in front while the yes waits: nothing starts by itself, and her next message brings it", async who => {
+  it.each(["she", "another member"])("%s presses Stop on the turn in front while her yes waits: her own Stop holds it until her next message, and one line says so; another member's doesn't", async who => {
     const t = await scenario(false, 1, true);
     const card = await t.decide();
     const before = (await t.turns()).length;
@@ -518,11 +530,13 @@ describe("a confirmation has one executing turn", () => {
     await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
     await t.age(card.id);
     await t.sweep();
-    expect(await t.turns()).toHaveLength(before);
-    expect(await t.lines()).toEqual([expect.stringContaining("somebody pressed Stop after it")]);
-    await t.message();
-    await t.drain();
-    expect((await t.turns()).slice(before).map(turn => turn.text.includes(check))).toEqual([true]);
+    if (who === "she") {
+      expect(await t.turns()).toHaveLength(before);
+      expect(await t.lines()).toEqual([expect.stringContaining("you pressed Stop after it")]);
+      await t.message();
+      await t.drain();
+    } else expect(await t.lines()).toEqual([]);
+    expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
   }, 120_000);
 
   it.each(["nobody has said anything", "another member wrote", "a person pressed Stop"])("the server repeats the start that fell only while nobody has spoken: %s", async since => {
@@ -569,7 +583,7 @@ describe("a confirmation has one executing turn", () => {
     const brought = (await t.runs()).filter(run => run.status === "succeeded" && ((run.contextSnapshot?.confirmationTurns as { bring?: string[] } | undefined)?.bring ?? []).includes(card.id));
     expect(brought).toEqual([]);
     expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
-    expect(await t.lines()).toEqual([expect.stringContaining("you wrote after it")]);
+    expect(await t.lines()).toEqual([expect.stringContaining("you wrote or pressed Stop after it")]);
   }, 120_000);
 
   it.each(["a card", "a Plan"])("%s from more than a week ago: no turn takes the yes along, not with her own message either", async kind => {
