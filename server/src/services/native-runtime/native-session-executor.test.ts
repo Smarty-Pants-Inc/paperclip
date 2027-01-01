@@ -3610,7 +3610,7 @@ describe("remote provider pack manifest", () => {
       providerSessionId: null, activeProviderTurnId: null, config: { provider: "opencode", driver: "opencode_server" } };
     const suspendedState = durableRunnerState({ runId: remoteExecution.binding.runId, runnerInstanceId: "bundled-image-runner",
       environmentLeaseId: "lease", normalizedSessionId: remoteExecution.session.normalizedSessionId }, "suspended");
-    const syncOut = vi.fn(async (operations: Array<{ files: Array<{ kind: string; sourcePath: string; targetPath: string }> }>) => {
+    const syncOut = vi.fn(async (operations: Array<{ files: Array<{ kind: string; targetPath: string }> }>) => {
       if (checkpointReadResets > 0 && operations.some(operation => operation.files.some(file => file.targetPath.includes("/.pending-")))) {
         checkpointReadResets--;
         throw Object.assign(new Error("write ECONNRESET"), { code: "ECONNRESET" });
@@ -3620,12 +3620,6 @@ describe("remote provider pack manifest", () => {
           await mkdir(file.targetPath, { recursive: true });
           await writeFile(join(file.targetPath, "runner-state.json"), JSON.stringify(suspendedState));
           await writeFile(join(file.targetPath, "codex-provider-state.json"), JSON.stringify(providerState));
-        } else if (file.sourcePath.endsWith("/codex-provider-state.json")) {
-          if (inspectionResets > 0 && inspectionReset === "codex-provider-state.json") {
-            inspectionResets--;
-            throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
-          }
-          await writeFile(file.targetPath, JSON.stringify(providerState), { mode: 0o600 });
         } else { await mkdir(dirname(file.targetPath), { recursive: true }); await writeFile(file.targetPath, "qualified launch fixture"); }
       }
     });
@@ -3659,7 +3653,8 @@ describe("remote provider pack manifest", () => {
     }
     const execute = vi.fn(async (command: { command: string; args?: string[] }) => {
       const script = command.args?.[1] ?? "";
-      if (inspectionResets > 0 && inspectionReset === "runner-state.json" && script.includes("base64 <") && script.includes(inspectionReset)) {
+      if (inspectionResets > 0 && inspectionReset && script.includes("base64 <") && script.includes(inspectionReset)
+        && (inspectionReset === "runner-state.json" || !script.includes("runner-state.json"))) {
         inspectionResets--;
         throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
       }
@@ -3671,7 +3666,8 @@ describe("remote provider pack manifest", () => {
         durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
         providerPacks: [{ root: "/opt/paperclip-runner/provider-pack", manifest: installed, immutable: true }],
       }) : firstDurable && command.args?.[1]?.startsWith("const os=require") ? JSON.stringify({ home: "/home/runtime-account", uid: 1000 })
-        : firstDurable && script.includes("base64 <") ? Buffer.from(JSON.stringify(suspendedState)).toString("base64") : "",
+        : firstDurable && command.args?.[1]?.includes("base64 <") ? Buffer.from(JSON.stringify(command.args[1].includes("codex-provider-state.json")
+          && !command.args[1].includes("runner-state.json") ? providerState : suspendedState)).toString("base64") : "",
       };
     });
     try {
@@ -10062,13 +10058,6 @@ type LeaseCoordinator = {
   leaseExpiresAt: Date | null;
   resultId: string | null;
 };
-
-function mergedLeaseMetadata(metadata: unknown) {
-  const stamp = new PgDialect().sqlToQuery(metadata as SQL);
-  expect(stamp.sql).toBe(`coalesce("environment_leases"."metadata", '{}'::jsonb) || $1::jsonb`);
-  expect(stamp.params).toHaveLength(1);
-  return JSON.parse(stamp.params[0] as string);
-}
 
 function leaseDb(
   boundExecution: NativeExecutionInput = execution,
@@ -24367,6 +24356,8 @@ describe("runnerd provider runtime wiring", () => {
             ? "codex-cli 0.177.4"
           : script.includes("base64") && script.includes("runner-state.json")
             ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+          : script.includes("base64")
+            ? Buffer.from(JSON.stringify(providerState)).toString("base64")
             : script.includes("cat --")
               ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
               : "",
@@ -24394,9 +24385,7 @@ describe("runnerd provider runtime wiring", () => {
         environmentId: "environment",
         leaseId: sourceIdentity.environmentLeaseId,
         providerKey: "daytona",
-        runner: { execute, syncIn: vi.fn(async () => undefined),
-          syncOut: providerStateTransfer("/workspace", sourceIdentity.normalizedSessionId, (_source, target) =>
-            writeFile(target, JSON.stringify(providerState), { mode: 0o600 })) },
+        runner: { execute, syncIn: vi.fn(async () => undefined) },
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
       } as never,
@@ -24599,6 +24588,8 @@ describe("runnerd provider runtime wiring", () => {
               ? "codex-cli 0.177.4"
             : script.includes("base64") && script.includes("runner-state.json")
               ? Buffer.from(JSON.stringify(sourceRunnerState)).toString("base64")
+            : script.includes("base64")
+              ? Buffer.from(JSON.stringify(providerState)).toString("base64")
               : script.includes("cat --")
                 ? `nonce\n929\n2026-09-19T10:00:00.000Z\n${sourceIdentity.runnerInstanceId}\nlinux:abcd-1234:100\n`
                 : "",
@@ -24626,9 +24617,7 @@ describe("runnerd provider runtime wiring", () => {
           environmentId: "environment",
           leaseId: sourceIdentity.environmentLeaseId,
           providerKey: "daytona",
-          runner: { execute, syncIn: vi.fn(async () => undefined),
-            syncOut: providerStateTransfer("/workspace", sourceIdentity.normalizedSessionId, (_source, target) =>
-              writeFile(target, JSON.stringify(providerState), { mode: 0o600 })) },
+          runner: { execute, syncIn: vi.fn(async () => undefined) },
           effectiveCapabilities: { runnerWebSocketIngress: true },
           sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
         } as never,
@@ -28694,8 +28683,7 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: priorIdentity.environmentLeaseId, providerKey: "daytona", reusableLeaseConfigured: true,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
-        runner: { execute: remoteExecute, syncIn,
-          syncOut: providerStateTransfer(remoteCwd, current.session.normalizedSessionId!, (source, target) => cp(source, target)) },
+        runner: { execute: remoteExecute, syncIn },
         getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
           secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }], generation: "1", refresh: vi.fn(), close: vi.fn(async () => undefined) }),
       } as never,
@@ -31418,8 +31406,7 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: "lease-created", providerKey: "daytona", reusableLeaseConfigured: true,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-created" },
-        runner: { execute: remoteExecute, syncIn,
-          syncOut: providerStateTransfer(remoteCwd, current.session.normalizedSessionId!, (source, target) => cp(source, target)) },
+        runner: { execute: remoteExecute, syncIn },
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
@@ -31445,12 +31432,12 @@ describe("runnerd provider runtime wiring", () => {
         createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
       expect(await readFile(join(remoteSession, "filesystem/codex-home/sentinel.txt"), "utf8")).toBe("retained provider home");
-      const leaseWrites = updates.filter(update => update.table === environmentLeases);
-      expect(leaseWrites).toHaveLength(1);
-      expect(mergedLeaseMetadata(leaseWrites[0]!.values.metadata)).toEqual({ nativeHarnessBackup: expect.objectContaining({
-        normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId,
-        sourceProviderLeaseId: "prior-sandbox", authorizedProviderLeaseId: "sandbox-created",
-      }) });
+      expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
+        values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
+          normalizedSessionId: current.session.normalizedSessionId, runnerInstanceId,
+          sourceProviderLeaseId: "prior-sandbox", authorizedProviderLeaseId: "sandbox-created",
+        }) } }),
+      })]);
     } else {
       await expect(options.prepareExternalRunnerState()).rejects.toThrow("backup_without_reusable_lease");
       expect(syncIn).not.toHaveBeenCalled();
@@ -31563,8 +31550,7 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured: false,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
-        runner: { execute: remoteExecute, syncIn,
-          syncOut: providerStateTransfer(remoteCwd, current.session.normalizedSessionId!, (source, target) => cp(source, target)) },
+        runner: { execute: remoteExecute, syncIn },
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
@@ -31641,11 +31627,9 @@ describe("runnerd provider runtime wiring", () => {
       expect(existsSync(join(remoteSession, "runtime-context.json"))).toBe(false);
       await expect(options.archiveExternalRunnerState({ archiveKey: "a".repeat(24) })).resolves.toEqual(runnerState);
       expect(existsSync(join(remoteSession, "runner/runner-state.json"))).toBe(false);
-      const leaseWrites = updates.filter(update => update.table === environmentLeases);
-      expect(leaseWrites).toHaveLength(1);
-      expect(mergedLeaseMetadata(leaseWrites[0]!.values.metadata)).toEqual({ nativeHarnessBackup: expect.objectContaining({
-        sourceProviderLeaseId: "sandbox-previous", authorizedProviderLeaseId: "sandbox-own",
-      }) });
+      expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
+        values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
+          sourceProviderLeaseId: "sandbox-previous", authorizedProviderLeaseId: "sandbox-own" }) } }) })]);
     } else if (left === "the session of this run") {
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(syncIn).not.toHaveBeenCalled();
@@ -31875,7 +31859,10 @@ describe("runnerd provider runtime wiring", () => {
       expect(leaseWrites).toHaveLength(idleWarm ? 2 : 1);
       // Fork: the last write merges just the backup stamp into current metadata,
       // preserving any handoff that arrived while the backup was restored.
-      expect(mergedLeaseMetadata(leaseWrites.at(-1)!.values.metadata)).toEqual({ nativeHarnessBackup: expect.objectContaining({
+      const stamp = new PgDialect().sqlToQuery(leaseWrites.at(-1)!.values.metadata as SQL);
+      expect(stamp.sql).toBe(`coalesce("environment_leases"."metadata", '{}'::jsonb) || $1::jsonb`);
+      expect(stamp.params).toHaveLength(1);
+      expect(JSON.parse(stamp.params[0] as string)).toEqual({ nativeHarnessBackup: expect.objectContaining({
         normalizedSessionId: current.session.normalizedSessionId, sourceProviderLeaseId: "prior-sandbox",
         authorizedProviderLeaseId: "sandbox-created" }) });
       // The idle source is claimed first: its reuse scope moves into a superseded
@@ -32177,9 +32164,21 @@ describe("runnerd provider runtime wiring", () => {
       if (command.args?.[2] === "paperclip-runner-recovery-check" && ["interrupted_bootstrap_unprepared_unrecorded",
         "interrupted_bootstrap_connected_checkpoint_proven"].includes(scenario)) return {
         exitCode: 45, timedOut: false, stdout: "", stderr: "" };
+      if (command.args?.[1]?.includes("base64") && scenario.startsWith("interrupted_bootstrap_unopened")
+        && command.args[1].includes("codex-provider-state.json") && !command.args[1].includes("runner-state.json")) return {
+        exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify({
+          schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "prepared", threadId: null, providerSessionId: null,
+          activeProviderTurnId: scenario.endsWith("_active_turn") ? "turn-in-progress" : null, ambiguousTurnStartPending: false,
+          config: { provider: "codex", driver: "codex_app_server" } })).toString("base64"),
+      };
       if (command.args?.[1]?.includes("base64") && scenario === "suspended_ambiguous_turn_start") {
         // A per-turn Runner suspended after its first turn.start timed out.
-        return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify({
+        const providerOnly = !command.args[1].includes("runner-state.json");
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(providerOnly ? {
+          schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId: "retained-provider-thread",
+          providerSessionId: null, activeProviderTurnId: null, ambiguousTurnStartPending: true,
+          config: { provider: "codex", driver: "codex_app_server" },
+        } : {
           runnerInstanceId: "runner-new-in-retained-workspace", normalizedSessionId: execution.session.normalizedSessionId,
           runId: execution.binding.runId, lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null,
         })).toString("base64") };
@@ -32231,17 +32230,7 @@ describe("runnerd provider runtime wiring", () => {
           secretHeaders: [{ name: "Authorization", value: "fixture-ingress-secret" }], generation: "1",
           refresh: vi.fn(), close: vi.fn(async () => undefined) }),
         sandboxLeaseAcquisition: { outcome, providerLeaseId: "sandbox-acquired", reason: outcome === "replacement" ? "not_found" : undefined },
-        runner: { execute: remoteExecute, syncIn,
-          syncOut: providerStateTransfer(remoteCwd, execution.session.normalizedSessionId!, async (_source, target) => {
-            const ambiguous = scenario === "suspended_ambiguous_turn_start";
-            if (!ambiguous && !scenario.startsWith("interrupted_bootstrap_unopened")) throw new Error("No provider state");
-            await writeFile(target, JSON.stringify({
-              schema: "paperclip.runner.codex-provider-state.v1", lifecycle: ambiguous ? "session_open" : "prepared",
-              threadId: ambiguous ? "retained-provider-thread" : null, providerSessionId: null,
-              activeProviderTurnId: scenario.endsWith("_active_turn") ? "turn-in-progress" : null, ambiguousTurnStartPending: ambiguous,
-              config: { provider: "codex", driver: "codex_app_server" },
-            }), { mode: 0o600 });
-          }) },
+        runner: { execute: remoteExecute, syncIn },
       } as never,
     });
     expect(backend).toBeDefined();

@@ -483,7 +483,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     });
 
     expect(result.persistedSharingPreference).toBeNull();
-    expect(result.sharingRefused).toBe(true);
+    expect(result.sharingRefused).toBe(true); // Fork design difference (Ruling C, signed)
     expect(result.vote.sharedWithLabs).toBe(false);
 
     const settings = await db
@@ -497,7 +497,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     });
   });
 
-  // A vote can opt in only after the instance has allowed sharing.
+  // Fork design difference (Ruling C, signed): a vote is shared only when the instance already allows sharing.
   async function allowInstanceSharing() {
     await instanceSettingsService(db).updateGeneral({ feedbackDataSharingPreference: "allowed" });
   }
@@ -517,7 +517,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
 
     expect(first.consentEnabledNow).toBe(true);
     expect(first.sharingEnabled).toBe(true);
-    expect(first.persistedSharingPreference).toBeNull();
+    expect(first.persistedSharingPreference).toBeNull(); // Fork design difference (Ruling C, signed)
     expect(first.vote.sharedWithLabs).toBe(true);
     expect(first.vote.sharedAt).toBeInstanceOf(Date);
     expect(first.vote.consentVersion).toBe("feedback-data-sharing-v1");

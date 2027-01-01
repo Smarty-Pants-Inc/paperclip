@@ -129,7 +129,6 @@ vi.mock("@/context/CompanyContext", () => ({
 vi.mock("@/context/DialogContext", () => ({
   useDialogActions: () => ({
     openNewAgent: vi.fn(),
-    setNewIssueAssigneeAgentId: vi.fn(),
   }),
 }));
 
