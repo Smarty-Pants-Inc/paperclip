@@ -4128,8 +4128,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (!(wake.payload?.executionWait && await getExecutionBlocker(db, wake.companyId, issueIdStr))) {
           await resumeSavedPersonWake(wake).catch(err => {
             if (err instanceof PersistedExecutionWaitRefusal) return;
-            scope.onError?.(err);
-            logger.warn({ err, requestId: wake.id }, "a text saved after a Stop could not start its turn");
+            // A refused write's error carries its values, and the worker logs what it is given. Neither gets the error itself.
+            const failure = "a text saved after a Stop could not start its turn";
+            scope.onError?.(new Error(`${failure} (request ${wake.id})`));
+            logger.warn({ requestId: wake.id }, failure);
           });
         }
         continue;

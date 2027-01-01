@@ -3,13 +3,15 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, asc, eq } from "drizzle-orm";
+import { inspect } from "node:util";
+import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
+import { logger } from "../middleware/logger.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -91,7 +93,8 @@ const support = await getEmbeddedPostgresTestSupport();
       description: "First text", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId });
 
     heartbeat = heartbeatService(db);
-    worker = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+    const workErrors: unknown[] = [];
+    worker = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { workErrors.push(error); } });
     await heartbeat.registerDeferredReceiptWork(worker, () => true).ready;
 
     const app = express();
@@ -156,13 +159,49 @@ const support = await getEmbeddedPostgresTestSupport();
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))))
       .map(wake => [wake.reason, (wake.payload?.executionWait as { reason?: string } | undefined)?.reason] as const)
       .sort(([left], [right]) => String(left).localeCompare(String(right)));
-    /** What the Stop does with the input that waits, for a press at the given time. */
-    const handBack = async (pressedAt: string) => {
+    /** Who the saved turn is for. */
+    const waitsFor = async () => (await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))))
+      .map(wake => wake.requestedByActorId);
+    /** What the Stop does with the input that waits, for a press at the given time. `lockedWakeIds`: all that this Stop has locked. */
+    const handBack = async (pressedAt: string, presser = userId, lockedWakeIds?: string[]) => {
       const [first] = await turns();
       await db.transaction(tx => returnQueuedStopInput(tx, { id: first!.id, companyId, agentId, issueId },
-        { userId, pressedAt }));
+        { userId: presser, pressedAt }, { lockedWakeIds }));
     };
-    return { issueId, waiting, handBack, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
+    /**
+     * A try that gave up before it began, as when another run still has the agent's files, and the retry that the
+     * server makes of it. `owed`: the wake behind the try is a saved text turn, and does not only give its reason.
+     */
+    const retryOfTry = async (owed: boolean) => {
+      const wakeId = randomUUID(), tryId = randomUUID(), now = new Date();
+      await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_text_changed", status: "cancelled", finishedAt: now,
+        payload: { issueId, ...(owed ? { mutation: "task_text_change" } : {}) } });
+      await db.insert(heartbeatRuns).values({ id: tryId, companyId, agentId, issueId, scopeKind: "issue", invocationSource: "automation",
+        triggerDetail: "system", status: "cancelled", finishedAt: now, wakeupRequestId: wakeId, responsibleUserId: userId,
+        errorCode: "agent_directory_busy", resultJson: { executionRecovery: { kind: "agent_directory_wait", providerWorkStarted: false },
+          cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, recordedAt: now.toISOString(),
+            reason: "Waiting for another run of this agent to finish with its files" } },
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_text_changed", dependencyBlockedInteraction: true } });
+      await db.update(issues).set({ status: "in_progress", executionRunId: tryId, executionLockedAt: now })
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      const retry = await heartbeat.scheduleBoundedRetry(tryId, { now, retryReason: "agent_directory_busy", delayMs: 0, maxAttempts: 1,
+        preserveWakeContext: true });
+      expect(retry).toMatchObject({ outcome: "scheduled" });
+      await heartbeat.promoteDueScheduledRetries(now);
+      await heartbeat.resumeQueuedRuns();
+      await settle();
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, tryId)));
+      return [run!.status, run!.errorCode];
+    };
+    /** The database refuses to write why the saved text turn waits. */
+    const refuseToWait = () => db.execute(sql.raw(`
+      create function refuse_wait() returns trigger language plpgsql as $$ begin raise exception 'no wait for now'; end $$;
+      create trigger refuse_wait before update on agent_wakeup_requests for each row
+        when (new.company_id = '${companyId}' and new.payload ? 'executionWait' and new.payload->>'mutation' = 'task_text_change')
+        execute function refuse_wait();`));
+    return { issueId, waiting, waitsFor, handBack, retryOfTry, refuseToWait, workErrors, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
   }
 
   const given = (run: { contextSnapshot: Record<string, unknown> | null }) =>
@@ -294,12 +333,57 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it("keeps the turn through my Stop when someone else changed the text too", async () => {
-    const { save, otherSaves, waiting, handBack, settle } = await fixture();
+    const { save, otherSaves, waiting, waitsFor, handBack, settle } = await fixture();
     await otherSaves({ title: "Their title" });
     await save({ description: "My text" });
     await handBack(new Date().toISOString());
     expect(await waiting()).toEqual([["issue_text_changed", undefined]]);
+    expect(await waitsFor()).toEqual(["other-person"]);
     await settle();
+  }, 60_000);
+
+  it.each([
+    ["their change is the first", true], ["their change is saved after my press", false],
+  ])("gives no turn once both who changed the text have pressed Stop, and %s", async (_order, theirsFirst) => {
+    const { save, agentSaves, otherSaves, waiting, handBack, settle, reasons } = await fixture();
+    if (theirsFirst) await otherSaves({ title: "Their title" });
+    await save({ description: "My text" });
+    const myPress = new Date().toISOString();
+    // Each press takes back what its own person had saved by then, whatever the other one saved since.
+    if (!theirsFirst) await expect.poll(() => new Date().toISOString() > myPress).toBe(true);
+    if (!theirsFirst) await otherSaves({ title: "Their title" });
+    await handBack(myPress);
+    expect(await waiting()).toEqual([["issue_text_changed", undefined]]);
+    await handBack(new Date().toISOString(), "other-person");
+    expect(await waiting()).toEqual([]);
+    await agentSaves({ status: "done" });
+    await settle();
+    expect(await reasons()).toEqual(["issue_assigned"]);
+  }, 60_000);
+
+  it("leaves a saved turn alone that a Stop has not locked", async () => {
+    const { save, waiting, handBack, settle } = await fixture();
+    await save({ description: "Changed text" });
+    await handBack(new Date().toISOString(), undefined, []);
+    expect(await waiting()).toEqual([["issue_text_changed", undefined]]);
+    await settle();
+  }, 60_000);
+
+  it("names only the request in the log when a text saved after a Stop can't start its turn", async () => {
+    const { save, settle, stop, refuseToWait, workErrors } = await fixture();
+    const typedDuringTheTurn = new Date().toISOString();
+    await stop();
+    await settle();
+    await refuseToWait();
+    const warn = vi.spyOn(logger, "warn");
+    await save({ description: "Saved after the Stop", textEditStartedAt: typedDuringTheTurn });
+    await expect.poll(() => workErrors.length, { timeout: 30_000 }).toBeGreaterThan(0);
+    const told = warn.mock.calls.filter(call => call.some(part => String(part).includes("saved after a Stop")));
+    warn.mockRestore();
+    expect(told).toHaveLength(1);
+    expect(told[0]![0]).toEqual({ requestId: expect.any(String) });
+    // The database's error carries the whole query with its values.
+    expect(inspect([told, workErrors], { depth: 20 })).not.toMatch(/no wait for now|update "agent_wakeup_requests"/);
   }, 60_000);
 
   it("runs the owed turn on a blocked task, and no wake that only claims to be one", async () => {
@@ -311,11 +395,35 @@ const support = await getEmbeddedPostgresTestSupport();
     const ran = async () => (await turns()).filter(run => run.status === "succeeded").map(run => run.contextSnapshot?.wakeReason);
     // Behind a follow-up turn that the blocker cancels, the saved turn is looked at again after 30 s.
     await expect.poll(ran, { timeout: 75_000 }).toEqual(["issue_assigned", "issue_text_changed"]);
+    // As for a comment: the agent may answer, and the blocked work still waits.
+    expect((await turns()).find(run => run.contextSnapshot?.wakeReason === "issue_text_changed")!.contextSnapshot)
+      .toMatchObject({ dependencyBlockedInteraction: true, unresolvedBlockerCount: 1 });
     await settle();
     await claimTextWake();
     await settle();
     expect(await ran()).toEqual(["issue_assigned", "issue_text_changed"]);
   }, 150_000);
+
+  it("runs the server's retry of a text turn on a blocked task", async () => {
+    const { settle, endFirst, block, retryOfTry } = await fixture();
+    await block();
+    endFirst();
+    await settle();
+    expect(await retryOfTry(true)).toEqual(["succeeded", null]);
+  }, 60_000);
+
+  it("runs no retry of another turn on a blocked task, though a text turn of that task ran before", async () => {
+    const { save, agentSaves, settle, reasons, endFirst, block, retryOfTry } = await fixture();
+    await save({ description: "Changed text" });
+    await agentSaves({ status: "done" });
+    endFirst();
+    const endSecond = await nextTurn();
+    await block();
+    endSecond();
+    await settle();
+    expect(await reasons()).toContain("issue_text_changed");
+    expect(await retryOfTry(false)).toEqual(["cancelled", "issue_dependencies_blocked"]);
+  }, 60_000);
 
   it.each(["done", "cancelled"])("gives no turn once a person sets the task to %s", async status => {
     const { save, task, settle, reasons, endFirst } = await fixture();

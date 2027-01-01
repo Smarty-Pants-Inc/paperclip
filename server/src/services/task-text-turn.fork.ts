@@ -2,8 +2,9 @@
 // The task update saves the owed turn as a deferred wake in its own transaction. The release
 // drain promotes it as it promotes a waiting comment, and drops it when the agent has the text.
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, isNotNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -23,6 +24,18 @@ export const withoutTaskTextMark = <T extends { payload?: Record<string, unknown
 type Task = typeof issues.$inferSelect;
 type Text = { title: string; description: string | null };
 type Scope = { companyId: string; issueId: string; agentId: string };
+
+/** Someone who changed the text since the agent last had it, with the time of their last save. */
+type Saver = { type: "user" | "agent" | "system"; id: string | null; at: string };
+
+const saversOf = (payload: Record<string, unknown> | null) => (payload?.textSavedBy ?? []) as Saver[];
+
+/** What a saved turn says of the people and agents it is owed to, the last one to save at the end. A person outranks an agent, for Stop and Pause. */
+function owedTo(savers: Saver[]) {
+  const first = savers.findLast(saver => saver.type === "user") ?? savers.at(-1)!;
+  return { requestedByActorType: first.type, requestedByActorId: first.id, updatedAt: new Date(),
+    payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{textSavedBy}', ${JSON.stringify(savers)}::jsonb)` };
+}
 
 const sameText = (a: Text, b: Text) => a.title === b.title && (a.description ?? "") === (b.description ?? "");
 
@@ -105,21 +118,16 @@ export async function saveTaskTextTurn(tx: Db, input: {
   if (given && sameText(given, after)) return drop(tx, scope, "The text is back to what the agent's turn started with");
 
   // A plug-in may name no one; its change counts too.
-  const actor = actorUserId
-    ? { requestedByActorType: "user", requestedByActorId: actorUserId }
-    : { requestedByActorType: actorAgentId ? "agent" : "system", requestedByActorId: actorAgentId ?? null };
-  // One owed turn however many saves; a person's change outranks an agent's for Stop and Pause.
-  // The time of the last save and everyone who saved tell a Stop whether the turn is the presser's alone.
-  const savedAt = new Date();
-  const savedBy = JSON.stringify({ [actor.requestedByActorId ?? "system"]: true });
-  const [saved] = await tx.update(agentWakeupRequests)
-    .set({
-      ...(actorUserId ? actor : {}), updatedAt: savedAt,
-      payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('textSavedAt', ${savedAt.toISOString()}::text,
-        'textSavedBy', coalesce(${agentWakeupRequests.payload}->'textSavedBy', '{}'::jsonb) || ${savedBy}::jsonb)`,
-    })
-    .where(savedTurns(scope)).returning({ id: agentWakeupRequests.id });
-  if (saved) return notifyDeferredExecutionWork(tx, { companyId: after.companyId, requestId: saved.id });
+  const saver: Saver = { type: actorUserId ? "user" : actorAgentId ? "agent" : "system", id: actorUserId ?? actorAgentId ?? null,
+    at: new Date().toISOString() };
+  // One owed turn however many saves. It names everyone who saved, so that a Stop takes back the presser's change alone.
+  const [saved] = await tx.select().from(agentWakeupRequests).where(savedTurns(scope)).for("update");
+  if (saved) {
+    const others = saversOf(saved.payload).filter(one => one.type !== saver.type || one.id !== saver.id);
+    await tx.update(agentWakeupRequests).set(owedTo([...others, saver]))
+      .where(and(eq(agentWakeupRequests.companyId, after.companyId), eq(agentWakeupRequests.id, saved.id)));
+    return notifyDeferredExecutionWork(tx, { companyId: after.companyId, requestId: saved.id });
+  }
 
   const [turn] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .where(and(agentRuns(scope), or(eq(heartbeatRuns.status, "running"), gte(heartbeatRuns.finishedAt, since))))
@@ -137,12 +145,12 @@ export async function saveTaskTextTurn(tx: Db, input: {
     triggerDetail: "system",
     reason: WAKE_REASON,
     status: "deferred_issue_execution",
-    ...actor,
+    requestedByActorType: saver.type,
+    requestedByActorId: saver.id,
     payload: {
       issueId: after.id,
       mutation: MUTATION,
-      textSavedAt: savedAt.toISOString(),
-      textSavedBy: JSON.parse(savedBy),
+      textSavedBy: [saver],
       [DEFERRED_WAKE_CONTEXT_KEY]: {
         issueId: after.id, taskId: after.id, source: "issue.text_change", wakeReason: WAKE_REASON,
       },
@@ -155,29 +163,34 @@ export async function saveTaskTextTurn(tx: Db, input: {
 /**
  * A person's Stop holds their own change as it holds their waiting comment: what they saved up to
  * the press starts no turn. A change saved after the press is new input. Where anyone else changed
- * the text too, the turn stays owed, as their comment would stay.
+ * the text too, the turn stays owed to them, as their comment would stay, until they press as well.
+ * `lockedWakeIds`: a Stop that has locked the task's wakes works on those only.
  */
-export async function dropStoppedTaskTextTurn(tx: Db, scope: Scope, userId: string, pressedAt: string) {
-  await tx.update(agentWakeupRequests)
-    .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: "A person pressed Stop" })
-    .where(and(savedTurns(scope), sql`(${agentWakeupRequests.payload}->'textSavedBy') - ${userId}::text = '{}'::jsonb`,
-      sql`(${agentWakeupRequests.payload}->>'textSavedAt')::timestamptz <= ${pressedAt}::timestamptz`));
+export async function dropStoppedTaskTextTurn(tx: Db, scope: Scope, userId: string, pressedAt: string, lockedWakeIds?: string[]) {
+  const [saved] = await tx.select().from(agentWakeupRequests).where(and(savedTurns(scope),
+    !lockedWakeIds ? undefined : lockedWakeIds.length ? inArray(agentWakeupRequests.id, lockedWakeIds) : sql`false`)).for("update");
+  const savers = saversOf(saved?.payload ?? null);
+  const left = savers.filter(saver => saver.type !== "user" || saver.id !== userId || !(Date.parse(saver.at) <= Date.parse(pressedAt)));
+  if (!saved || left.length === savers.length) return;
+  if (!left.length) return drop(tx, scope, "A person pressed Stop");
+  await tx.update(agentWakeupRequests).set(owedTo(left))
+    .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, saved.id)));
 }
 
 /**
  * A Stop releases nothing by itself. A person's text saved after the press is new input, as a message
  * they send then is, and goes through admission like one. The press is read from the stopped run.
  */
-export async function savedAfterStop(db: Db, latest: { id: string; companyId: string }, wake: {
-  requestedByActorType: string | null; payload: Record<string, unknown> | null;
-}) {
-  if (wake.payload?.mutation !== MUTATION || wake.requestedByActorType !== "user") return false;
+export async function savedAfterStop(db: Db, latest: { id: string; companyId: string }, wake: { payload: Record<string, unknown> | null }) {
+  const people = wake.payload?.mutation === MUTATION ? saversOf(wake.payload).filter(saver => saver.type === "user") : [];
+  if (!people.length) return false;
   const [run] = await db.select({ pressedAt: sql<string | null>`case
     when ${heartbeatRuns.resultJson}->'personStop' is not null
       then coalesce(${heartbeatRuns.resultJson}#>>'{personStop,lastPressedAt}', ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}')
     when ${heartbeatRuns.resultJson}->>'cancelledByActorType' in ('user', 'board') then ${heartbeatRuns.resultJson}#>>'{cancellation,recordedAt}'
   end` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, latest.companyId), eq(heartbeatRuns.id, latest.id)));
-  return Boolean(run?.pressedAt) && Date.parse(String(wake.payload.textSavedAt)) > Date.parse(run!.pressedAt!);
+  const pressedAt = run?.pressedAt;
+  return Boolean(pressedAt) && people.some(saver => Date.parse(saver.at) > Date.parse(pressedAt!));
 }
 
 /** Why the release drain must not start this saved turn, or null when the turn is still owed. */
@@ -197,6 +210,21 @@ export async function dropSpentTaskTextTurn(tx: Db, scope: Scope) {
   return reason !== null;
 }
 
+/** The wake a retry repeats: each retry names the run it repeats, back to the first try, and that one names its wake. */
+async function isRetryOfTextTurn(db: Db, { companyId, issueId, agentId }: Scope, retryOfRunId: string) {
+  const [wake] = await db.execute<{ id: string }>(sql`with recursive tries as (
+      select id, retry_of_run_id, wakeup_request_id from ${heartbeatRuns}
+      where company_id = ${companyId} and agent_id = ${agentId} and id = ${retryOfRunId}
+      union
+      select earlier.id, earlier.retry_of_run_id, earlier.wakeup_request_id from ${heartbeatRuns} earlier
+      join tries on earlier.id = tries.retry_of_run_id
+      where earlier.company_id = ${companyId} and earlier.agent_id = ${agentId}
+    ) select ${agentWakeupRequests.id} from ${agentWakeupRequests} join tries on tries.wakeup_request_id = ${agentWakeupRequests.id}
+    where ${agentWakeupRequests.companyId} = ${companyId} and ${agentWakeupRequests.agentId} = ${agentId}
+      and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and ${taskTextWakeSql} limit 1`);
+  return Boolean(wake);
+}
+
 /**
  * Blockers let a waiting comment run because the saved comment is the proof. The proof of a text turn
  * is the server's own saved wake, while the agent has not had the text. The wake reason alone is not.
@@ -205,16 +233,18 @@ export async function verifyTaskTextWake(db: Db, input: Scope & {
   contextSnapshot: Record<string, unknown> | null | undefined; wakeupRequestId: string | null | undefined;
 }): Promise<boolean> {
   const context = input.contextSnapshot;
-  // The server's retry of a text turn keeps its context, and is owed although the failed try had the text.
-  const serverRetry = typeof context?.retryOfRunId === "string" && context.retryOfRunId.length > 0;
-  if (context?.wakeReason !== WAKE_REASON || (!serverRetry && !input.wakeupRequestId)) return false;
+  if (context?.wakeReason !== WAKE_REASON) return false;
+  // The server's retry of a text turn keeps its context. It is owed although the try before had the text, and however that try left its wake.
+  const retryOf = typeof context.retryOfRunId === "string" && isUuidLike(context.retryOfRunId) ? context.retryOfRunId : null;
+  if (retryOf) return isRetryOfTextTurn(db, input, retryOf);
+  if (!input.wakeupRequestId) return false;
   const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId),
     eq(agentWakeupRequests.agentId, input.agentId),
-    serverRetry ? undefined : eq(agentWakeupRequests.id, input.wakeupRequestId!),
+    eq(agentWakeupRequests.id, input.wakeupRequestId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
     notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
     taskTextWakeSql,
   )).limit(1);
-  return Boolean(wake) && (serverRetry || await spentTaskTextTurn(db, input) === null);
+  return Boolean(wake) && await spentTaskTextTurn(db, input) === null;
 }

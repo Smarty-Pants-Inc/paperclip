@@ -121,7 +121,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // never convert unread answers into Stop holds or return queued messages to the composer.
   if (typeof asRecord(run?.result?.treeHoldTurnStop)?.holdId === "string") return;
   // Fork: Stop holds the presser's text change, saved up to this press, as it holds their messages.
-  await dropStoppedTaskTextTurn(tx as unknown as Db, stopped, userId, pressedAt);
+  await dropStoppedTaskTextTurn(tx as unknown as Db, stopped, userId, pressedAt, options.lockedWakeIds);
   await answerCustody.hold(tx, { ...stopped, runId }, pressedAt);
   await holdFallenAnswersAtStop(tx, { ...stopped, runId }, pressedAt);
   const wakes = options.lockedWakeIds

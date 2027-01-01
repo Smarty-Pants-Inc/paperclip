@@ -1222,8 +1222,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await scopeWaitingAnswer(tx, { companyId: input.companyId, issueId: input.issue.id,
         agentId: input.deferredAgent.id, context: input.contextSnapshot });
       // Fork: a comment that was saved while the turn before still worked may meet a blocker which that turn put there.
-      // Its run gets the same mark as one that arrives now (heartbeat/queue.ts): an answer, not the blocked work.
-      if (allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)) {
+      // Its run gets the same mark as one that arrives now (heartbeat/queue.ts): an answer, not the blocked work. So does a changed task text.
+      if (input.payload.mutation === "task_text_change"
+          || allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)) {
         const { isDependencyReady, unresolvedBlockerIssueIds, unresolvedBlockerCount } = await issuesSvc.getDependencyReadiness(input.issue.id, tx);
         if (!isDependencyReady) Object.assign(input.contextSnapshot,
           { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds, unresolvedBlockerCount });
