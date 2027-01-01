@@ -1198,7 +1198,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
       const written = await write(tx);
       if (written && (written.resultJson?.queuedSteeringAcknowledgements || beganWithMore(written.contextSnapshot)) && isHeartbeatRunTerminalStatus(status)) {
-        await noteSteeredWakeRelease(tx, { companyId: written.companyId, runId: written.id });
+        await noteSteeredWakeRelease(tx, { companyId: written.companyId, runId: written.id, joined: Boolean(written.resultJson?.queuedSteeringAcknowledgements) });
       }
       return written;
     });

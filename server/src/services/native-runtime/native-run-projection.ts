@@ -47,7 +47,8 @@ function claimedNativeWakeNeedsSettlement() {
 export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "wakeupRequestId" | "runtimeMode" | "status" | "finishedAt" | "error" | "resultJson" | "contextSnapshot">) {
   if (run.runtimeMode !== "native" || !run.finishedAt || !["succeeded", "failed", "cancelled"].includes(run.status)) return;
-  if (run.resultJson?.queuedSteeringAcknowledgements || beganWithMore(run.contextSnapshot)) await noteSteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id });
+  if (run.resultJson?.queuedSteeringAcknowledgements || beganWithMore(run.contextSnapshot)) await noteSteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id,
+    joined: Boolean(run.resultJson?.queuedSteeringAcknowledgements) });
   if (!run.wakeupRequestId) return;
   const claim = and(eq(agentWakeupRequests.id, run.wakeupRequestId),
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),

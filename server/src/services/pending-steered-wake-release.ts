@@ -29,11 +29,12 @@ function needsNote(input: Turn) {
 
 /** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
  * even when it is the only message. */
-export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn) {
-  await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
-  await tx.update(heartbeatRuns).set({
+export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn & { joined?: boolean }) {
+  const written = await tx.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"steeredWakeReleasePending":true}'::jsonb`,
-  }).where(needsNote(input));
+  }).where(needsNote(input)).returning({ id: heartbeatRuns.id });
+  // A turn that two messages opened and that asked nothing owes nothing. Don't wake a pass for it, which would run beside a Stop of that turn.
+  if (written.length || input.joined) await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
 }
 
 /** An older server may have ended the turn without leaving a note. */
