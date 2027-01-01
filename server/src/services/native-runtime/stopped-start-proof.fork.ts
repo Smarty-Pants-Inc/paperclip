@@ -3,7 +3,7 @@ import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinal
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { readLastSavedTurnPin, runsPassedOver } from "./last-saved-turn-pin.fork.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -70,7 +70,8 @@ export async function runBeforeStoppedStarts(db: Db, selection: Selection, ended
   while (run?.status === "cancelled" && stopped.length < NATIVE_RESUME_CANDIDATE_WINDOW && await ended(db, { ...selection, runId: run.id })) {
     stopped.push(run.id);
     // A start that went back to the last saved turn (last-saved-turn.fork.ts) stands behind that one, not behind the turns it does without.
-    passOver.push(run.id, ...(await readLastSavedTurnPin(db, { companyId: selection.companyId, runId: run.id }))?.missingRunIds ?? []);
+    const pin = await readLastSavedTurnPin(db, { companyId: selection.companyId, runId: run.id });
+    passOver.push(run.id, ...(pin ? runsPassedOver(pin) : []));
     run = await find();
   }
   // Without an earlier run there is no conversation to go on with. Everything stays as it was.

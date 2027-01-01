@@ -50,7 +50,8 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     t.provider.inspect = id => !t.boxes.has(id) ? "destroyed" : still.has(id) && !(id === old && awake?.()) ? "stopped" : "active";
     t.provider.before = async (method, id) => {
       if (id && ["environmentStopLease", "environmentReleaseLease"].includes(method)) still.add(id);
-      if (id && method === "environmentResumeLease" && !(id === old && gone)) still.delete(id);
+      // Given back to a start (`comesBack`), it's awake like any other.
+      if (id && method === "environmentResumeLease" && !(id === old && gone && !back)) still.delete(id);
       if (broken && ["environmentExecute", "environmentSyncIn", "environmentSyncOut"].includes(method))
         throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command result_unconfirmed, evidence=unknown (possibly ran)." });
     };
