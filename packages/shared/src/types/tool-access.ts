@@ -1696,6 +1696,7 @@ export type ToolAccessReasonCode =
   | "deny_missing_tool"
   | "deny_policy_block"
   | "deny_ask_first_secret_read"
+  | "deny_private_thread_memory"
   | "deny_run_context_mismatch"
   | "deny_missing_agent"
   | "github_repo_outside_app_installations"

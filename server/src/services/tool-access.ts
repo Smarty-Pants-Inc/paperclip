@@ -109,7 +109,7 @@ import { validateInstanceConfig } from "./plugin-config-validator.js";
 
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 
-import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { defaultConnectionAgentInstructions, isMemoryConnectorId, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
@@ -562,6 +562,27 @@ function isGoogleSheetsConnectionConfig(
     configValues?.sourceTemplateKey === GOOGLE_SHEETS_GALLERY_KEY ||
     configValues?.templateId === GOOGLE_SHEETS_TEMPLATE_ID
   );
+}
+
+// Config updates replace the whole object. Only an explicit choice by an instance
+// admin may change the memory marker; ordinary settings edits must carry it over.
+function memoryConnectionConfig(
+  config: Record<string, unknown>,
+  context?: ConnectionManagementContext,
+  previous?: Record<string, unknown>,
+): Record<string, unknown> {
+  const wasMarked = previous?.holdsMemory === true || isMemoryConnectorId(previous?.sourceTemplateKey);
+  if (config.holdsMemory === undefined) {
+    return wasMarked && !isMemoryConnectorId(config.sourceTemplateKey) ? { ...config, holdsMemory: true } : config;
+  }
+  if (typeof config.holdsMemory !== "boolean") throw badRequest("holdsMemory must be a boolean.");
+  if (config.holdsMemory !== wasMarked) {
+    const actor = context?.actor;
+    if (actor?.type !== "board" || actor.source === "mcp_oauth" || !(actor.source === "local_implicit" || actor.isInstanceAdmin)) {
+      throw forbidden("Only an instance admin can change whether a connection holds shared memory.");
+    }
+  }
+  return config;
 }
 
 function normalizeGoogleSheetsConnectionConfig(
@@ -3182,6 +3203,7 @@ export function toolAccessService(
         const previous = revivedConnectionPrevious;
         [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
+          config = memoryConnectionConfig(config, actor?.managementContext, (locked ?? previous).config);
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
           await assertKeyKeepsSavedAddress(tx, companyId, credentialSecretRefs);
           await endSignInsAtEarlierAddress(tx, locked ?? previous, config);
@@ -5827,7 +5849,7 @@ export function toolAccessService(
       if (transport === "chat_sdk" || transport === "voice")
         throw unprocessable("Chat and voice connections cannot be created here");
       const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? {},
+        memoryConnectionConfig(input.config ?? input.transportConfig ?? {}, actor?.managementContext),
       );
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
@@ -6001,9 +6023,8 @@ export function toolAccessService(
         });
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
-      const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? existing.config,
-      );
+      const requestedConfig = input.config ?? input.transportConfig;
+      const config = normalizeGoogleSheetsConnectionConfig(requestedConfig ?? existing.config);
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));
@@ -6125,14 +6146,14 @@ export function toolAccessService(
         await assertKeyKeepsSavedAddress(database, existing.companyId, credentials.credentialSecretRefs);
         return credentials;
       };
-      const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
+      const transportOverride = isGoogleSheetsConnectionConfig(config) ? undefined : input.transportConfig;
       const write = async (database: Db) => {
         await removedMeanwhile(storedStatus(database).for("update"));
         // The address rule comes first. Refs this edit leaves out are written
         // from the row under its lock, so only the ones it sends can be new to
         // the connection.
         const supplied = [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])];
-        const destinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, { supplied, kept: [] });
+        const destinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig: transportOverride ?? config }, { supplied, kept: [] });
         const credentials = await credentialsUnderLock(database);
         // Whoever makes the edit may name a secret that the connection didn't
         // name yet only if it's his to give.
@@ -6147,6 +6168,17 @@ export function toolAccessService(
           if (existing.status === "archived" && error instanceof HttpError && error.status === 422) throw removed();
           throw error;
         });
+        // destinationsAfterSettingsChange holds the row lock. A replacement must use
+        // the marker now on that row, not the one read before waiting for the lock.
+        let savedConfig: Record<string, unknown> | undefined;
+        if (requestedConfig) {
+          const [current] = await database.select({
+            holdsMemory: sql<boolean>`${toolConnections.config}->'holdsMemory' = 'true'::jsonb`,
+            sourceTemplateKey: sql<string | null>`coalesce(${toolConnections.config}->>'sourceTemplateKey', ${toolConnections.transportConfig}->>'sourceTemplateKey')`,
+          }).from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
+          if (!current) throw notFound("Tool connection not found");
+          savedConfig = memoryConnectionConfig(config, managementContext, current);
+        }
         return database
           .update(toolConnections)
           .set({
@@ -6160,7 +6192,7 @@ export function toolAccessService(
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
             // The settings hold the sign-in's state too, so a renewal may have
             // written them since. An edit that names none leaves them alone.
-            ...(input.config !== undefined || input.transportConfig !== undefined ? { config, transportConfig } : {}),
+            ...(savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }),
             ...credentials,
             ...(input.credentialPolicy !== undefined ? { credentialPolicy: input.credentialPolicy } : {}),
             updatedAt: new Date(),
