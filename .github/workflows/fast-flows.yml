@@ -48,6 +48,7 @@ jobs:
           (cd tests/fast-flows && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install e2e-web install chromium) & tool=$!
           node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir
           wait $tool
+          node_modules/.bin/tsc -p tests/fast-flows/tsconfig.json
         env:
           NODE_ENV: production
           E2E_TELEMETRY_DISABLED: "1"
@@ -83,7 +84,7 @@ jobs:
     steps:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24.24.0
+          node-version: 24
           package-manager-cache: false
       # a machine that doesn't get the package in time tries once more: that is no flow's fault
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -134,7 +135,7 @@ jobs:
           sparse-checkout: tests/fast-flows
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24.24.0
+          node-version: 24
           package-manager-cache: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
