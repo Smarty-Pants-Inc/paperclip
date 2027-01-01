@@ -14,8 +14,6 @@ import { configureAgentLifecycle, createAgentLifecycle } from "../agent-lifecycl
 import { AgentRowHeld, agentRowIsFree, assertServerRunSlotFree } from "./run-slot-admission.js";
 import { executionProjectionsForRuns } from "../execution-projection.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
-import { issueService } from "../issues.js";
-import { agentQueuedRunLine } from "./queued-run-line.js";
 import { createHeartbeatQueue } from "./queue.js";
 import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory } from "./run-slot-priority.js";
 
@@ -180,152 +178,6 @@ describe("a free place goes to the most important waiting task", () => {
     }
   }, 120_000);
 
-  function dependencyServer() {
-    const s = server(1), tasks = issueService(db);
-    s.deps.issuesSvc.listDependencyReadiness.mockImplementation((id, ids) => tasks.listDependencyReadiness(id, ids));
-    return s;
-  }
-
-  async function chain(root: string, last = "blocked", middle = "in_progress") {
-    const [one, two] = await db.insert(issues).values([
-      { companyId: company, title: "Middle", priority: "medium", status: middle },
-      { companyId: company, title: "End", priority: "critical", status: last },
-    ]).returning();
-    await db.insert(issueRelations).values([
-      { companyId: company, type: "blocks", issueId: root, relatedIssueId: one!.id },
-      { companyId: company, type: "blocks", issueId: one!.id, relatedIssueId: two!.id },
-    ]);
-    return { middle: one!.id, end: two!.id };
-  }
-
-  it.each(["blocked", "todo", "in_review", "in_progress", "done", "cancelled", "backlog"])(
-    "orders a low blocker by the critical task two links away only while open (%s)", async status => {
-      const s = dependencyServer(), high = await waits("high"), low = await waits("low");
-      await chain(low.issueId, status);
-      await s.drain();
-      const open = !["done", "cancelled", "backlog"].includes(status);
-      expect(s.started).toEqual([open ? low.runId : high.runId]);
-      expect(await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, low.issueId)))
-        .toEqual([{ priority: "low" }]);
-    });
-
-  it("stops at a finished middle task and never borrows priority across companies", async () => {
-    const s = dependencyServer(), high = await waits("high"), low = await waits("low");
-    await chain(low.issueId, "todo", "done");
-    const [other] = await db.insert(companies).values({ name: "Other", issuePrefix: "OT" }).returning();
-    const [foreign] = await db.insert(issues).values({ companyId: other!.id, title: "Other", priority: "critical", status: "todo" }).returning();
-    await db.insert(issueRelations).values({ companyId: company, type: "blocks", issueId: low.issueId, relatedIssueId: foreign!.id });
-    await s.drain();
-    expect(s.started).toEqual([high.runId]);
-  });
-
-  it("passes priority through a cycle but keeps a person's turn and the longest wait", async () => {
-    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
-    const s = dependencyServer(), oldest = await waits("low");
-    await waits("high");
-    const low = await waits("low"), asked = await waits("low", { asked: "issue_commented" });
-    const { middle, end } = await chain(low.issueId);
-    await db.insert(issueRelations).values({ companyId: company, type: "blocks", issueId: end, relatedIssueId: middle });
-    await s.drain();
-    await s.endsTurn(asked);
-    await s.endsTurn(oldest);
-    expect(s.started).toEqual([asked.runId, oldest.runId, low.runId]);
-  });
-
-  it("shows and dispatches the same inherited order within one agent without the server line", async () => {
-    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "off");
-    const s = dependencyServer(), high = await waits("high"), low = await waits("low", { agentId: high.agentId });
-    await chain(low.issueId);
-    const [owner] = await db.select().from(agents).where(eq(agents.id, low.agentId));
-    const line = await agentQueuedRunLine(db, s.deps.issuesSvc, owner!);
-    await s.queue.startNextQueuedRunForAgent(low.agentId);
-    await s.settle();
-    expect({ line, started: s.started }).toEqual({ line: [low.runId, high.runId], started: [low.runId] });
-  });
-
-  it.each(["done", "backlog"])("withdraws a borrowed place when the waiter becomes %s during the first claim", async status => {
-    const s = server(2), high = await waits("high"), low = await waits("low");
-    const { end } = await chain(low.issueId);
-    const person = await waits("low", { asked: "issue_commented" });
-    const release = await held(tx => tx.execute(gate(person.agentId)));
-    const drain = s.drain();
-    try {
-      await vi.waitFor(async () => {
-        const [lock] = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted`);
-        expect(lock).toBeDefined();
-      });
-      await db.update(issues).set({ status }).where(eq(issues.id, end));
-      const live = await readRunsWaitingForSlot(db, { cutoff: null });
-      expect(live.find(run => run.id === low.runId)?.priority).toBe("medium");
-    } finally {
-      await release();
-      await drain;
-    }
-    expect(s.started).toEqual([person.runId, high.runId]);
-  });
-
-  async function waitingBatch(count: number, priority: Priority) {
-    const owner = await agent();
-    await db.execute(sql`insert into issues(company_id, title, issue_number, status, priority, assignee_agent_id)
-      select ${company}, 'Queue', n, case when n between 12001 and 12500 then 'blocked' else 'todo' end,
-        case when n <= ${count} then ${priority}::text when n = 12500 then 'critical' else 'medium' end, ${owner}
-      from generate_series(1,39100 + ${count}::int) n`);
-    await db.execute(sql`insert into heartbeat_runs(company_id, agent_id, issue_id, status, invocation_source, created_at, context_snapshot)
-      select company_id, assignee_agent_id, id, 'queued', 'automation', now() - (901 - issue_number) * interval '1 millisecond', jsonb_build_object('issueId', id)
-      from issues where issue_number <= ${count}`);
-    await db.execute(sql`analyze issues`);
-    await db.execute(sql`analyze heartbeat_runs`);
-    return owner;
-  }
-
-  async function sharedChain(roots: number, depth: number) {
-    // The first roots share the final depth tasks ending at 12500. All other links are disjoint.
-    await db.execute(sql`delete from issue_relations where company_id = ${company}`);
-    await db.execute(sql`insert into issue_relations(company_id, issue_id, related_issue_id, type)
-      select a.company_id, a.id, b.id, 'blocks' from issues a join issues b on b.issue_number =
-        case when a.issue_number <= ${roots} then 12501 - ${depth}::int
-          when a.issue_number > 12000 then a.issue_number + 1 else a.issue_number + 16000 end
-      where a.issue_number <= 12001 - ${depth}::int or a.issue_number between 12501 - ${depth}::int and 12499`);
-    await db.execute(sql`analyze issue_relations`);
-  }
-
-  it.each([10, 100, 500])("offers the second place without rechecking 898 runs of a full agent (depth %i)", async depth => {
-    vi.stubEnv("PAPERCLIP_CODING_PROVIDER_CHOICE", "false");
-    const s = server(2), other = await waits("low");
-    const owner = await waitingBatch(899, "medium");
-    await sharedChain(899, depth);
-    const [first] = await db.execute<{ id: string }>(sql`select id from heartbeat_runs where agent_id = ${owner} order by created_at limit 1`);
-    let walks = 0;
-    (db as unknown as { session: { logger: object } }).session.logger = {
-      logQuery: (query: string) => { if (query.includes("with recursive reached")) walks++; },
-    };
-    const times: number[] = [];
-    const start = performance.now();
-    s.deps.executeRun.mockImplementation(async id => {
-      times.push(Math.round(performance.now() - start));
-      s.started.push(id);
-    });
-    await s.drain();
-    process.stdout.write(`depth ${depth}: starts at ${times.join(", ")} ms; dependency walks: ${walks}\n`);
-    expect(s.started).toEqual([first!.id, other.runId]);
-    // One batch and the live check of its winner, never a walk per skipped run.
-    expect(walks).toBeLessThanOrEqual(2);
-  }, 120_000);
-
-  it("reads 900 waiting starts sharing a chain among 40000 tasks and 12000 links", async () => {
-    server(1);
-    await waitingBatch(900, "low");
-    for (const [roots, depth] of [[900, 10], [900, 100], [900, 500], [90, 100]] as const) {
-      await sharedChain(roots, depth);
-      const start = performance.now();
-      const rows = await readRunsWaitingForSlot(db, { cutoff: null });
-      process.stdout.write(`900 queued, ${roots} shared roots, depth ${depth}: ${Math.round(performance.now() - start)} ms\n`);
-      expect(rows).toHaveLength(900);
-      expect(rows.filter(run => run.priority === "critical")).toHaveLength(roots);
-      expect(rows.filter(run => run.priority === "medium")).toHaveLength(900 - roots);
-    }
-  }, 120_000);
-
   it("gives it to the critical one that came later, not to the medium one that came first", async () => {
     const busy = await works(2), medium = await waits("medium"), critical = await waits("critical"), s = server(2);
     await s.ends(busy[0]!.id);
@@ -407,27 +259,6 @@ describe("a free place goes to the most important waiting task", () => {
     // What was cut off comes back first, then what a reader of finished work has to read, then an idle agent's run.
     expect(line([run("b", "busy"), run("i", "idle", { agentIdle: true }), run("r", "reader", { readsFinishedWork: true }),
       run("c", "cut", { cutOff: true })])).toEqual(["c", "r", "i", "b"]);
-  });
-
-  async function blockedWaiters(root: string, priorities: Priority[]) {
-    const tasks = await db.insert(issues).values(priorities.map(priority => ({
-      companyId: company, title: "Waiting", status: "blocked", priority,
-    }))).returning();
-    await db.insert(issueRelations).values(tasks.map(task => ({
-      companyId: company, issueId: root, relatedIssueId: task.id, type: "blocks" as const,
-    })));
-  }
-
-  it("starts a blocker of one critical task before a blocker of three medium tasks, then high and medium", async () => {
-    const s = dependencyServer(), medium = await waits("medium"), high = await waits("high");
-    const many = await waits("medium"), one = await waits("medium");
-    await blockedWaiters(many.issueId, ["medium", "medium", "medium"]);
-    await blockedWaiters(one.issueId, ["critical"]);
-    await s.drain();
-    await s.endsTurn(one);
-    await s.endsTurn(many);
-    await s.endsTurn(high);
-    expect(s.started).toEqual([one, many, high, medium].map(run => run.runId));
   });
 
   it("puts a task that three blocked ones wait for right behind the critical ones, whatever its own priority", async () => {
@@ -1256,36 +1087,6 @@ describe("a free place goes to the most important waiting task", () => {
       .where(eq(heartbeatRuns.id, medium.runId));
     expect(row!.stalled).toBe(true);
   }, 120_000);
-
-  it("counts critical starts that went before a person's low request as passes", async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    const person = await waits("low", { asked: "issue_commented" });
-    for (let n = 0; n < 6; n++) {
-      await waits("critical", { agentId: person.agentId,
-        run: { status: "succeeded", createdAt: new Date(), startedAt: new Date(), finishedAt: new Date() } });
-    }
-    const [row] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-      .from(heartbeatRuns).where(eq(heartbeatRuns.id, person.runId));
-    expect(row!.stalled).toBe(true);
-  });
-
-  it("counts later starts against the waiting run only when its inherited rank catches up", async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    const waiting = await waits("medium");
-    await blockedWaiters(waiting.issueId, ["medium", "medium", "medium"]);
-    for (let n = 0; n < 6; n++) {
-      const started = await waits("medium", { agentId: waiting.agentId,
-        run: { status: "succeeded", createdAt: new Date(), startedAt: new Date(), finishedAt: new Date() } });
-      await chain(started.issueId);
-    }
-    const stalled = async () => (await db.select({ is: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-      .from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.runId)))[0]!.is;
-    expect(await stalled()).toBe(false);
-    await blockedWaiters(waiting.issueId, ["critical"]);
-    expect(await stalled()).toBe(true);
-  });
 
   it.each([[3, false], [2, true]])("asks whether lesser tasks of its agent that %i blocked ones wait for passed a run over (%s)", async (count, replaced) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");

@@ -8,7 +8,6 @@ import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
 import { engineerRoleSql, modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
-import { HOLDS_MANY, waitingPriorities } from "./run-priority.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 /** How long the line waits for the answer of a run it gave a place to. */
@@ -79,15 +78,16 @@ const cutOffSql = () => sql<boolean | null>`(select (array_agg(last.cut order by
 /** From how many blocked tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
  * each hour it waits, all of them wait. Those that wait behind a waiting one count, too: a chain of four has one that can
  * start, and it blocks only the next one itself. */
+const HOLDS_MANY = 3;
 export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<boolean>`(with recursive waits_for_it(id) as (
-    select edge.related_issue_id from ${issueRelations} edge join ${issues} held on held.company_id = edge.company_id and held.id = edge.related_issue_id and held.status = 'blocked'
+    select edge.related_issue_id from ${issueRelations} edge join ${issues} held on held.id = edge.related_issue_id and held.status = 'blocked'
     where edge.company_id = ${companyId} and edge.issue_id = ${issueId} and edge.type = 'blocks'
     union select edge.related_issue_id from waits_for_it join ${issueRelations} edge on edge.company_id = ${companyId}
       and edge.issue_id = waits_for_it.id and edge.type = 'blocks'
-    join ${issues} held on held.company_id = edge.company_id and held.id = edge.related_issue_id and held.status = 'blocked')
+    join ${issues} held on held.id = edge.related_issue_id and held.status = 'blocked')
   select count(*) >= ${HOLDS_MANY} from (select 1 from waits_for_it limit ${HOLDS_MANY}) counted)`;
 
-/** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
+/** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
   const r = heartbeatRuns, i = issues, limit = serverRunLimit();
@@ -110,8 +110,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       - coalesce(${work.runs}, 0) else 0 end)::int`,
     agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
     cutOff: cutOffSql(),
-    // Terminal roots cannot inherit a priority, so they are absent from the shared walk below.
-    holdsMany: sql<boolean>`case when ${i.status} in ('done','cancelled') then ${holdsManySql(r.companyId, i.id)} else false end`,
+    holdsMany: holdsManySql(r.companyId, i.id),
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -121,22 +120,15 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
     .orderBy(r.createdAt, r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
-  const eligible = rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
+  return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
     || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));
-  const many = new Set<string>();
-  const ranks = await waitingPriorities(db, eligible.flatMap(run => run.issueId ? [run.issueId] : []), many);
-  return eligible.map(run => {
-    const rank = run.issueId && ranks.get(run.issueId);
-    const borrowed = !!rank && priorityRank(rank) < priorityRank(run.priority);
-    return { ...run, priority: borrowed ? rank : run.priority, borrowed, holdsMany: run.holdsMany || (!!run.issueId && many.has(run.issueId)) };
-  });
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
 
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
-/** The line at a free place: what a person asked for, then by the best of the task's priority and those waiting for it.
- * Three or more blocked tasks lift it to at least the place right behind the critical ones. Within one priority, first what a lost
+/** The line at a free place: what a person asked for, then by the task's priority; a task that three or more blocked ones wait
+ * for comes right behind the critical ones. Within one priority, first what a lost
  * machine or this server cut off, as it had its place already; then what a reader of finished work has to read; then one
  * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
  * longest wait. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
