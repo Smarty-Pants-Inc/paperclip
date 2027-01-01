@@ -5,7 +5,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { cameAfter } from "./native-runtime/native-run-order.fork.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
@@ -45,7 +45,8 @@ import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, askedBeforeAnswer } from "./issue-question-context.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -705,9 +706,18 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
   )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id),
     inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
   if (approval) return "approval_pending";
+  // Fork: an answer that waits here for its run gets past the questions that it gets past at its own start. Only one that this continuation
+  // hands on counts. Another request would lift the wait, and the agent would get a turn without the answer: one for another agent, one that
+  // is kept for the person's next message, one that starts no run by itself, and the one that shows a new card to the agent.
+  const owedAnswer = exists(tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(waitingPersonReceipt(companyId, issue.id),
+    eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId), notStopHeldAnswer,
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+    sql`${agentWakeupRequests.payload}->>'interactionId' = answer.id::text and ${agentWakeupRequests.payload}->>'interactionStatus' = answer.status
+      and ${agentWakeupRequests.requestedByActorId} = answer.resolved_by_user_id`)));
   const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
-    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition(),
+    sql`${askedBeforeAnswer(owedAnswer)} is not true`)).limit(1);
   if (question) return "question_pending";
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
@@ -899,7 +909,9 @@ async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.
  * approval or question (`personOwnedTaskWait`), a hold a user owns, or an
  * operator decision recorded on the hold (an owner-gone attestation, an
  * explicit continuation, a reconciliation). The fallback never retires or
- * bypasses one.
+ * bypasses one. Fork: an ordinary question is no longer such a gate once the
+ * person has answered another one after it and that answer waits for its run
+ * (`askedBeforeAnswer`).
  *
  * Everything else is system uncertainty, however it is labelled: a
  * no-replay record (`automaticRecovery.replay: blocked`, "outcome unknown after
