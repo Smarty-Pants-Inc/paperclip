@@ -14,10 +14,10 @@ import { MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive
 
 export const NATIVE_HARNESS_OBJECT_SCHEMA = "paperclip.native-harness-object.v1";
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
-/** A zstd archive compressed before encryption. This server reads v2 but still writes v1. */
+/** A zstd archive compressed before encryption. Every server reads v2. It writes v2 only with PAPERCLIP_HARNESS_BACKUP_ENCODING=zstd. */
 export const NATIVE_HARNESS_OBJECT_SCHEMA_V2 = "paperclip.native-harness-object.v2";
 /** byteSize always counts stored bytes. Only v2 needs a separate archive size. */
-type NativeHarnessObjectFormat = { schema: typeof SCHEMA; encoding?: undefined; plaintextBytes?: undefined }
+export type NativeHarnessObjectFormat = { schema: typeof SCHEMA; encoding?: undefined; plaintextBytes?: undefined }
   | { schema: typeof NATIVE_HARNESS_OBJECT_SCHEMA_V2; encoding: "zstd"; plaintextBytes: number };
 export type NativeHarnessObjectBinding = { companyId: string; scopeDigest: string; id: string };
 export type NativeHarnessObjectReference = NativeHarnessObjectBinding & NativeHarnessObjectFormat & {
@@ -44,7 +44,7 @@ export function fail(reason: string): never { throw new Error(`native_harness_st
 /** Fork: this copy itself is damaged or gone, so another try reads the same. An outage of the storage is neither. */
 export const isDamagedSave = (error: unknown): boolean => error instanceof Error && ((error as { status?: unknown }).status === 404
   || /^native_harness_storage_(?:hash_mismatch|size_mismatch|reference_invalid|binding_mismatch|plaintext_mismatch)$/.test(error.message));
-export const aad = (ref: Binding & NativeHarnessObjectFormat) => Buffer.from(JSON.stringify([ref.schema, ...(ref.encoding ? [ref.encoding] : []),
+export const aad = (ref: Binding & Pick<NativeHarnessObjectFormat, "schema" | "encoding">) => Buffer.from(JSON.stringify([ref.schema, ...(ref.encoding ? [ref.encoding] : []),
   ref.companyId, ref.scopeDigest, ref.id]));
 const validByteSize = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_NATIVE_HARNESS_OBJECT_BYTES;
 

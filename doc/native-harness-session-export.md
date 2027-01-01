@@ -28,7 +28,7 @@ Code:
    equal the operator's pinned size. The schema is
    `paperclip.native-harness-object.v1`, or `.v2` for an archive compressed with
    zstd before encryption. A v2 reference also names its size once decompressed.
-   This server reads v2 but writes only v1.
+   The server writes v2 only with `PAPERCLIP_HARNESS_BACKUP_ENCODING=zstd`.
 4. Unwrap the per-object key with the server's master key, used in place.
 5. GET the operator's pinned S3 version into a private file. The request carries
    `VersionId`, on resume as well, and the response must report that version.

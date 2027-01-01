@@ -6,9 +6,9 @@ import { join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
-import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail,
+import { NATIVE_HARNESS_OBJECT_SCHEMA, NATIVE_HARNESS_OBJECT_SCHEMA_V2, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail,
   decodeNativeHarnessArchive, receiveObject, reference, unwrapNativeHarnessObjectKey,
-  type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
+  type NativeHarnessObjectBinding, type NativeHarnessObjectFormat, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
@@ -46,7 +46,6 @@ import type { NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js"
 import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
 import { turnEndKeepingEnded, type CloseJournal, type TurnEndBackup } from "./native-turn-end-backup.js";
 
-const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
 /** The status of a row whose upload failed. Every reader of saves asks for "current" or "superseded", and both were whole in the store. */
 export const UPLOAD_FAILED = "upload_failed";
 type Binding = NativeHarnessObjectBinding;
@@ -225,6 +224,46 @@ type PersistNativeHarnessBackupInput = {
   providerArtifacts?: NativeProviderArtifactSource;
 };
 
+/**
+ * How new saves are packed. Switch "zstd" on only once every server, and the
+ * version you'd go back to, can read packed saves. Reading never depends on it.
+ */
+export function nativeHarnessBackupEncoding(value = process.env.PAPERCLIP_HARNESS_BACKUP_ENCODING): "zstd" | undefined {
+  if (!value || value === "none") return undefined;
+  if (value !== "zstd") throw new Error("PAPERCLIP_HARNESS_BACKUP_ENCODING must be \"none\" or \"zstd\"");
+  return value;
+}
+// A wrong value stops the server at its start, not a save.
+nativeHarnessBackupEncoding();
+
+/**
+ * One read of the private archive digests it, compresses it when asked,
+ * encrypts it and digests the stored bytes, on a worker thread. The tag stays
+ * in the wrapped key record. A packed file is opened again there before it can
+ * be sent. An archive that compression does not make smaller is sealed again
+ * as it is, in the v1 form, so no save grows.
+ */
+async function sealArchive(archive: string, target: string, binding: Binding, encoding: "zstd" | undefined, signal?: AbortSignal):
+  Promise<NativeHarnessObjectFormat & Pick<Reference, "sha256" | "byteSize" | "material">> {
+  const key = randomBytes(32), iv = randomBytes(12);
+  try {
+    const form = encoding ? { schema: NATIVE_HARNESS_OBJECT_SCHEMA_V2, encoding } as const : { schema: NATIVE_HARNESS_OBJECT_SCHEMA } as const;
+    const sealed = await encryptFileOffThread({ source: archive, target, detachTag: true, compress: encoding, prefix: new Uint8Array(),
+      key, iv, aad: aad({ ...form, ...binding }) }, signal);
+    if (sealed.authTag?.length !== 16) fail("seal_invalid");
+    const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
+    if (encoding && sealed.byteSize >= plaintext.byteSize) {
+      await rm(target);
+      return await sealArchive(archive, target, binding, undefined, signal);
+    }
+    const format: NativeHarnessObjectFormat = encoding ? { schema: NATIVE_HARNESS_OBJECT_SCHEMA_V2, encoding, plaintextBytes: plaintext.byteSize }
+      : { schema: NATIVE_HARNESS_OBJECT_SCHEMA };
+    return { ...format, sha256: sealed.sha256, byteSize: sealed.byteSize,
+      material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ ...form, ...binding,
+        key: key.toString("base64"), iv: iv.toString("base64"), tag: Buffer.from(sealed.authTag!).toString("base64"), plaintext })) };
+  } finally { key.fill(0); }
+}
+
 export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInput & {
   transferIdleTimeoutMs?: number; persistMaxMs?: number;
 }): Promise<StoredNativeHarnessBackup> {
@@ -255,23 +294,12 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   const inactiveSource = input.inactiveSource ? { ...input.inactiveSource, root: input.root, manifestSha256, scopeDigest: input.scopeDigest } : undefined;
   const binding = { companyId: input.owner.companyId, scopeDigest: input.scopeDigest, id: randomUUID() };
   const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-upload-"));
-  const key = randomBytes(32);
   const publications: ActivityPublication[] = [];
   try {
     const archive = join(scratch, "archive"), encrypted = join(scratch, "encrypted");
     await captureNativeHarnessArchive(input.root, archive, input.signal, input.maxArchiveBytes, providerArtifacts ? ["provider-artifacts"] : []);
-    // One read of the private archive digests it, encrypts it and digests the
-    // stored bytes, on a worker thread. The tag stays in the wrapped key record.
-    const iv = randomBytes(12);
-    const sealed = await encryptFileOffThread({ source: archive, target: encrypted, detachTag: true, prefix: new Uint8Array(),
-      key, iv, aad: aad({ schema: SCHEMA, ...binding }) }, input.signal);
-    if (sealed.authTag?.length !== 16) fail("seal_invalid");
-    const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
-    const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...("kind" in input.owner && input.owner.kind === "broken_off_turn" ? { brokenOff: input.owner.whose } : {}), ...(providerArtifacts ? { providerArtifacts } : {}),
-      objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn`,
-      sha256: sealed.sha256, byteSize: sealed.byteSize,
-      material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ schema: SCHEMA, ...binding,
-        key: key.toString("base64"), iv: iv.toString("base64"), tag: Buffer.from(sealed.authTag!).toString("base64"), plaintext })) };
+    const ref: Reference = { ...await sealArchive(archive, encrypted, binding, nativeHarnessBackupEncoding(), input.signal), ...binding, manifestSha256, ...("kind" in input.owner && input.owner.kind === "broken_off_turn" ? { brokenOff: input.owner.whose } : {}), ...(providerArtifacts ? { providerArtifacts } : {}),
+      objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn` };
     if (ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES) fail("size_limit_exceeded");
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
@@ -357,7 +385,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await input.db.update(nativeHarnessBackups).set({ status: UPLOAD_FAILED, updatedAt: new Date() })
       .where(and(eq(nativeHarnessBackups.id, binding.id), eq(nativeHarnessBackups.status, "pending"))).catch(() => {});
     throw error;
-  } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
+  } finally { await removeNativeHarnessBackup(scratch); }
 }
 
 export type WarmTurnPublication = {
