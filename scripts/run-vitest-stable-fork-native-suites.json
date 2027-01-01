@@ -262,6 +262,7 @@
   "server/src/services/native-runtime/cut-off-turn-in-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/native-turn-end-backup.fork.integration.test.ts",
   "server/src/__tests__/refused-save-retained-orphan.fork.integration.test.ts",
+  "server/src/__tests__/retry-after-refused-save.fork.integration.test.ts",
   "server/src/services/native-runtime/stopped-retry-gives-claim-back.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-second-try.fork.integration.test.ts",
   "server/src/services/native-runtime/waiting-try-folder.fork.integration.test.ts",

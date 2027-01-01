@@ -1648,6 +1648,8 @@
     "server/src/__tests__/retained-fallback-superseded-review.fork.integration.test.ts": 10811,
     "server/src/__tests__/retained-provider-pack-source.fork.integration.test.ts": 13186,
     "server/src/__tests__/retained-ui-assets.test.ts": 2360,
+    "server/src/__tests__/retry-after-blocker-edit.fork.integration.test.ts": 76000,
+    "server/src/__tests__/retry-after-refused-save.fork.integration.test.ts": 285000,
     "server/src/__tests__/reusable-leases-default.test.ts": 1879,
     "server/src/__tests__/review-attention-classification-equivalence.test.ts": 22473,
     "server/src/__tests__/review-check-runs-plan.fork.integration.test.ts": 16642,

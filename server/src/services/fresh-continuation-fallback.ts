@@ -33,7 +33,7 @@ import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
-import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { holdOwnsBlockedStatus, statusVersionBeforeBlockerEdits } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
 import { hasPendingRunCleanup, noProviderTurnWork } from "./execution-blocker.js";
@@ -1090,6 +1090,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  issue.statusVersion = await statusVersionBeforeBlockerEdits(tx, issue, run);
   // Fork: a failed run writes down which Blocked it set on whatever record of the task is open then (`existing` in the wake queue's release),
   // and that can still be the record of the run before it, when a person's message began this one. Its own records then say nothing of
   // the Blocked, it looked like somebody else's decision, and nobody went on. The proof names the run and the version of the status.
@@ -1860,6 +1861,7 @@ export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
       inArray(sql<string>`${issueRecoveryActions.evidence}->>'continuationDelivery'`, ["pending", "delivered", "delegated", "not_requested"])))
       .orderBy(desc(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`)).limit(1).for("update");
     if (!prior || !await isAbandonedPreparedRemoteWorkspace(tx, run)) return false;
+    issue.statusVersion = await statusVersionBeforeBlockerEdits(tx, issue, run);
     await settleLateHolds(tx, { companyId: input.companyId, issue, run, prior, holds: [hold], now });
     logger.info({ runId: run.id, issueId: issue.id, recoveryActionId: hold.id, continuationId: prior.id },
       "Workspace recovery hold settled into the continuation that already moved the task to a new workspace epoch");

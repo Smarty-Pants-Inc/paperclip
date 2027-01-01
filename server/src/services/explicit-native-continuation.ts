@@ -660,7 +660,8 @@ export async function admitExplicitNativeContinuation(input: {
         // Nothing finishes the saved result while a stopped copyback owner is
         // unverified. The run's live retained recovery records that hold; name
         // its board action instead of an endless finalizing wait (RC-50).
-        const live = await db.select({
+        // Fork: an open blocker ends the hold of a refused save, and nothing finishes the result then either. It still names the way on.
+        const live = (await db.select({ status: issueRecoveryActions.status,
           ownerHold: sql<boolean>`${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' = 'operator_required'
             and ${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
           recoveryState: sql<string | null>`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`,
@@ -668,9 +669,10 @@ export async function admitExplicitNativeContinuation(input: {
           evidence: issueRecoveryActions.evidence,
         }).from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          inArray(issueRecoveryActions.status, ["active", "escalated", "cancelled"]),
           sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
-          sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`));
+          sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`)))
+          .filter(row => row.status !== "cancelled" || (task.status === "blocked" && gitStateSaveRest(readSystemRecovery(row.evidence))));
         if (live.some(row => row.ownerHold))
           return blocked("workspace_owner_stop_required", "Paperclip is waiting to confirm that the previous server stopped saving files. Your Retry is saved.");
         // A spent recovery budget finishes nothing by itself. Another Retry

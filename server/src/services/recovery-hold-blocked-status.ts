@@ -1,12 +1,13 @@
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import {
   activityLog,
+  agentWakeupRequests,
   nativeRunResults,
   statusDecisions,
   workAssessments,
   type Db,
   type heartbeatRuns,
-  type issueRecoveryActions,
+  issueRecoveryActions,
   type issues,
 } from "@paperclipai/db";
 import { logActivity } from "./activity-log.js";
@@ -14,6 +15,7 @@ import { issueService } from "./issues.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
+import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import {
   nativeWorkspaceFinalizationBlockSchema,
   preservedResultHasStop,
@@ -58,6 +60,48 @@ export function blockedBesideUnreceiptedHold(
   return issue.status === "blocked" && action.evidence.nativeFailureBlock === undefined
     && action.evidence.workspaceFinalizationBlock === undefined && issue.lastStatusDecisionId === null && blockedAt !== undefined
     && run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000 && blockedAt <= action.createdAt.getTime() + 60_000;
+}
+
+/** Fork: the version of the task's status that this run's failure noted on its hold, for a person's Retry or message that
+ * waits. A click can also join a Retry that waits already, such as the server's own. Its record is then closed at once and
+ * names that Retry, so it counts for as long as that one waits. Each edit of the blockers raises the version, but decides
+ * nothing about the block. So the edits are followed back in the activity log, one by one. Any other step, or one that the
+ * log doesn't show, is a decision of its own: then, and while nobody has asked, this is the version as it is. The caller
+ * holds the task's lock. */
+export async function statusVersionBeforeBlockerEdits(
+  tx: Db,
+  issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt" | "finishedAt">,
+): Promise<number> {
+  const current = issue.statusVersion;
+  if (issue.status !== "blocked" || !run.finishedAt) return current;
+  const [asked] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), isNull(agentWakeupRequests.runId),
+    or(eq(agentWakeupRequests.status, "deferred_issue_execution"), and(eq(agentWakeupRequests.status, "coalesced"),
+      sql`exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${issue.companyId}
+        and waiting.payload->>'issueId' = ${issue.id} and waiting.status = 'deferred_issue_execution' and waiting.run_id is null
+        and waiting.id::text = ${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}')`)),
+    or(gt(agentWakeupRequests.requestedAt, run.finishedAt), sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${run.id}`),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
+      requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
+      idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` }))).limit(1);
+  if (!asked) return current;
+  const holds = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id)));
+  const noted = Math.max(...holds.flatMap(({ evidence }) => [evidence.workspaceFinalizationBlock, evidence.nativeFailureBlock,
+    evidence.nativeBootstrapFailureBlock, evidence.legacyCancellationBlock]).map(object)
+    .filter(block => block.runId === run.id).map(block => Number(block.statusVersion)));
+  if (!(noted < current)) return current;
+  const decides = sql`array['status', 'assigneeAgentId', 'assigneeUserId', 'unblockDescriptor']`;
+  const edits = await tx.select({ to: sql<string>`${activityLog.details}#>>'{changes,statusVersion,to}'` }).from(activityLog).where(and(
+    eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+    eq(activityLog.action, "issue.updated"), gt(activityLog.createdAt, run.createdAt),
+    sql`${activityLog.details} ? 'blockedByIssueIds' and not ${activityLog.details} ?| ${decides}
+      and not ${activityLog.details}->'changes' ?| ${decides}`));
+  const steps = new Set(edits.map(edit => Number(edit.to)));
+  for (let version = current; version > noted; version--) if (!steps.has(version)) return current;
+  return noted;
 }
 
 const RESTORABLE_PRIOR_STATUSES = new Set(["backlog", "todo", "in_progress", "in_review"]);
