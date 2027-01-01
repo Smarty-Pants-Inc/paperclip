@@ -6,10 +6,10 @@ import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, provisionProcessWorkClaims } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart-fixture.js";
-import { createQueuedCommentSteeringAdapter } from "../../modules/wake-queue/index.js";
+import { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -20,7 +20,16 @@ import { deliverConversationComments, undeliveredConversationComments } from "..
 import { heartbeatService, type HeartbeatServiceOptions } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { getNativeSessionSteeringState } from "../native-runtime/native-session-executor.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { registerNativeCancellationDelivery } from "../native-runtime/native-cancellation-delivery.js";
+import { registerNativeCommandTopics } from "../native-runtime/native-command-delivery.js";
+import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../controller-instance-lease.js";
+import { crossProcessWorkEnabled, startCrossProcessWork } from "../cross-process-work.js";
+import { createRunStartHandover, registerRunStartHandover } from "../run-start-handover.js";
 
+// With PAPERCLIP_CROSS_PROCESS_WORK=true, as on a deployment with several servers, the shared queues start each turn.
+const shared = crossProcessWorkEnabled();
+const closers: (() => Promise<void>)[] = [];
 type Run = typeof heartbeatRuns.$inferSelect;
 type End = "break" | "reply" | "silent" | "thanks" | "prose" | "cancel" | "lost" | "full";
 const deadline = { timeout: 35_000 };
@@ -32,6 +41,7 @@ function gate<T>() {
 
 describe("next chat turn after an interrupted reply", () => {
   const fixture = nativeRestartFixture();
+  afterEach(async () => { for (const close of closers.splice(0)) await close(); });
 
   async function chat(provider: "codex" | "pi_rpc" = "codex") {
     const db = createDb(fixture.current.temporary.connectionString);
@@ -162,7 +172,23 @@ describe("next chat turn after an interrupted reply", () => {
           return turns.some(t => t.id === state.identity.runId && t.lost) ? { recovered: false, reason: "The provider's session is gone." } : { recovered: true, session }; },
       };
     };
+    if (shared) await provisionProcessWorkClaims(db);
+    const coordinator = shared ? createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(error) }) : null;
+    const forget = coordinator ? registerNativeCommandTopics(db) : null, stopWork = coordinator ? await startCrossProcessWork(db, fixture.current.temporary.connectionString) : null;
+    const steering = coordinator ? registerBoardQueuedCommentSteering(db, coordinator) : null;
+    await steering?.ready;
+    if (coordinator) { registerControllerInstanceDb(db); registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined }); }
+    const handover = coordinator ? createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true }) : null;
+    if (coordinator) registerRunStartHandover(handover);
+    await handover?.ready; await handover?.begin();
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend });
+    if (coordinator) {
+      const receipts = heartbeat.registerDeferredReceiptWork(coordinator, () => true), dispatch = heartbeat.registerRunDispatchWork(coordinator, () => true);
+      const stops = registerNativeCancellationDelivery(db, coordinator, { personStopRunCancellation: heartbeat });
+      await receipts.ready; await dispatch.ready; await stops.ready;
+      closers.push(async () => { await heartbeat.drainActiveRunExecutions(); await dispatch.stop(); await stops.stop(); await handover?.stop(); await receipts.stop(); registerRunStartHandover(null);
+        await steering?.stop(); await stopWork?.(); forget?.(); await coordinator.stop(); resetControllerInstanceLeaseForTests(); });
+    }
     const deliver = () => deliverConversationComments(db, issue!, heartbeat.wakeup);
     const labels = new Map<string, string>();
     const send = async (body: string) => {
@@ -208,11 +234,15 @@ describe("next chat turn after an interrupted reply", () => {
       return id;
     };
     const drain = async () => {
+      let quietSince = 0;
       await expect.poll(async () => {
         for (const turn of turns) turn.finish("reply");
         if (!heartbeat.getTaskDrainStatus().quiescent) return false;
         const live = (await runs()).filter(r => ["running", "queued"].includes(r.status));
         if (live.some(r => r.status === "queued")) await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        if (live.length) quietSince = 0;
+        // The shared queue starts the next turn a moment after the last one has ended.
+        else if (shared && Date.now() - (quietSince ||= Date.now()) < 3_000) return false;
         return live.length ? await state() : true;
       }, deadline).toBe(true);
       console.log("turns", JSON.stringify(await state()));
@@ -370,7 +400,8 @@ describe("next chat turn after an interrupted reply", () => {
     expect((await f.runs()).find(r => r.id === runId)?.status).toBe("cancelled");
   }, 60_000);
 
-  it("waits a minute, not for good, for a Stop that missed the turn and whose outcome was never saved", async () => {
+  // One server only: with several, the Stop is recorded at once and the retry ends with it.
+  it.skipIf(shared)("waits a minute, not for good, for a Stop that missed the turn and whose outcome was never saved", async () => {
     const f = await broken(true, false, "pi_rpc");
     const turn = await f.turn(1);
     await expect.poll(async () => (await getNativeSessionSteeringState(turn.id)).disposition, deadline).toBe("available");
@@ -551,9 +582,14 @@ describe("next chat turn after an interrupted reply", () => {
           await f.web().post(f.route + "/interactions/" + id + "/dismiss").send({}).expect(200);
           await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
         } else turn.finish("silent");
-        const later = (await f.drain()).slice(2).flat().filter(label => label !== "AUTO");
+        // "Send now" is tried again after 30 seconds if its first try met a taken place.
+        await expect.poll(async () => { await f.drain(); if (f.turns.length > 2) return true; await f.heartbeat.resumeQueuedRuns(); return false; },
+          { timeout: 60_000, interval: 5_000 }).toBe(true);
+        const turns = (await f.drain()).slice(2), later = turns.flat().filter(label => label !== "AUTO");
+        // The messages that opened the turn together come back together, in the order they were sent.
+        expect(turns.filter(opening => opening.includes("ALPHA") || opening.includes("BETA")).map(opening => opening.slice(0, 2))).toEqual([["ALPHA", "BETA"]]);
         expect(later.sort()).toEqual(expected.sort());
-      }, 90_000);
+      }, 150_000);
     }
   }
 
