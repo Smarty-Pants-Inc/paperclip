@@ -1947,13 +1947,13 @@ function StreamlinedIssuesList({
         context={toolbarContext ? (
           <div className="flex min-w-0 items-center gap-2">
             {toolbarContext}
-            <Button size="sm" variant="outline" aria-label={createButtonLabel} onClick={() => openCreateIssueDialog()}>
+            <Button style={{ marginRight: 12 }} size="sm" variant="outline" aria-label={createButtonLabel} onClick={() => openCreateIssueDialog()}>
               <Plus className="h-4 w-4 sm:mr-1" />
               <span className="hidden sm:inline">{createButtonLabel}</span>
             </Button>
           </div>
         ) : (
-          <Button size="sm" variant="outline" aria-label={createButtonLabel} onClick={() => openCreateIssueDialog()}>
+          <Button style={{ marginRight: 12 }} size="sm" variant="outline" aria-label={createButtonLabel} onClick={() => openCreateIssueDialog()}>
             <Plus className="h-4 w-4 sm:mr-1" />
             <span className="hidden sm:inline">{createButtonLabel}</span>
           </Button>
