@@ -316,7 +316,7 @@ export function routineRoutes(
     if (typeof svc.hydrateDetail === "function") {
       const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
       if (!routine) return;
-      if (!(await isRoutineReadableByRequest(db, req, routine))) {
+      if (!(await isRoutineReadableByRequest(db, req, routine, true))) {
         res.status(404).json({ error: "Routine not found" });
         return;
       }
@@ -329,7 +329,7 @@ export function routineRoutes(
     }
     const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
-    if (!(await isRoutineReadableByRequest(db, req, detail))) {
+    if (!(await isRoutineReadableByRequest(db, req, detail, true))) {
       res.status(404).json({ error: "Routine not found" });
       return;
     }
@@ -683,7 +683,7 @@ export function routineRoutes(
   router.get("/routines/:id/runs", async (req, res) => {
     const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
     if (!routine) return;
-    if (!(await isRoutineReadableByRequest(db, req, routine))) {
+    if (!(await isRoutineReadableByRequest(db, req, routine, true))) {
       res.status(404).json({ error: "Routine not found" });
       return;
     }

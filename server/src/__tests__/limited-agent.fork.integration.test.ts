@@ -26,7 +26,7 @@ describe("a limited agent (fork)", () => {
   }
   const project = (name: string, more: object = {}) => s.avery("create project", "POST", `/api/companies/${s.companyId}/projects`, { name, ...more });
 
-  it("sees only its own routines in its projects, and creates, changes and starts none, its own neither", async () => {
+  it("lists only its own routines in its projects, reads others by their number, and creates, changes and starts none, its own neither", async () => {
     const [mine, other] = [await project("Ledger"), await project("Letters")];
     const limited = await agent("Limited", { permissions: { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
       trustBoundary: { mode: "low_trust_review", companyId: s.companyId, projectIds: [mine.id] } } } });
@@ -39,9 +39,14 @@ describe("a limited agent (fork)", () => {
 
     const seen = JSON.parse((await limited.ask("GET", list)).text) as { title: string }[];
     expect.soft(seen.map(routine => routine.title), "the list").toEqual(["Its own"]);
-    for (const [routine, status] of [[own, 200], [outside, 404], [foreign, 404]] as const) for (const path of ["", "/runs", "/event-triggers"])
+    for (const [routine, triggers] of [[own, 403], [outside, 404], [foreign, 404]] as const) {
+      // Whoever was given a routine's number still reads it and its runs, so that it sees what another agent's routine has already taken.
+      for (const path of ["", "/runs"]) expect.soft((await limited.ask("GET", `/api/routines/${routine.id}${path}`)).status, `${routine.title}${path}`).toBe(200);
       // Triggers on records stay closed to it, as before: it may not read records at all.
-      expect.soft((await limited.ask("GET", `/api/routines/${routine.id}${path}`)).status, `${routine.title}${path}`).toBe(path === "/event-triggers" && status === 200 ? 403 : status);
+      expect.soft((await limited.ask("GET", `/api/routines/${routine.id}/event-triggers`)).status, `${routine.title}/event-triggers`).toBe(triggers);
+      const { status } = await limited.ask("PATCH", `/api/routines/${routine.id}`, { description: "Something else." });
+      expect.soft(status, `${routine.title}, a change`).toBe(403);
+    }
     const tries: [string, string, unknown][] = [["POST", list, make(limited.id, "New")], ["PATCH", `/api/routines/${own.id}`, { description: "Something else." }],
       ["POST", `/api/routines/${own.id}/run`, {}], ["POST", `/api/routines/${own.id}/triggers`, { kind: "schedule", cronExpression: "0 9 * * *", timezone: "UTC" }]];
     for (const [method, url, body] of tries) {

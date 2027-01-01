@@ -181,9 +181,12 @@ export async function isRoutineReadableByRequest(
   db: Db,
   req: Request,
   routine: { companyId: string; assigneeAgentId: string | null; projectId: string | null },
+  byNumber = false,
 ): Promise<boolean> {
   if (req.actor.type !== "agent") return true;
   const trust = await resolveAgentRequestTrust(db, req, routine.companyId);
+  // Fork: a limited agent still reads a routine and its runs when it was given the full number. Its list stays its own.
+  if (byNumber && trust.kind === "low_trust_review") return true;
   return isRoutineReadableForTrust(trust, req.actor.agentId, routine);
 }
 

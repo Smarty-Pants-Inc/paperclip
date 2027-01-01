@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { company, ended, expectPreparedUnder, nativeAgent, nativeBinaries, observe, processAgent, runsOf, show, startServer, successor, task, until, WITHOUT_PERIODIC_RECOVERY, type Json, type Server } from "./helpers/moved-task-server.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 
 // A run that has never been prepared takes its task's project when its preparation starts, on the real server.
 // Each case asserts the behaviour the change must have. Before the change, the cases marked RED fail; N1, N2 and the
@@ -37,7 +38,13 @@ describe("a moved task's run that was never prepared takes the task's project wh
         assigneeAgentId: agent, status: "todo" })).id as string;
       const queued = await until("the task's run to queue", async () => (await runsOf(s, c.id, t)).find(r => r.status === "queued"));
       let commentId: string | null = null;
+      // What a person writes starts the run although the agent is full. So somebody changes the agent's settings until the task has
+      // moved: a start waits for that (agent-start-gate.ts), on this server of its own as well.
+      const held = Promise.withResolvers<void>(), moved = Promise.withResolvers<void>();
+      onTestFinished(() => moved.resolve());
+      const change = !comment ? null : s.db.transaction(async tx => { await lockAgentChange(tx, agent); held.resolve(); await moved.promise; });
       if (comment) {
+        await held.promise;
         commentId = (await s.api<Json>("post comment", "POST", `/issues/${t}/comments`, { body: "Also check the April figures." })).id;
         await until("the comment to join the queued run, or to wait", async () => {
           const runs = await runsOf(s, c.id, t);
@@ -50,7 +57,7 @@ describe("a moved task's run that was never prepared takes the task's project wh
         await s.api("move task", "PATCH", `/issues/${t}`, { projectId: target === null ? null : c.projects[target] });
         patches.push(200);
       }
-      busy.release();
+      busy.release(); moved.resolve(); await change;
       const run = await ended(s, c.id, t, queued.id);
       const o = await observe(s, label, c, t, { atMove: atMove.map(show(c.name)), moves: moves.map(m => m ?? "none"), commentId: commentId?.slice(0, 8) ?? null });
       return { s, c, t, run, queued, commentId, ...o };

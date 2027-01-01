@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, nativeHarnessBackups, workspaceOperations, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { authUsers, heartbeatRuns, issues, nativeHarnessBackups, workspaceOperations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
@@ -32,6 +32,17 @@ const scopeOf = (run: Scope) => digest(JSON.stringify([
 ]));
 const standard = (companyId: string, executionPolicy: unknown) =>
   resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy } }).kind === "standard";
+
+/** The operator's list of people for whom no conversation is kept as a file, and none that was kept is given to a new one. Empty: nobody.
+ * An entry that is no user's id, "everybody" among them, leaves out everybody: rather that than missing the person who was meant. */
+async function leftOut(db: Db, person: string): Promise<boolean> {
+  const value = process.env.PAPERCLIP_EARLIER_CONVERSATION_LEAVE_OUT ?? "";
+  if (!value.trim()) return false;
+  const named = [...new Set(value.split(/[\s,]+/).filter(Boolean))];
+  if (!named.length || named.includes(person)) return true;
+  const users = await db.select({ id: authUsers.id }).from(authUsers).where(inArray(authUsers.id, named));
+  return users.length !== named.length;
+}
 
 type Checkpoint = { providerSessionId?: string; identity?: Record<string, unknown> };
 function conversationId(run: Scope, checkpoint: Checkpoint | null | undefined) {
@@ -206,6 +217,7 @@ export async function keepEarlierConversation(db: Db, run: Run, runner: CommandM
     return runner.execute({ ...command, timeoutMs: Math.max(1, until - Date.now()) });
   } };
   const capture = async (): Promise<Receipt> => {
+    if (await leftOut(db, run.responsibleUserId!)) return { earlierConversation: "ineligible" };
     const { lastTurnEvent } = await import("./last-saved-turn.fork.js");
     const [cut] = await db.select({ turn: lastTurnEvent }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     if (cut?.turn !== "turn.started" || !standard(companyId, run.contextSnapshot?.executionPolicy)) return { earlierConversation: "ineligible" };
@@ -393,6 +405,7 @@ async function refusal(db: Db, input: Handoff, prior: Scope) {
 }
 
 async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: number) {
+  if (!input.responsibleUserId || await leftOut(db, input.responsibleUserId)) return skip("ineligible");
   const prior = await priorTurn(db, input);
   if ("reason" in prior) return prior;
   const denied = await refusal(db, input, prior);
