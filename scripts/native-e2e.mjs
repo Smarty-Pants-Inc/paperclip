@@ -8,6 +8,11 @@
 //                                         tests/e2e/playwright-*.config.ts
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
+//   node scripts/native-e2e.mjs --journeys --part=1/2   the guard, then the first
+//                                         of two parts of the configs marked
+//                                         "journeys": those Fix-line CI also
+//                                         runs, before a merge. "seconds" in the
+//                                         list says how long each takes there
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
 // native configs add a NODE_OPTIONS loader that the server's own UI build
@@ -29,6 +34,7 @@ function readList() {
   for (const entry of list.configs) {
     if (!["strict", "report"].includes(entry.mode)) throw new Error(`${entry.config}: mode must be strict or report`);
     if (entry.mode === "report" && !entry.reason) throw new Error(`${entry.config}: a report config needs its reason`);
+    if (entry.journeys && entry.mode !== "strict") throw new Error(`${entry.config}: a config that runs before a merge must be strict`);
     if (entry.server && !["local_trusted", "authenticated"].includes(entry.server)) throw new Error(`${entry.config}: unknown server ${entry.server}`);
     if (entry.server && !Number.isInteger(entry.port)) throw new Error(`${entry.config}: a server config needs its port`);
   }
@@ -100,7 +106,7 @@ async function runConfig(entry) {
   const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
   console.log("::endgroup::");
   if (server) stopGroup(server);
-  return { name, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
+  return { name, code: result.code, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
 }
 
 const configs = readList();
@@ -110,20 +116,37 @@ if (process.argv.includes("--check")) {
   process.exit(0);
 }
 
-const ordered = [...configs.filter((entry) => entry.mode === "strict"), ...configs.filter((entry) => entry.mode === "report")];
+/** The longest config first, each to the part that has the least so far. Every part gets the same answer. */
+function partOf(entries, [part, parts]) {
+  const shares = Array.from({ length: parts }, () => ({ seconds: 0, entries: [] }));
+  for (const entry of [...entries].sort((a, b) => (b.seconds ?? 60) - (a.seconds ?? 60))) {
+    const share = shares.reduce((least, next) => (next.seconds < least.seconds ? next : least));
+    share.seconds += entry.seconds ?? 60;
+    share.entries.push(entry);
+  }
+  return shares[part - 1].entries;
+}
+
+const wanted = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : configs;
+const [, part = "1", parts = "1"] = /^--part=([1-9])\/([1-9])$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
+if (!Number(part) || Number(part) > Number(parts)) throw new Error("--part=N/M required, with N up to M");
+const due = partOf(wanted, [Number(part), Number(parts)]);
+if (!due.length) throw new Error(`part ${part}/${parts} has no config: fewer parts are enough`);
+const ordered = [...due.filter((entry) => entry.mode === "strict"), ...due.filter((entry) => entry.mode === "report")];
 const rows = [];
 let strictFailed = false;
 for (const entry of ordered) {
   const result = await runConfig(entry);
   rows.push({ ...result, mode: entry.mode, reason: entry.reason ?? "" });
-  if (result.outcome === "passed") continue;
-  if (entry.mode === "strict") {
+  if (result.outcome !== "passed" && entry.mode === "strict") {
     strictFailed = true;
     console.log(`::error title=native e2e strict::${entry.config} ${result.outcome}: ${result.detail}`);
-  } else {
+  } else if (result.outcome !== "passed") {
     const why = result.detail && result.detail !== entry.reason ? ` (${result.detail})` : "";
     console.log(`::warning title=native e2e report-only::${entry.config} ${result.outcome}${why}; listed reason: ${entry.reason}`);
   }
+  // Close this config after its diagnostic, including when it could not start.
+  console.log(`ci-count: ${entry.config} ended with ${result.code ?? 1}`);
 }
 
 const summary = [

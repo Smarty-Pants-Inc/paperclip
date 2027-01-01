@@ -25,7 +25,7 @@ import type {
 
 const MAX_RECOVERY_TERMINAL_TURNS = 4_096;
 /** Fork: how long a stopped turn may take to say that it has ended. A Runner that hangs says nothing, and keeps its connection. */
-const STOPPED_TURN_LIMIT_MS = 120_000;
+export const stoppedTurnTiming = { limitMs: 120_000 };
 const MAX_RECOVERY_TERMINAL_BYTES = 8 * 1024 * 1024;
 const MAX_RECOVERY_TERMINAL_FINGERPRINT_BYTES = 256 * 1024;
 const MAX_RECOVERY_SEMANTIC_RESULT_BYTES = 8 * 1024 * 1024;
@@ -486,7 +486,7 @@ class HarnessNativeSession implements NativeSession {
       }, wait);
       this.#stoppedTurnTimer.unref?.();
     };
-    after(STOPPED_TURN_LIMIT_MS);
+    after(stoppedTurnTiming.limitMs);
   }
 
   #clearStoppedTurnLimit() {

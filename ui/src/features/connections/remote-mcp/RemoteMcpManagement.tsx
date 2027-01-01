@@ -2,10 +2,17 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { connectAgainNotice, keyStillWorksNotice } from "../googleAccessRemoval";
 
 /** Shared by the saved connection and its interactive review stories. */
-export function RemoteMcpManagement({ providerName, connected = true, canReconnect = true, canDisconnect = true, busy = false, onReconnect, onManage, onDisconnect }: {
+export function RemoteMcpManagement({ providerName, ownAppName = providerName, needsNoKey = false, leavesKey = !needsNoKey, connected = true, canReconnect = true, canDisconnect = true, busy = false, onReconnect, onManage, onDisconnect }: {
   providerName: string;
+  /** The app's name without an owner or a connection label: where its key is changed. */
+  ownAppName?: string;
+  /** Connected without a sign-in or a key. */
+  needsNoKey?: boolean;
+  /** Its key or sign-in can go on working at the app. */
+  leavesKey?: boolean;
   connected?: boolean;
   canReconnect?: boolean;
   canDisconnect?: boolean;
@@ -25,7 +32,7 @@ export function RemoteMcpManagement({ providerName, connected = true, canReconne
         <AlertDialogContent className={ANALYTICS_MASK_CLASS}>
           <AlertDialogHeader>
             <AlertDialogTitle>Disconnect {providerName}?</AlertDialogTitle>
-            <AlertDialogDescription>Delete this connection’s saved credentials and stop further calls through Paperclip. Other connections are unaffected. Actions already sent to the provider may still complete. Connecting again requires a new sign-in or key.</AlertDialogDescription>
+            <AlertDialogDescription>Agents lose access immediately. {leavesKey ? `${keyStillWorksNotice(ownAppName)} ` : null}Other connections are unaffected. Actions already sent to the provider may still complete. {connectAgainNotice(needsNoKey)}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>

@@ -10,6 +10,7 @@ import {
 import type { McpConnectionCredentialRef, SecretProvider, ToolCredentialSecretRef } from "@paperclipai/shared";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { SecretProviderVaultRuntimeConfig } from "../secrets/types.js";
+import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -326,11 +327,15 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
     `);
   result.scannedConnections = rows.length;
 
-  for (const connection of rows) {
-    const tokens = uniqueLegacyTokens(connection);
-    const shouldSanitize = hasRawOauthTokenKeys(connection.config) || hasRawOauthTokenKeys(connection.transportConfig);
-    if (!shouldSanitize) continue;
-    await db.transaction(async (tx) => {
+  for (const row of rows) {
+    // Read again under the lock: another server may have changed the connection since.
+    const migrated = await db.transaction(async (tx) => {
+      const [connection] = await tx.select().from(toolConnections)
+        .where(and(eq(toolConnections.id, row.id), eq(toolConnections.companyId, row.companyId))).for("update");
+      if (!connection) return null;
+      const tokens = uniqueLegacyTokens(connection);
+      const shouldSanitize = hasRawOauthTokenKeys(connection.config) || hasRawOauthTokenKeys(connection.transportConfig);
+      if (!shouldSanitize) return null;
       const refs: ToolCredentialSecretRef[] = [];
       let accessRef: ToolCredentialSecretRef | null = null;
       for (const token of tokens) {
@@ -354,10 +359,20 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
           credentialRefs: replaceOAuthAccessCredentialRef(connection.credentialRefs, accessRef),
           updatedAt: new Date(),
         })
-        .where(eq(toolConnections.id, connection.id));
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+      // A token secret another ref named at a path the backfill replaced keeps
+      // its restriction.
+      await restrictConnectionTokensLeftWithoutRef(tx, {
+        companyId: connection.companyId, connectionId: connection.id,
+        secretIds: connection.credentialSecretRefs
+          .filter((ref) => refs.some((next) => next.configPath === ref.configPath && next.secretId !== ref.secretId))
+          .map((ref) => ref.secretId),
+      });
+      return tokens.length;
     });
+    if (migrated === null) continue;
     result.sanitizedConnections += 1;
-    if (tokens.length > 0) result.migratedConnections += 1;
+    if (migrated > 0) result.migratedConnections += 1;
   }
 
   return result;
