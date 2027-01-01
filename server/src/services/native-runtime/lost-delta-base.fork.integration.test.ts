@@ -137,14 +137,16 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
   boxIt("tells the agent who gave the task away first, and goes on when the base is back", async () => {
     const work = await smallSaved(), { maker, origin, heard } = await givenByAgent(); await removeBox();
     await t.say(WORDS); await t.drain(); await expectStopped(work, 4);
-    for (let pass = 0; pass < 2; pass++) await t.heartbeat.reconcileStrandedAssignedIssues();
+    // Only this task's own pass: a pass over all tasks would also go on with that agent's own one, and the word would wait behind it.
+    const pass = () => t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+    await pass(); await pass();
     expect(await holds()).toEqual([expect.objectContaining({ ownerType: "agent", ownerAgentId: maker, returnOwnerAgentId: t.agentId })]);
     expect(await heard()).toEqual([expect.objectContaining({ reason: "issue_blocker_stalled", status: "queued", payload: expect.objectContaining({ issueId: origin, stalledIssueId: t.issueId }) })]);
     await t.say("And July."); await t.drain(); await expectStopped(work, 5); expect(await heard()).toHaveLength(1);
     await work.back(); await t.say("It's repaired."); await t.drain();
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
-    await t.heartbeat.reconcileStrandedAssignedIssues();
+    await pass();
     expect(await holds()).toEqual([expect.objectContaining({ ownerType: "agent", status: "resolved" })]);
   }, 280_000);
 
