@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { pipeline, type Readable } from "node:stream";
-import { newFileKey, sealedHeaderBytes, startOpen, startSeal, unwrapFileKey, wrapFileKey } from "../sealed-file.fork.js";
+import { newFileKey, sealedHeaderBytes, startOpen, startSeal, unwrapFileKey, wrapFileKey, type FileCipher } from "../sealed-file.fork.js";
 import { RunEventCopyError, type RunEventCopyRun } from "./lines.js";
 
 export const sealedFolder = (run: RunEventCopyRun) => `${run.companyId}/run-event-copies/sealed/${run.runId}/`;
@@ -16,11 +16,11 @@ function associatedData(run: RunEventCopyRun, name: string) {
   return { aad, binding: createHash("sha256").update(aad).digest() };
 }
 
-export function sealEvents(run: RunEventCopyRun, name: string) {
+export function sealEvents(run: RunEventCopyRun, name: string, master: FileCipher) {
   const { aad, binding } = associatedData(run, name);
   const key = newFileKey();
   try {
-    return { ...startSeal(key, aad), wrappedKey: wrapFileKey(key, binding, "write") };
+    return { ...startSeal(key, aad), wrappedKey: wrapFileKey(key, binding, master) };
   } finally { key.fill(0); }
 }
 
@@ -29,12 +29,12 @@ export function sealEvents(run: RunEventCopyRun, name: string) {
 // row. A second pass can then stream from the same descriptor without ever
 // materializing an unsealed file. Key buffers do not cross an await.
 export async function openEvents(run: RunEventCopyRun, name: string, wrappedKey: Record<string, unknown>,
-  spool: { header(size: number): Promise<Buffer>; body(offset: number): Readable }) {
+  spool: { header(size: number): Promise<Buffer>; body(offset: number): Readable }, master?: FileCipher) {
   const { aad, binding } = associatedData(run, name);
   try {
     const header = await spool.header(sealedHeaderBytes);
     const open = () => {
-      const key = unwrapFileKey(wrappedKey, binding);
+      const key = unwrapFileKey(wrappedKey, binding, master);
       if (!key) throw new RunEventCopyError("file_unreadable");
       try {
         const decipher = startOpen(key, aad, header);

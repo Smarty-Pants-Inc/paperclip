@@ -149,7 +149,7 @@ async function copy(db: Db, store: CopyStore, run: Attempt) {
     }
     const name = `${folder}${run.start}-${randomUUID()}.jsonl.gz.sealed`;
     const { first, bytes, match } = await inSnapshot(db, async tx => {
-      const first = await encode(tx, run, name, spool.sink, timeout());
+      const first = await encode(tx, run, store.seal(run, name), spool.sink, timeout());
       if (first.revision !== run.revision) throw new RunEventCopyError("run_changed");
       const bytes = first.header.length + await spool.size();
       let match: Download | undefined;

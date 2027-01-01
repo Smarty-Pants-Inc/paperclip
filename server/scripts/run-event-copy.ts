@@ -8,7 +8,7 @@ import { copyRuns, type Options } from "../src/services/run-event-copies/copies.
 import { RunEventCopyError } from "../src/services/run-event-copies/lines.js";
 import { shortenOptions, shortenRuns } from "../src/services/run-event-copies/shorten.js";
 import { putBack } from "../src/services/run-event-copies/shortened.js";
-import { openCopyStore } from "../src/services/run-event-copies/store.js";
+import { openCommandStore } from "../src/services/run-event-copies/store.js";
 
 function options() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -31,15 +31,15 @@ function options() {
 
 let line: string;
 try {
-  const args = process.argv[2] === "shorten"
-    ? { action: "shorten", options: await shortenOptions(process.argv.slice(3)) } as const
-    : options();
   if (!connectionContentDeletionDisabled()) throw new RunEventCopyError("content_deletion_enabled");
   if (!process.env.DATABASE_URL) throw new RunEventCopyError("database_required");
   const db = createDb(process.env.DATABASE_URL);
   try {
-    const store = openCopyStore();
+    const store = await openCommandStore(db);
     try {
+      const args = process.argv[2] === "shorten"
+        ? { action: "shorten", options: await shortenOptions(process.argv.slice(3)) } as const
+        : options();
       if (args.action === "shorten") {
         const result = await shortenRuns(db, store, args.options);
         line = JSON.stringify(result);

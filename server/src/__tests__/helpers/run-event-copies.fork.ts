@@ -29,13 +29,13 @@ const FOUR_DAYS_MS = 4 * 24 * 60 * 60_000;
 export type EventRow = Omit<typeof heartbeatRunEvents.$inferInsert, "companyId" | "runId" | "agentId">;
 export const reset = sql`update heartbeat_run_event_copies set state='waiting', reason=null where kind='event_copy'`;
 
-export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: string) {
+export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: string, fixtureKey = randomBytes(32)) {
   const objects = await startLoopbackObjectStore("run-event-copies", { versioned });
   const database = borrowedUrl ? { connectionString: borrowedUrl, async cleanup() {} }
     : await startEmbeddedPostgresTestDatabase("event-copies-");
   const db = createDb(database.connectionString);
   const home = await mkdtemp(join(tmpdir(), "event-copy-"));
-  let master = randomBytes(32);
+  let master = Buffer.from(fixtureKey);
   const logBase = join(home, "logs");
   const running = new Set<() => Promise<unknown>>();
 
@@ -51,7 +51,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
   async function configured(connectionString: string, prefix: string, port: number) {
     const home = await mkdtemp(join(tmpdir(), `${name}-`));
     homes.push(home);
-    await writeFile(join(home, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+    await writeFile(join(home, "master.key"), master.toString("hex"), { mode: 0o600 });
     const configPath = join(home, "config.json");
     await writeFile(configPath, JSON.stringify({
       $meta: { version: 1, updatedAt: new Date().toISOString(), source: "onboard" },
@@ -66,7 +66,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
   }
 
   /** The real server, from its source. `lines` are its log lines. */
-  async function startServer(env: Record<string, string> = {}, connectionString = database.connectionString, prefix = "main") {
+  async function startServer(env: Record<string, string | undefined> = {}, connectionString = database.connectionString, prefix = "main") {
     const port = await freePort();
     const { home, configPath } = await configured(connectionString, prefix, port);
     const child = spawn(process.execPath, ["--import", tsx, join(serverRoot, "src/index.ts")], {
@@ -118,7 +118,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
   }
 
 
-  function command(script: string, args: string[], env: Record<string, string> = {}) {
+  function command(script: string, args: string[], env: Record<string, string | undefined> = {}) {
     const child = spawn(process.execPath, ["--import", tsx, join(serverRoot, "scripts", script), ...args], {
       cwd: serverRoot, stdio: ["ignore", "pipe", "inherit"],
       env: { PATH: process.env.PATH, HOME: home, NODE_ENV: "production", DATABASE_URL: database.connectionString,
@@ -162,6 +162,22 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {} });
     return { companyId, agentId };
   }
+
+  // A live checkpoint independent of all event copies. Completed turns
+  // in the restart fixture need not retain their own live headers.
+  async function seedHeader(key = master, at = new Date()) {
+    const owner = await company(), runId = randomUUID(), issueId = randomUUID();
+    await db.insert(heartbeatRuns).values({ ...owner, id: runId, nativeIssueId: issueId, status: "succeeded" });
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const data = JSON.stringify({ companyId: owner.companyId, issueId, runId, part: "header", contents: "{}" });
+    const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
+    const material = { scheme: "local_encrypted_v1", iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"),
+      ciphertext: encrypted.toString("base64") };
+    await db.execute(sql`insert into native_runner_checkpoints (company_id,issue_id,run_id,part,material,updated_at)
+      values (${owner.companyId},${issueId},${runId},'header',${JSON.stringify(material)}::jsonb,${at.toISOString()})`);
+  }
+  await seedHeader();
 
   /** A run that ended four days ago, with these rows. */
   async function finishedRun(owner: { companyId: string; agentId: string }, rows: EventRow[], run: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
@@ -213,6 +229,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     });
     master.fill(0);
     master = next;
+    await seedHeader();
   }
 
   async function file(runId: string) {
@@ -272,7 +289,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     return path;
   }
 
-  return { db, objects, startServer, command, logBase, omitSecond, archiveCheck, rotate, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
+  return { db, objects, startServer, command, seedHeader, logBase, omitSecond, archiveCheck, rotate, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
     async close() {
       master.fill(0);
       for (const server of servers) await server.kill();

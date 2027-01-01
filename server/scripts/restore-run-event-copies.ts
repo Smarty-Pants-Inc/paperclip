@@ -13,7 +13,7 @@ import { createDb, heartbeatRunEventCopies, heartbeatRuns, withDedicatedDbConnec
 import { runEventCopyCountsSql } from "../src/services/run-event-copies/copies.js";
 import { inSnapshot, uncompress } from "../src/services/run-event-copies/file.js";
 import { createCopyCheck, restoreRunEventLines, RunEventCopyError } from "../src/services/run-event-copies/lines.js";
-import { openCopyStore } from "../src/services/run-event-copies/store.js";
+import { openCommandStore, type CopyStore } from "../src/services/run-event-copies/store.js";
 import { downloadOriginal } from "../src/services/run-event-copies/shortened.js";
 
 const runIds = process.argv.slice(2);
@@ -22,31 +22,31 @@ if (runIds.length === 0 || runIds.some(id => !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-
   throw new Error("Usage: restore-run-event-copies.ts <run id> [<run id> ...]");
 }
 
-async function checkRun(db: Db, runId: string) {
+async function checkRun(db: Db, store: CopyStore, runId: string) {
   const [note] = await db.execute<{ companyId: string; objectKey: string; wrappedKey: Record<string, unknown>;
     storeId: string; counts: boolean; contentSha256: string }>(sql`
     select note.store_id as "storeId", note.company_id::text as "companyId", note.object_key as "objectKey",
       note.wrapped_key as "wrappedKey", note.content_sha256 as "contentSha256", ${runEventCopyCountsSql("note", "run")} as counts
     from ${heartbeatRunEventCopies} note join ${heartbeatRuns} run on run.id = note.run_id where note.run_id = ${runId}::uuid`);
   if (!note?.counts) return { equal: false, reason: "no_copy_that_counts" };
-  const store = openCopyStore();
+  const run = { ...note, runId: runId.toLowerCase() };
+  const file = await downloadOriginal(store, run, 600_000);
   try {
-    const run = { ...note, runId: runId.toLowerCase() };
-    const file = await downloadOriginal(store, run, 600_000);
-    try {
-      const { columns: _columns, ...comparison } = await inSnapshot(db, tx =>
-        restoreRunEventLines(tx, run, uncompress(file.body()), note.contentSha256));
-      return comparison;
-    } finally { await file.close(); }
-  } finally { store.close(); }
+    const { columns: _columns, ...comparison } = await inSnapshot(db, tx =>
+      restoreRunEventLines(tx, run, uncompress(file.body()), note.contentSha256));
+    return comparison;
+  } finally { await file.close(); }
 }
 
 const db = createDb(process.env.DATABASE_URL);
+let store: CopyStore | undefined;
 try {
+  const verified = await openCommandStore(db);
+  store = verified;
   await withDedicatedDbConnection(db, async session => {
     await session.execute(createCopyCheck);
     for (const runId of runIds) {
-      const result = await checkRun(session, runId).catch((error: unknown) => {
+      const result = await checkRun(session, verified, runId).catch((error: unknown) => {
         // Only a code of its own: another error's text may carry content.
         if (error instanceof RunEventCopyError) return { equal: false, reason: error.code };
         return { equal: false, reason: (error as { code?: unknown } | null)?.code ?? (error as Error | null)?.name ?? "unknown" };
@@ -55,7 +55,11 @@ try {
       if (!result.equal) process.exitCode = 1;
     }
   });
+} catch (error) {
+  console.log(JSON.stringify({ equal: false, reason: error instanceof RunEventCopyError ? error.code : "operation_failed" }));
+  process.exitCode = 1;
 } finally {
+  store?.close();
   await db.$client.end();
 }
 process.exit();
