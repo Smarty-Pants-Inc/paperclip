@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { redactSensitiveText } from "../../redaction.js";
-import type { AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
+import type { AdmittedProviderPackReceipt, PinnedPiProvider } from "./provider-pack-compatibility.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { nativeRunFailureCheck, type NativeRunTrace } from "./native-run-trace.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS, COPILOT_CLOSURE_SHA256, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -38,7 +38,7 @@ export async function installedNativePiDriverAvailable(): Promise<boolean> {
   return true;
 }
 
-export async function readPinnedPiChatModels(provider: "openai" | "anthropic", environmentId: string | null) {
+export async function readPinnedPiChatModels(provider: PinnedPiProvider, environmentId: string | null) {
   // With a single shared pack the catalog is known even before a task gets an environment.
   if (!environmentId && process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT?.trim()) return null;
   try {

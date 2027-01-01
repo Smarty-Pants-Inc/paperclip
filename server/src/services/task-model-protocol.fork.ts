@@ -30,19 +30,21 @@ export function taskModel(overrides: unknown, agent?: Agent) {
 
 async function selection(db: Db, agent: Agent, userId: string | null, overrides: unknown, task: TaskModelPlacement) {
   const model = taskModel(overrides, agent);
-  if (!model?.startsWith("paperclip/") || !isNativePiAgent(agent)) return;
-  // A task made by a plugin can have no person of its own. Resolve the same parent or company default as its first run.
-  const responsible = userId ?? await resolveResponsibleUserIdForIssueCreate(db, agent.companyId, { parentId: task.parentId })
+  if (!model || !isNativePiAgent(agent)) return;
+  // Resolve a plugin task's default owner only if the agent actually has a fixed connection.
+  const responsible = async () => userId ?? await resolveResponsibleUserIdForIssueCreate(db, agent.companyId, { parentId: task.parentId })
     ?? await createHeartbeatRunPreparation(db).resolveResponsibleUserIdForRunSeed({
       companyId: agent.companyId, contextSnapshot: {}, issueContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
     });
   const route = await getPiGatewaySelection(db, agent, responsible, { adapterConfig: { model } });
-  const provider = route?.protocol === "responses" ? "openai" : route?.protocol === "messages" ? "anthropic" : null;
+  const provider = route?.protocol === "responses" ? "openai" : route?.protocol === "messages" ? "anthropic"
+    : route?.protocol === "chat" ? "paperclip-chat" : null;
   if (!route || !provider) return;
   const environmentId = typeof task.environmentId === "string" ? task.environmentId : agent.defaultEnvironmentId;
   const catalog = await readPinnedPiChatModels(provider, environmentId);
   if (!catalog) return;
-  return { route, provider, catalog, environmentId, model, id: model.slice("paperclip/".length) };
+  // The gateway adds paperclip/ if missing. Pi strips just that prefix; a nested namespace is part of the id.
+  return { route, catalog, model, id: model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model };
 }
 
 // Tool mutations hold row locks. Fetch other agents' gateway lists only after rolling back the refused mutation.
@@ -58,10 +60,8 @@ export async function reportTaskModelMismatch(error: unknown): Promise<never> {
 async function modelMismatch(db: Db, agent: Agent, userId: string | null, overrides: unknown, task: TaskModelPlacement, cachedOnly = false) {
   const selected = await selection(db, agent, userId, overrides, task);
   if (!selected || selected.catalog.has(selected.id)) return;
-  const { provider, environmentId, route, id, model } = selected;
-  // Absence alone proves nothing. Refuse only an id pinned exclusively to the other protocol.
-  const other = await readPinnedPiChatModels(provider === "openai" ? "anthropic" : "openai", environmentId);
-  if (!other?.has(id)) return;
+  // Pi requires membership in this protocol's sealed catalog, even for an id another protocol doesn't know.
+  const { route, id, model } = selected;
   const offered = cachedOnly ? peekGatewayModels(route.url, route.connectionId)
     : await listGatewayModels(route.url, route.headers, route.connectionId);
   return offered ? { id, model } : undefined;

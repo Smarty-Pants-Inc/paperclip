@@ -185,9 +185,74 @@ describeEmbeddedPostgres("task model on the assignee's Pi connection", () => {
     });
   }
 
-  it("keeps unknown models, unreadable catalogs, unbound agents and pools working", async () => {
+  it("refuses a model the gateway lists but the installed driver does not", async () => {
     const f = await fixture("openai");
-    await f.patch({ assigneeAdapterOverrides: pick("other") }).expect(200);
+    const before = await f.snapshot();
+    const result = await f.patch({ assigneeAdapterOverrides: pick("other") });
+    expect(result.status).toBe(422);
+    expect(result.body.details).toMatchObject({ code: "task_model_connection_mismatch", compatibleAgentIds: [] });
+    expect(await f.snapshot()).toEqual(before);
+  });
+
+  it("refuses a retired gateway prefix, including inside the managed namespace", async () => {
+    const f = await fixture("anthropic");
+    const before = await f.snapshot();
+    for (const model of ["old-gateway/claude-sonnet-4-6", "paperclip/old-gateway/claude-sonnet-4-6"]) {
+      for (const api of [f.api, f.asAgent]) {
+        const response = await api.post(`/api/companies/${f.companyId}/issues`).send({
+          title: "A draft", status: "backlog", assigneeAgentId: f.holder.id,
+          assigneeAdapterOverrides: { adapterConfig: { model, piRpcThinkingLevel: "high" } },
+        });
+        expect.soft(response.status, model).toBe(422);
+        expect.soft(response.body.details?.code).toBe("task_model_connection_mismatch");
+      }
+    }
+    expect(await f.snapshot()).toEqual(before);
+  });
+
+  it("a comment can repeat a retired gateway model unchanged, and the owner can replace it", async () => {
+    const f = await fixture("anthropic");
+    const old = { adapterConfig: { model: "old-gateway/claude-sonnet-4-6", piRpcThinkingLevel: "high" } };
+    await f.db.update(issues).set({ assigneeAdapterOverrides: old }).where(eq(issues.id, f.targetId));
+    await f.patch({ comment: "Leave a note", assigneeAdapterOverrides: old }).expect(200);
+    await f.patch({ assigneeAdapterOverrides: f.right }).expect(200);
+    expect((await f.snapshot()).comments).toHaveLength(1);
+  });
+
+  it("uses the chat protocol catalog both to reject a model and to suggest a worker", async () => {
+    const f = await fixture("openai");
+    const chat = await addWorker(f.db, f.companyId, f.userId, gateway.url, "paperclip-chat", "East");
+    const chatPick = pick("deepseek-v4.1-flash-1214");
+    const response = await f.patch({ assigneeAdapterOverrides: chatPick });
+    expect(response.status).toBe(422);
+    expect(response.body.details.compatibleAgentIds).toEqual([chat.id]);
+    await f.patch({ assigneeAgentId: chat.id, assigneeAdapterOverrides: chatPick }).expect(200);
+    const before = await f.snapshot();
+    for (const choice of [f.right, f.wrong]) {
+      const result = await f.patch({ assigneeAdapterOverrides: choice });
+      expect(result.status).toBe(422);
+      expect(result.body.details.assigneeAgentId).toBe(chat.id);
+    }
+    expect(await f.snapshot()).toEqual(before);
+  });
+
+  it("does not look up a default account owner for an unbound task model edit", async () => {
+    const f = await fixture("openai");
+    await f.db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.holder.id));
+    await f.db.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, f.targetId));
+    const options = f.db.$client.options, previous = options.debug;
+    let lookups = 0;
+    options.debug = (_, query) => {
+      if (/select "default_responsible_user_id" from "companies"/i.test(query)) lookups++;
+    };
+    try {
+      await f.patch({ assigneeAdapterOverrides: pick("gpt-5.2") }).expect(200);
+      expect(lookups).toBe(0);
+    } finally { options.debug = previous; }
+  });
+
+  it("keeps unreadable catalogs, unbound agents and pools working", async () => {
+    const f = await fixture("openai");
     vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", join(root, "missing"));
     await f.patch({ assigneeAdapterOverrides: f.wrong }).expect(200);
     vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", root);

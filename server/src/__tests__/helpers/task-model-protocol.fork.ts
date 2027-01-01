@@ -8,6 +8,7 @@ import { canonicalProviderPackJson } from "../../services/native-runtime/provide
 import { PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 
 export const models = { openai: ["gpt-5.4", "gpt-5.2"], anthropic: ["claude-sonnet-4-6", "claude-opus-4-6"] };
+const catalogs = { ...models, "paperclip-chat": ["deepseek-v4.1-flash-1214"] };
 export const pick = (id: string) => ({ adapterConfig: { model: `paperclip/${id}`, piRpcThinkingLevel: "high" } });
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
@@ -15,7 +16,7 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 export async function installCatalog(root: string) {
   const sha = (value: string) => `sha256:${digest(value)}`;
   const artifact = (path: string) => ({ path, sha256: sha(path) });
-  const chatModels = Object.fromEntries(Object.entries(models).map(([provider, ids]) =>
+  const chatModels = Object.fromEntries(Object.entries(catalogs).map(([provider, ids]) =>
     [provider, Object.fromEntries(ids.map(id => [id, ["high"]]))]));
   const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
     target: { platform: process.platform, architecture: process.arch }, runnerSourceRevision: "a".repeat(40), distDigest: sha("dist"),
@@ -31,21 +32,23 @@ export async function mixedGateway() {
     hits.push(req.url!);
     if (req.url !== "/v1/models") { res.writeHead(503).end(); return; }
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ data: [...Object.values(models).flat(), "other"].map(id => ({ id })) }));
+    res.end(JSON.stringify({ data: [...Object.values(catalogs).flat(), "other"].map(id => ({ id })) }));
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return { hits, url: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, close: () => server.close() };
 }
 
-export async function addWorker(db: Db, companyId: string, userId: string, baseUrl: string, provider: keyof typeof models, name: string, defaultEnvironmentId?: string) {
+export async function addWorker(db: Db, companyId: string, userId: string, baseUrl: string, catalog: keyof typeof catalogs, name: string, defaultEnvironmentId?: string) {
+  const provider = catalog === "paperclip-chat" ? "openai" : catalog;
+  const model = catalogs[catalog][0]!;
   const saved = await aiConnectionService(db).save(companyId, userId, {
     provider, method: "api_key", ownership: "shared", name: `${name} gateway`, allAgents: true, agentIds: [],
-    routing: { kind: "gateway", protocol: provider === "openai" ? "responses" : "messages", auth: "bearer", baseUrl,
-      models: [{ id: models[provider][0]! }] },
+    routing: { kind: "gateway", protocol: catalog === "paperclip-chat" ? "chat" : provider === "openai" ? "responses" : "messages",
+      auth: "bearer", baseUrl, models: [{ id: model }] },
   }, randomUUID());
   const aiConnection = { provider, method: "api_key", mode: "shared", ...saved };
   const [agent] = await db.insert(agents).values({ companyId, name, defaultEnvironmentId, role: "engineer", status: "idle", adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", ...pick(models[provider][0]!).adapterConfig }, runtimeConfig: { aiConnection } }).returning();
+    adapterConfig: { provider: "pi_rpc", ...pick(model).adapterConfig }, runtimeConfig: { aiConnection } }).returning();
   return agent!;
 }
 
