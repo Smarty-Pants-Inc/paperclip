@@ -10,7 +10,7 @@ name: image-build
 on:
   pull_request:
     types: [ready_for_review]
-    branches: [fix-line, future-line]
+    branches: [fix-line, future-line, channels]
   workflow_dispatch:
     inputs:
       sha:
