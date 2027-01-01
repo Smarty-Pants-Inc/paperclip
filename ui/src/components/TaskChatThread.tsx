@@ -7526,7 +7526,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
   const assigneeNotice = assignedAgentForNotice && !isTerminalIssueStatus(issueStatus) &&
     (companyState === "stopped" || assignedAgentForNotice.status === "paused") ? (
-    <div data-reserves-dock={noticeInDock ? undefined : ""} className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
+    <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
       !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
         agent={assignedAgentForNotice}
