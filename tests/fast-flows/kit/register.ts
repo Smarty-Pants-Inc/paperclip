@@ -1,11 +1,18 @@
 // Turns units into the tool's tests, each in a browser of its own. Each thing the person does is a step, so a red names flow, role,
 // window size and step.
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from '@e2e-dev/web';
 import { OPEN, OTHER } from './names.ts';
 import { anew, atRest, images, still, watch } from './rest.ts';
 import type { Flow, Made, Product, Stage, Unit } from './types.ts';
 
 // As a press on a link does: the page stays, only the address changes.
+// for the proof only: what of the three things stands in the window
+const seen = () => {
+  const main = document.querySelector('main'), on = (e: Element) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.bottom > 0 && b.top < innerHeight && b.right > 0 && b.left < innerWidth && getComputedStyle(e).visibility === 'visible'; }, any = (sel: string, t?: RegExp) => [...(main?.querySelectorAll(sel) ?? [])].some((e) => on(e) && (!t || t.test((e.textContent ?? '').trim())));
+  return { word: any('h2', /^Who (has|owns) it$/), button: any('button', /^New Task$/), colour: any('.empty-state-logo') };
+};
 const press = `(to) => { history.pushState({}, '', to); return dispatchEvent(new PopStateEvent('popstate', { state: {} })); }`;
 
 export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X>>, made: Made<W>, units: Unit[]) {
@@ -43,6 +50,8 @@ export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X
         await browser.evaluate(anew);
         await app.screenshot(`${n} ${what}`);
         if (product.other) { await browser.evaluate(product.other); await until(images, null); await app.screenshot(`${n} ${what}, ${OTHER}`); await browser.evaluate(product.other); }
+        const to = path.join(path.dirname(process.env.FLOWS_GIVEN!), 'pictures'); fs.mkdirSync(to, { recursive: true });
+        fs.appendFileSync(path.join(to, `seen.${unit.letters}.txt`), JSON.stringify({ flow: unit.id, step: `${n} ${what}`, ...await browser.evaluate(seen) }) + '\n');
         await browser.evaluate(still);
       });
     };
