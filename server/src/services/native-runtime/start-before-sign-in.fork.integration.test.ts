@@ -149,13 +149,13 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
   }, 300_000);
 
   // What says nothing about the save costs nobody the conversation, however often something else has failed before.
-  boxIt.each(["the server can't open its copy of the state once", "seven uploads are refused, and then two reads", "the sandbox hides the files once"])("the conversation goes on when %s", async fault => {
+  boxIt.each(["the server can't open its copy of the state once", "six uploads are refused, and then two reads", "the sandbox hides the files once"])("the conversation goes on when %s", async fault => {
     const first = await finishedTurn("model"), refuse = t.provider.refuse;
-    let uploads = fault.startsWith("seven") ? 7 : 0, reads = 2, once = true;
+    let uploads = fault.startsWith("six") ? 6 : 0, reads = 2, once = true;
     t.provider.refuse = transfer => transfer.to.endsWith("runtime-context.json") && uploads > 0 ? uploads-- > 0
-      : fault.startsWith("seven") && uploads === 0 && reads > 0 && transfer.from.endsWith("/codex-provider-state.json") ? (once = --reads > 0, true) : refuse(transfer);
+      : fault.startsWith("six") && uploads === 0 && reads > 0 && transfer.from.endsWith("/codex-provider-state.json") ? (once = --reads > 0, true) : refuse(transfer);
     // It has to outlast the server's next look at the failed start.
-    if (fault.startsWith("seven")) t.provider.stop = () => delay(1_500); // test-budget:allow-sleep: a stop that takes longer than one pass of the server
+    if (fault.startsWith("six")) t.provider.stop = () => delay(1_500); // test-budget:allow-sleep: a stop that takes longer than one pass of the server
     if (fault.startsWith("the server")) t.provider.handedOut = async copy => { if (once && copy.endsWith("provider-state.json")) { once = false; await chmod(copy, 0); } };
     if (fault.startsWith("the sandbox")) t.provider.answersCommand = args => once && args[0] === "-c" && /^test -f .*codex-provider-state\.json/s.test(args[1] ?? "") ? (once = false, { exitCode: 1 }) : undefined;
     await t.say(WORDS); await t.drain();
@@ -183,6 +183,40 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
 
+  // The save has just been brought into another sandbox, and the provider refuses to hand its state out once.
+  boxIt("the conversation goes on in another sandbox when the first read there is refused", async () => {
+    const first = await finishedTurn("model"), [old] = t.boxes.keys(), refuse = t.provider.refuse;
+    let asked = 0, refused = 0;
+    t.provider.resume = () => asked++ === 0 ? "expired" : undefined as never;
+    t.provider.refuse = transfer => transfer.direction === "out" && transfer.providerLeaseId !== old && transfer.from.endsWith("/codex-provider-state.json")
+      ? refused++ === 0 : refuse(transfer);
+    const runs = await untilHeard(WORDS);
+    expect(refused, "one read was refused").toBeGreaterThan(0);
+    expect(runs.map(r => [r.status, r.nativeSessionId])).toEqual([["succeeded", first.nativeSessionId], ["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  // The hard limit counts every failed start. It ends the retries, not the conversation.
+  boxIt("after eight retries with failures of both kinds the task waits, and the next message goes on in the conversation", async () => {
+    const first = await finishedTurn("model"), refuse = t.provider.refuse, NEXT = "Check May as well.";
+    let uploads = 7, reads = Infinity;
+    t.provider.refuse = transfer => transfer.to.endsWith("runtime-context.json") && uploads > 0 ? uploads-- > 0
+      : uploads === 0 && reads > 0 && transfer.direction === "out" && transfer.from.endsWith("/codex-provider-state.json") ? (reads--, true) : refuse(transfer);
+    await t.say(WORDS); await t.drain();
+    for (let n = 1; n <= 14; n++) await pass(n);
+    const starts = (await t.runs()).slice(1);
+    process.stdout.write(`THE LIMIT: ${JSON.stringify(starts.map(r => [r.status, r.error?.slice(-30)]))}\n`);
+    expect(starts.map(r => [r.status, r.nativeSessionId])).toEqual(Array.from({ length: 9 }, () => ["failed", first.nativeSessionId]));
+    expect(await t.heard(WORDS)).toBe(0);
+    reads = 0;
+    await t.say(NEXT); await t.drain();
+    for (let n = 15; n <= 18 && await t.heard(NEXT) === 0; n++) await pass(n);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect([await t.heard(WORDS), await t.heard(NEXT)]).toEqual([1, 1]);
+  }, 600_000);
+
   // Nobody may wait for ever: what can't be opened any more gives way to a new conversation.
   boxIt.each([["nothing", "the sandbox has lost its file"], ["model", "the sandbox has lost its file"], ["nothing", "every read is refused"], ["model", "every read is refused"]] as const)(
     "she is answered in a new conversation: %s changed, %s", async (change, fault) => {
@@ -203,7 +237,7 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
       expect(await t.heard(WORDS), "she was heard").toBe(1);
       expect(runs.at(-1)!.status).toBe("succeeded");
       expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
-      expect(runs.filter(r => r.status === "failed").length).toBeLessThanOrEqual(fault.startsWith("every") ? 9 : 1);
+      expect(runs.filter(r => r.status === "failed").length).toBe(fault.startsWith("every") ? 8 : change === "nothing" ? 1 : 0);
       void first;
     } finally { RUNNER_STATE_LOOK.forMs = look; }
   }, 900_000);
