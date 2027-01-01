@@ -811,6 +811,18 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(restoreDurableNativeHarnessBackup({ ...f, backupRoot, signal: stopped, replaceLocal: true })).rejects.toThrow("native_session_cancelled");
     expect(JSON.parse(await readFile(join(backupRoot, "current", "codex", "sessions", "history.json"), "utf8"))).toEqual(f.identity);
   });
+  it("opens the older save that a start goes back to, although a newer one is current", async () => {
+    const f = await fixture(), older = f.manifestSha256, history = join(f.root, "codex", "sessions", "history.json");
+    await persistNativeHarnessBackup(f);
+    await writeFile(history, JSON.stringify({ ...f.identity, later: true }));
+    const manifest = JSON.stringify({ ...JSON.parse(await readFile(join(f.root, "manifest.json"), "utf8")), later: true });
+    await writeFile(join(f.root, "manifest.json"), manifest);
+    await persistNativeHarnessBackup({ ...f, manifestSha256: `sha256:${createHash("sha256").update(manifest).digest("hex")}` });
+    const backupRoot = join(environment.current.runtimeRoot, randomUUID()); ownedHomes.push(backupRoot);
+    expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot,
+      reopen: { failedRunId: f.runId, savedRunId: f.runId, manifestSha256: older } })).toBe(true);
+    expect(JSON.parse(await readFile(join(backupRoot, "current", "codex", "sessions", "history.json"), "utf8"))).toEqual(f.identity);
+  });
   it("names the restore phase and received bytes when the restore deadline fires", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [row] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));

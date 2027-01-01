@@ -725,7 +725,8 @@ async function restoreCurrentNativeHarnessBackup(input: {
   artifactRestoreScope: ArtifactRestoreScope;
 }): Promise<boolean | "overtaken"> {
   const { progress } = input;
-  let [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
+  const [tip] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
+  let row = tip;
   // A failed opening may have displaced the selected writer. Read only that exact archive, without changing the store's tip.
   const { reopen } = input;
   if (reopen) {
@@ -790,11 +791,12 @@ async function restoreCurrentNativeHarnessBackup(input: {
       input.signal?.throwIfAborted();
       progress.phase = "publish";
       // Fork: the download can take minutes, and a save that landed meanwhile is newer than these files. A save becomes
-      // current under this lock, so none can do so between this look at the row and the renames.
+      // current under this lock, so none can do so between this look at the row and the renames. The look is at the save
+      // that was current at the start: a step back reads an older one on purpose.
       const placed = await placeRestoredNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
         backupRoot: input.backupRoot, pendingRoot: pending, ifStillNewest: swap => underPublicationLock(input, async tx => {
           const [still] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
-            .where(and(scope(input), eq(nativeHarnessBackups.id, row.id), eq(nativeHarnessBackups.status, "current")));
+            .where(and(scope(input), eq(nativeHarnessBackups.id, tip.id), eq(nativeHarnessBackups.status, "current")));
           if (!still) return;
           input.signal?.throwIfAborted();
           swap();
