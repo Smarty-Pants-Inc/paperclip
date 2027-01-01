@@ -1,8 +1,8 @@
 import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSettings } from "@paperclipai/shared";
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
-  dotAgentBindings, issueComments, issueRequirementLinks, issueThreadInteractions, museAgentBindings, museRunnerAssignments, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
+  dotAgentBindings, issueComments, issueRelations, issueRequirementLinks, issues, issueThreadInteractions, museAgentBindings, museRunnerAssignments, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { forbidden } from "../../errors.js";
 import { nativeQuestionInteractionKey } from "../../services/native-runtime/native-question-key.js";
@@ -159,11 +159,11 @@ const CHANGES_THAT_REQUEST = ["status", "assigneeAgentId", "assigneeUserId", "bl
  * finished task without a trace of its own. Many steps wake nobody (a timer, a
  * recovery decision, changed blockers) and are only in the activity log.
  */
-async function lastRequest(db: Reader, scope: Request, before?: Date) {
+async function lastRequest(db: Reader, scope: Request, parts: string[], before?: Date) {
   const w = agentWakeupRequests;
   const [wake, concurrent] = await db.select({
     actorType: w.requestedByActorType, actorId: w.requestedByActorId, askedAt: w.requestedAt,
-    outside: sql<boolean>`coalesce(${w.payload}->>'${sql.raw(FROM_OUTSIDE)}' = 'true', false)`,
+    outside: sql<boolean>`coalesce(${w.payload}->>'${sql.raw(FROM_OUTSIDE)}' = 'true', false) or ${writtenByAnEvent(sql`a.id = agent_wakeup_requests.id`, scope.companyId)}`,
   }).from(w).where(and(
     eq(w.companyId, scope.companyId), eq(w.agentId, scope.agentId),
     before ? lt(w.requestedAt, before) : undefined,
@@ -189,8 +189,10 @@ async function lastRequest(db: Reader, scope: Request, before?: Date) {
           where key <> all(${textArray(CHANGES_THAT_ASK_FOR_NOTHING)}))
       else ${log.action} !~ ${ASKS_FOR_NOTHING} end`,
   )).orderBy(desc(log.createdAt)).limit(2);
-  const latest = !wake || (move && move.askedAt > wake.askedAt) ? move : wake;
-  if (!latest || latest === wake && wake.outside || [wake, concurrent, move, otherMove].some(row => row?.askedAt.getTime() === latest.askedAt.getTime()
+  const put = await whoPutParts(db, scope, parts, before);
+  if (!put) return null;
+  const latest = [wake, move, ...put].filter(row => !!row).reduce<{ actorType: string | null; actorId: string | null; askedAt: Date } | null>((last, row) => !last || row.askedAt > last.askedAt ? row : last, null);
+  if (!latest || latest === wake && wake.outside || [wake, concurrent, move, otherMove, ...put].some(row => row?.askedAt.getTime() === latest.askedAt.getTime()
     && (row.actorType !== latest.actorType || row.actorId !== latest.actorId))) return null;
   // The task waited for a record, and somebody's change let it go on after that request. Only the owner's own yes is known.
   const link = issueRequirementLinks, needed = recordRequirements;
@@ -201,15 +203,74 @@ async function lastRequest(db: Reader, scope: Request, before?: Date) {
   return latest;
 }
 
+/**
+ * Who put a part under the task, moved it there, opened it again, or made the task wait for it. The server saves each of
+ * these on the part and goes on by itself when the part is done, so they count as steps on this task. Looked at are the
+ * parts that a start names, and everything that the task waits for. Null if nobody knows who put one of the named parts.
+ */
+async function whoPutParts(db: Reader, scope: Request, parts: string[], before?: Date) {
+  const steps: Array<{ actorType: string; actorId: string; askedAt: Date }> = [], link = issueRelations, log = activityLog;
+  const by = (row: { agentId: string | null; userId: string | null; at: Date }) => {
+    if (!row.agentId && !row.userId) return false;
+    if (!before || row.at < before) steps.push({ actorType: row.agentId ? "agent" : "user", actorId: (row.agentId ?? row.userId)!, askedAt: row.at });
+    return true;
+  };
+  // A link without a name was set by the server itself.
+  (await db.select({ agentId: link.createdByAgentId, userId: link.createdByUserId, at: link.createdAt }).from(link)
+    .where(and(eq(link.companyId, scope.companyId), eq(link.relatedIssueId, scope.issueId!), eq(link.type, "blocks")))).forEach(by);
+  for (const id of parts) {
+    const [part] = await db.select({ agentId: issues.createdByAgentId, userId: issues.createdByUserId, at: issues.createdAt, originKind: issues.originKind })
+      .from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, id)));
+    // The server's own look at whether the task still moves is no part that somebody put there.
+    if (part?.originKind === "task_watchdog") continue;
+    if (!part || !by(part)) return null;
+    const previous = sql`${log.details}->'_previous'`;
+    const [moved] = await db.select({ actorType: log.actorType, actorId: log.actorId, askedAt: log.createdAt }).from(log).where(and(
+      eq(log.companyId, scope.companyId), eq(log.entityType, "issue"), eq(log.entityId, id), ne(log.actorType, "system"), before ? lt(log.createdAt, before) : undefined,
+      sql`(${log.details}->'changes' ? 'parentId' or ${previous} ? 'parentId' or ${log.details}->>'reopened' = 'true'
+        or coalesce(${log.details}->'changes'->'status'->>'from', ${previous}->>'status', '') in ('done', 'cancelled'))`,
+    )).orderBy(desc(log.createdAt)).limit(1);
+    if (moved) steps.push(moved);
+  }
+  return steps;
+}
+
+/**
+ * A message that one of GitHub's events wrote by itself. It carries the name of whoever set that up, and nobody asked for
+ * anything with it. Written with plain table names: a select from one table drops those of embedded columns.
+ */
+const writtenByAnEvent = (which: SQL, companyId: string) => sql<boolean>`exists (select 1 from chat_actions a join chat_deliveries d on d.id = a.delivery_id
+  where a.company_id = ${companyId}::uuid and a.kind = 'inbound_wakeup' and ${which} and (d.normalized_event ? 'githubAutomatic' or d.normalized_event ? 'githubIssue'))`;
+
+/** Of these messages, the ones that somebody in the organization wrote. */
+async function writtenByPeople(db: Reader, companyId: string, ids: string[]) {
+  const c = issueComments;
+  const rows = await db.select({ userId: c.authorUserId, agentId: c.authorAgentId,
+    event: writtenByAnEvent(sql`a.payload->>'issueId' = issue_comments.issue_id::text and a.payload->>'commentId' = issue_comments.id::text`, companyId) }).from(c)
+    .where(and(eq(c.companyId, companyId), inArray(c.id, ids)));
+  return rows.filter(row => (row.userId || row.agentId) && !row.event);
+}
+
 type Start = { payload?: unknown; contextSnapshot?: unknown; actorId?: string | null };
 const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const idsIn = (value: Record<string, unknown>) => [value.commentId, value.wakeCommentId, ...(Array.isArray(value.wakeCommentIds) ? value.wakeCommentIds : [])];
 
+/** The server's own notice that a part of the task was stopped. It counts for whoever stopped that part, not for its writer. */
+const isStopNotice = (wake: Record<string, unknown>, actorId?: string | null) =>
+  actorId === "issue_stop_relay" || !!wake.stoppedBy && !!actorId?.startsWith("native-status-wake-dispatch:");
+
+/** The parts of the task that this start is about: one that is done, one that it waited for, or one that the server had to stop. A person's stop is a step of its own. */
+function partsOf({ payload, contextSnapshot }: Start): string[] {
+  const wake = record(payload), context = { ...record(wake._paperclipWakeContext), ...record(contextSnapshot) };
+  return [...new Set([wake, context].flatMap(from => [from.completedChildIssueId, from.resolvedBlockerIssueId, record(wake.stoppedBy).actorType === "system" ? from.childIssueId : null])
+    .filter((id): id is string => typeof id === "string" && isUuidLike(id)))];
+}
+
 /** The messages a start was made for. A retry of a run also carries what others wrote meanwhile, and that starts nothing. */
 function messagesOf({ payload, contextSnapshot, actorId }: Start): string[] {
-  // The server's own notice that a part of the task was stopped. It counts for whoever stopped it, not for its writer.
-  if (actorId === "issue_stop_relay") return [];
-  const wake = record(payload), context = { ...record(wake._paperclipWakeContext), ...record(contextSnapshot) };
+  const wake = record(payload);
+  if (isStopNotice(wake, actorId)) return [];
+  const context = { ...record(wake._paperclipWakeContext), ...record(contextSnapshot) };
   const ids = [...idsIn(wake), ...(context.retryOfRunId ? [] : idsIn(context))];
   return [...new Set(ids.filter((id): id is string => typeof id === "string" && isUuidLike(id)))];
 }
@@ -218,9 +279,7 @@ function messagesOf({ payload, contextSnapshot, actorId }: Start): string[] {
 export const isFromOutside = async (db: Reader, companyId: string, start: Start): Promise<boolean> => {
   const ids = messagesOf(start);
   if (!ids.length) return false;
-  const known = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
-    inArray(issueComments.id, ids), or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.authorAgentId))));
-  return known.length < ids.length;
+  return (await writtenByPeople(db, companyId, ids)).length < ids.length;
 };
 
 /**
@@ -231,8 +290,7 @@ async function refusalForCause(db: Reader, input: Request, start: Start, way: Wa
   const wake = record(start.payload), context = record(start.contextSnapshot);
   // The server signs its own starts with a word or with nothing. An id is a plugin or somebody in a chat channel.
   if (wake.pluginId || context.pluginId || input.actorId && isUuidLike(input.actorId)) return "starter_unknown";
-  if (input.actorId === "issue_stop_relay") {
-    // The notice that a part of the task was stopped counts for whoever stopped it.
+  if (isStopNotice(wake, input.actorId)) {
     const by = record(wake.stoppedBy);
     if (by.actorType === "system") return null;
     if (by.actorType !== "user" && by.actorType !== "agent" || typeof by.actorId !== "string") return "starter_unknown";
@@ -240,11 +298,10 @@ async function refusalForCause(db: Reader, input: Request, start: Start, way: Wa
   }
   const ids = messagesOf(start);
   if (ids.length) {
-    const authors = await db.select({ userId: issueComments.authorUserId, agentId: issueComments.authorAgentId }).from(issueComments)
-      .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, ids)));
+    const authors = await writtenByPeople(db, input.companyId, ids);
     const hers = authors.some(author => author.userId === input.ownerId && !author.agentId)
       || authors.length === ids.length && authors.every(author => author.agentId === input.agentId);
-    if (!hers) return authors.length === ids.length && authors.every(author => author.userId || author.agentId) ? "asked_by_other" : "starter_unknown";
+    if (!hers) return authors.length === ids.length ? "asked_by_other" : "starter_unknown";
   }
   const interactionId = wake.interactionId ?? context.interactionId;
   if (typeof interactionId === "string" && isUuidLike(interactionId)) {
@@ -334,7 +391,12 @@ async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingA
 
 /** Who asked, judged alike when a wake-up is made and when its run reaches the computer. */
 async function refusalForRequester(db: Reader, input: Request, start: Start, way = newWay()): Promise<OwnComputerRefusal | null> {
-  if (input.actorType === "user") return input.actorId === input.ownerId ? null : input.actorId ? "asked_by_other" : "starter_unknown";
+  if (input.actorType === "user") {
+    if (input.actorId !== input.ownerId) return input.actorId ? "asked_by_other" : "starter_unknown";
+    // GitHub's events carry her name if she stands behind that connection. Like a schedule, they start nothing on her computer.
+    const ids = messagesOf(start);
+    return ids.length && !(await writtenByPeople(db, input.companyId, ids)).length ? "starter_unknown" : null;
+  }
   if (input.actorType === "agent") {
     return input.actorId ? askedInOwnersTurn(db, { companyId: input.companyId, askingAgentId: input.actorId, at: input.askedAt, ownerId: input.ownerId }, way) : "starter_unknown";
   }
@@ -343,7 +405,7 @@ async function refusalForRequester(db: Reader, input: Request, start: Start, way
   if (refusal) return refusal;
   // Recheck the current task at every fence. For an agent's earlier turn,
   // only a request that already existed when that turn started can explain it.
-  const request = await lastRequest(db, input, way.back ? input.askedAt : undefined);
+  const request = await lastRequest(db, input, partsOf(start), way.back ? input.askedAt : undefined);
   return request ? refusalForRequester(db, { ...input, ...request }, {}, { ...way, back: true }) : "starter_unknown";
 }
 

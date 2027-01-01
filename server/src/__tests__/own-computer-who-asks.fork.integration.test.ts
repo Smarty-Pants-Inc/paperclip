@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agentApiKeys, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, issueComments, issueRequirementLinks, issues, museAgentBindings, museRunnerAssignments, primaryAgentLinks, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
+  activityLog, agentApiKeys, agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, createDb,
+  heartbeatRuns, issueComments, issueRelations, issueRequirementLinks, issues, museAgentBindings, museRunnerAssignments, primaryAgentLinks, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -54,13 +54,13 @@ describe("what the server starts by itself on a person's own computer", () => {
         contextSnapshot: { issueId, ...contextSnapshot }, ...over }).returning())[0]!;
     };
     /** What the server says at its three fences: when it wakes the agent, when a run starts, and when the work reaches the computer. */
-    const start = async (reason: string, over: { payload?: Record<string, unknown>; context?: Record<string, unknown>; by?: string; more?: Record<string, unknown> } = {}) => {
-      const payload = { issueId, ...over.payload }, contextSnapshot = { issueId, taskId: issueId, wakeReason: reason, ...over.context }, requestedByActorId = over.by ?? null;
+    const start = async (reason: string, over: { payload?: Record<string, unknown>; context?: Record<string, unknown>; by?: string; as?: "user"; more?: Record<string, unknown> } = {}) => {
+      const payload = { issueId, ...over.payload }, contextSnapshot = { issueId, taskId: issueId, wakeReason: reason, ...over.context }, requestedByActorId = over.by ?? null, requestedByActorType = over.as ?? "system";
       let skipped = "", failed = "";
-      await heartbeatService(db).wakeup(hers, { source: "automation", triggerDetail: "system", reason, payload, contextSnapshot, requestedByActorType: "system", requestedByActorId, onSkip: (why: string) => { skipped = why; }, ...over.more }).catch(error => { failed = String(error); });
+      await heartbeatService(db).wakeup(hers, { source: "automation", triggerDetail: "system", reason, payload, contextSnapshot, requestedByActorType, requestedByActorId, onSkip: (why: string) => { skipped = why; }, ...over.more }).catch(error => { failed = String(error); });
       const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, hers))).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
       const why = skipped || saved!.reason || "", atTheDoor = why.startsWith("own_computer.") ? "refused" : why === "agent.not_invokable" ? "hers" : `${why} ${failed}`;
-      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: hers, source: "automation", reason, payload, requestedByActorType: "system", requestedByActorId, requestedAt: next() }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: hers, source: "automation", reason, payload, requestedByActorType, requestedByActorId, requestedAt: next() }).returning();
       const run = await turn(hers, wake!.id, contextSnapshot);
       return [atTheDoor, ...[await refuseOwnComputerStart(db, run), await refuseOwnComputerRun(db, { run, ownerId: anna })].map(refusal => refusal ? "refused" : "hers")];
     };
@@ -73,7 +73,30 @@ describe("what the server starts by itself on a person's own computer", () => {
       const [needed] = await tx.insert(recordRequirements).values({ companyId, recordId: randomUUID(), requirementId: randomUUID(), cachedOutcome: "met", resolvedAt: next(), resolvedByUserId: by ?? null }).returning();
       await tx.insert(issueRequirementLinks).values({ companyId, issueId, recordRequirementId: needed!.id, role: "blocked_by" });
     });
-    return { anna, bob, companyId, hers, second, bindingId, issueId, asks, does, writes, turn, start, stopped, recordMet, next };
+    /** A part of the task, made now by this person or agent. The server saves that on the part and not on the task. */
+    const part = async (by: { createdByUserId?: string; createdByAgentId?: string; originKind?: string; parentId?: null }) =>
+      (await db.insert(issues).values({ companyId, title: "Rye", status: "done", parentId: issueId, createdAt: next(), ...by }).returning())[0]!.id;
+    /** An agent on the server finishes a part. Then the server itself goes on with the task. */
+    const partDone = (id: string) => start("issue_children_completed", { payload: { completedChildIssueId: id }, context: { completedChildIssueId: id }, by: "native-status-wake-dispatch:" + randomUUID() });
+    const partStep = (id: string, userId: string, details: Record<string, unknown>) =>
+      db.insert(activityLog).values({ companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: id, action: "issue.updated", details, createdAt: next() });
+    /** Her turn runs at this moment, for what she asked. */
+    const herTurn = async (during: () => Promise<string>) => {
+      const wake = await asks(anna), run = await turn(hers, wake.id, {}, { status: "running", startedAt: next() }), made = await during();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: next() }).where(eq(heartbeatRuns.id, run.id));
+      return made;
+    };
+    /** A message from GitHub under her name: her own, or one that an event wrote by itself because she stands behind that connection. */
+    const github = async (event: Record<string, unknown>) => {
+      const commentId = await writes({ authorUserId: anna, authorType: "user" }), deliveryId = randomUUID(), endpointId = randomUUID();
+      await db.transaction(async tx => {
+        await tx.execute(sql`set local session_replication_role = replica`);
+        await tx.insert(chatDeliveries).values({ id: deliveryId, companyId, endpointId, providerEventId: deliveryId, deduplicationKey: deliveryId, eventKind: "message", normalizedEvent: { message: {}, ...event }, state: "processed" } as typeof chatDeliveries.$inferInsert);
+        await tx.insert(chatActions).values({ companyId, endpointId, deliveryId, kind: "inbound_wakeup", providerActionId: "inbound_wakeup:" + deliveryId, status: "processed", payload: { issueId, agentId: hers, commentId, requestedByActorType: "user", requestedByActorId: anna } });
+      });
+      return start("external_chat_message", { payload: { mutation: "external_chat_message" }, context: { wakeCommentId: commentId }, as: "user", by: anna });
+    };
+    return { anna, bob, companyId, hers, second, bindingId, issueId, asks, does, writes, turn, start, stopped, recordMet, next, part, partDone, partStep, herTurn, github };
   }
   type Scene = Awaited<ReturnType<typeof scene>>;
 
@@ -90,12 +113,47 @@ describe("what the server starts by itself on a person's own computer", () => {
     "a record that she settled herself": async s => { await s.recordMet(s.anna); return s.start("issue_dependency_resolved", { payload: { mutation: "coordination.requirement_satisfied" } }); },
     "a part of the task that she stopped": s => s.stopped({ actorType: "user", actorId: s.anna }),
     "a part of the task that the server stopped": s => s.stopped({ actorType: "system", actorId: null }),
+    "a part of hers that can't go on, with the server's notice as it really comes": async s => {
+      const id = await s.part({ createdByUserId: s.anna }), commentId = await s.writes({ authorType: "system" });
+      return s.start("issue_commented", { payload: { commentId, stoppedBy: { actorType: "system", actorId: null } }, context: { wakeCommentId: commentId, childIssueId: id }, by: "native-status-wake-dispatch:" + randomUUID() });
+    },
+    "a part that she made herself": async s => s.partDone(await s.part({ createdByUserId: s.anna })),
+    "a part that her agent made while it worked for her": async s => s.partDone(await s.herTurn(() => s.part({ createdByAgentId: s.hers }))),
+    "a teammate's part that was there when she asked": async s => { const id = await s.part({ createdByUserId: s.bob }); await s.asks(s.anna); return s.partDone(id); },
+    "a teammate's part that she opened again": async s => { const id = await s.part({ createdByUserId: s.bob }); await s.partStep(id, s.anna, { reopened: true, reopenedFrom: "done" }); return s.partDone(id); },
+    "the server's own look at whether the task still moves": async s => s.partDone(await s.part({ originKind: "task_watchdog" })),
+    "her own message on GitHub": s => s.github({}),
     "what she asked for after an email": async s => { await s.start("email_received", { payload: { commentId: await s.writes({ authorType: "system" }) }, by: "agentmail" }); await new Promise(resolve => setTimeout(resolve, 5)); await s.does("user", s.anna, "issue.updated", { changes: { status: { from: "done", to: "todo" } } });
       await db.update(activityLog).set({ createdAt: new Date() }).where(and(eq(activityLog.companyId, s.companyId), eq(activityLog.actorId, s.anna))); return s.start("issue_assignment_recovery"); },
   };
   const refused: Record<string, (s: Scene) => Promise<string[]>> = {
     "a part of the task that a teammate stopped": s => s.stopped({ actorType: "user", actorId: s.bob }),
     "a part that was stopped, and nobody knows by whom": s => s.stopped(),
+    "a part that a teammate put under her task": async s => s.partDone(await s.part({ createdByUserId: s.bob })),
+    "a part that a teammate's agent put under her task": async s => {
+      const [his] = await db.insert(agents).values({ companyId: s.companyId, name: "Bob's Smarty", role: "general", status: "idle", adapterType: "process", createdByUserId: s.bob }).returning();
+      return s.partDone(await s.part({ createdByAgentId: his!.id }));
+    },
+    "a part that nobody knows who made": async s => s.partDone(await s.part({})),
+    "a part of hers that a teammate opened again": async s => { const id = await s.part({ createdByUserId: s.anna }); await s.partStep(id, s.bob, { changes: { status: { from: "done", to: "todo" } } }); return s.partDone(id); },
+    "a task that a teammate moved under hers": async s => { const id = await s.part({ createdByUserId: s.anna }); await s.partStep(id, s.bob, { changes: { parentId: { from: null, to: s.issueId } } }); return s.partDone(id); },
+    "a teammate's part that the server had to stop": async s => {
+      const id = await s.part({ createdByUserId: s.bob }), commentId = await s.writes({ authorType: "system" });
+      return s.start("issue_commented", { payload: { commentId, stoppedBy: { actorType: "system", actorId: null } }, context: { wakeCommentId: commentId, childIssueId: id }, by: "native-status-wake-dispatch:" + randomUUID() });
+    },
+    "a task that a teammate made hers wait for": async s => {
+      const id = await s.part({ createdByUserId: s.anna });
+      await db.insert(issueRelations).values({ companyId: s.companyId, issueId: id, relatedIssueId: s.issueId, type: "blocks", createdByUserId: s.bob, createdAt: s.next() });
+      return s.start("issue_blockers_resolved", { payload: { resolvedBlockerIssueId: id }, by: "native-status-wake-dispatch:" + randomUUID() });
+    },
+    "what the server carries on after a teammate made her task wait": async s => {
+      const id = await s.part({ createdByUserId: s.bob });
+      await db.insert(issueRelations).values({ companyId: s.companyId, issueId: id, relatedIssueId: s.issueId, type: "blocks", createdByUserId: s.bob, createdAt: s.next() });
+      return s.start("issue_assignment_recovery");
+    },
+    "a pull request on GitHub that comes in her name": s => s.github({ githubAutomatic: { context: {} } }),
+    "an issue on GitHub that comes in her name": s => s.github({ githubIssue: { context: {} } }),
+    "what the server carries on after such an event": async s => { await s.github({ githubAutomatic: { context: {} } }); return s.start("issue_assignment_recovery"); },
     "a record that let the task go on": async s => { await s.recordMet(); return s.start("issue_dependency_resolved", { payload: { mutation: "coordination.requirement_satisfied" } }); },
     "a record that a teammate settled, without a word to the agent": async s => { await s.recordMet(s.bob); return s.start("issue_assignment_recovery"); },
     "a move to another project by a teammate": async s => { await s.does("user", s.bob, "issue.updated", { changes: { projectId: { from: null, to: randomUUID() } } }); return s.start("issue_assignment_recovery"); },
