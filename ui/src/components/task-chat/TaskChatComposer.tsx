@@ -52,6 +52,17 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
+import {
+  holdModeChangeSend,
+  isModeChangeSendHeld,
+  leaveModeChangeSend,
+  moveIntoDraft,
+  returnModeChangeSend,
+  saveNextContent,
+  takeBack,
+  useUnsentModeChange,
+  type ModeChangeSend,
+} from "@/lib/mode-change-send.fork";
 import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
@@ -617,6 +628,7 @@ export function TaskChatComposer({
     }
     attachmentsRef.current = next;
     setAttachmentState(next);
+    if (modeChangeSendRef.current && !queuedEditRef.current) saveNextContent(modeChangeSendRef.current, { files: next });
     const pending = pendingDraftRef.current;
     if (pending && pending.draftKey === draftKey) {
       saveDraftAttachments(pending.draftKey, next
@@ -633,7 +645,11 @@ export function TaskChatComposer({
   const editorRef = useRef<MarkdownEditorRef>(null);
   const bodyRef = useRef(creation?.value ?? draft.read());
   if (creation) bodyRef.current = creation.value;
+  // Whether the stored draft can hold text of this box. An empty box without any stores nothing: it would only
+  // take away what another tab has stored.
+  const hasStoredText = useRef(Boolean(draft.read().trim()));
   function setBody(value: string) {
+    if (value.trim()) hasStoredText.current = true;
     bodyRef.current = value;
     draft.write(value);
   }
@@ -657,6 +673,15 @@ export function TaskChatComposer({
     request: ComposerSendRequest;
     requestOwner?: string;
   } | null>(null);
+  /** The message of this box whose change of mode is under way. Until it is stored as sent, the next text goes beside it, not into the draft. */
+  const modeChangeSendRef = useRef<ModeChangeSend | null>(null);
+  function storeText(value: string) {
+    if (isModeChangeSendHeld(modeChangeSendRef.current)) saveNextContent(modeChangeSendRef.current, { text: value });
+    else if (draftKey && (value.trim() || hasStoredText.current)) {
+      saveDraft(draftKey, value);
+      hasStoredText.current = Boolean(value.trim());
+    }
+  }
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
@@ -668,6 +693,10 @@ export function TaskChatComposer({
       return;
     }
     setBody(value);
+    if (modeChangeSendRef.current && !queuedEditRef.current) saveNextContent(modeChangeSendRef.current, { text: value });
+    storeBelowPending(value);
+  }
+  function storeBelowPending(value: string) {
     const pending = pendingDraftRef.current;
     if (!pending || pending.draftKey !== draftKey ||
         loadDraftSubmission(pending.draftKey)?.attemptId !== pending.attemptId) return;
@@ -705,9 +734,9 @@ export function TaskChatComposer({
       const next = bodyRef.current.includes(submittedBody) ? bodyRef.current : bodyRef.current ? `${bodyRef.current}\n\n${submittedBody}` : submittedBody;
       changeBody(next);
       // Written at once (not after the debounce), and kept past the tab, before the caller deletes the message.
-      if (draftKey) { saveDraft(draftKey, next); saveRestoredDraft(draftKey, next); }
+      if (draftKey) { storeText(next); saveRestoredDraft(draftKey, next); }
       requestAnimationFrame(() => editorRef.current?.focus());
-      return !draftKey || loadDraft(draftKey).includes(submittedBody);
+      return !draftKey || isModeChangeSendHeld(modeChangeSendRef.current) || loadDraft(draftKey).includes(submittedBody);
     },
   }));
   // A cancellation can return while the original POST is still settling.
@@ -764,7 +793,7 @@ export function TaskChatComposer({
           pendingMode: pendingModeOverride,
           pendingAssignee: pendingAssigneeRef.current,
         };
-        if (draftKey) saveDraft(draftKey, bodyRef.current);
+        storeText(bodyRef.current);
       }
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
@@ -787,7 +816,7 @@ export function TaskChatComposer({
         setAttachments(backup.attachments);
         setPendingMode(backup.pendingMode);
         setPendingAssignee(backup.pendingAssignee);
-        if (draftKey) saveDraft(draftKey, nextBody);
+        storeText(nextBody);
       }
       queuedEditBackupRef.current = null;
       savedQueuedEditIdRef.current = null;
@@ -801,7 +830,9 @@ export function TaskChatComposer({
     // A receipt can settle in the layout effect on mount. If its write failed,
     // the fenced storage copy still contains sent text; the editor has only the suffix.
     if (!draftKey || queuedEdit || unsavedConfirmedDraft.current?.draftKey === draftKey) return;
+    if (isModeChangeSendHeld(modeChangeSendRef.current)) return;
     bodyRef.current = loadDraft(draftKey);
+    hasStoredText.current = false;
     setBody(bodyRef.current);
   }, [draftKey, queuedEdit]);
 
@@ -851,7 +882,7 @@ export function TaskChatComposer({
     const scheduleSave = () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       draftTimer.current = setTimeout(() => {
-        saveDraft(draftKey, bodyRef.current);
+        storeText(bodyRef.current);
       }, DRAFT_DEBOUNCE_MS);
     };
     scheduleSave();
@@ -862,7 +893,9 @@ export function TaskChatComposer({
     return () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       if (draftKey && !queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        storeText(bodyRef.current);
+      if (modeChangeSendRef.current) leaveModeChangeSend(modeChangeSendRef.current);
+      modeChangeSendRef.current = null;
     };
   }, [draftKey]);
 
@@ -883,7 +916,7 @@ export function TaskChatComposer({
     if (!draftKey) return;
     const flushDraft = () => {
       if (!queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        storeText(bodyRef.current);
     };
     window.addEventListener("beforeunload", flushDraft);
     window.addEventListener("pagehide", flushDraft);
@@ -892,6 +925,33 @@ export function TaskChatComposer({
       window.removeEventListener("pagehide", flushDraft);
     };
   }, [draftKey]);
+
+  const unsentModeChange = useUnsentModeChange(creation ? undefined : draftKey, ({ text, files }) =>
+    bodyRef.current.trim().startsWith(text.trim()) && files.every(file => attachmentsRef.current.some(item => item.attachmentId === file.attachmentId)));
+  useEffect(() => {
+    // Its mode could not be changed, or its page was gone before: the message is text again.
+    if (!draftKey || queuedEdit || submittingRef.current || uncertainSubmission || !isModeChangeSendHeld(unsentModeChange)) return;
+    const othersSend = loadDraftSubmission(draftKey);
+    if (othersSend) {
+      // Another tab is sending from this draft. Wait for that first, with the draft in the box.
+      unsentModeChange.nextInBox = false;
+      modeChangeSendRef.current = null;
+      setBody(loadDraft(draftKey));
+      setUncertainSubmission(othersSend);
+      return;
+    }
+    const { text, files } = takeBack(unsentModeChange, bodyRef.current);
+    editorRef.current?.setValue?.(text, 0);
+    setBody(text);
+    setAttachments(current => [
+      ...files.filter(file => !current.some(item => item.attachmentId === file.attachmentId))
+        .map(file => ({ ...file, id: `receipt:${file.attachmentId}`, status: "attached" as const })),
+      ...current,
+    ]);
+    setPendingMode(current => current ?? unsentModeChange.mode ?? null);
+    if (unsentModeChange.error && classifySendFailure(unsentModeChange.error) === "rejected")
+      setActionError(describeError(unsentModeChange.error, { action: "send this message" }).body);
+  }, [unsentModeChange, draftKey, queuedEdit, submitting, uncertainSubmission]);
 
   const canAcceptFiles =
     !pause &&
@@ -1467,9 +1527,12 @@ export function TaskChatComposer({
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
     }
+    let modeChangeSend: ModeChangeSend | null = null;
     if (draftKey && !queuedEdit) {
+      if (sendMode !== workMode && onWorkModeChange)
+        modeChangeSend = modeChangeSendRef.current = holdModeChangeSend(draftKey, submittedBody, submittedAttachments, pendingModeOverride);
       if (
-        submittedAttachments.some(
+        !modeChangeSend && submittedAttachments.some(
           (item) => item.status === "attached" && item.attachmentId,
         )
       )
@@ -1489,6 +1552,7 @@ export function TaskChatComposer({
     let attemptId: string | null = null;
     let saved = false;
     let request: ComposerSendRequest | null = null;
+    let nextElsewhere: string | null = null;
     const requestOwner = draftOwner;
     try {
       if (queuedEdit) {
@@ -1511,7 +1575,14 @@ export function TaskChatComposer({
         await onWorkModeChange(sendMode);
       }
       const retainedAfterMode = draftKey ? loadDraftSubmission(draftKey) : null;
-      if (retainedAfterMode) {
+      if (modeChangeSend) {
+        // Without its record, another tab has the message back as text. With `retainedAfterMode`, another tab is sending from this draft.
+        if (retainedAfterMode || !isModeChangeSendHeld(modeChangeSend)) {
+          returnModeChangeSend(modeChangeSend);
+          return;
+        }
+        nextElsewhere = moveIntoDraft(modeChangeSend);
+      } else if (retainedAfterMode) {
         setUncertainSubmission(retainedAfterMode);
         setBody(submittedBody);
         return;
@@ -1557,7 +1628,8 @@ export function TaskChatComposer({
         saveDraft(draftKey, submittedBody);
         saveDraftSubmission(draftKey, { attemptId, reviewed: false, request, requestOwner });
         pendingDraftRef.current = { draftKey, attemptId, submittedBody, submittedAttachmentIds: attachmentIds, request, requestOwner };
-        changeBody(bodyRef.current);
+        if (nextElsewhere === null) changeBody(bodyRef.current);
+        else storeBelowPending(nextElsewhere);
       }
       sentModeChoice.current = { attemptId, generation: submittedModeGeneration };
       let savedComment: IssueComment | void = undefined;
@@ -1587,6 +1659,7 @@ export function TaskChatComposer({
         if (retained?.attemptId === attemptId) keepConfirmedDraft(retained, bodyRef.current);
       }
       if (mountedTaskKey.current !== draftKey) return;
+      hasStoredText.current = Boolean(bodyRef.current.trim());
       if (savedComment?.chatInterrupt?.status === "not_applied" && isCurrentAccount()) setInterruptNoticeDraftKey(draftKey);
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
@@ -1602,6 +1675,10 @@ export function TaskChatComposer({
         changeLocalRunSettings(null);
       }
     } catch (error) {
+      if (modeChangeSend && !attemptId) {
+        returnModeChangeSend(modeChangeSend, error);
+        return;
+      }
       if (mountedTaskKey.current !== draftKey) return;
       if (!queuedEdit && classifySendFailure(error) === "rejected")
         setActionError(describeError(error, { action: "send this message" }).body);
@@ -1688,6 +1765,7 @@ export function TaskChatComposer({
     setUncertainSubmission(null);
     setActionError(null);
     bodyRef.current = nextDraft;
+    hasStoredText.current = false;
     setBody(nextDraft);
     const submittedIds = submission.submittedAttachmentIds;
     setAttachments(current => submittedIds
