@@ -43,7 +43,9 @@ export function createWakeRecoveryAdmission<ExplicitInput extends ExplicitContin
       async checkBusyAdmission() {
         let wait: ContinuationWait | undefined;
         const onBlocked = (reason: string, message: string) => { wait = { reason, message }; };
-        const blocked = () => Boolean(blocker || (wait && !verifiedReset));
+        // /new replaces the conversation, not Interrupt's obligation to wait for the
+        // stopped run to settle. Keep its receipt deferred until it can be admitted.
+        const blocked = () => Boolean(blocker || (wait && (!verifiedReset || input.queuedCommentInterruptId)));
         if ((blocker || input.queuedCommentInterruptId) && !ownsReconstruction &&
           !(await store.admitExplicit(input, true, onBlocked)) && blocked()) {
           return { kind: "blocked" as const, wait };
