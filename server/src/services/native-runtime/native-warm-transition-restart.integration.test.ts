@@ -8,6 +8,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+// Fork setup (ruling C): local listener, observed host and synthetic cleanup only.
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -255,7 +256,7 @@ const cases = [
 generated(
   "generated warm transition → real restart classifier → guarded server admission",
   () => {
-    // Backend construction requires the controller's bound API address.
+    // Fork setup (ruling C): backend construction requires a bound API address.
     // This suite stops at admission, before a provider can send any requests.
     const api = createServer((_request, response) => response.writeHead(503).end());
     beforeAll(async () => {
@@ -420,7 +421,7 @@ generated(
           nativeExecutionInput: currentExecution,
           nativeToolContractFingerprint:
             nativeToolContractFingerprintForTarget("local"),
-          // Rebinding transfers the conversation, not the previous run's process.
+          // Fork setup (ruling C): rebinding does not transfer process ownership.
           // At the captured loss point this run was already attached to the same
           // warm Runner. Record its observed process as well as the run columns.
           sessionCheckpoint: { ...rebound!, process: fixture.firstEvidence },
@@ -435,6 +436,7 @@ generated(
           processPid: fixture.runner.pid,
           processGroupId: fixture.runner.processGroupId,
           processStartedAt: new Date(fixture.runner.startedAt),
+          // Fork setup (ruling C): the capture and restart use the same host.
           processHostHash: currentProcessSpaceHash(),
         };
         await db.insert(heartbeatRuns).values([
@@ -846,7 +848,7 @@ generated(
             await db
               .delete(nativeRunFinalizations)
               .where(eq(nativeRunFinalizations.companyId, companyId));
-            // The recovery claim records an event on the synthetic run.
+            // Fork setup (ruling C): the synthetic run's event references its run row.
             await db.delete(heartbeatRunEvents).where(and(
               eq(heartbeatRunEvents.companyId, companyId),
               eq(heartbeatRunEvents.runId, fixture.newIdentity.runId),
@@ -856,6 +858,7 @@ generated(
               .where(eq(heartbeatRuns.companyId, companyId));
             await db.delete(issues).where(eq(issues.companyId, companyId));
             await db.delete(agents).where(eq(agents.companyId, companyId));
+            // Fork setup (ruling C): blocked recovery can log activity for this fixture company.
             await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
             await db.delete(companies).where(eq(companies.id, companyId));
           }
