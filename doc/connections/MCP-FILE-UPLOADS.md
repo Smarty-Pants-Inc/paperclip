@@ -34,6 +34,8 @@ the bytes. Approval authorizes that snapshot even if the requesting run ends;
 a changed attachment needs a new review. A pending approval without a file
 binding cannot authorize a file.
 
+For file calls, omit `approvedActionRequestId`: only the server executes the approval. Supplying the field returns `409 mcp_file_server_approval_required` without changing the card; repeat the original call without it to continue or read the outcome.
+
 ## One call
 
 1. The gateway opens each named file: size limit, work-folder confinement, and
@@ -113,7 +115,9 @@ success is the receipt; the mark governs incomplete and failed calls.
 After ten minutes an interrupted review can settle through the review sweep.
 For an allowed call, the next identical request can retire an abandoned claim
 after the same interval. Both require a saved `not_run` for a new attempt.
-A delayed worker cannot send on a retired claim. A crash between saving
+The gateway rechecks the claim before the offer and each transfer. An
+action-capable send requires a conditional update of the executing row.
+A retired worker cannot restart that row. A crash between saving
 `unknown` and sending can still require checking the app.
 
 After upload, sending a person's answer or a retry state can run the action.
@@ -166,7 +170,7 @@ the code, but not 5xx messages. Read the warning even without a code prefix.
 | The app did not answer before it had the files | `mcp_file_app_unreachable` | No |
 | A question waited after the upload, and the server restarted | `mcp_file_session_expired` | No |
 | The repeat, or a later call of the same upload, got no answer (including Stop or deadline), a malformed one, an HTTP error, or a JSON-RPC error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
-| The app returns `isError: true` | `tool_error` for an allowed call or one run with `approvedActionRequestId`; `tool_execution_failed` when the server executes on approval | No before upload. Not known after upload. |
+| The app returns `isError: true` | `tool_error` for an allowed call; `tool_execution_failed` when the server executes on approval | No before upload. Not known after upload. |
 | The answer may not reach the agent, or could not be saved | `prompt_injection_blocked`, `tool_execution_failed` | Not known. Paperclip never repeats the call. |
 | A review is interrupted without proof of non-execution | `tool_execution_outcome_unknown` | Not known. The stale-review sweep reports it. |
 | An identical call is held | `failed_call_not_repeated` | It was not sent again. Check the earlier attempt in the app. |
