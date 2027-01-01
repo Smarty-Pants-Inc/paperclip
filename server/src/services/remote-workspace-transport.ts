@@ -945,6 +945,8 @@ export type RemoteWorkspaceSavePhaseTiming = {
   unchangedTree?: boolean;
   /** Git repositories in the capture, and how many of their histories and packs had to be checked, not known from the parent save. */
   gitCheckRuns?: WorkspaceGitCheckRuns;
+  /** Older stashes that couldn't be fetched from a borrowed store, or not in time. The save went on without them. */
+  stashesNotFetched?: number;
   /** A refused capture waited this long for a resumed sandbox's restored disk; restoreRetried says whether it then ran once more. */
   restoreWaitMs?: number; restoreRetried?: boolean;
   byteSize?: number;
@@ -1203,9 +1205,9 @@ async function captureSandboxWorkspaceArchive(input: {
       throw retry instanceof Error && retry.message === REMOTE_WORKSPACE_RESTORE_PENDING ? new Error(REMOTE_WORKSPACE_SANDBOX_RESTORING) : retry;
     });
   }
-  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
+  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, stashesNotFetched, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
-    gitCheck?: unknown; gitCheckRuns?: unknown;
+    gitCheck?: unknown; gitCheckRuns?: unknown; stashesNotFetched?: unknown;
   };
   const gitCheck = readWorkspaceGitCheck(reportedGitCheck), gitCheckRuns = readWorkspaceGitCheckRuns(reportedGitCheckRuns);
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
@@ -1215,6 +1217,7 @@ async function captureSandboxWorkspaceArchive(input: {
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
   if (gitCheckRuns) timing.gitCheckRuns = gitCheckRuns;
+  if (Number.isSafeInteger(stashesNotFetched) && (stashesNotFetched as number) > 0) timing.stashesNotFetched = stashesNotFetched as number;
   const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the
   // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.

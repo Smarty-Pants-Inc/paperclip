@@ -282,6 +282,12 @@ record. An unchanged folder that was checked in full gives its record to the
 parent snapshot. `saveTiming.gitCheckRuns` on the save's operation counts the
 repositories, and the histories and packs that had to be checked.
 
+A saved repository has every ref, and of the reflogs only the one of `refs/stash`, because that file is what
+`git stash list` reads. The other reflogs are left out: there can be one for each ref. A list of stashes that is
+damaged is saved as it is, and one that is no regular file or is over 4 MiB is left out. Neither refuses a save.
+In a clone that borrows objects, the older stashes are fetched from there for at most 10 seconds in a save. Those that
+can't be read or aren't there in time stay out, and `saveTiming.stashesNotFetched` on the save's operation counts them.
+
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
 bytes renew that idle deadline, so a large download can take longer while it
