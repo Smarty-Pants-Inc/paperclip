@@ -54,16 +54,18 @@ export function setupSmartsPassthrough(server: Server, input: { address: () => S
   });
 }
 
-/** One read of the documents' process, passed on as it comes. Only for somebody who may read the document: ask before. */
+/** One read of the documents' process, passed on as it comes. Only for somebody who may read the document: ask before. It is over as soon as they go. */
 export function passOn(to: SmartsAddress, path: string, res: Response): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (res.destroyed) return resolve();
     const req = http.get({ host: "127.0.0.1", port: to.port, path, headers: { [SECRET_HEADER]: to.secret } }, (answer) => {
       res.status(answer.statusCode ?? 502);
       for (const name of ["content-type", "cache-control"]) if (answer.headers[name]) res.setHeader(name, answer.headers[name]!);
       answer.on("error", reject);
-      res.once("close", () => (answer.destroy(), resolve()));
       answer.pipe(res);
     });
     req.on("error", reject);
+    // From the start, not from the answer on: they may go before there is one.
+    res.once("close", () => (resolve(), req.destroy()));
   });
 }

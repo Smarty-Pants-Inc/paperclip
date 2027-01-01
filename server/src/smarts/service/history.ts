@@ -1,8 +1,8 @@
 // A document's history, read from the edit log the store already keeps: every
 // saved edit, who made it and when. Nothing is written for it.
-import * as Y from "yjs";
 
-import { LARGEST_BYTES } from "./memory.ts";
+import * as memory from "./memory.ts";
+import { mergedInTurns } from "./merge.ts";
 import * as own from "./own.ts";
 import type { SmartStore } from "./store.ts";
 
@@ -11,6 +11,8 @@ const GAP_MS = 5 * 60_000;
 /** One version never covers more than this. */
 const SPAN_MS = 30 * 60_000;
 const PAGE_ROWS = 5_000;
+/** So many earlier versions are put together or on their way at once. It leaves room beside them for finished versions (own.ts). */
+const AT_ONCE = 2;
 /**
  * The page names an edit so that puts an old version back (client/src/main.ts, restore). What was stored right before
  * it, whoever wrote that and however late, is what it replaced: that ends a version, however soon this one came.
@@ -22,9 +24,23 @@ type Building = Omit<Version, "people"> & { people: Set<string>; start: number; 
 
 export class History {
   private readonly store: SmartStore;
+  private busy = 0;
+  private readonly line: (() => void)[] = [];
 
   constructor(store: SmartStore) {
     this.store = store;
+  }
+
+  private async inTurn(fn: () => Promise<void>) {
+    if (this.busy >= AT_ONCE) await new Promise<void>((go) => this.line.push(go));
+    else this.busy += 1;
+    try {
+      await fn();
+    } finally {
+      const go = this.line.shift();
+      if (go) go();
+      else this.busy -= 1;
+    }
   }
 
   async list(documentId: string, docId: string): Promise<Version[]> {
@@ -54,14 +70,22 @@ export class History {
     return out.reverse().map(({ start: _s, last: _l, people, ...v }) => ({ ...v, people: [...people].map((id) => ({ id, name: names[id] ?? "Someone" })) }));
   }
 
-  /** The document as it was right after edit `seq`, as one Yjs update. The log is put together a piece at a time. */
-  async at(documentId: string, docId: string, seq: string): Promise<Uint8Array | null> {
+  /**
+   * Hands over the document as it was right after edit `seq`, as one Yjs update; null if there was none. The log is put
+   * together a piece at a time, and the next one waits until this has left (`send`), or whoever asked has gone.
+   */
+  async at(documentId: string, docId: string, seq: string, { send, gone }: { send: (state: Uint8Array | null) => Promise<void>; gone: () => boolean }): Promise<void> {
     const { rows } = await this.store.pool.query<{ bytes: string | null }>("select sum(byte_size) as bytes from smart_updates where document_id = $1 and part = $2 and seq <= $3", [documentId, docId, seq]);
-    if (rows[0].bytes === null) return null;
-    return own.during(3 * Math.min(Number(rows[0].bytes), LARGEST_BYTES), async () => {
+    if (rows[0].bytes === null) return send(null);
+    await this.inTurn(() => own.during(3 * Math.min(Number(rows[0].bytes), memory.LARGEST_BYTES), async () => {
       let whole: Uint8Array | null = null;
-      for await (const page of this.store.editsSince(documentId, docId, "0", seq)) whole = Y.mergeUpdates([...(whole ? [whole] : []), ...page.map((e) => e.update)]);
-      return whole;
-    });
+      if (gone()) return;
+      for await (const page of this.store.editsSince(documentId, docId, "0", seq)) {
+        if (gone()) return;
+        whole = await mergedInTurns([...(whole ? [whole] : []), ...page.map((e) => e.update)]);
+        memory.traffic(4 * page.reduce((n, e) => n + e.update.byteLength, 0) + whole.byteLength);
+      }
+      await send(whole);
+    }));
   }
 }

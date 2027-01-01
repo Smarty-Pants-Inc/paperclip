@@ -34,7 +34,7 @@ function next() {
   }
 }
 
-/** Runs `fn` when there is room for `bytes`. Never ask for more inside `fn`: two could wait for each other. */
+/** Runs `fn` when there is room for `bytes`, and keeps it until that is done: an answer is counted until it has left, too. Never ask for more inside `fn`: two could wait for each other. */
 export async function during<T>(bytes: number, fn: () => Promise<T> | T): Promise<T> {
   if (bytes > ONE) throw new NoRoom("this document is too large for that");
   if (waiting.length === 0 && fits(bytes)) passing += bytes;

@@ -28,6 +28,7 @@ import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
 import * as own from "./own.ts";
 import { type Conn, newConn, Room } from "./room.ts";
+import * as share from "./share.ts";
 import { SmartStore, STORAGE_VERSION } from "./store.ts";
 import { CLOSE } from "./words.ts";
 
@@ -42,6 +43,8 @@ const STOP_MS = 4_500;
 const FAREWELL_MS = 1_500;
 /** Whoever opens a document waits this long for the right to write: longer than it lasts after a crash. */
 const RIGHT_MS = 20_000;
+/** An earlier version has to have left within this long: the next one waits for its room. */
+const SENDING_MS = 60_000;
 /** While a document is locked, nothing is saved in it for no longer than this. The server says earlier that it's done. */
 const STILL_MS = 6_000;
 /** With nobody there, the right to write is given back after this. */
@@ -96,7 +99,7 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
   });
   const history = new History(store);
   const rooms = new Map<string, Room>();
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: share.MESSAGE_MOST });
   let stopping = false;
   let opening = 0;
   let lingering: NodeJS.Timeout | null = null;
@@ -160,7 +163,7 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
     const lock = { over: false, go: () => undefined as void };
     still.set(id, lock);
     setTimeout(() => goOn?.(id), STILL_MS).unref();
-    return finisher.finish(documentId, async () => {
+    return finisher.finishAtOnce(documentId, async () => {
       lock.go = (await rooms.get(documentId)?.standStill()) ?? lock.go;
       if (lock.over) lock.go(); // it took so long that nobody waits for it any more
     });
@@ -189,10 +192,18 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
       if (req.url === "/metrics") return json(200, { ...metrics.snapshot(), access: access.counters, memory: await memory.report() });
       const [, documentId, what, seq] = req.url?.match(READ) ?? [];
       if (what === "history" && !seq) return json(200, { versions: await history.list(documentId, PAGE) });
-      const state = what === "at" && seq ? await history.at(documentId, PAGE, seq) : null;
-      if (!state) return json(404, { code: "no-version", error: "This version doesn't exist." });
-      res.writeHead(200, { "content-type": "application/octet-stream", "cache-control": "no-store" });
-      res.end(state);
+      if (what !== "at" || !seq) return json(404, { code: "no-version", error: "This version doesn't exist." });
+      await history.at(documentId, PAGE, seq, { gone: () => res.destroyed, send: async (state) => {
+        if (res.destroyed) return; // its "close" has been, and doesn't come again
+        if (!state) return json(404, { code: "no-version", error: "This version doesn't exist." });
+        // It counts against the ceiling until whoever asked has it, or has taken too long.
+        const gone = new Promise((go) => res.once("close", go));
+        const patience = setTimeout(() => res.destroy(), SENDING_MS);
+        res.writeHead(200, { "content-type": "application/octet-stream", "cache-control": "no-store" });
+        res.end(state);
+        await gone;
+        clearTimeout(patience);
+      } });
     })().catch((err) => {
       console.error("[smarts] a request failed:", kindOf(err));
       if (res.headersSent) res.destroy();
@@ -227,9 +238,11 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
     if (!documentId) return refuse(404);
     if (stopping) return refuse(503, "the service is stopping");
     const signIn: SignIn = req.headers.cookie ? { cookie: req.headers.cookie } : {};
-    const first = await door.ask(documentId, signIn);
+    const first = await share.atTheDoor(() => door.ask(documentId, signIn));
+    if (!first) return refuse(503, "too many are being opened at once");
     if (first.is === "unknown") return refuse(503, "Paperclip didn't say who may open it");
     if (first.is === "no") return refuse(first.why === "signed-out" ? 401 : first.why === "off" ? 409 : 404);
+    if (!share.shareOf(first.you.id).opensAgain()) return refuse(429);
     // After a crash the right to write runs out within 15 seconds. What was asked before that is asked again.
     if (!(store.right.held && line.up) && !(await Promise.race([takeRight(), new Promise<false>((go) => setTimeout(() => go(false), RIGHT_MS))]))) {
       return refuse(503, store.right.held ? "a change of rights wouldn't be heard of" : "another process has the right to write");
@@ -245,6 +258,13 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
   function enter(req: http.IncomingMessage, socket: Duplex, head: Buffer, documentId: string, signIn: SignIn, yes: Extract<Answer, { is: "yes" }>, askedAt: number) {
     const { you, may } = yes;
     wss.handleUpgrade(req, socket, head, (ws) => {
+      // Said once it is open: a browser never learns why a connection didn't open.
+      ws.on("error", () => ws.terminate());
+      const full = share.shareOf(you.id).opens();
+      if (full) {
+        ws.close(full.code, full.say);
+        return void setTimeout(() => ws.terminate(), FAREWELL_MS).unref();
+      }
       metrics.connectionsOpened += 1;
       alive.add(ws);
       ws.on("pong", () => alive.add(ws));
@@ -253,7 +273,11 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
       conn.send({ t: "welcome", connection: conn.id, user: conn.user, wall: { id: documentId }, may });
       room.join(conn);
       access.watch(room, conn, signIn, yes, askedAt);
+      // Before the message is complete nobody else counts it. This runs after the socket's own listener, so a message that ends here is told first.
+      socket.on("data", (piece: Buffer) => share.piece(conn, piece.length));
       ws.on("message", (raw, isBinary) => {
+        share.whole(conn);
+        conn.share.receives((raw as Buffer).length);
         let msg: Record<string, unknown> | null = null;
         try {
           if (!isBinary) msg = JSON.parse(raw.toString()) as Record<string, unknown> | null;
@@ -265,16 +289,17 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
       });
       finisher.came(documentId, you.id);
       ws.on("close", (code, reason) => {
+        share.whole(conn);
         room.leave(conn);
         if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: () => conn.editedAt > 0, empty: () => !rooms.get(documentId)?.conns.size });
       });
-      ws.on("error", () => ws.terminate());
     });
   }
 
   const alive = new WeakSet<object>();
   setInterval(() => {
     for (const c of wss.clients) {
+      if (c.isPaused) alive.add(c); // its answer isn't read just now
       if (!alive.has(c)) c.terminate();
       else {
         alive.delete(c);
