@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -473,12 +473,29 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
         kind: "request_confirmation", status: "pending", resolverPolicy: "anyone", effectiveResolverPolicy: "anyone",
         createdByAgentId: w.peerB.id, payload: { version: 1, prompt: "Proceed?" } }).returning();
 
+      // Nobody can write to the log until all three are waiting, so none of them has finished before another counts.
+      const closed = Promise.withResolvers<void>(), opened = Promise.withResolvers<void>();
+      const gate = w.db.transaction(async (tx) => {
+        await tx.execute(sql`lock table ${activityLog} in share row exclusive mode`);
+        closed.resolve();
+        await opened.promise;
+      });
+      gate.catch(closed.reject);
+      await closed.promise;
       // An ordinary agent comments, edits and answers a card. A low-trust agent can only comment on a colleague's task.
-      const answers = await Promise.all(trust === "ordinary" ? [
+      const requests = Promise.all(trust === "ordinary" ? [
         w.comment(actor, noted.id, "A note"),
         w.updateTask(actor, edited.id, { title: "A new title" }),
         w.call(actor, "POST", `/issues/${asked.id}/interactions/${card!.id}/reject`, { reason: "Not now" }),
       ] : [noted, edited, asked].map((task) => w.comment(actor, task.id, "A note")));
+      try {
+        await expect.poll(async () => {
+          const [row] = await w.db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'`);
+          return row!.count;
+        }, { timeout: 15_000 }).toBeGreaterThanOrEqual(3);
+      } finally { opened.resolve(); await gate; }
+      const answers = await requests;
       const refused = answers.filter((answer) => answer.status === 429);
       expect(refused, JSON.stringify(answers.map((answer) => [answer.status, answer.body?.error]))).toHaveLength(1);
       expectCapRefusal(refused[0]!, cap);
