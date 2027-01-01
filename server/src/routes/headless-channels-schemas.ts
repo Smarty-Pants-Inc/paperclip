@@ -68,6 +68,7 @@ import {
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { settingsForNewHolder } from "../services/main-agent-task-settings.fork.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -1210,6 +1211,7 @@ export function headlessChannelsSchemasRoutes(
         }
         if (nextAssigneeAgentId !== undefined) {
           updates.assigneeAgentId = nextAssigneeAgentId;
+          Object.assign(updates, await settingsForNewHolder(tx, { task: locked, agentId: nextAssigneeAgentId, actor }));
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();

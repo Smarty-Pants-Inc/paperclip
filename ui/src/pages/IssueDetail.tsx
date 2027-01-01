@@ -3912,7 +3912,7 @@ function IssueDetailActivityTab({
                     agentMap={agentMap}
                     userProfileMap={userProfileMap}
                   />
-                  <span>
+                  <span className="min-w-0 whitespace-pre-wrap break-words">
                     {formatIssueActivityAction(evt.action, evt.details, {
                       agentMap,
                       userProfileMap,

@@ -33,6 +33,7 @@ import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
@@ -816,6 +817,14 @@ export function accessService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, companyId);
+      if (assignmentPatch.assigneeAgentId) {
+        const moving = await tx.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
+          assigneeAdapterOverrides: issues.assigneeAdapterOverrides }).from(issues).where(assignedOpenIssueWhere).for("update");
+        for (const task of moving) {
+          const patch = await settingsForNewHolder(tx, { task, agentId: assignmentPatch.assigneeAgentId, actor: {} });
+          if (Object.keys(patch).length > 0) await tx.update(issues).set(patch).where(eq(issues.id, task.id));
+        }
+      }
       const resetInProgress = await tx
         .update(issues)
         .set({

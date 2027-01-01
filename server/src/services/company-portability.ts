@@ -794,6 +794,8 @@ type ImportBehaviorOptions = {
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
   assertMayReplaceAgents?: (companyId: string, agentIds: string[]) => Promise<void>;
+  /** Runs before writes for each imported task whose settings go to an agent the company already has; throws to refuse. */
+  assertMayChooseTaskSettings?: (companyId: string, agentId: string, settings: unknown, tx?: Db) => Promise<void>;
 };
 
 type AgentLike = {
@@ -5502,6 +5504,17 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     if (options?.assertMayReplaceAgents && replacedAgentIds.length > 0 && input.target.mode === "existing_company") {
       await options.assertMayReplaceAgents(input.target.companyId, replacedAgentIds);
     }
+    const created = new Set(plan.preview.plan.agentPlans.filter((entry) => entry.action === "create").map((entry) => entry.slug));
+    const tasksWithSettings = plan.include.issues ? plan.source.manifest.issues.filter((issue) => !issue.recurring
+      && issue.assigneeAdapterOverrides && issue.assigneeAgentSlug && !created.has(issue.assigneeAgentSlug)) : [];
+    if (options?.assertMayChooseTaskSettings && tasksWithSettings.length > 0 && input.target.mode === "existing_company") {
+      const { companyId } = input.target;
+      const existingAgentIds = new Map((await agents.list(companyId)).map((agent) => [normalizeAgentUrlKey(agent.name) ?? agent.id, agent.id]));
+      for (const issue of tasksWithSettings) {
+        const agentId = existingAgentIds.get(issue.assigneeAgentSlug!);
+        if (agentId) await options.assertMayChooseTaskSettings(companyId, agentId, sanitizeImportedIssueAssigneeAdapterOverrides(issue.assigneeAdapterOverrides));
+      }
+    }
     if (
       mode === "agent_safe"
       && (
@@ -6780,7 +6793,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         // statements, turning what used to be one round-trip per row into a
         // handful per table. Empty buffers are skipped so an issues-free import
         // (e.g. routines only) issues no writes at all.
-        if (issueRows.length > 0) await issues.importIssues(targetCompany.id, issueRows, actorAgentId, actorAgentCompanyId);
+        const withSettings = issueRows.filter((row) => row.assigneeAgentId && row.assigneeAdapterOverrides);
+        const mayChoose = options?.assertMayChooseTaskSettings, companyId = targetCompany.id;
+        if (issueRows.length > 0) await issues.importIssues(targetCompany.id, issueRows, actorAgentId, actorAgentCompanyId,
+          ...(mayChoose && withSettings.length > 0 ? [async (tx: Db) => {
+            for (const row of withSettings) await mayChoose(companyId, row.assigneeAgentId!, row.assigneeAdapterOverrides, tx);
+          }] : []));
         // Imported issues are historical work, not new inbox items. Seed a
         // per-user inbox archive for the importing board user so a large import
         // (a real 1,418-task company shipped every task to the inbox) does not

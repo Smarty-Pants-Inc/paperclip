@@ -16,6 +16,8 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       if (Object.keys(data).some(key => key.startsWith("lifecycle"))) throw conflict("Lifecycle fields belong to the lifecycle module");
       return effects.transaction(db, companyId, async (txDb, publications) => {
         const tx = txDb;
+        // Fork: a write to a task locks the task before its agent, so the tasks of a draft come before every agent here.
+        if (options?.setupAgentId) await effects.lockDraftTasks(txDb, companyId, options.setupAgentId);
         // The hire's membership and grant inserts fire the connector-runtime trigger, which locks every live agent
         // of the company in id order (paperclip_invalidate_connector_company). Take those locks first, in that
         // order: locking our own setup row before them deadlocked two concurrent hires in one company (40P01, 500).
