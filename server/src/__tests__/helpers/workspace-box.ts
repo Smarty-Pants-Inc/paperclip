@@ -17,8 +17,8 @@ export type SaveOptions = {
   handsOver?: (archivePath: string, stdout: string) => Promise<Captured>;
   /** A recovery saves for the run, which ended without a save. */
   recovers?: true;
-  /** Told of each step of a save in the box, at the moment it is reached. The box waits for the answer. */
-  onStep?: (step: BoxStep) => Promise<unknown> | void;
+  /** Told of each step of a save in the box, at the moment it is reached, and where on the server a file is going. The box waits for the answer. */
+  onStep?: (step: BoxStep, targetPath?: string) => Promise<unknown> | void;
 };
 /** `reserved`: nothing is captured yet. `half fetched`: half of the archive is on the server. `committed`: only the box's own copies are left to remove. */
 export type BoxStep = "reserved" | "captured" | "half fetched" | "committed";
@@ -32,7 +32,7 @@ export function box(remoteCwd: string, lease: EnvironmentLease, { handsOver, onS
         await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
         if (onStep && file.kind === "file" && file.sourcePath.endsWith(".pcws")) {
           const bytes = await fs.readFile(file.sourcePath);
-          await fs.writeFile(file.targetPath, bytes.subarray(0, bytes.length / 2)); await onStep("half fetched");
+          await fs.writeFile(file.targetPath, bytes.subarray(0, bytes.length / 2)); await onStep("half fetched", file.targetPath);
         }
         await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
         if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
