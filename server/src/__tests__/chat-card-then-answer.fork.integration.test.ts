@@ -713,7 +713,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     if (order.startsWith("Backlog, then")) await set("backlog");
     if (order === "Backlog, then a message") {
       expect((await person().post(`/api/issues/${f.issueId}/comments`).send({ body: "Blue, please." })).status).toBe(201);
-      await waitForCondition("the message's run", async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")))).length > 0, 30_000);
+      // The page's own service, which has no stand-in session, saves the run and only then looks whether runs may start. It has to find
+      // that closed: opened in between, it starts the run itself, without the stand-in. So first the saved run, then the end of its wake.
+      await waitForCondition("the message's run, left for our service", async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")))).length > 0
+        && heartbeat.getTaskDrainStatus().pendingWakes === 0, 30_000);
     } else await f.answer(card!.id);
     if (order.startsWith("the answer, then Blocked")) await set("blocked");
     if (order.startsWith("the answer, then Backlog")) await set("backlog");

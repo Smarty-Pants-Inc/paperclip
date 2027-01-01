@@ -32,9 +32,14 @@ concurrency:
 
 jobs:
   e2e_native:
-    name: e2e native
+    # The journeys before a merge are in two parts, on a machine each. The count knows the names and wants every config's end.
+    name: e2e native${{ inputs.journeys && format(' ({0})', matrix.part) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.journeys && '["1/2","2/2"]' || '["1/1"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -250,7 +255,7 @@ jobs:
       # Judge the full inventories before the PR's proximity filter. Use
       # the checker from the tested merge's first parent once it has landed.
       - name: Report browser tests lost from the line
-        if: github.event_name == 'pull_request' && inputs.journeys
+        if: github.event_name == 'pull_request' && inputs.journeys && matrix.part == '2/2'
         run: |
           set -euo pipefail
           base=$(git rev-parse HEAD^1)
@@ -286,13 +291,13 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs ${{ inputs.journeys && '--journeys' || '' }}
+        run: node scripts/native-e2e.mjs --part=${{ matrix.part }} ${{ inputs.journeys && '--journeys' || '' }}
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:
-          name: playwright-report-native
+          name: playwright-report-native${{ strategy.job-index > 0 && '-2' || '' }}
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
