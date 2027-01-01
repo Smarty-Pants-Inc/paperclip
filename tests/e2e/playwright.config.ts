@@ -22,8 +22,8 @@ process.env.PAPERCLIP_CONFIG = PAPERCLIP_CONFIG;
 // Worker processes reload this config; retain the main process's server path
 // for specs that seed historical database state in the throwaway instance.
 process.env.PAPERCLIP_E2E_SERVER_CONFIG ??= PAPERCLIP_CONFIG;
-// The two refusal fixtures need company IDs before the server starts.
-process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES ??= [crypto.randomUUID(), crypto.randomUUID()].join(",");
+// The refusal flows need their company IDs before the server starts, one for each flow and width.
+process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES ??= Array.from({ length: 26 }, () => crypto.randomUUID()).join(",");
 // Specs that mint agent JWTs in-process (via createLocalAgentJwt) must derive
 // the same per-instance signing key as the webServer, or verification fails
 // with a 401 instead of authenticating as the agent.

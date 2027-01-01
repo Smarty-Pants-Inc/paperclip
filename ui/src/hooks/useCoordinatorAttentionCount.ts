@@ -8,26 +8,31 @@ import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { seedSharedAttentionSummaryCache, selectLatestAttentionCounts, useCoordinatorAttentionCounts } from "./useAttentionSummary";
 import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
+import { noteServerTime, serverNow } from "@/lib/server-clock";
 
-const MAX_TRACKED_FIRED_SNOOZES = 64;
-const firedSnoozesByClient = new WeakMap<QueryClient, Set<string>>();
+const MAX_TRACKED_DEADLINES = 64;
+/** The pause after each of the first reads for one deadline, then after every further one. They grow with the time gone by. */
+const PAUSES_MS = [1_000, 2_000, 4_000, 5_000, 5_000, 5_000, 10_000, 10_000, 15_000, 15_000];
+const LATER_PAUSE_MS = 30_000;
+/** Every sixth read, 17 seconds after the first, replaces one that still has no answer. Until then it may just be slow. */
+const READS_PER_LOST_READ = 6;
+/** Look at the clock again this often: a timer stands still while the computer sleeps. */
+const MAX_TIMER_MS = 5_000;
 
-function getFiredSnoozes(queryClient: QueryClient): Set<string> {
-  let set = firedSnoozesByClient.get(queryClient);
-  if (!set) {
-    set = new Set<string>();
-    firedSnoozesByClient.set(queryClient, set);
+/** The reads this page started because one deadline passed. `notBefore` is a time on the page's stopwatch. */
+interface DeadlineReads { started: number; notBefore: number; answeredAt: number }
+const readsByClient = new WeakMap<QueryClient, Map<string, DeadlineReads>>();
+
+/** Shared by every navigation on the page and kept across remounts, so together they read once. */
+function deadlineReads(queryClient: QueryClient, deadlineKey: string): DeadlineReads {
+  let byDeadline = readsByClient.get(queryClient);
+  if (!byDeadline) readsByClient.set(queryClient, byDeadline = new Map());
+  let reads = byDeadline.get(deadlineKey);
+  if (!reads) {
+    if (byDeadline.size >= MAX_TRACKED_DEADLINES) byDeadline.delete(byDeadline.keys().next().value!);
+    byDeadline.set(deadlineKey, reads = { started: 0, notBefore: 0, answeredAt: 0 });
   }
-  return set;
-}
-
-function markSnoozeFired(queryClient: QueryClient, snoozeKey: string): void {
-  const set = getFiredSnoozes(queryClient);
-  if (set.size >= MAX_TRACKED_FIRED_SNOOZES) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
-  }
-  set.add(snoozeKey);
+  return reads;
 }
 
 export interface CoordinatorAttentionCountOptions {
@@ -59,7 +64,7 @@ export function useCoordinatorAttentionCount(
     refetchInterval: options.refetchInterval,
   });
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });
+    queryFn: ({ signal }) => attentionApi.taskIndex(companyId!, { signal }), enabled: false });
   // These are three projections of the same company/person count. Keep the
   // newest known count during route changes, including an explicit fresh zero.
   // Server generation time wins over a delayed older response arriving later.
@@ -72,29 +77,37 @@ export function useCoordinatorAttentionCount(
   const snapshots = feedPage ? [attention, tasks, summary] : taskPage ? [tasks, attention, summary] : [summary, attention, tasks];
   const latest = selectLatestAttentionCounts(snapshots);
   const nextSnoozeAt = latest?.nextSnoozeAt;
+  const generatedAt = latest?.generatedAt;
+  // The server can hand out the same saved answer twice. Only its arrival tells the two apart.
+  const answeredAt = Math.max(attention.dataUpdatedAt, tasks.dataUpdatedAt, summary.dataUpdatedAt);
   useEffect(() => {
     if (!canRead || !companyId || !nextSnoozeAt) return;
-    // One deadline per viewer. A hidden tab catches up on focus.
+    // One deadline per viewer: the end of a snooze, or of a refused task's first hour.
     const due = Date.parse(nextSnoozeAt);
     if (!Number.isFinite(due)) return;
-    const snoozeKey = `${companyId}:${userId}:${nextSnoozeAt}`;
-    // Allow at most one refresh per elapsed snooze deadline across remounts and
-    // concurrent nav instances so a snooze expiring mid-read still refreshes
-    // once without looping on remount or clock skew.
-    if (getFiredSnoozes(queryClient).has(snoozeKey)) return;
+    noteServerTime(generatedAt);
+    const reads = deadlineReads(queryClient, `${companyId}:${userId}:${nextSnoozeAt}`);
+    // This answer came after the deadline and still names it. The first few times, don't sit out a long pause.
+    if (reads.started > 0 && reads.started < READS_PER_LOST_READ && answeredAt !== reads.answeredAt) {
+      reads.notBefore = Math.min(reads.notBefore, performance.now() + PAUSES_MS[0]);
+    }
+    reads.answeredAt = answeredAt;
     let timer: number;
-    const schedule = () => {
-      const remaining = due - Date.now();
-      if (remaining <= 0) {
-        if (getFiredSnoozes(queryClient).has(snoozeKey)) return;
-        markSnoozeFired(queryClient, snoozeKey);
-        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
-      } else {
-        timer = window.setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+    // The server set the deadline, so its clock says when to read, not this computer's. Then read until an answer no
+    // longer names the deadline, which ends this effect. One read isn't enough: it can fail, join a read that began
+    // before the deadline, or get an answer that was saved before it.
+    const readWhenDue = () => {
+      if (serverNow() >= due && performance.now() >= reads.notBefore) {
+        reads.notBefore = performance.now() + (PAUSES_MS[reads.started] ?? LATER_PAUSE_MS);
+        reads.started += 1;
+        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) },
+          { cancelRefetch: reads.started % READS_PER_LOST_READ === 0 });
       }
+      const wait = Math.max(due - serverNow(), reads.notBefore - performance.now(), 0);
+      timer = window.setTimeout(readWhenDue, Math.min(wait, MAX_TIMER_MS));
     };
-    schedule();
+    readWhenDue();
     return () => window.clearTimeout(timer);
-  }, [canRead, companyId, userId, nextSnoozeAt, queryClient]);
+  }, [canRead, companyId, userId, nextSnoozeAt, generatedAt, answeredAt, queryClient]);
   return canRead ? latest?.deskBadgeCount ?? 0 : 0;
 }
