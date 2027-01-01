@@ -3840,13 +3840,17 @@ export function heartbeatService(
         keepMaskedTexts(startExcerpts);
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
           context,
-          prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-            run, agent,
-            task: { issueRef, issueContext, context, taskSession },
-            policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-            services: { issuesSvc, getPinnedSkillTestContext },
-            providerExcerpts: startExcerpts,
-          })),
+          prepareTaskContext: () => timePreparation("task_context", async () => {
+            // Fork: a follow-up run that only brings a message does not tell the agent to settle the task, too.
+            if (parseObject(context.legacyDispositionEpisode).id) context.dispositionRepairObsolete = await recovery.legacyRepairOnlyDeliversMessage(run.id);
+            return prepareHeartbeatTaskContext(db, {
+              run, agent,
+              task: { issueRef, issueContext, context, taskSession },
+              policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+              services: { issuesSvc, getPinnedSkillTestContext },
+              providerExcerpts: startExcerpts,
+            });
+          }),
           persistLedgerScope,
           selectWorkspace: selectWorkspaceWithWarmPrefetch,
         });

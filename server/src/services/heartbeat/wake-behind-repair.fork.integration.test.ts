@@ -71,21 +71,43 @@ describe.skipIf(!support.supported)("a wake behind the server's own repair run",
     expect((await runs(to)).filter(run => run.contextSnapshot?.wakeReason === reason).map(run => run.status)).toEqual([to === agentId ? "succeeded" : "cancelled"]);
   }, 90_000);
 
-  it.each(["makes it wait for another task", "puts it in review"])("brings the agent a message that joined the waiting repair, though the person then %s", async change => {
-    const { companyId, owner, agentId, issueId, heartbeat, repairs, runs, writes, freeTheSlot } = await repairInLine();
-    const [repair] = await repairs(), commentId = await writes(agentId, owner, "Check April.");
+  /** The task then waits for another one, or is in review: nobody needs the repair itself any more. */
+  async function repairNotNeeded(task: { companyId: string; owner: string; issueId: string }, change: string) {
+    if (change.includes("review")) return void await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, task.issueId));
+    const [first] = await db.insert(issues).values({ companyId: task.companyId, title: "Another task", status: "backlog", createdByUserId: task.owner }).returning();
+    await db.insert(issueRelations).values({ companyId: task.companyId, issueId: first!.id, relatedIssueId: task.issueId, type: "blocks", createdByUserId: task.owner });
+  }
+  /** The repair's own instruction, as the agent got it with its turn. */
+  const toldToSettle = (run: typeof heartbeatRuns.$inferSelect) => Boolean((run.contextSnapshot?.paperclipWake as { dispositionRepair?: unknown } | undefined)?.dispositionRepair);
+
+  it.each(["makes it wait for another task", "puts it in review", "changes nothing"])("brings the agent a message that joined the waiting repair, when the person then %s", async change => {
+    const task = await repairInLine(), { owner, agentId, issueId, heartbeat, repairs, runs, writes, freeTheSlot } = task;
+    const [repair] = await repairs(), commentId = await writes(agentId, owner, "Check April."), needed = change === "changes nothing";
     expect((await runs(agentId)).find(run => run.id === repair!.id), "the message joined the repair").toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: [commentId] } });
-    if (change.includes("review")) await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
-    else {
-      const [first] = await db.insert(issues).values({ companyId, title: "Another task", status: "backlog", createdByUserId: owner }).returning();
-      await db.insert(issueRelations).values({ companyId, issueId: first!.id, relatedIssueId: issueId, type: "blocks", createdByUserId: owner });
-    }
+    if (!needed) await repairNotNeeded(task, change);
     await freeTheSlot();
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
-    expect((await runs(agentId)).find(run => run.id === repair!.id), "the agent's program ran with the message")
+    const ended = (await runs(agentId)).find(run => run.id === repair!.id)!;
+    expect(ended, "the agent's program ran with the message")
       .toMatchObject({ status: "succeeded", errorCode: null, processStartedAt: expect.any(Date), contextSnapshot: { wakeCommentIds: [commentId] } });
-    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
-    expect(task!.status, "the task stays as the person left it").toBe(change.includes("review") ? "in_review" : "in_progress");
+    expect(toldToSettle(ended), "only a task that still needs the repair tells the agent to settle it").toBe(needed);
+    const [left] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(left!.status, "the task stays as the person left it").toBe(change.includes("review") ? "in_review" : "in_progress");
+  }, 90_000);
+
+  it.each(["takes the message back", "switches the agent's wakes off", "closes the task", "writes nothing"])("still takes the repair back when the person %s", async what => {
+    const task = await repairInLine(), { owner, agentId, issueId, heartbeat, repairs, runs, writes, freeTheSlot } = task;
+    const [repair] = await repairs(), commentId = what === "writes nothing" ? null : await writes(agentId, owner, "Check April.");
+    await repairNotNeeded(task, "review");
+    if (what.includes("back")) await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId!));
+    if (what.includes("wakes")) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: false } } }).where(eq(agents.id, agentId));
+    if (what.includes("closes")) await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+    await freeTheSlot();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    // The line itself already turns away the run of a closed task.
+    expect((await runs(agentId)).find(run => run.id === repair!.id), "the agent's program never ran")
+      .toMatchObject({ status: "cancelled", errorCode: what.includes("closes") ? "continuation_task_ownership_changed" : "legacy_disposition_repair_suppressed", processStartedAt: null });
   }, 90_000);
 });
