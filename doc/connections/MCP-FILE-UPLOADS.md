@@ -69,7 +69,8 @@ and final results are screened before projection.
 For a write, the bytes of each named file are part of which call it is:
 
 - A corrected file at the same path is a new call, and the app gets it.
-- The same file again, in the same run, returns the first answer.
+- The same file again, in the same run, returns the first answer. The order of
+  the arguments does not matter.
 - After a failure that certainly left the action undone, the same call goes out
   again. The call's record says so (`mcpFileAction: "not_run"`).
 - After an unknown outcome it does not. The agent is told to check in the app,
@@ -92,7 +93,9 @@ for it.
 
 An app cannot run the action before it has the files. From then on, every
 `tools/call` without a usable answer has an unknown outcome, also one that
-follows a question or a "try again".
+follows a question or a "try again". An error of the app, a malformed answer
+and an answer that may not reach the agent count as unusable. The agent reads
+the app's error text with the warning.
 
 | What happened | Code | Did the action run? |
 | --- | --- | --- |
@@ -104,7 +107,7 @@ follows a question or a "try again".
 | The deadline passed before the repeat | `tool_timeout` | No |
 | The app did not answer before it had the files | `mcp_file_app_unreachable` | No |
 | A question waited after the upload, and the server restarted | `mcp_file_session_expired` | No |
-| The repeat, or a later call of the same upload, got no answer (including Stop or deadline), or the app refused its own state (`-32602`) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
+| The repeat, or a later call of the same upload, got no usable answer (including Stop or deadline), or an error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
 
 The stored execution evidence of a failed call holds the host, the HTTP
 status, method, and the byte count of each transfer, and nothing else of the target.

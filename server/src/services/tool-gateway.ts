@@ -234,7 +234,7 @@ import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./co
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
 import { RAILWAY_SSH_SECRET_PATH, runRailwaySshCommand } from "./railway-ssh.js";
 import { saveMcpNegotiation } from "./tool-access/mcp-protocol-config.js";
-import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
+import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, unreadableMcpFileAnswer, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
 import { changedMcpFile, watchMcpFileRun, mcpTaskFileOpener, type RunWorkspaceFileOpener } from "./mcp-task-files.js";
 import {
   initializeMcpHttpSession,
@@ -10107,20 +10107,24 @@ export function createToolGatewayService(
     let uploadSecrets: string[] = [];
     let publicPaths: string[] = [];
     let uploadQuestionState: string | null = null;
-    // For a call with files: an app can't run the action before it has them. From then on a tools/call without an answer
-    // may have run it, until the app says what it still needs or gives its final answer.
+    // For a call with files: an app can't run the action before it has them. From then on a tools/call may have run it,
+    // until the app says what it still needs or its final answer has been read to the end.
     let filesSent = false;
-    let fileAction = "not_run" as "not_run" | "unknown" | "answered";
+    let fileAction = "not_run" as "not_run" | "unknown";
     /** The app has used the answers and the state this call carried, or may have: they never go out again. */
     let spendFileState = async () => {};
     const fileCallLeft = () => { if (filesSent) fileAction = "unknown"; };
-    const fileActionUnknown = () => new McpFileUploadError(502,
-      "The file was sent, but the app did not confirm the action. It may have run. Check in the app before you call it again.", "mcp_file_call_outcome_unknown");
+    const fileActionUnknown = (appSaid = "") => new McpFileUploadError(502,
+      `${filesSent ? "The file was sent, but the" : "The"} app did not confirm the action. It may have run. Check in the app before you call it again.${appSaid && ` ${appSaid}`}`,
+      "mcp_file_call_outcome_unknown");
+    /** Only an answer that asks for something says that the action has still to run. A final answer may yet prove unusable. */
     const readFileAction = (answer: unknown) => {
       const error = asRecord(asRecord(answer)?.error), result = asRecord(asRecord(answer)?.result);
+      const asked = mcpInputRequired(result);
+      fileAction = asked || (!filesSent && !result) ? "not_run" : "unknown";
       // The app refuses its own state, or gives an answer this call can't use: by the extension's rules, whether the action ran is not known.
-      if (filesSent && (error ? error.code === -32602 : !result || result.resultType === "task")) throw fileActionUnknown();
-      fileAction = (result && mcpResultType(result) !== "input_required") || (error && filesSent) ? "answered" : "not_run";
+      if (filesSent && asked && asked.requestState === null && !Object.keys(asked.inputRequests).length) fileAction = "unknown";
+      if (fileAction === "unknown" && (error ? error.code === -32602 : mcpResultType(result) !== "complete" || !result)) throw fileActionUnknown();
     };
     const controller = new AbortController();
     const fileRun = fileCall && !taskSignals.approval && !session.approvedInvocationId && session.runId
@@ -11031,13 +11035,15 @@ export function createToolGatewayService(
       // The app never got the answers this call carried: the next identical call sends them.
       if (elicitationClaim) await releaseElicitationRound(elicitationClaim.row).catch(() => undefined);
       for (const used of legacyAnswered.splice(0)) await releaseElicitationRound(used.row).catch(() => undefined);
-      if (fileCall && fileAction !== "answered") {
+      if (fileCall) {
         execution.fileAction = fileAction;
-        // Whatever cut the call off: what the agent has to know first is whether the action ran.
-        if (fileAction === "unknown") error = fileActionUnknown();
-        else if (!(error instanceof ToolGatewayHttpError && REMOTE_TOOL_CALL_WORKFLOW_REASON_CODES.has(error.reasonCode))) {
+        const gatewayCode = error instanceof ToolGatewayHttpError ? error.reasonCode : "";
+        // A stop that asks the agent or a person for something keeps its own text.
+        if (!REMOTE_TOOL_CALL_WORKFLOW_REASON_CODES.has(gatewayCode)) {
+          // Whatever cut the call off: what the agent has to know first is whether the action ran.
+          if (fileAction === "unknown") error = fileActionUnknown(gatewayCode === "remote_mcp_error" ? (error as Error).message : "");
           // A transport may report an AbortError instead of the reason.
-          if (controller.signal.aborted) error = controller.signal.reason instanceof McpFileUploadError ? controller.signal.reason
+          else if (controller.signal.aborted) error = controller.signal.reason instanceof McpFileUploadError ? controller.signal.reason
             : new McpFileUploadError(504, "The upload timed out. The action did not run.", "tool_timeout");
           else if (![HttpError, ToolGatewayHttpError, McpFileUploadError, McpHttpInitializationError, McpHttpResponseError].some((known) => error instanceof known)) {
             error = new McpFileUploadError(502, "The app did not answer. The action did not run.", "mcp_file_app_unreachable");
@@ -11058,7 +11064,7 @@ export function createToolGatewayService(
           execution: error.details.execution ?? execution,
         });
       }
-      if ((controller.signal.aborted && fileAction !== "answered") || (error instanceof Error && error.name === "AbortError")) {
+      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
         if (mcpSession) forgetMcpHttpSession(mcpSession);
         execution.failureKind = "invocation_timeout";
         const timeoutMessage = workspaceTarget?.write
@@ -13338,7 +13344,7 @@ export function createToolGatewayService(
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
-      });
+      }).catch((error: unknown) => { throw prepared.fileFingerprint ? unreadableMcpFileAnswer(error) : error; });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
@@ -16811,7 +16817,7 @@ export function createToolGatewayService(
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
           preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
-        });
+        }).catch((error: unknown) => { throw openFiles.of || fileApproval?.fingerprint ? unreadableMcpFileAnswer(error) : error; });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
           ? asRecord(resultValidation.value)
