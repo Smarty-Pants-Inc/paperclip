@@ -1,0 +1,75 @@
+name: Project pinning, base and head
+'on':
+  push:
+    branches:
+    - ci/both/project-pinning-*
+permissions:
+  contents: read
+jobs:
+  side:
+    name: pinning on the ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - side: base
+          ref: 840a52def2fed39e6188dd8d82a3603fe25eb5dd
+        - side: head
+          ref: 78caf9bd8f32f7144fbc008f9b6e8e72ce8a2ec9
+    steps:
+    - name: Check out the exact commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ matrix.ref }}
+        fetch-depth: 1
+    - name: Setup Node.js for pnpm bootstrap
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+    - name: Check preinstalled pnpm
+      id: pnpm_preinstalled
+      run: "expected=\"$(node -e 'const m = /^pnpm@([^+\\s]+)(?:\\+.*)?$/.exec(JSON.parse(require(\"node:fs\").readFileSync(\"package.json\", \"utf8\")).packageManager || \"\"); process.stdout.write(m ? m[1] : \"\");')\"\nif [ -x \"$HOME/setup-pnpm/node_modules/.bin/pnpm\" ] && [ -n \"$expected\" ] && [ \"$(\"$HOME/setup-pnpm/node_modules/.bin/pnpm\" --version 2>/dev/null || true)\" = \"$expected\" ]; then\n  echo \"PNPM_HOME=$HOME/setup-pnpm/node_modules/.bin\" >> \"$GITHUB_ENV\"\n  echo \"$HOME/setup-pnpm/node_modules/.bin\" >> \"$GITHUB_PATH\"\n  echo \"hit=true\" >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"hit=false\" >> \"$GITHUB_OUTPUT\"\nfi\n"
+    - name: Setup pnpm
+      if: steps.pnpm_preinstalled.outputs.hit != 'true'
+      uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+      env:
+        NPM_CONFIG_AUDIT: 'false'
+        NPM_CONFIG_FUND: 'false'
+        NPM_CONFIG_UPDATE_NOTIFIER: 'false'
+      with:
+        version: 9.15.4
+    - name: Restore materialized dependencies and shared builds
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
+      uses: ./.github/actions/setup-ci-dependencies
+    - name: Locate pnpm store
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      id: pnpm_store
+      run: 'echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+        echo "arch=$(node -p ''process.arch'')" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Restore pnpm store (read only)
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ steps.pnpm_store.outputs.path }}
+        key: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-
+    - name: Install dependencies
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      run: "if ! pnpm install --frozen-lockfile; then\n  echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'\n  pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile\n  pnpm install --frozen-lockfile\nfi\n"
+    - name: Verify runner Chrome
+      run: google-chrome --version
+    - name: Generate Paperclip config
+      run: "mkdir -p ~/.paperclip/instances/default\ncat > ~/.paperclip/instances/default/config.json << 'CONF'\n{\n  \"$meta\": { \"version\": 1, \"updatedAt\": \"2026-01-01T00:00:00.000Z\", \"source\": \"onboard\" },\n  \"database\": { \"mode\": \"embedded-postgres\" },\n  \"logging\": { \"mode\": \"file\" },\n  \"server\": { \"deploymentMode\": \"local_trusted\", \"host\": \"127.0.0.1\", \"port\": 3100 },\n  \"auth\": { \"baseUrlMode\": \"auto\" },\n  \"storage\": { \"provider\": \"local_disk\" },\n  \"secrets\": { \"provider\": \"local_encrypted\", \"strictMode\": false }\n}\nCONF\n"
+    - name: Run the test ten times
+      env:
+        SIDE: ${{ matrix.side }}
+        PAPERCLIP_E2E_SKIP_LLM: 'true'
+        PAPERCLIP_PLAYWRIGHT_CHANNEL: chrome
+      run: "set +e -uo pipefail\necho \"side $SIDE, commit $(git rev-parse HEAD)\"; git status --short\nfor i in 1 2; do\n  [ -f server/ui-dist/index.html ] && [ \"$i\" -gt 1 ] && export PAPERCLIP_E2E_SKIP_UI_BUILD=1\n  npx playwright test project-pinning.spec.ts --config tests/e2e/playwright.config.ts --repeat-each=5 --workers=1 --retries=0 --reporter=list 2>&1 | grep -v '^\\[WebServer\\]'\ndone | tee log.txt\n{ echo \"### project-pinning on the $SIDE, $(git rev-parse HEAD)\"; grep -E '^ +[0-9]+ (passed|failed|flaky|did not run)' log.txt; } >> \"$GITHUB_STEP_SUMMARY\"\nexit 0\n"
