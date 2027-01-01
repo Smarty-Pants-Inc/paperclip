@@ -140,8 +140,8 @@ Requires `channels.manage` scope plus channel-creator, company owner/admin, or i
 
 ### Interactions (`ask`, `confirm`, `approve`, `reject`)
 
-- `POST /api/issues/:id/ask`: Creates a pending `ask_user_questions` interaction (`choices?`, `humanOnly?`, `requeueOnResolve?`). Requires valid active claim token if the issue currently has an active claim lease (`409 claim_lost`).
-- `POST /api/issues/:id/confirm`: Creates a pending `request_confirmation` interaction (`humanOnly?`, `requeueOnResolve?`), subject to active claim-token verification.
+- `POST /api/issues/:id/ask`: Creates a pending `ask_user_questions` interaction (`choices?`, `humanOnly?`, `requeueOnResolve?`). Omit `choices` or send `[]` for a written answer (up to 4,000 UTF-16 code units in `question`). With 1–129 choices, `question` accepts up to 4,000 Unicode code points and each choice up to 1,000. The question and choices must not be blank. Spaces around them do not count; the comment keeps the question as it was sent. Requires valid active claim token if the issue currently has an active claim lease (`409 claim_lost`).
+- `POST /api/issues/:id/confirm`: Creates a pending `request_confirmation` interaction (`humanOnly?`, `requeueOnResolve?`) with a nonblank `prompt` of up to 1,000 Unicode code points, not counting the spaces around it, subject to active claim-token verification.
 - `POST /api/issues/:id/approve` & `POST /api/issues/:id/reject`: Resolves pending confirmations/questions (enforcing `humanOnly` against agent callers), sets `decision: "approved" | "rejected"`, optionally requeues the task to `todo`, and wakes the assigned agent when configured.
 
 ### Schedules & Board Events

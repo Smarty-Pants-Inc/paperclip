@@ -399,6 +399,21 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     return () => el.removeEventListener("scrollend", onScrollEnd);
   }, [endReaderInput]);
 
+  // Puts the thread where the reader left it, or at the target of its address. Until that is done, nothing is remembered
+  // and no earlier message is loaded.
+  const openAtPosition = useCallback(() => {
+    const el = ref.current;
+    if (!el || el.clientHeight === 0) return;
+    const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
+    if (top !== null) {
+      el.scrollTop = top;
+      setPinned(isPinned());
+      rememberAnchor();
+      pendingHashTarget.current = null;
+    }
+    initialPositionApplied.current = true;
+  }, [isPinned, rememberAnchor, setPinned, navigation.key, navigation.hash, navigation.ready]);
+
   useLayoutEffect(() => {
     if (!navigation.ready) return;
     const el = ref.current;
@@ -407,6 +422,8 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     clientWidthRef.current = el.clientWidth;
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
+      // A thread that was mounted without a height (a phone lays its page out later) opens here, with its first height.
+      if (!initialPositionApplied.current) openAtPosition();
       if (followViewportResize() && pinnedRef.current) hidePill();
       reconcileContent();
     });
@@ -419,7 +436,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     // underneath them.
     for (const child of el.children) observer.observe(child, { box: "border-box" });
     return () => observer.disconnect();
-  }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
+  }, [followViewportResize, hidePill, openAtPosition, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
   // The observer above reports every size change before paint, so a commit that
@@ -440,14 +457,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     }
     const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
     if (el && (!initialPositionApplied.current || (target && el.contains(target))) && el.clientHeight > 0) {
-      const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
-      if (top !== null) {
-        el.scrollTop = top;
-        setPinned(isPinned());
-        rememberAnchor();
-        pendingHashTarget.current = null;
-      }
-      initialPositionApplied.current = true;
+      openAtPosition();
       reconcile = true;
     }
     if (followKey && followedKey.current !== followKey) {
@@ -457,7 +467,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       reconcile = true;
     }
     if (reconcile || !pinnedRef.current || pinnedGapRef.current || typeof ResizeObserver === "undefined") reconcileContent();
-  }, [contentKey, followKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+  }, [contentKey, followKey, openAtPosition, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
 
   // History status can insert or remove a row that the observer above does not watch.
   useLayoutEffect(reconcileContent, [scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error]);
