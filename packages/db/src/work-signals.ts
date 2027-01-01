@@ -10,8 +10,6 @@ type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => vo
 type Transaction = {
   topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>;
   xid?: Promise<string>; statementPid?: number; uncertain: boolean;
-  /** What a COMMIT with an unknown outcome would have published: said only once PostgreSQL confirms it. */
-  unconfirmed?: Array<[string, string | undefined]>;
 };
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
   reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean;
@@ -45,8 +43,8 @@ function install(connection: Connection, context: Context) {
     // Nested savepoints belong to the outermost transaction. Even a released
     // savepoint must not wake a consumer before its parent commits.
     const state = context.transaction ?? { topics: new Set<string>(), hints: new Map<string, Set<string>>(), unscoped: new Set<string>(), uncertain: false };
-    let level: Context | undefined;
     try {
+      let level: Context | undefined;
       const result = await transaction.call(this, async (tx: Connection) => {
         const current: Context = { scope: context.scope, transaction: state, pending: new Map(), settled: [] };
         level = current;
@@ -69,7 +67,7 @@ function install(connection: Connection, context: Context) {
       if (!context.transaction) {
         // An XID is known before the first opted-in write can execute. If
         // acquisition itself failed there cannot be a corresponding write.
-        if (state.xid) { state.uncertain = true; state.unconfirmed = level?.settled; }
+        if (state.xid) state.uncertain = true;
         else context.scope.transactions.delete(state);
       }
       throw error;
@@ -91,11 +89,6 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
     return;
   }
   registerIntent(context.scope, state, topic, hint);
-  await acquireTransactionId(connection, state);
-  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
-}
-
-async function acquireTransactionId(connection: object, state: Transaction) {
   if (!state.xid) {
     state.xid = (connection as Connection).execute(sql`select pg_current_xact_id()::text as xid`)
       .then((rows: { xid: string }[]) => rows[0]!.xid);
@@ -103,27 +96,7 @@ async function acquireTransactionId(connection: object, state: Transaction) {
   // Keep a failed acquisition distinguishable from an uncertain queue write.
   try { await state.xid; }
   catch (error) { state.xid = undefined; throw error; }
-}
-
-/**
- * Fork: for a hint that does harm when its change never happened. Every server hears it once the transaction has
- * committed, this one too, and none after a rollback. The queue holds its intent like signalDatabaseWork's, but this
- * server's own look at a failed transaction names nothing. If the COMMIT's reply was lost, reconcileDatabaseWork asks
- * PostgreSQL for the outcome and gives the hint only if the transaction wasn't rolled back.
- */
-export async function signalDatabaseWorkAtCommit(connection: object, topic: string, hint: string): Promise<void> {
-  const context = contexts.get(connection);
-  if (!context) return;
-  const state = context.transaction;
-  if (!state) throw new Error("Database work must be registered inside a transaction");
-  if (!context.scope.commitBoundProducer) {
-    state.topics.add(topic);
-    if (!state.unscoped.has(topic) && !state.hints.has(topic)) state.hints.set(topic, new Set());
-    context.scope.transactions.add(state);
-    publish(context.scope, topic, "intent", state.hints.get(topic));
-    await acquireTransactionId(connection, state);
-  }
-  publishDatabaseWorkSettled(connection, topic, hint);
+  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
 }
 
 function registerIntent(scope: Scope, state: Transaction, topic: string, hint?: string) {
@@ -500,9 +473,6 @@ export async function reconcileDatabaseWork(owner: object, topic: string): Promi
     for (const affected of state.topics) {
       if (workSignalDebug.enabled) workSignalDebug.event(affected, "uncertain_settled", { status });
       publish(scope, affected, "settled", state.hints.get(affected));
-    }
-    if (status !== "aborted") for (const [affected, hint] of state.unconfirmed ?? []) {
-      publish(scope, affected, "settled", hint === undefined ? undefined : new Set([hint]));
     }
   }
 }

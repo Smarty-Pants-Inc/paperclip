@@ -463,7 +463,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',
         (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine, "provider")})` })
       .where(eq(heartbeatRuns.id, run.id));
-    if (Object.keys(readmitted).length) await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId }, true);
+    if (Object.keys(readmitted).length) await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId });
   });
 }
 
