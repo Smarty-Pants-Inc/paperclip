@@ -181,6 +181,9 @@ const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 /** Fork: the wait for the run.attach that reopens a saved conversation on a cold Runner: Pi's cold admission, and Codex's too. */
 const COLD_REOPEN_TIMEOUT_MS = 60_000;
+/** The budget sent to the Runner. Tests of a silent provider can shorten its
+ * clock without racing the controller's own admission deadline. */
+export const coldProviderStart = { waitMs: COLD_REOPEN_TIMEOUT_MS };
 /** Fork: the same wait while the sandbox's own disk is still being brought back and the provider and its conversation are read
  * through a stand-in: up to three minutes were seen. Only for a Runner that hears a Stop meanwhile. */
 const RESTORING_REOPEN_TIMEOUT_MS = 162_000;
@@ -10230,7 +10233,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #coldStartWaits(): { providerStartWaitMs?: number; providerStartRestoringWaitMs?: number } {
     const provider = this.options.provider ?? "codex";
     if (this.options.adoptExistingRunner || (provider !== "codex" && provider !== "pi_rpc")) return {};
-    return { providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS,
+    return { providerStartWaitMs: coldProviderStart.waitMs,
       ...(this.#sandboxDiskRestoring() ? { providerStartRestoringWaitMs: RESTORING_REOPEN_TIMEOUT_MS } : {}) };
   }
 
