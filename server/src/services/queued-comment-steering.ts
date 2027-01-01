@@ -289,6 +289,15 @@ async function steerableCopy(executor: Pick<Db, "select">, input: {
   }
 }
 
+/** A run that goes on after its server was lost has a second turn. One answer is shared with the opening only in a run's first turn
+ * (steered-reply-coverage.ts), and a later final doesn't show whether it answered the opening, too. So a message waits for the next turn until this one has replied. */
+export async function resumedTurnOwesOpening(executor: Pick<Db, "select">, runId: string) {
+  const [run] = await executor.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+    sql`(select count(distinct started.payload#>>'{prpEvent,turnId}') from heartbeat_run_events started where started.company_id = ${heartbeatRuns.companyId}
+      and started.run_id = ${heartbeatRuns.id} and started.event_type = 'turn.started') > 1`));
+  return run ? await steeredOpeningInstruction(executor, { companyId: run.companyId, runId, messageId: "" }) !== null : false;
+}
+
 export async function deliverSteeredMessage(db: Db, input: {
   executor?: Pick<Db, "select">;
   companyId: string;

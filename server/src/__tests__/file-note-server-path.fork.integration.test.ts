@@ -67,7 +67,7 @@ describe("the note about a prepared file is no answer to the message that opened
     // The scripted provider asks which message a steered text is, and whether the file is there already. It reads nothing else.
     lookup = createServer((incoming, outgoing) => {
       const text = new URL(incoming.url ?? "/", "http://127.0.0.1").searchParams.get("text") ?? "";
-      void comments().catch(() => []).then(list => outgoing.setHeader("content-type", "application/json").end(JSON.stringify({ filed: files(list) > 0,
+      void comments().catch(() => []).then(list => outgoing.setHeader("content-type", "application/json").end(JSON.stringify({ filed: files(list) > 0, opening: [...list].reverse().find(comment => !comment.authorAgentId && /CHAT-ROWS/.test(comment.body))?.body ?? "",
         id: list.find(comment => text && !comment.authorAgentId && text.startsWith(comment.body))?.id ?? null })));
     });
     await new Promise<void>(resolve => lookup!.listen(0, "127.0.0.1", resolve));
@@ -104,14 +104,15 @@ describe("the note about a prepared file is no answer to the message that opened
     ["the final names nobody", "CHAT-ROWS-FILE-NOBODY"],
     ["the turn fails without a final", "CHAT-ROWS-FILE-FAILS"],
     ["the server and the Runner are lost before the file, the run goes on in a second turn, and its final names only KIWI", "CHAT-ROWS-SERVER-LOST"],
+    ["the same loss, and the agent answers both as it was told", "CHAT-ROWS-SERVER-LOST-BOTH"],
   ])("both messages get one answer each, and the file is made once: %s", async (_what, marker) => {
-    const agent = await api("POST", `/api/companies/${companyId}/agents`, { name: `Agent ${marker.slice(-6)}`, role: "engineer", adapterType: "paperclip_runner",
+    const agent = await api("POST", `/api/companies/${companyId}/agents`, { name: `Agent ${marker.replace("CHAT-ROWS-", "")}`, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
     chatId = (await api("POST", `/api/companies/${companyId}/chats/${agent.id}`, {})).id;
     const say = (body: string) => api("POST", `/api/issues/${chatId}/comments`, { body, clientRequestId: randomUUID() });
     const live = () => api<Array<{ id: string; status: string }>>("GET", `/api/issues/${chatId}/live-runs`);
     await say(`Please make a table of the beds, and reply with the word ALPHA. ${marker}`);
-    if (marker === "CHAT-ROWS-SERVER-LOST") {
+    if (marker.includes("SERVER-LOST")) {
       await poll("the turn to work", async () => { const run = (await live()).find(row => row.status === "running");
         return run && JSON.stringify(await api("GET", `/api/heartbeat-runs/${run.id}/events`)).includes("Working on it."); });
       await endServer();

@@ -61,7 +61,7 @@ function finalize(current) {
   for (const steer of entered) heard(current.id, `${current.id}:input:${steer.commentId}`);
   if (current.mode === "file-fails") { complete(current, { status: "failed", error: { message: "The scripted provider failed." } }); return; }
   if (current.mode === "file-nobody") { message(current.id, `${current.id}:m1:b0`, "One moment.", "final_answer", { answers: [] }); complete(current); return; }
-  const openingToo = current.mode === "file-first" ? entered.some((steer) => steer.text.includes("[Paperclip note")) : current.mode !== "file-resumed";
+  const openingToo = current.mode === "file-first" ? entered.some((steer) => steer.text.includes("[Paperclip note")) : (current.mode !== "file-resumed" || !entered.length || (current.both && entered.some((steer) => steer.text.includes("[Paperclip note"))));
   const read = [...new Set([...(current.part === 1 && openingToo ? current.opening : []), ...entered.flatMap((steer) => words(steer.text))])];
   for (const word of read) current.taken.add(word);
   const text = `Reply ${current.id.slice(0, 6)}${current.part > 1 ? `/${current.part}` : ""}: ${read.length ? read.join(" + ") : "(nothing named)"}`;
@@ -126,8 +126,11 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     setTimeout(() => message(current.id, `${current.id}:m0:b0`, "Working on it.", "commentary"), 50);
     const fileMode = Object.keys(FILE_MODES).findLast((mode) => input.includes(FILE_MODES[mode]));
     // A later turn that brings the opening back finds the file there and only answers.
-    if (fileMode && !(await ask("")).filed) {
+    const asked = fileMode ? await ask("") : {};
+    if (fileMode && !asked.filed) {
       current.mode = fileMode;
+      // The resumed turn's input has no words of the opening: the test names them. SERVER-LOST-BOTH follows the line about the open message.
+      if (fileMode === "file-resumed") { current.opening = words(asked.opening); current.both = /LOST-BOTH/.test(asked.opening); }
       if (fileMode === "server-lost") return;
       void handOverFile(current);
     }

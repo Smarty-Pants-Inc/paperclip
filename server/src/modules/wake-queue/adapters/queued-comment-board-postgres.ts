@@ -24,6 +24,7 @@ import {
   getSteerableSessionDisposition,
   noOpeningNote,
   severalMessageOpening,
+  resumedTurnOwesOpening,
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
@@ -378,14 +379,15 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
 
 /** Why a later message is held from this run, so that the release drain takes it: a report run publishes only its
  * opening reply, never a separate reply to a steer, and an opening of several messages lets it in only when one reply can
- * be shown to cover them all (severalMessageOpening). A failed read holds it. */
+ * be shown to cover them all (severalMessageOpening). A run that goes on after a restart answers its opening first. A failed read holds it. */
 async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "companyId" | "driverKind" | "contextSnapshot">,
   wake: Pick<IssueQueueWake, "payload">) {
   // Parked input has no independent turn. Interaction responses have their own delivery contract.
   if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return null;
   if (run.contextSnapshot?.wakeReason === "chat_task_completed") return "The agent is reporting a finished task.";
   const several = await severalMessageOpening(executor, run).catch(() => ({ name: null }));
-  return several && !several.name ? "The agent is answering a batch of messages." : null;
+  if (several && !several.name) return "The agent is answering a batch of messages.";
+  return await resumedTurnOwesOpening(executor, run.id).catch(() => true) ? "The agent is going on with an earlier message after a restart." : null;
 }
 
 /** In a chat, the time before which a later message is held from this run rather than steered in: the run's
