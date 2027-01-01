@@ -4,7 +4,7 @@ import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-r
 import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../workspace-recovery-codes.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
-import { noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
+import { beganWithMore, noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -1205,7 +1205,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
       const updated = await write(tx);
       if (updated && isHeartbeatRunTerminalStatus(updated.status)) await answerCustody.release(tx, updated);
-      if (updated?.resultJson?.queuedSteeringAcknowledgements && isHeartbeatRunTerminalStatus(status)) {
+      if (updated && (updated.resultJson?.queuedSteeringAcknowledgements || beganWithMore(updated.contextSnapshot)) && isHeartbeatRunTerminalStatus(status)) {
         await noteSteeredWakeRelease(tx, { companyId: updated.companyId, runId: updated.id });
       }
       return updated;

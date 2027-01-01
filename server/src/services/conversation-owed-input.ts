@@ -1,3 +1,4 @@
+import { beganWithMoreSql } from "./pending-steered-wake-release.js";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -211,6 +212,11 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
+    broke: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')`,
+    /* The turn's own question, which the person has closed while it still worked: it holds nothing any more. */
+    asked: sql<boolean>`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
+      and card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null))`,
+    joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)`,
     context: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
@@ -222,8 +228,11 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
       // A turn that ended reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
-      sql`((${heartbeatRuns.status} in ('succeeded', 'cancelled') and jsonb_path_exists(${heartbeatRuns.resultJson},
-          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'))
+      // But the planned retry of such a turn, as after a full provider, begins with that opening again.
+      sql`((${heartbeatRuns.finishedAt} is not null and (jsonb_path_exists(${heartbeatRuns.resultJson},
+          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') or ${beganWithMoreSql(heartbeatRuns.contextSnapshot)}) and not exists (select 1 from heartbeat_runs planned
+            where planned.company_id = ${heartbeatRuns.companyId} and planned.retry_of_run_id = ${heartbeatRuns.id}
+              and planned.scheduled_retry_at is not null and planned.status in ('scheduled_retry', 'queued', 'running')))
         or exists (select 1 from heartbeat_run_events en
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
@@ -234,7 +243,12 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: context })?.commentIds]
     .flat().filter((id): id is string => typeof id === "string" && isUuidLike(id));
   const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
-  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds } : null;
+  // Nothing joined the turn: what a card's answer had carried into it still comes back, once, as the next turn carries nothing. A turn that broke has its
+  // own retry. Messages that only opened a turn together were heard: they come back if the turn asked about one of them and the person has closed that
+  // question since. While it waits, it holds them all.
+  const { carriedQuestionCommentIds: carried } = context;
+  const comesBack = row.joined || (!row.broke && (row.asked || (Array.isArray(carried) && carried.length > 0)));
+  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds, comesBack } : null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[], answeredBy?: string) {

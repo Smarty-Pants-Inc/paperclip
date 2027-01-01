@@ -2,7 +2,7 @@ import { notifyExternalConversationSettlement } from "../external-conversation-s
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { promoteDeferredWorkIntents, promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
-import { noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
+import { beganWithMore, noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
@@ -45,9 +45,9 @@ function claimedNativeWakeNeedsSettlement() {
 
 /** Settle only the exact persisted source claim inside terminal projection. */
 export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "agentId" | "wakeupRequestId" | "runtimeMode" | "status" | "finishedAt" | "error" | "resultJson">) {
+  "id" | "companyId" | "agentId" | "wakeupRequestId" | "runtimeMode" | "status" | "finishedAt" | "error" | "resultJson" | "contextSnapshot">) {
   if (run.runtimeMode !== "native" || !run.finishedAt || !["succeeded", "failed", "cancelled"].includes(run.status)) return;
-  if (run.resultJson?.queuedSteeringAcknowledgements) await noteSteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id });
+  if (run.resultJson?.queuedSteeringAcknowledgements || beganWithMore(run.contextSnapshot)) await noteSteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id });
   if (!run.wakeupRequestId) return;
   const claim = and(eq(agentWakeupRequests.id, run.wakeupRequestId),
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),

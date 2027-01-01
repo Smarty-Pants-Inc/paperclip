@@ -225,6 +225,52 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     expect(next.waiting).toEqual([]);
   }, 60_000);
 
+  // Nobody writes while the turn after the answer works, and it ends without a reply.
+  it.each(["a second question, put away", "a second question, answered", "nothing"])("are kept through the turn after the answer, then %s", async then => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    const card = await t.card();
+    await t.ends();
+    await c.answer(card);
+    const after = await c.turn(null, (await c.next()).runs[0]!.id), second = then === "nothing" ? null : await after.card();
+    await after.ends();
+    if (second) {
+      expect(await c.next(), "nothing starts while the question waits").toEqual({ runs: [], waiting: [] });
+      await (then.endsWith("answered") ? c.answer(second) : c.putAway(second));
+      await c.look();
+    }
+    const next = await c.next();
+    expect(next.runs.map(run => [...new Set([...run.messages, ...run.carried])])).toEqual([["one", "two"]]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
+  it.each(["answered", "put away"])("are kept when they opened a turn together and its question is %s while the turn still works", async then => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    await t.ends();
+    const both = await c.turn(null, (await c.next()).runs[0]!.id), card = await both.card();
+    await (then === "answered" ? c.answer(card) : c.putAway(card));
+    await both.ends();
+    await c.look();
+    const next = await c.next(), heard = [...next.runs.flatMap(run => [...run.messages, ...run.carried]), ...next.waiting.flat()];
+    expect([...new Set(heard)].sort(), JSON.stringify(next)).toEqual(["one", "two"]);
+    if (then === "answered") expect(next.runs[0]!.card, "the answer goes first").toBe(card);
+  }, 60_000);
+
+  it.each(["put away", "answered"])("are kept when they opened a turn together and its question is %s", async then => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    await t.ends();
+    const both = await c.turn(null, (await c.next()).runs[0]!.id), card = await both.card();
+    await both.ends();
+    expect(await c.next(), "nothing starts while the question waits").toEqual({ runs: [], waiting: [] });
+    await (then === "answered" ? c.answer(card) : c.putAway(card));
+    await c.look();
+    const next = await c.next();
+    expect(next.runs.map(run => [...new Set([...run.messages, ...run.carried])].sort())).toEqual([["one", "two"]]);
+    expect(next.waiting).toEqual([]);
+  }, 60_000);
+
   it("come back when the agent hadn't read them before it put its question up", async () => {
     const c = await chat(), t = await c.turn(await c.comment("one"));
     await t.steer("two");

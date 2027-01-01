@@ -3,6 +3,7 @@ import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedComme
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { currentControllerBootId } from "./controller-process-identity.js";
+import { beganWithMore } from "./pending-steered-wake-release.js";
 import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
@@ -502,7 +503,8 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       sql`(${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} in ('failed', 'cancelled')
         and ${heartbeatRuns.finishedAt} > now() - interval '10 seconds' and ${heartbeatRuns.resultJson}->'personStop' is null))`,
       sql`${heartbeatRuns.finishedAt} > now() - interval '10 minutes'`, sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-      sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
+      sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'->0 is not null)`,
+      sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));
 }
 
@@ -556,7 +558,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
-    if (acknowledgements.length === 0) return restored;
+    if (acknowledgements.length === 0 && !beganWithMore(context)) return restored;
     const released = record(result.steeredWakeReleases);
     const holds = record(result.cardHolds);
     const generation = context.conversationSessionGeneration ?? null;
@@ -578,10 +580,13 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         holds[commentId] = { cardId: card.id, covers: card.covers, issueId: opening!.issueId, generation, at: now.toISOString(),
           opening: { userId: opening!.userId } };
         held = true;
+      } else if (!opening!.comesBack) continue;
       // Its card is answered, and the answer goes first. What that reply leaves open comes after it.
-      } else if (!answer && await ownCardTakingUp(tx, input.companyId, run.id, commentId)) answered.push(commentId);
+      else if (!answer && await ownCardTakingUp(tx, input.companyId, run.id, commentId)) answered.push(commentId);
       else returned.push(commentId);
     }
+    // Nothing joined the turn: what it began with stays together, behind that answer.
+    if (answered.length && !acknowledgements.length) answered.splice(0, answered.length, ...await inSavedOrder(tx, input.companyId, chatId ?? "", [...returned.splice(0), ...answered]));
     const steers: Array<{ commentId: string; issueId: string; queueId: string; userId: string }> = [];
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;

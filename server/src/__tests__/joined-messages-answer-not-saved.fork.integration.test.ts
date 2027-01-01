@@ -312,8 +312,9 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     ["an answer only for the opening: the others take their own place, behind one he wrote before them", "opening", ["mint", "peas", "leeks", "roses"]],
     ["the person discards the opening: the others take their own place, too", "discarded", ["mint", "peas", "leeks", "roses"]],
     ["no answer at all, and the agent never read what joined: everything is asked again", "unread", ["beans", "peas", "leeks", "roses"]],
+    ["the turn fell, and the agent never read what joined: everything is asked again", "fell unread", ["beans", "peas", "leeks", "roses"]],
   ])("the opening was given back as well, and the answer was saved late: %s", async (_name, kind, expected) => {
-    const turn = await turnEnded("succeeded", { openingUnanswered: true, ...(kind === "unread" ? { unread: "all" } : {}) });
+    const turn = await turnEnded(kind.startsWith("fell") ? "failed" : "succeeded", { openingUnanswered: true, ...(kind.endsWith("unread") ? { unread: "all" } : {}) });
     const { runId, companyId, agentId, issueId, names } = turn;
     if (["early waiter", "opening", "discarded"].includes(kind)) await turn.say("mint", 10, "deferred_issue_execution");
     // Pi took the opening, then the two that joined; each of them asked for one answer with the opening.
