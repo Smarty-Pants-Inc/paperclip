@@ -108,9 +108,10 @@ test("a case for hosted machines runs, and the result counts the skipped ones", 
   const sha = add(file, `import { it, expect } from "vitest";
 it("runs anywhere", () => expect(1).toBe(1));
 it.skipIf(process.env.GITHUB_ACTIONS !== "true" || !process.env.RUNNER_TEMP)("runs on a hosted machine", () => expect(process.env.GITHUB_TOKEN).toBeUndefined());
-it.skip("is left out", () => {});`, parent);
+it.skip("is left out", () => {});
+it.todo("is only planned");`, parent);
 
   const result = select("head", { sha }, { GITHUB_ACTIONS: "true", RUNNER_TEMP: tmp, GITHUB_TOKEN: "made-up" });
-  assert.match(result.status, /^Passed in \d+s; 1 of 3 tests skipped$/, `${result.status}\n${result.tail.slice(-1500)}`);
+  assert.match(result.status, /^Passed in \d+s; 1 of 4 tests skipped$/, `${result.status}\n${result.tail.slice(-1500)}`);
   assert.match(result.tail, /✓ .*runs on a hosted machine/);
 });

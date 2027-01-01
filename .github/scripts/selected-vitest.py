@@ -144,7 +144,7 @@ def test():
             except (OSError, ValueError, KeyError):
                 tests = []
             total += len(tests)
-            skipped += sum(t["status"] not in ("passed", "failed") for t in tests)
+            skipped += sum(t["status"] == "skipped" for t in tests)
             failed = [t["fullName"] for t in tests if t["status"] == "failed"]
             if failed:
                 failures.extend(f"{path}: {name}" for name in failed)
