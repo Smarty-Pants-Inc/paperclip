@@ -91,7 +91,7 @@ database-datasource-note-renderer { display: none; }
 :where(.smarts) .ib[aria-pressed='true'] { background: var(--sm-bg-on); color: var(--sm-text); }
 :where(.smarts) .ib i { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; border-radius: 8px; padding: 0 4px; background: var(--sm-accent); color: var(--sm-on-accent); font: 600 10px/15px var(--sm-font); }
 :where(.smarts) .ib.phone { display: none; }
-:where(.smarts) .save { font-size: 12.5px; color: var(--sm-text-3); margin-right: 8px; white-space: nowrap; } :where(.smarts) .save:is([data-state='offline'], [data-state='full']) { color: var(--sm-bad); }
+:where(.smarts) .save { font-size: 12.5px; color: var(--sm-text-3); margin-right: 8px; white-space: nowrap; } :where(.smarts) .save:is([data-state='offline'], [data-state='full'], [data-state='partly']) { color: var(--sm-bad); }
 :where(.smarts) .people { display: flex; margin-right: 8px; border-radius: 14px; }
 :where(.smarts) .avatar { width: 25px; height: 25px; border-radius: 50%; display: grid; place-items: center; background: var(--sm-hue, var(--sm-text-3)); color: #fff; font: 600 11.5px/1 var(--sm-font); box-shadow: 0 0 0 2px var(--sm-bg); flex: none; }
 :where(.smarts) .people .avatar + .avatar { margin-left: -6px; }
@@ -147,7 +147,7 @@ database-datasource-note-renderer { display: none; }
 :where(.smarts) .done { font-size: 13px; margin-top: 4px; padding: 0 6px; height: 28px; } :where(.smarts) .done svg { width: 15px; }
 :where(.smarts) .version { width: 100%; display: flex; align-items: center; justify-content: space-between; text-align: left; padding: 9px 8px 9px 12px; border-radius: 11px; } :where(.smarts) .version:hover { background: var(--sm-bg-hover); } :where(.smarts) .version[aria-current='true'] { background: var(--sm-bg-on); }
 :where(.smarts) .version b { display: block; font-weight: 500; } :where(.smarts) .version small { display: block; color: var(--sm-text-2); font-size: 12.5px; }
-:where(.smarts) .toast { position: absolute; z-index: 9; left: 50%; bottom: 24px; translate: -50% 0; margin: 0; padding: 10px 18px; border-radius: 20px; background: var(--sm-text); color: var(--sm-bg); font-size: 14px; box-shadow: var(--sm-shadow); max-width: calc(100% - 32px); }
+:where(.smarts) .toast { position: absolute; z-index: 9; left: 50%; bottom: 24px; translate: -50% 0; margin: 0; padding: 10px 18px; border-radius: 20px; background: var(--sm-text); color: var(--sm-bg); font-size: 14px; box-shadow: var(--sm-shadow); width: max-content; max-width: calc(100% - 32px); }
 
 :where(.smarts) .notice { max-width: 340px; margin: 18vh auto 0; padding: 0 20px; text-align: center; } :where(.smarts) .notice h1 { font-size: 26px; letter-spacing: -0.02em; margin: 0 0 6px; } :where(.smarts) .notice p { color: var(--sm-text-2); }
 :where(.smarts) .notice[data-late] { animation: smarts-late 0s 1s both; } @keyframes smarts-late { from { visibility: hidden; } to { visibility: visible; } }

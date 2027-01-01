@@ -396,6 +396,122 @@ test("words typed without a connection are all kept when the browser's storage i
   await saved(again);
 });
 
+const DAY = 24 * 60 * 60 * 1000;
+const dayOf = (tab: Page, at: number) => tab.evaluate(when => new Date(when).toLocaleDateString([], { month: "long", day: "numeric" }), at);
+const typeOffline = async (tab: Tab, words: string) => {
+  await toEndOf(tab, lines(tab).last());
+  await tab.cut(true);
+  await expect(tab.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  await tab.keyboard.type(words);
+};
+/** How many edits wait in this browser. */
+const waiting = (tab: Page) => tab.evaluate(() => new Promise<number>((resolve, reject) => {
+  const opening = indexedDB.open("paperclip-smarts");
+  opening.onerror = () => reject(opening.error);
+  opening.onsuccess = () => {
+    const counting = opening.result.transaction("unsaved").objectStore("unsaved").count();
+    counting.onsuccess = () => { opening.result.close(); resolve(counting.result); };
+  };
+}));
+
+test("words typed without a connection on two days stay together until 30 days after the last of them, and their author is told", async ({ world, smart, open }) => {
+  const now = Date.now(), ben = await open(world.ben);
+  const context = ben.context();
+  await openSmart(ben, smart);
+  await typeOffline(ben, "Old.");
+  await expect(ben.locator(".smarts .toast")).toContainText(`Only in this browser until ${await dayOf(ben, now + 30 * DAY)}`);
+  await stored(ben);
+  await ben.close();
+
+  // Four weeks later he opens it again, and the line is cut before anything gets to the server.
+  const later = await openTab(context);
+  await later.clock.setSystemTime(now + 29 * DAY);
+  later.hold("push");
+  await openSmart(later, smart);
+  await expect.poll(() => written(later)).toEqual(["Old."]);
+  await typeOffline(later, " New.");
+  await expect.poll(() => written(later)).toEqual(["Old. New."]);
+  await expect(later.locator(".smarts .toast")).toContainText(`Only in this browser until ${await dayOf(later, now + 59 * DAY)}`);
+  await stored(later);
+  await later.close();
+
+  // The first words are older than 30 days now, the last ones aren't. Another document is opened first.
+  const last = await openTab(context);
+  await last.clock.setSystemTime(now + 31 * DAY);
+  await openSmart(last, await makeSmart(world));
+  await saved(last);
+  await openSmart(last, smart);
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  for (const tab of [last, ada]) await expect.poll(() => written(tab), { timeout: 20_000 }).toEqual(["Old. New."]);
+  await saved(last);
+  await expect.poll(() => waiting(last), "once they are saved, nothing waits").toBe(0);
+});
+
+test("when the browser has lost a piece of the words it kept, the page says so and forgets none of the rest", async ({ world, smart, open }) => {
+  const ben = await open(world.ben), ada = await open(world.ada);
+  const context = ben.context();
+  await openSmart(ben, smart);
+  await typeOffline(ben, "First.");
+  await expect.poll(() => written(ben)).toEqual(["First."]);
+  await stored(ben);
+  const lost = await waiting(ben);
+  await ben.keyboard.type(" Second.");
+  await expect.poll(() => written(ben)).toEqual(["First. Second."]);
+  await stored(ben);
+  const all = await waiting(ben);
+  await ben.close();
+
+  const again = await openTab(context);
+  await again.goto(world.origin);
+  await again.evaluate(count => new Promise<void>((resolve, reject) => {
+    const opening = indexedDB.open("paperclip-smarts");
+    opening.onsuccess = () => {
+      const turn = opening.result.transaction("unsaved", "readwrite");
+      turn.objectStore("unsaved").getAllKeys(null, count).onsuccess = found => (found.target as IDBRequest<IDBValidKey[]>).result.forEach(key => turn.objectStore("unsaved").delete(key));
+      turn.oncomplete = () => { opening.result.close(); resolve(); };
+      turn.onerror = () => reject(turn.error);
+    };
+  }), lost);
+  await openSmart(again, smart);
+  const state = again.getByTestId("smart-save");
+  await expect(state, "not “Saved”").toHaveAttribute("data-state", "partly", { timeout: 20_000 });
+  await expect(again.locator(".smarts .toast")).toContainText("“Second.”");
+  await toEndOf(again, lines(again).last());
+  await again.keyboard.type("Typed today.");
+  await openSmart(ada, smart);
+  await expect.poll(() => written(ada), { timeout: 20_000 }).toEqual(["Typed today."]);
+  await expect(state).toHaveAttribute("data-state", "partly");
+  await expect.poll(() => waiting(again), "what is left still waits").toBe(all - lost);
+});
+
+test("when the browser takes no words, their author is told to copy them, and they are kept once it does again", async ({ world, smart, open }) => {
+  const ben = await open(world.ben);
+  const context = ben.context();
+  await openSmart(ben, smart);
+  // The browser's storage is full.
+  await ben.evaluate(() => {
+    const store = IDBObjectStore.prototype as unknown as { add: unknown; real?: unknown };
+    store.real = store.add;
+    store.add = () => { throw new DOMException("The disk is full.", "QuotaExceededError"); };
+  });
+  await typeOffline(ben, "One.");
+  await expect(ben.locator(".smarts .toast")).toContainText("Copy your text before you close this page.");
+  await ben.evaluate(() => {
+    const store = IDBObjectStore.prototype as unknown as { add: unknown; real?: unknown };
+    store.add = store.real;
+  });
+  await ben.keyboard.type(" Two.");
+  await expect(ben.locator(".smarts .toast")).toContainText("Only in this browser until");
+  await expect.poll(() => written(ben)).toEqual(["One. Two."]);
+  await stored(ben);
+  await ben.close();
+  const again = await openTab(context);
+  await openSmart(again, smart);
+  await expect.poll(() => written(again), { timeout: 20_000 }).toEqual(["One. Two."]);
+  await saved(again);
+});
+
 const lock = (world: World, smart: Smart, on: boolean) => ask(world.api, world.origin, "POST", `issues/${smart.task.id}/documents/${smart.key}/${on ? "lock" : "unlock"}`, {});
 
 test("words typed without a connection wait while the document is locked: their author is told, and they go in when it opens again", async ({ world, smart, open }) => {
@@ -575,14 +691,6 @@ test("the documents' process ends suddenly: an open page loses no word, and a ne
 
 test("words that have waited for 30 days are removed, also when nobody opens their document again", async ({ world, smart, open }) => {
   const ben = await open(world.ben);
-  const waiting = (tab: Page) => tab.evaluate(() => new Promise<number>((resolve, reject) => {
-    const opening = indexedDB.open("paperclip-smarts");
-    opening.onerror = () => reject(opening.error);
-    opening.onsuccess = () => {
-      const counting = opening.result.transaction("unsaved").objectStore("unsaved").count();
-      counting.onsuccess = () => { opening.result.close(); resolve(counting.result); };
-    };
-  }));
   await openSmart(ben, smart);
   await toEndOf(ben, lines(ben).last());
   await ben.cut(true);
@@ -592,7 +700,7 @@ test("words that have waited for 30 days are removed, also when nobody opens the
   const context = ben.context();
   await ben.close();
 
-  const DAY = 24 * 60 * 60 * 1000, now = Date.now();
+  const now = Date.now();
   const another = await makeSmart(world);
   const later = await openTab(context);
   await later.clock.setSystemTime(now + 29 * DAY);
