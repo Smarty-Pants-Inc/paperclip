@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type APIResponse, type Locator, type Page, type Route } from "@playwright/test";
 import {
   agents, closeRegisteredClients, companies, companyMemberships, completionContracts, createDb,
   heartbeatRuns, issues, nativeRunResults, statusDecisions, workAssessments,
@@ -55,11 +55,16 @@ const MINUTE_MS = 60_000;
 /** How long after the hour an open page may take, on a busy test machine too. */
 const PROMPT_MS = 8_000;
 
-const until = (time: number) => new Promise<void>((resolve) => { setTimeout(resolve, Math.max(0, time - Date.now())); });
+// Only the real server can expire a snooze or the refusal hour. Move the
+// browser clock instead for long delays in transit and unanswered reads.
+const until = (time: number) => new Promise<void>((resolve) => {
+  setTimeout(resolve, Math.max(0, time - Date.now())); // test-budget:allow-sleep: bracket the real server's expiry, not a browser timer.
+});
 
 /** One open page. Every time here is by the server's clock. */
 interface Flow {
   page: Page;
+  badge: Locator;
   companyId: string;
   /** When the refused task's hour ends. */
   due: number;
@@ -127,7 +132,7 @@ async function runFlow(page: Page, width: number, companyId: string, due: number
         description: JSON.stringify({ ...seen, reads: reads.map((time) => time - at) }) });
     };
   };
-  await run({ page, companyId, due, isRead, reads, readAgain, hears });
+  await run({ page, badge, companyId, due, isRead, reads, readAgain, hears });
 }
 
 let companiesTaken = 0;
@@ -240,20 +245,21 @@ flow("they receive it when the read at the hour fails and the server is back 10 
 });
 
 for (const [who, path] of [["they receive it", "decisions"], ["the tasks that need attention receive the number", "issues?view=needs_attention"]] as const) {
-  flow(`${who} when the read at the hour gets no answer at all`, { path }, async ({ page, due, isRead, hears }) => {
+  flow(`${who} when the read at the hour gets no answer at all`, { path, movableClock: true }, async ({ page, due, isRead, hears }) => {
     let lost = false;
     await page.route(isRead, async (route) => {
       if (!lost && Date.now() >= due - 1_000) { lost = true; return; }
       await route.continue();
     });
     const arrives = await hears();
-    // For its first seconds a lost read looks like a slow one.
-    await arrives(due + 17_000);
-    expect(lost).toBe(true);
+    await expect.poll(() => lost).toBe(true);
+    await until(due);
+    await page.clock.runFor(17_000);
+    await arrives(Date.now());
   });
 }
 
-flow("the Inbox receives it when it was opened just before the hour and its very first read gets no answer at all", { path: "issues", endsInInbox: true }, async ({ page, companyId, due, hears }) => {
+flow("the Inbox receives it when it was opened just before the hour and its very first read gets no answer at all", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears }) => {
   // The page knows the hour from another one's number. The Inbox itself has never had an answer.
   let lost = 0;
   await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, async (route) => {
@@ -264,31 +270,74 @@ flow("the Inbox receives it when it was opened just before the hour and its very
   await until(due - 2_000);
   await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
   await expect.poll(() => lost).toBe(1);
-  await arrives(due + 17_000);
-});
-
-flow("the Inbox receives it when each of its reads takes longer than three minutes", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears }) => {
-  let movedOnMs = 0;
-  const pageTime = () => Date.now() + movedOnMs;
-  await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, async (route) => {
-    await until(due + 200);
-    const response = await route.fetch();
-    const arrivesAt = pageTime() + 190_000;
-    while (pageTime() < arrivesAt) await until(Date.now() + 20);
-    await route.fulfill({ response }).catch(() => undefined); // The page may have called this read off.
-  });
-  const arrives = await hears();
-  await until(due - 2_000);
-  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
-  await until(due + 1_000);
-  for (; movedOnMs < 7 * MINUTE_MS; movedOnMs += 5_000) {
-    await page.clock.runFor(5_000);
-    await until(Date.now() + 50);
-  }
+  await until(due);
+  await page.clock.runFor(17_000);
   await arrives(Date.now());
 });
 
-flow("older runs that the person asks for stay when a lost read is replaced", { dueInMs: 15_000, endsInInbox: false }, async ({ page, companyId, due, isRead, hears }) => {
+// Keep the two replies in transit independently. The count starts on Tasks;
+// after navigation the Inbox must make progress on its own list.
+for (const beforeHour of [false, true]) {
+  flow(beforeHour ? "a list from before the hour arrives after the new number"
+    : "the first healthy list is only five seconds old when the number is seventeen seconds late",
+  { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears, readAgain, badge }) => {
+    const arrives = await hears();
+    const path = `/api/companies/${companyId}/attention`;
+    let number: Route | undefined;
+    await page.route((url) => url.pathname === path + "/summary", async (route) => {
+      if (!beforeHour && Date.now() < due) return route.continue();
+      number ??= route;
+    });
+    if (beforeHour) await readAgain();
+    await expect.poll(() => !!number, { intervals: [100] }).toBe(true);
+    const held = beforeHour ? undefined : await number!.fetch();
+    if (!beforeHour) await page.clock.runFor(12_000);
+
+    let lists = 0;
+    let first: { route: Route; response: APIResponse } | undefined;
+    await page.route((url) => url.pathname === path, async (route) => {
+      lists += 1;
+      if (lists === 1) first = { route, response: await route.fetch() };
+      else if (beforeHour || lists > 2) await route.continue(); // Lose only a premature replacement.
+    });
+    await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
+    await expect.poll(() => !!first).toBe(true);
+    const list = await first!.response.json();
+    expect(list.deskBadgeCount).toBe(beforeHour ? 0 : 1);
+    if (beforeHour) {
+      expect(list.nextSnoozeAt).toBe(new Date(due).toISOString());
+      await until(due); // test-budget:allow-sleep: the live server must cross the hour between the two reads.
+    } else {
+      await page.clock.runFor(6_000);
+    }
+    const summary = held ?? await number!.fetch();
+    expect((await summary.json()).deskBadgeCount).toBe(1);
+    await number!.fulfill({ response: summary });
+    await expect(badge).toHaveText("1");
+    await first!.route.fulfill({ response: first!.response });
+    await arrives(Date.now());
+    if (beforeHour) expect(lists).toBeGreaterThan(1);
+    else expect(lists).toBe(1);
+  });
+}
+
+flow("the Inbox receives it when each of its reads takes longer than three minutes", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears }) => {
+  const pending: Route[] = [];
+  await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, (route) => { pending.push(route); });
+  const arrives = await hears();
+  await until(due - 2_000);
+  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
+  await expect.poll(() => pending.length).toBe(1);
+  await until(due);
+  const first = await pending[0]!.fetch();
+  await page.clock.runFor(190_000);
+  await expect.poll(() => pending.length).toBeGreaterThanOrEqual(3);
+  // Only the original answer has arrived. No replacement can rescue it.
+  await pending[0]!.fulfill({ response: first });
+  await arrives(Date.now());
+});
+
+flow("older runs that the person asks for stay when another read joins a lost one", { dueInMs: 15_000, endsInInbox: false, movableClock: true }, async ({ page, companyId, due, isRead, hears }) => {
   await withDb(async (db) => {
     const task = (await db.select().from(issues)).find((issue) => issue.companyId === companyId && issue.title === "Prepare the weekly report");
     await db.insert(heartbeatRuns).values(Array.from({ length: 105 }, (_, index) => ({ companyId, agentId: task!.createdByAgentId!, status: "failed",
@@ -299,21 +348,25 @@ flow("older runs that the person asks for stay when a lost read is replaced", { 
   const older = page.getByRole("button", { name: "Show older runs" });
   await expect(older).toBeVisible();
   const shown = await rows.count();
-  await page.route((url) => url.pathname.endsWith("/attention/run-history") && url.searchParams.has("at"), async (route) => {
-    const response = await route.fetch();
-    await until(due + 18_500);
-    await route.fulfill({ response });
+  let olderRead: Route | undefined;
+  await page.route((url) => url.pathname.endsWith("/attention/run-history") && url.searchParams.has("at"), (route) => {
+    olderRead = route;
   });
+  let lost = false;
   await page.route(isRead, async (route) => {
-    if (Date.now() >= due - 500 && Date.now() < due + 16_500) return; // Lost, until the sixth read.
+    if (!lost && Date.now() >= due) { lost = true; return; }
     await route.continue();
   });
   const arrives = await hears();
-  await until(due + 15_500);
+  await until(due);
+  await expect.poll(() => lost).toBe(true);
+  await page.clock.runFor(15_500);
   await older.click();
-  await arrives(due + 17_000);
-  await until(due + 19_000);
-  await expect(rows).not.toHaveCount(shown);
+  await expect.poll(() => !!olderRead).toBe(true);
+  await page.clock.runFor(3_000);
+  await arrives(Date.now());
+  await olderRead!.continue();
+  await expect.poll(() => rows.count()).toBeGreaterThan(shown);
   await expect(older).toBeHidden();
 });
 
