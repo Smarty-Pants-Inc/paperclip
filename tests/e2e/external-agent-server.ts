@@ -66,6 +66,12 @@ export const test = base.extend<{ instance: TestServer }>({
       } });
     } finally {
       await stop();
+      // This test's database, keys and sessions. The server seals its context
+      // bundles against writing, so open the folders before removing them.
+      for (const entry of fs.readdirSync(home, { recursive: true, withFileTypes: true })) {
+        if (entry.isDirectory()) fs.chmodSync(path.join(entry.parentPath, entry.name), 0o700);
+      }
+      fs.rmSync(home, { recursive: true, force: true });
     }
   },
 });

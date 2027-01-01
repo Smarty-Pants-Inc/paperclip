@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
+import { readAnswer } from "./external-agent-http";
 import { BASE } from "./external-agent-server";
 
 type Json = Record<string, any>;
@@ -19,8 +20,7 @@ export async function pairDot(
       method: "POST", redirect: "manual", headers: { ...proxy, "content-type": "application/json", ...headers },
       body: body instanceof URLSearchParams ? body : JSON.stringify(body),
     });
-    expect(response.ok, path).toBe(true);
-    return response.json();
+    return readAnswer("POST", path, response);
   };
   const redirect = "https://chatgpt.com/connector_platform/oauth/callback";
   const resource = `${origin}/mcp/runner`;

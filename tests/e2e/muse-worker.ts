@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readAnswer } from "./external-agent-http";
 
 type Json = Record<string, any>;
 const REDIRECT = "http://127.0.0.1:45999/callback";
@@ -25,9 +26,7 @@ export class MuseWorker {
         ...(init.token ? { authorization: `Bearer ${this.#token}` } : {}) },
       body: init.form ? new URLSearchParams(init.form) : init.json === undefined ? undefined : JSON.stringify(init.json),
     });
-    const text = await response.text();
-    if (response.status >= 400) throw new Error(`${path} ${response.status} ${text.slice(0, 300)}`);
-    return { response, json: (text.startsWith("{") ? JSON.parse(text) : {}) as Json };
+    return { response, json: await readAnswer(init.method ?? "GET", path, response) };
   }
 
   /** The pairing ticket comes from the person's page; the code goes straight back to this worker. */

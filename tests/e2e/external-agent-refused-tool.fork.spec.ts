@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { expect } from "@playwright/test";
+import { readAnswer } from "./external-agent-http";
 import { BASE, test } from "./external-agent-server";
 import { MuseWorker } from "./muse-worker";
 import { pairDot } from "./external-agent-dot";
@@ -17,11 +18,10 @@ async function board(provider: "muse" | "dot") {
   const send = async (method: string, path: string, body?: unknown) => {
     const response = await fetch(`${BASE}/api${path}`, { method, headers: { ...PROXY, origin: ORIGIN, cookie, ...(body === undefined ? {} : { "content-type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body) });
-    const text = await response.text();
-    expect(response.status, `${method} ${path} ${text.slice(0, 300)}`).toBeLessThan(300);
+    const answer = await readAnswer(method, path, response);
     const cookies = response.headers.getSetCookie();
     if (cookies.length) cookie = cookies.map(value => value.split(";")[0]).join("; ");
-    return JSON.parse(text) as Json;
+    return answer;
   };
   await send("POST", "/auth/sign-up/email", { name: "Owner", email: `owner-${randomUUID().slice(0, 8)}@example.test`, password: randomUUID() });
   await send("POST", "/bootstrap/claim", {});
