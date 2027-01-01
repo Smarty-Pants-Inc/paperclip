@@ -42,6 +42,8 @@ type Behaviour = {
   /** The store's own idea of the key differs from the one the app handed out. */
   storeRefuses: boolean;
   refuseOffer?: boolean;
+  brokenOffer?: boolean;
+  afterStatus?: number;
   /** The app breaks the connection instead of answering the repeated call. */
   dropsTheAnswer: boolean;
   /** The app repeats its upload address in the final answer, which the extension forbids. */
@@ -182,6 +184,7 @@ async function startApp() {
       } else if (message.method === "tools/call") {
         const { name, arguments: args, requestState } = message.params;
         calls.push({ name, arguments: args, ...(requestState === undefined ? {} : { requestState }) });
+        if (name === "save_clip" && !requestState && behaviour.brokenOffer) { send({}); return; }
         if (name === "save_clip" && !declared) { res.writeHead(400).end(); return; }
         if (behaviour.triesAgain && requestState && !toldToTryAgain.has(requestState)) {
           toldToTryAgain.add(requestState);
@@ -211,6 +214,13 @@ async function startApp() {
           return;
         }
         const result = answer(name, args, message.params.inputResponses && !pending.has(requestState) ? undefined : requestState);
+        if (requestState && behaviour.afterStatus) {
+          // The action already ran. Even a version rejection must not cause automatic negotiation and replay.
+          res.writeHead(behaviour.afterStatus, { "content-type": "application/json" }).end(behaviour.afterStatus === 400
+            ? JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32022, message: "Version", data: { supported: ["2025-11-25"] } } })
+            : "");
+          return;
+        }
         if (!requestState) await behaviour.onOffer?.();
         if (requestState && behaviour.onRepeat) { behaviour.onRepeat(); return; }
         if (requestState && behaviour.echo) {
@@ -668,8 +678,10 @@ const support = await getEmbeddedPostgresTestSupport();
   const paths = ["allowed", "server", "agent"] as const;
   type Way = typeof paths[number];
   type Outcome = "refused" | "store" | "stop-before" | "deadline-before" | "stop" | "deadline" | "lost" |
-    "rpc" | "action" | "broken" | "blocked" | "save" | "interrupted";
-  type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap" | "answers";
+    "rpc" | "action" | "broken" | "blocked" | "save" | "interrupted" |
+    "http-400" | "http-401" | "http-403" | "http-503" | "broken-offer" | "size-change" | "expired" | "unsigned" |
+    "corrected" | "ask-while-waiting";
+  type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap" | "answers" | "retry-state";
   type Trace = { way: Way; outcome: Outcome; repeat: Repeat; question: boolean };
   const traces: Trace[] = [];
   for (const way of paths) {
@@ -683,6 +695,22 @@ const support = await getEmbeddedPostgresTestSupport();
     for (const question of [false, true]) {
       for (const outcome of ["lost", "deadline", "rpc", "action", "broken", "blocked", "save"] as const) row(outcome, "same", question);
       if (way === "allowed") row("stop", "same", question);
+    }
+    // After the action, in the upload repeat, a form answer, or a retry-state continuation.
+    for (const status of ["http-400", "http-401", "http-403", "http-503"] as const) {
+      row(status);
+      row(status, "same", true);
+      row(status, "retry-state");
+    }
+    row("broken-offer");
+    row("corrected");
+    if (way === "allowed") row("ask-while-waiting", "same", true);
+    else {
+      row("size-change");
+      row("size-change", "same", true);
+      row("expired");
+      row("expired", "handover");
+      row("unsigned", "handover");
     }
     // Unknown and known-not-run, including a change of agent and both changes of policy.
     for (const repeat of ["continuation", "later", "reordered", "restart", "together", "handover", "policy", "policy-now"] as const) {
@@ -751,6 +779,86 @@ const support = await getEmbeddedPostgresTestSupport();
       await start();
       await answerQuestion(issueId);
       app.behaviour.afterQuestion = false;
+    }
+    // Exercise any fresh review instead of stopping at "approval required". Count both the original and new reviews.
+    const fresh = async (call: () => Promise<string> = first) => {
+      const reply = await call();
+      const pending = (await cards()).find(c => c.status === "pending" && c.id !== card?.id);
+      expect.soft(reply).toMatch(/approval_required|Tool action requires approval/);
+      expect.soft(pending).toBeDefined();
+      return pending ? approve(pending) : reply;
+    };
+    if (outcome.startsWith("http-") || outcome === "ask-while-waiting") {
+      const retry = repeat === "retry-state";
+      if (retry) {
+        app.behaviour.triesAgain = true;
+        expect(await start()).toMatch(/retry it to continue/i);
+      }
+      if (outcome === "ask-while-waiting") {
+        await ask();
+        app.behaviour.dropsTheAnswer = true;
+      } else app.behaviour.afterStatus = Number(outcome.slice(5));
+      const needsReview = (approved && retry) || outcome === "ask-while-waiting";
+      const failed = await (needsReview ? fresh() : question && approved ? approve(card!, true) : start());
+      expect.soft(failed.slice(0, 200)).toMatch(/may have run/i);
+      const [failedRow] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.issueId, issueId),
+        eq(toolInvocations.errorCode, "mcp_file_call_outcome_unknown")));
+      expect.soft(failedRow?.policyExplanation?.mcpFileAction).toBe("unknown");
+      app.behaviour.afterStatus = undefined;
+      app.behaviour.dropsTheAnswer = false;
+      // A 401/403 can hide the action until a catalog refresh. Repeat only after it is visible again.
+      await toolAccessService(db).refreshCatalog(connectionId);
+      const again = await first();
+      expect.soft(again).toMatch(/NOT sent again.*may have run/i);
+      const reviews = await cards();
+      for (const request of reviews.filter(r => r.status === "pending")) await approve(request);
+      expect.soft(reviews).toHaveLength(Number(approved) + Number(needsReview));
+      expect.soft(app.ran).toEqual([sha256(clip)]);
+      expect.soft(app.calls).toHaveLength(question || retry ? 3 : 2);
+      if (question) {
+        const [round] = await db.select().from(toolMcpElicitations).where(eq(toolMcpElicitations.issueId, issueId));
+        expect(round?.status).toBe("sent");
+      }
+      return;
+    }
+    if (outcome === "expired" || outcome === "unsigned") {
+      const past = new Date(Date.now() - 86_400_000);
+      await db.update(toolActionRequests).set({ createdAt: past, updatedAt: past,
+        ...(outcome === "expired" ? { expiresAt: past } : { signedArguments: null, expiresAt: null }) })
+        .where(eq(toolActionRequests.id, card!.id));
+      if (outcome === "expired") await gateway.sweepExpiredActionReviews(new Date());
+      expect(app.calls).toHaveLength(0);
+      expect.soft(await fresh(repeat === "handover" ? () => later(true) : first)).toBe("success");
+      expect.soft((await cards()).map(c => c.status).sort()).toEqual(["executed", "expired"]);
+      expect(app.ran).toEqual([sha256(clip)]);
+      return;
+    }
+    if (outcome === "size-change" || outcome === "corrected" || outcome === "broken-offer") {
+      const [asset] = await db.select().from(assets).where(eq(assets.companyId, companyId));
+      const corrected = randomBytes(clip.length);
+      if (outcome === "corrected") {
+        expect(await start()).toBe("success");
+        expect(await first()).toBe("success");
+        expect(app.ran).toEqual([sha256(clip)]);
+        const replacement = await getStorageService().putFile({ companyId, namespace: "issues/" + issueId,
+          originalFilename: "take.mp4", contentType: "video/mp4", body: corrected });
+        await db.update(assets).set({ objectKey: replacement.objectKey, sha256: replacement.sha256 }).where(eq(assets.id, asset!.id));
+      } else {
+        if (outcome === "size-change") await db.update(assets).set({ byteSize: clip.length + 1 }).where(eq(assets.id, asset!.id));
+        else app.behaviour.brokenOffer = true;
+        const rejected = await (question ? approve(card!, true) : start());
+        expect.soft(rejected).toMatch(/did not run/i);
+        expect.soft(rejected).not.toMatch(/may have run/i);
+        expect(app.ran).toHaveLength(0);
+        const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.issueId, issueId));
+        expect.soft(row?.policyExplanation?.mcpFileAction).toBe("not_run");
+        await db.update(assets).set({ byteSize: clip.length }).where(eq(assets.id, asset!.id));
+        app.behaviour.brokenOffer = false;
+      }
+      expect.soft(await (approved ? fresh() : first())).toBe("success");
+      expect.soft(await cards()).toHaveLength(approved ? 2 : 0);
+      expect(app.ran).toEqual(outcome === "corrected" ? [sha256(clip), sha256(corrected)] : [sha256(clip)]);
+      return;
     }
     const before = ["store", "refused", "deadline-before", "stop-before"].includes(outcome);
     const timers = vi.spyOn(globalThis, "setTimeout");
