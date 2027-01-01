@@ -1,6 +1,6 @@
 import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "../../scripts/ci/vitest-unit-gate.js";
 import { offByList } from "../../scripts/ci/unit-gate.mjs";
 import unitTestsOff from "../../scripts/ci/unit-tests-off.json" with { type: "json" };
 

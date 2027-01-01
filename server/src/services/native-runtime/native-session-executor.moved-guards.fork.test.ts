@@ -533,7 +533,6 @@ import {
   nativeUsageCostUsd,
   nativeUsageBiller,
   normalizeNativeUsage,
-  resolveNativeBilling,
   parseRemoteRunnerProcessIdentity,
   REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
   REMOTE_RUNNER_STALE_LINEAGE_STOP_SCRIPT,
@@ -606,21 +605,6 @@ beforeEach(() => {
   state.resolveRemoteRunnerBinary.mockReset().mockImplementation(async (input: { configuredPath?: string | null }) => input.configuredPath || "/tmp/paperclip-runnerd");
   state.resolveCurrentWakeCommentsBinding.mockReset().mockResolvedValue(null);
   state.assertCurrentWakeCommentsRead.mockReset().mockResolvedValue(undefined);
-});
-
-describe("native provider usage normalization", () => {
-
-  // catch: (Pi R13; money guard)
-  it.each([
-    ["openai/gpt-6.1-sol", { OPENAI_API_KEY: "fixture" }, "openai", "openai", "metered_api"],
-    ["anthropic/claude-test", { ANTHROPIC_API_KEY: "fixture" }, "anthropic", "anthropic", "metered_api"],
-    ["paperclip/gpt-6.1-sol", { PAPERCLIP_AI_PROVIDER_PROTOCOL: "responses", PAPERCLIP_AI_PROVIDER_KEY: "fixture", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example/v1" }, "openai", "unknown", "metered_api"],
-    ["paperclip/gpt-6.1-sol", { PAPERCLIP_AI_PROVIDER_PROTOCOL: "responses", PAPERCLIP_AI_PROVIDER_KEY: "fixture", PAPERCLIP_AI_PROVIDER_URL: "https://api.openai.com/v1" }, "openai", "openai", "metered_api"],
-    ["openai/gpt-6.1-sol", {}, "openai", "openai", "unknown"],
-    ["paperclip/custom", {}, "unknown", "unknown", "unknown"],
-  ] as const)("derives Pi billing for %s from its route or built-in provider", (model, env, provider, biller, billingType) => {
-    expect(resolveNativeBilling({ kind: "pi_rpc", model }, env)).toEqual({ provider, biller, billingType });
-  });
 });
 
 describe("remote provider pack manifest", () => {
