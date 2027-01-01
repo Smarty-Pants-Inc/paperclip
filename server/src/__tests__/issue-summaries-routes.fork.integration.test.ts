@@ -1,4 +1,5 @@
 import { boardHttp, issueApi } from "./helpers/authenticated-routes.fork.js";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   activityLog, agents, chatTaskHandoffs, heartbeatRuns, issueRelations, issues, issueThreadInteractions,
@@ -94,4 +95,35 @@ describeEmbeddedPostgres("bounded issue summaries (fork guards)", () => {
       }
     },
   );
+
+  // The list next to the page asks for these. issue-summaries-routes.test.ts expects the row without its block sign.
+  it("gives each readable task one short row in the asked order, and nothing of its text or of a private task", async () => {
+    const f = await fixture(), { companyId, userId } = f;
+    const [blocked] = await ctx.db.insert(issues).values({ companyId, title: "Blocked", description: "Words only the task page shows",
+      status: "blocked", blockedTransitionAt: new Date(),
+      unblockDescriptor: { owner: { userId }, action: "Share the release decision" } }).returning();
+    const [hidden] = await ctx.db.insert(issues).values({ companyId, title: "Somebody else's private task", visibility: "private",
+      responsibleUserId: "another-person", createdByUserId: "another-person" }).returning();
+    await ctx.db.update(issues).set({ privacyRootIssueId: hidden!.id }).where(eq(issues.id, hidden!.id));
+
+    const statements: string[] = [];
+    const previous = ctx.db.$client.options.debug;
+    ctx.db.$client.options.debug = (_connection: number, statement: string) => { statements.push(statement); };
+    const asked = [blocked!.id.toUpperCase(), hidden!.id, f.rows[0]!.id, blocked!.id];
+    const answer = await f.http.get(url(companyId)).query({ ids: ` ${asked.join(",")} ` });
+    ctx.db.$client.options.debug = previous;
+    expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+
+    expect(answer.headers["cache-control"]).toBe("private, no-store");
+    const row = (task: { id: string; title: string; status: string; updatedAt: Date }) => ({ id: task.id, companyId, title: task.title,
+      identifier: null, status: task.status, displayStatus: task.status, updatedAt: task.updatedAt.toISOString(), externalConversationState: null });
+    expect(answer.body).toEqual([
+      { ...row(blocked!), unblockDescriptor: { owner: { userId }, action: "Share the release decision" },
+        blockerAttention: expect.objectContaining({ state: "needs_attention", sampleBlockerIdentifier: null }) },
+      { ...row(f.rows[0]!), unblockDescriptor: null },
+    ]);
+    // It doesn't load the long text only to leave it out.
+    expect(statements.some((statement) => statement.includes('from "issues"'))).toBe(true);
+    expect(statements.filter((statement) => /"issues"\."description"|select \* from "issues"/.test(statement))).toEqual([]);
+  });
 });
