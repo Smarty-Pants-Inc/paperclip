@@ -39,7 +39,7 @@ const root = async (script: string, ...args: string[]) => {
 };
 
 // What a stand-in pack does about its tools' score. Only on the first two is the tool really raised.
-type Pack = "raises" | "reworded" | "old" | "comment" | "unused" | "kept";
+type Pack = "raises" | "reworded" | "old" | "comment" | "unused" | "kept" | "leaves";
 
 // The stand-in for the Runner starts the pack's Pi, and Pi starts one tool. Each reports its pid to a FIFO once it stands.
 const RUNNER = `#!/bin/sh
@@ -50,13 +50,13 @@ cd "$(dirname "$0")" && exec ../node pi.cjs "$1"
 `;
 const FIRST_VICTIM = 'const firstVictim = "echo 1000 > /proc/self/oom_score_adj";';
 // The text that a tool's shell reads before its command. The reworded pack makes it from other arguments, with another
-// comment and with other lines around the raise.
-const beforeEachTool = (pack: Pack) => pack === "reworded" ? `const beforeEachTool = (paths, { also, mask = "022" }) => \`umask \${mask}
-export PATH="\${paths.join(":")}:$PATH"
-# A later version says this differently
+// comment and with other lines after the raise.
+const beforeEachTool = (pack: Pack) => pack === "reworded" ? `const beforeEachTool = (paths, { also, mask = "022" }) => \`# A later version says this differently
 \${firstVictim}
+umask \${mask}
+export PATH="\${paths.join(":")}:$PATH"
 \${also ? "source " + also : ""}
-\`;` : `const beforeEachTool = also => ["# Read by each tool of this stand-in", ${pack === "raises" || pack === "kept" ? "firstVictim, " : ""}also ? "source " + also : ""].join("\\n");`;
+\`;` : `const beforeEachTool = also => ["# Read by each tool of this stand-in", ${pack === "leaves" ? '"{ return 0; }", ' : ""}${pack === "raises" || pack === "kept" || pack === "leaves" ? "firstVictim, " : ""}also ? "source " + also : ""].join("\\n");`;
 // Pi hands that text to its tool in a file. On SIGUSR2 it starts helpers of its own that aren't tool shells.
 const piOf = (pack: Pack = "raises") => `
 const fs = require("node:fs"), { spawn } = require("node:child_process"), box = process.argv[2] + "/";
@@ -101,7 +101,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     await root('systemctl stop "user@$2.service" "user-$2.slice" || :; rm -f "$3"; userdel --remove "$1"; systemctl revert "user-$2.slice"', USER, uid, SUDOERS);
   }, 60_000);
 
-  type Options = { sudo?: boolean; pack?: Pack; ssh?: boolean; outsideManager?: boolean; managerAt?: number; runnerAt?: number };
+  type Options = { sudo?: boolean; pack?: Pack; ssh?: boolean; outsideManager?: boolean; managerAt?: number; runnerAt?: number; besideSilentBox?: boolean };
   /** A fresh service manager for the user, and the launcher as the server uses it. */
   async function sandbox(options: Options, runnerInstanceId: string, files: Record<string, string>, copies: Record<string, string>,
     records?: string) {
@@ -109,7 +109,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     await mkdir(pack, { recursive: true });
     await mkdir(join(folder, "filesystem/codex-home"), { recursive: true });
     const program = piOf(options.pack);
-    const driver = { path: join(pack, "pi.cjs"), sha256: `sha256:${createHash("sha256").update(program).digest("hex")}`, packDigest: `pack ${options.pack}` };
+    const driver = { path: join(pack, "pi.cjs"), sha256: `sha256:${createHash("sha256").update(program).digest("hex")}`, packDigest: `pack ${options.pack} ${options.besideSilentBox}` };
     await writeFile(driver.path, program);
     await writeFile(join(pack, "start-pi"), START_PI, { mode: 0o755 });
     for (const [name, source] of Object.entries({ node: process.execPath, ...copies })) await copyFile(source, join(folder, name));
@@ -132,11 +132,14 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       const result = await run("sudo", ["-n", keep, "bash", "-euc", start + place, "box", folder, USER, keep, ...command], environment);
       return { ...result, timedOut: false, pid: null, startedAt: null };
     };
-    const launcher = createRemoteRunnerProcessLauncher({
+    const launcherOf = (runner: CommandManagedRuntimeRunner) => createRemoteRunnerProcessLauncher({
       target: { kind: "remote", transport: options.ssh ? "ssh" : "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: folder } as never,
-      runner: { execute }, remoteBinary: binary, processIdentityPath: join(records ?? folder, "identity"), stateDirectory: join(records ?? folder, "state"),
+      runner, remoteBinary: binary, processIdentityPath: join(records ?? folder, "identity"), stateDirectory: join(records ?? folder, "state"),
       diagnosticsDirectory: join(records ?? folder, "diagnostics"), runnerInstanceId, toolScoreSource: () => driver,
     });
+    // Another agent's sandbox on the same pack, which starts first: no command in it ever comes back.
+    if (options.besideSilentBox) launcherOf({ execute: () => new Promise(() => undefined) })({ command: binary, args: [], cwd: folder, environment: {} });
+    const launcher = launcherOf({ execute });
     return { folder, binary, manager, launcher,
       stop: () => root('systemctl stop "user@$1.service"; systemctl stop "$2.scope" 2>/dev/null || :', uid, USER) };
   }
@@ -164,6 +167,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
   it.each([
     ["the service manager and the Runner go down together", {}, { manager: -400, runner: -400, pi: -400, tool: 1000 }],
     ["the same, on a pack with other arguments, another comment and other lines", { pack: "reworded" }, { manager: -400, runner: -400, pi: -400, tool: 1000 }],
+    ["the same, while another sandbox on the same pack doesn't answer", { besideSilentBox: true }, { manager: -400, runner: -400, pi: -400, tool: 1000 }],
     ["over SSH: as before", { ssh: true }, { manager: 100, ...TODAY }],
     ["sudo is refused: as before", { sudo: false }, { manager: 100, ...TODAY }],
     ["the Runner isn't under the user's service manager: as before, never the Runner alone", { outsideManager: true }, { manager: 100, ...TODAY }],
@@ -171,6 +175,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
     ["the pack only mentions the raise in a comment", { pack: "comment" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
     ["the pack defines the raise but never uses it", { pack: "unused" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
     ["the pack writes the raise into a file, but doesn't hand it to Pi", { pack: "kept" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
+    ["the pack's start file leaves before its raise", { pack: "leaves" }, { manager: 100, runner: 0, pi: 0, tool: 0 }],
     ["lower scores that are there already stay", { managerAt: -600, runnerAt: -500 }, { manager: -600, runner: -500, pi: -500, tool: 1000 }],
   ] as const)("%s", async (_name, options, expected) => {
     const box = await launch(options);
@@ -249,18 +254,27 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       // The fixture, not the transport, stops the process. Detach its controller first so close doesn't try
       // to suspend a Runner whose service manager we have just stopped.
       cleanup.push(() => bundle.detachControllerForRestart(), () => bundle.transport.close());
+      // The Runner gets no answer to a tool call that fails here, so the turn would wait for it until the row's own limit.
+      const toolCall = Promise.withResolvers<never>();
+      toolCall.promise.catch(() => undefined);
       bundle.transport.setServerRequestHandler(async () => {
-        tools += 1;
-        runner = await root('sed -n 2p "$1/identity"', records);
-        await container(box);
-        return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
+        try {
+          tools += 1;
+          runner = await root('sed -n 2p "$1/identity"', records);
+          await container(box);
+          return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
+        } catch (error) {
+          toolCall.reject(error);
+          throw error;
+        }
       });
       await bundle.transport.request("thread/start", { cwd: box.folder, dynamicTools: [{ name: "get_task_context", description: "Read the task.",
         inputSchema: { type: "object", properties: {}, additionalProperties: false } }] });
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Read this task once." }] });
-      let end: unknown;
-      for await (const notice of bundle.transport.notifications()) if (notice.method === "turn/completed") { end = notice; break; }
-      expect(end).toMatchObject({ params: { turn: { status: "completed" } } });
+      const turnEnd = async () => {
+        for await (const notice of bundle.transport.notifications()) if (notice.method === "turn/completed") return notice;
+      };
+      expect(await Promise.race([turnEnd(), toolCall.promise])).toMatchObject({ params: { turn: { status: "completed" } } });
       // The server's stored journal of the run: no event is missing, and it ends with the turn's own end.
       const { committedEvents: events } = JSON.parse(await readFile(core.store.path, "utf8")) as typeof core.store.state;
       const types = events.map(event => event.eventType);

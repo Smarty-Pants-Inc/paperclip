@@ -1,35 +1,35 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { gunzipSync } from "node:zlib";
+import { readFile } from "node:fs/promises";
 import { parse } from "acorn";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
 
 /**
  * Fork: do the tools of this Pi pack raise their own memory-killer score? The pack doesn't say so itself, so the server
  * reads the program of the pack that starts Pi, its driver, as code. It never runs it. Three facts have to hold:
  *
- * 1. the start file for the tools' shells raises their score to 1000;
+ * 1. the start file for the tools' shells raises their score to 1000, before anything else in it;
  * 2. the driver writes that file;
  * 3. the driver hands it to Pi as BASH_ENV.
  *
- * The code is parsed and the values are followed from BASH_ENV back to the raise, so names, arguments, comments, other
+ * The code is parsed and the values are followed from BASH_ENV back to the raise, so names, arguments, comments, later
  * lines and the bundler's numbering don't matter. Whatever can't be followed counts as no.
+ *
+ * `path` is the driver in the server's own copy of the pack.
  */
 export type PiDriver = { path: string; sha256: string; packDigest: string };
 
-const DRIVER_MAX_BYTES = 16 * 1024 * 1024;
 const verdicts = new Map<string, Promise<boolean>>();
 
 /**
- * Asked before each start in a sandbox. Only the first start on a pack reads its driver, and starts at the same time share
- * that. A reading that failed isn't kept, so the next start tries again. The log names every pack that isn't recognised.
+ * Asked before each start in a sandbox. It asks no sandbox, so one that hangs holds up no other agent's start. Only the
+ * first start on a pack reads its driver, and starts at the same time share that. A reading that failed isn't kept, so the
+ * next start tries again. The log names every pack that isn't recognised.
  */
-export function piToolsRaiseTheirScore(runner: CommandManagedRuntimeRunner, driver: PiDriver): Promise<boolean> {
+export function piToolsRaiseTheirScore(driver: PiDriver): Promise<boolean> {
   const { packDigest } = driver;
   let verdict = verdicts.get(packDigest);
   if (!verdict) {
-    verdict = readDriver(runner, driver).then(driverRaisesToolScore);
+    verdict = readDriver(driver).then(driverRaisesToolScore);
     verdicts.set(packDigest, verdict);
     verdict.then(raises => {
       if (!raises) logger.warn({ packDigest }, "this Pi pack's tools don't visibly raise their own memory-killer score; its Runner keeps its scores");
@@ -41,16 +41,8 @@ export function piToolsRaiseTheirScore(runner: CommandManagedRuntimeRunner, driv
   return verdict.catch(() => false);
 }
 
-async function readDriver(runner: CommandManagedRuntimeRunner, driver: PiDriver): Promise<string> {
-  const { stdout, timedOut } = await runner.execute({
-    command: "sh",
-    args: ["-c", `head -c ${DRIVER_MAX_BYTES} < "$1" | gzip -c | base64`, "paperclip-pi-driver", driver.path],
-    bypassSession: true,
-    timeoutMs: 5_000,
-  });
-  if (timedOut) throw new Error("reading it took too long");
-  const bytes = gunzipSync(Buffer.from(stdout, "base64"), { maxOutputLength: DRIVER_MAX_BYTES });
-  // An agent can write in its sandbox. Only the admitted pack's own bytes are parsed here, and all of them.
+async function readDriver(driver: PiDriver): Promise<string> {
+  const bytes = await readFile(driver.path);
   if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== driver.sha256) throw new Error("not the driver the pack names");
   return bytes.toString("utf8");
 }
@@ -58,23 +50,16 @@ async function readDriver(runner: CommandManagedRuntimeRunner, driver: PiDriver)
 /** Stands in a text for whatever is only known when the driver runs. */
 const UNKNOWN = "\0";
 
-// Fact 1, in the shell's terms: one line writes 1000 to this shell's own score, and nothing keeps bash from that line.
+// Fact 1, in the shell's terms: one line writes 1000 to this shell's own score, and it is the first line of code. Behind
+// another line it counts as no: whether bash gets past that line can't be told from here.
 // The shell has to write it itself: an outside program, the background, a pipe or a subshell would raise only themselves.
 const RAISE = /^\s*(\{\s+)?((builtin|command)\s+)*(echo|printf)\s+(["']?)1000(\\n)?\5\s*>\s*(["']?)\/proc\/(self|\$\$|\$BASHPID)\/oom_score_adj\7(?=[\s;&|}]|$)/;
 const isRaise = (line: string) => RAISE.test(line) && !/[&|]/.test(line.replace(/&&|\|\||>&|&>/g, "")) && line.split("oom_score_adj").length === 2;
 const isCode = (line: string) => !/^\s*(#|$)/.test(line);
 
 function startFileRaises(file: string): boolean {
-  const lines = file.split("\n"), at = lines.findIndex(isRaise), before = lines.slice(0, at);
-  if (at < 0 || lines.some(line => isCode(line) && line.includes("oom_score_adj") && !isRaise(line))) return false;
-  if (!before.some(line => isCode(line) && line !== UNKNOWN)) return true;
-  return isComplete(before) && !before.some((line, index) => isCode(line) && /^[^{]*\b(return|exit|exec)\b/.test(line) && isComplete(before.slice(0, index)));
-}
-
-/** Bash itself says whether these lines end what they begin, or leave an if, a function or a text open. It runs none of them. */
-function isComplete(lines: string[]): boolean {
-  const { stderr } = spawnSync("bash", ["-n"], { input: `${lines.join("\n").replaceAll(UNKNOWN, "x")}\n`, encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH } });
-  return stderr === "" && !lines.at(-1)?.endsWith("\\");
+  const code = file.split("\n").filter(isCode);
+  return code.length > 0 && isRaise(code[0]!) && !code.some(line => line.includes("oom_score_adj") && !isRaise(line));
 }
 
 type Node = { type: string; start?: number; end?: number; [field: string]: any };

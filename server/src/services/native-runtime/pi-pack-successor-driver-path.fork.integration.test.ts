@@ -151,13 +151,12 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
     } finally { await chat.close(); }
   }, 180_000);
 
-  realProcessIt("the default path, and the box's image has a pack of its own: only a pack that the server has itself is read", async () => {
+  realProcessIt("the default path, and the box's image has a pack that the server doesn't have: nothing is lowered", async () => {
     const chat = await conversation({ born: "baked", ownPack: true, raises: "AC", separateController: true, privatePids: true });
     try {
       await chat.send({ reply: "First answer.", pack: chat.packA, unmapped: true });
       expect(await chat.starts()).toEqual([{ label: "C", command: `${BAKED_PACK}/${DRIVER}` }]);
       expect(await chat.launches()).toEqual([false]);
-      expect(await chat.driverReads()).toBe(0);
     } finally { await chat.close(); }
   }, 180_000);
 
@@ -168,7 +167,6 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       await chat.park();
       await chat.send({ reply: "Second answer.", pack: chat.packA, unmapped: true });
       expect(await chat.launches()).toEqual([true, true]);
-      expect(await chat.driverReads()).toBe(1);
     } finally { await chat.close(); }
   }, 180_000);
 
