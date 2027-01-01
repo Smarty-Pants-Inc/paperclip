@@ -1,11 +1,14 @@
+import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { expect, vi } from "vitest";
+import { beforeEach, expect, vi } from "vitest";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { useRestartRecovery } from "../../__tests__/helpers/restart-recovery.js";
 import { startRunEventCopyFixture, type RunEventCopyFixture } from "../../__tests__/helpers/run-event-copies.fork.js";
 import { issueService } from "../issues.js";
 
 describeEmbeddedPostgres("continuation without event storage", () => {
+  const key = randomBytes(32);
+  beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", key.toString("hex")); });
   const box = useRestartRecovery();
 
   realProcessIt.each([3, 14])("resumes and retries with the store down after shortening the last two turns at %i days", async days => {
@@ -24,7 +27,7 @@ describeEmbeddedPostgres("continuation without event storage", () => {
         const history = await box.runs(issueId);
         expect(history.map(r => r.status)).toEqual(["succeeded", "succeeded"]);
         expect(history[1]!.nativeSessionId).toBe(history[0]!.nativeSessionId);
-        const f = fixture = await startRunEventCopyFixture(true, url);
+        const f = fixture = await startRunEventCopyFixture(true, url, key);
         // The clock has moved forward. Include a droppable span on both
         // real turns, even on configurations with performance logging off.
         await db.execute(sql`update issues set status='done', checkout_run_id=null, execution_run_id=null where id=${issueId}`);

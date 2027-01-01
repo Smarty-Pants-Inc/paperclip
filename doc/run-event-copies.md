@@ -29,7 +29,19 @@ does not make a note good.
   and all the objects; neither is a substitute for the other.
 * Provide `DATABASE_URL`, the server's ordinary storage settings and
   the same local encryption provider and master key as the server. Back
-  up that key separately. Allow scratch space for the prior object, proposed
+  up that key separately. The commands never create one. As on the server,
+  `PAPERCLIP_SECRETS_MASTER_KEY` takes precedence over the file; the file
+  comes from `PAPERCLIP_SECRETS_MASTER_KEY_FILE`, then
+  `secrets.localEncrypted.keyFilePath` in the instance config, then the
+  instance default. Use an owner-only key file.
+* Before any store request, note or event change, all commands (including
+  the scratch comparison) authenticate the newest locally encrypted saved
+  checkpoint header in the database, by `updated_at` then `run_id`. They
+  use that same key throughout the command. A missing or unreadable key
+  (`master_key_unavailable`), no such header (`master_key_proof_missing`)
+  or failed authentication (`master_key_unverified`) means exit 1 without
+  changing anything. Never use a copy note as proof of the server's key.
+* Allow scratch space for the prior object, proposed
   copy and read-back. These private, unnamed files contain only sealed
   bytes; decoded rows and gzip bytes are never spooled to local files. Check
   that the proposed body fits the store's single-PUT limit.
