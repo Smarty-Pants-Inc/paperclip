@@ -783,8 +783,9 @@ export async function prepareRemoteWorkspace(input: {
     if (!early) return;
     early.close();
     await early.settle();
+    // A provider's own error can repeat its settings, so only its name is logged.
     if (early.clones.length) await removeRemoteRepositoryStaging(target, stagingRoot).catch(error =>
-      logger.warn({ err: error, runId: input.runId, workspaceId: input.workspace.id }, "Repository staging folder could not be removed"));
+      logger.warn({ reason: error instanceof Error ? error.name : "unknown", runId: input.runId, workspaceId: input.workspace.id }, "Repository staging folder could not be removed"));
   };
   if (sameAllocation) {
     const [cleanupResult, retiredResult] = await Promise.allSettled([
