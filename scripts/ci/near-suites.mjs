@@ -32,7 +32,7 @@ const WHOLE = [
   /^(?!tests\/).*package\.json$/, /^pnpm-(?:lock|workspace)\.yaml$/, /^\.npmrc$/, /^\.nvmrc$/, /^patches\//,
   /(?:^|\/)vite(?:st)?\.(?:config|setup|workspace)\.[cm]?[jt]s$/, /^(?!tests\/).*tsconfig[^/]*\.json$/, /^turbo\.json$/,
   /^scripts\/run-vitest-stable[^/]*\.mjs$/, /^scripts\/(?:general-server|chat)-shard[^/]*\.mjs$/,
-  /^scripts\/ci\/(?:near-suites|nightly-only-suites|vitest-[^/]*)\.mjs$/, /^scripts\/ci\/near-suites\.json$/,
+  /^scripts\/ci\/(?:near-suites|nightly-only-suites|run-fixture-suites|vitest-[^/]*)\.mjs$/, /^scripts\/ci\/(?:near-suites\.json|fixture-suites\.json|start-test-stores\.sh)$/,
   /^\.github\/workflows\/(?:count-start|fix-line-ci|e2e-native)\.yml$/, /^\.github\/actions\//,
   /^packages\/paperclip-runner\/(?:runner|scripts)\//,
   // Nearly every test uses the tables, and reaches them through three index files.
@@ -187,6 +187,9 @@ function main() {
   console.log(say);
   if (result.whole) return;
   if (process.argv.includes('--matrix')) {
+    const fixtures = JSON.parse(readFileSync(new URL('./fixture-suites.json', import.meta.url), 'utf8'));
+    const selected = result.run.filter(file => Object.hasOwn(fixtures, file));
+    appendFileSync(process.env.GITHUB_OUTPUT, `fixture_files=${JSON.stringify(selected)}\n`);
     const { minutes } = list();
     const own = new Set(JSON.parse(read('scripts/run-vitest-stable-fork-native-suites.json')));
     const native = result.run.filter(suite => own.has(suite)), server = result.run.filter(suite => !own.has(suite));
