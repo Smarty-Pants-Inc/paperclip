@@ -33,7 +33,7 @@ import {
 } from "lucide-react";
 import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
-import { AnswersForPerson } from "@/components/AnswersForPerson";
+import { CardAnswersForPerson } from "@/components/AnswersForPerson";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
@@ -1995,9 +1995,8 @@ export function TaskChatCompactInteractionCard({
     interaction.payload.target.key === "plan";
 
   // No receipt here says who answered. When a person's own primary agent did it for them: that, its reason and their words.
-  const answeredForThem = presentation === "timeline" && interaction.resolvedForUserId
-    ? <AnswersForPerson namesWho item={{ issueId: interaction.issueId, interactionId: interaction.id }} viewerId={currentUserId}
-      personLabel={(userId) => userLabelMap?.get(userId)} /> : null;
+  const answeredForThem = <CardAnswersForPerson card={interaction} viewerId={currentUserId} personLabel={(userId) => userLabelMap?.get(userId)}
+    className={interaction.status === "pending" ? "mb-3" : undefined} />;
 
   if (coordinatorEnabled && interaction.kind === "suggest_tasks") {
     return <CoordinatorTaskCommitment interaction={interaction}>
@@ -2088,6 +2087,7 @@ export function TaskChatCompactInteractionCard({
       audienceLabel={audienceLabel}
       presentation={presentation}
     >
+      {answeredForThem}
       {interaction.status !== "pending" ? (
         <ReceiptDisclosure
           interaction={interaction}

@@ -3,7 +3,7 @@ import { brandChipBadge } from "@/lib/status-colors";
 import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
-import { AnswersForPerson } from "./AnswersForPerson";
+import { CardAnswersForPerson } from "./AnswersForPerson";
 import { ResumeReviewAction } from "./ResumeReviewAction";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -4815,6 +4815,9 @@ export function IssueThreadInteractionCard({
           </Tooltip>
         </div>}
 
+        {/* An open card says it above what is still to decide, a closed one below. */}
+        {interaction.status === "pending" ? <CardAnswersForPerson card={interaction} viewerId={currentUserId} personLabel={(userId) => userLabelMap?.get(userId)}
+          className={compactDecision ? undefined : "mt-3"} /> : null}
         <div className={compactDecision ? undefined : "mt-5"}>
           {interaction.kind === "suggest_tasks" ? (
             <SuggestTasksCard
@@ -4957,7 +4960,7 @@ export function IssueThreadInteractionCard({
           >
             {formatShortDate(interaction.resolvedAt)}
           </div>
-        ) : resolvedByLabel && resolvedForLabel && !isToolAction && !connectionAuthorization ? (<>
+        ) : resolvedByLabel && resolvedForLabel && !isToolAction && !connectionAuthorization ? (
           <div
             className="mt-4 flex flex-wrap items-center gap-x-1 gap-y-0.5 border-t border-border/60 pt-3 text-xs text-muted-foreground"
             data-testid="interaction-answered-for-footer"
@@ -4967,8 +4970,7 @@ export function IssueThreadInteractionCard({
             , for <span className="font-medium text-foreground">{resolvedForLabel === "You" ? "you" : resolvedForLabel}</span>
             {interaction.resolvedAt ? ` on ${formatShortDate(interaction.resolvedAt)}` : ""}
           </div>
-          <AnswersForPerson item={{ issueId: interaction.issueId, interactionId: interaction.id }} viewerId={currentUserId} />
-        </>) : resolvedByLabel && !isToolAction && !connectionAuthorization ? (
+        ) : resolvedByLabel && !isToolAction && !connectionAuthorization ? (
           // The connection-authorization card states its own resolver and
           // timestamp inside the "Gmail connected" block, so the shared footer
           // would repeat it.
@@ -4981,6 +4983,8 @@ export function IssueThreadInteractionCard({
             {interaction.resolvedAt ? ` on ${formatShortDate(interaction.resolvedAt)}` : ""}
           </div>
         ) : null}
+        {interaction.status !== "pending" ? <CardAnswersForPerson card={interaction} viewerId={currentUserId} personLabel={(userId) => userLabelMap?.get(userId)}
+          footerNames={adminOutcome ? undefined : { agentId: interaction.resolvedByAgentId, forUserId: interaction.resolvedForUserId }} /> : null}
       </div>
       </CompactArtifactRowContext.Provider>
     </InteractionAudienceContext.Provider>

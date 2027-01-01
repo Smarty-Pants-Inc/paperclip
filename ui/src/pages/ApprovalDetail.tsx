@@ -14,7 +14,7 @@ import { useResolvedViewerId } from "../hooks/useResolvedViewerId";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { AnswersForPerson } from "../components/AnswersForPerson";
+import { AnswersForPerson, answersForPersonQuery } from "../components/AnswersForPerson";
 import { StatusBadge } from "../components/StatusBadge";
 import { Identity } from "../components/Identity";
 import { approvalLabel, typeIcon, defaultTypeIcon, ApprovalPayloadRenderer } from "../components/ApprovalPayload";
@@ -58,9 +58,12 @@ export function ApprovalDetail() {
     refetchOnWindowFocus: false,
   });
 
+  // Asked on every approval: once it is sent in again, or somebody else decides it, its own fields no longer say that the agent did.
+  const { data: given } = useQuery({ ...answersForPersonQuery({ approvalId: approvalId!, updatedAt: approval?.updatedAt }), enabled: !!approval });
+
   const { data: directory } = useQuery(
     companyUserDirectoryQueryOptions(approval?.companyId, {
-      enabled: !!comments?.some((comment) => comment.authorUserId) || !!approval?.decidedForUserId,
+      enabled: !!comments?.some((comment) => comment.authorUserId) || !!given?.answers.length,
     }),
   );
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
@@ -280,8 +283,8 @@ export function ApprovalDetail() {
           {approval.decisionNote && (
             <p className="text-xs text-muted-foreground">Decision note: {approval.decisionNote}</p>
           )}
-          {approval.decidedForUserId ? <AnswersForPerson namesWho item={{ approvalId: approval.id }} viewerId={viewerId}
-            personLabel={(userId) => users.get(userId)?.label} /> : null}
+          <AnswersForPerson item={{ approvalId: approval.id, updatedAt: approval.updatedAt }} lastStands={!!approval.decidedForUserId} viewerId={viewerId}
+            personLabel={(userId) => users.get(userId)?.label} />
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
         {linkedIssues && linkedIssues.length > 0 && (
