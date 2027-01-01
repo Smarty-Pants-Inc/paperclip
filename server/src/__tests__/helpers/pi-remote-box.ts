@@ -44,9 +44,9 @@ export const DRIVER = "dist/cli/pi-rpc-command.sh";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const sha = (value: string) => `sha256:${hash(value)}`;
 
-/** The mount arguments of a box with its own root, and optionally pack A baked into its image. */
-function boxArguments(bakedPack: string | null): string[] {
-  const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net"];
+/** The mount arguments of a root of its own, optionally with a pack at the default path. */
+function rootWith(bakedPack: string | null): string[] {
+  const args: string[] = [];
   const mirror = (path: string) => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const source = join(path, entry.name);
@@ -62,15 +62,32 @@ function boxArguments(bakedPack: string | null): string[] {
   if (bakedPack) args.push("--ro-bind", bakedPack, BAKED_PACK);
   return [...args, "--remount-ro", "/"];
 }
+/** A box has its own root, user and network. */
+const boxArguments = (bakedPack: string | null) => ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net", ...rootWith(bakedPack)];
 const boxSupported = process.platform === "linux" && spawnSync("bwrap", [...boxArguments(null), "true"]).status === 0
   && spawnSync("nsenter", ["--version"]).status === 0;
 // A lane that requires this test sets PAPERCLIP_REQUIRE_BOX_NAMESPACE, so a missing bubblewrap fails instead of skipping.
 export const suite = boxSupported || process.env.PAPERCLIP_REQUIRE_BOX_NAMESPACE ? describeEmbeddedPostgres : describe.skip;
-/** An older runnerd to run against this server, for example one built from the merge base. */
-export const olderRunnerd = process.env.PAPERCLIP_TEST_OLDER_RUNNERD;
+/** A runnerd from before a run.attach could name a new driver command: today's build, but its build metadata doesn't list
+ * what a run.attach may change. PAPERCLIP_TEST_OLDER_RUNNERD names a real one instead, for example one from the merge base. */
+async function olderRunnerd(folder: string): Promise<string> {
+  if (process.env.PAPERCLIP_TEST_OLDER_RUNNERD) return process.env.PAPERCLIP_TEST_OLDER_RUNNERD;
+  const path = join(folder, "older-runnerd"), field = "piRunAttachCapabilities";
+  if (existsSync(path)) return path;
+  const program = await readFile(defaultCapabilityRunnerdBinary()), at = program.indexOf(field);
+  if (at < 0) throw new Error(`runnerd doesn't hold ${field} in one piece`);
+  // The field keeps its length and gets another name.
+  program.write("no", at);
+  await writeFile(path, program, { mode: 0o755 });
+  const metadata = JSON.parse(execFileSync(path, ["--build-metadata"], { encoding: "utf8" }));
+  expect(metadata).toHaveProperty("noRunAttachCapabilities");
+  expect(metadata).not.toHaveProperty(field);
+  return path;
+}
 
-/** A sealed Pi-only pack. Its driver knows its own label, its own models and nothing about any other pack. */
-async function sealPack(root: string, input: { label: string; models: string[]; workspace: string; transcript: string; predecessor?: { digest: string; runtime: string } }) {
+/** A sealed Pi-only pack. Its driver knows its own label, its own models and nothing about any other pack. On a pack that
+ * `raises`, each shell of a tool gives itself to the memory killer first. */
+async function sealPack(root: string, input: { label: string; models: string[]; workspace: string; transcript: string; raises?: boolean; predecessor?: { digest: string; runtime: string } }) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -90,8 +107,11 @@ const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify(
 log({ event: "start", command: process.argv[2] });
 if (process.env.PAPERCLIP_PI_READ_ONLY) log({ event: "read only", readOnly: process.env.PAPERCLIP_PI_READ_ONLY,
   disabled: JSON.parse(process.env.PAPERCLIP_PI_DISABLED_TOOLS), subagents: process.env.PAPERCLIP_PI_SUBAGENTS });
+const shellStart = workspace + "/shell-start-" + label;
+require("node:fs").writeFileSync(shellStart, ${JSON.stringify(input.raises ? "echo 1000 > /proc/self/oom_score_adj\n" : "")});
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
-  "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+  "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"],
+  { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, BASH_ENV: shellStart } });
 // The protocol peer calls its one thread codex-thread-1. Pi transcripts
 // use UUIDs; keep the mapping stable across both packs and controllers.
 const piThread = "20000000-0000-4000-8000-000000000001";
@@ -142,7 +162,7 @@ child.on("exit", code => process.exit(code ?? 0));
   const tree = (path: string) => ({ path, sha256: sha256DirectoryTree(join(root, path)) });
   const runtime = tree("pi-runtime");
   const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
-    runnerSourceRevision: "a".repeat(40), target: { platform: process.platform, architecture: process.arch },
+    runnerSourceRevision: "a".repeat(40), contractDigest: sha("contract"), target: { platform: process.platform, architecture: process.arch },
     pi_rpc: { version: "fixture", runtime, resources: tree("pi-resources") },
     artifacts: { nodeCommand, productionLock, piProxy, piExecutable }, distDigest: tree("dist").sha256,
     ...(input.predecessor ? { predecessors: [{ digest: input.predecessor.digest, piRuntimeSha256: input.predecessor.runtime }] } : {}) };
@@ -180,7 +200,7 @@ createServer(outer => {
     init.stdout!.setEncoding("utf8").once("data", line => resolve(Number(line)));
   });
   const pid = outer ? await outer : routerPid;
-  return { pid, commands, socket, async stop() {
+  return { pid, commands, named: join(root, "named-commands.jsonl"), socket, async stop() {
     const stopped = new Promise(resolve => init.once("close", resolve));
     process.kill(pid, "SIGKILL");
     await stopped;
@@ -222,8 +242,11 @@ type DriverEntry = { label: string; pid: number; event: string; command?: string
 export function usePiBox() {
   const environment = nativeRestartFixture();
 
-  /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor. */
-  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean }) {
+  /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor.
+   * With `ownPack` the box's image holds a pack C that the server doesn't have, and the server has A at the default path.
+   * `raises` names the packs whose tools raise their own memory-killer score. */
+  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean;
+    ownPack?: boolean; raises?: string }) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const first = await environment.seedRun(randomUUID());
     const { db, issueId, native, preparedProfile } = first;
@@ -233,13 +256,15 @@ export function usePiBox() {
     const runnerState = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions", sessionHash, "runner");
     const transcriptPath = input.spool ? join(workspace, ".paperclip-pi-spool", sessionHash, "session.jsonl")
       : input.separateController ? join(runnerState, "pi-sessions", sessionHash, "session.jsonl") : join(workspace, "pi-session.jsonl");
-    const packA = await sealPack(join(workspace, "packs/a"), { label: "A", models: ["example/first"], workspace, transcript: transcriptPath });
-    const packB = await sealPack(join(workspace, "packs/b"), { label: "B", models: ["example/first", "example/second"], workspace, transcript: transcriptPath,
-      predecessor: packA });
+    const pack = (label: string, models: string[], predecessor?: { digest: string; runtime: string }) => sealPack(join(workspace, "packs", label.toLowerCase()),
+      { label, models, workspace, transcript: transcriptPath, raises: input.raises?.includes(label), predecessor });
+    const packA = await pack("A", ["example/first"]);
+    const packB = await pack("B", ["example/first", "example/second"], packA);
+    const imagePack = input.ownPack ? await pack("C", ["example/first"]) : packA;
     const uploadedPack = join(remoteCwd, ".paperclip-runtime/paperclip-runner/provider-pack");
     const environmentId = randomUUID(), providerLeaseId = randomUUID();
     await db.insert(environments).values({ id: environmentId, name: `Box ${first.runId}`, driver: "sandbox" });
-    const box = await startBox(workspace, input.born === "baked" ? packA.root : null, input.privatePids);
+    const box = await startBox(workspace, input.born === "baked" ? imagePack.root : null, input.privatePids);
     const tunnel = await ingress(workspace, box);
     const runner = boxRunner(box);
     const provider = input.provider ?? "test-container";
@@ -251,8 +276,8 @@ export function usePiBox() {
     const logs: string[] = [];
     let turns = 0;
 
-    /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
+    /** The person's next message: one run of the conversation on the pack the environment maps now, or on the server's one pack. */
+    const send = async (message: { reply: string; pack: { root: string }; unmapped?: boolean; model?: string; olderRunnerd?: boolean; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -305,15 +330,18 @@ export function usePiBox() {
           return endpoint;
         } };
       // The operator maps this environment to a pack; that map is what makes a declared successor an upgrade.
-      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", message.unmapped ? "" : JSON.stringify({ [environmentId]: message.pack.root }));
       const options = { execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
-        runnerRemoteBinaryPath: message.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: message.pack.root,
+        runnerRemoteBinaryPath: message.olderRunnerd ? await olderRunnerd(workspace) : defaultCapabilityRunnerdBinary(),
+        runnerRemoteProviderPackPath: input.ownPack ? BAKED_PACK : message.pack.root,
         runnerEnvironment: { PATH: process.env.PATH!, ...(message.configured ? { ...message.configured,
           PAPERCLIP_CONFIGURED_ENV_KEYS: JSON.stringify(Object.keys(message.configured).sort()) } : {}) }, runnerExecutionTarget: target, turnTimeoutMs: 30_000 };
       const onLog = async (stream: string, line: string) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); };
       const firstController = async () => {
+        // A server with a pack at the default path has a root of its own here, so that the machine's stays as it is.
+        const program = input.ownPack ? ["bwrap", ...rootWith(packA.root), "--die-with-parent", "--", process.execPath] : [process.execPath];
         const child = fork(new URL("./pi-idle-controller.test-worker.ts", import.meta.url), [], {
-          execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+          execPath: program[0], execArgv: [...program.slice(1), "--import", createRequire(import.meta.url).resolve("tsx")],
           env: { ...process.env, NODE_EXTRA_CA_CERTS: join(workspace, "test.crt"), TSX_DISABLE_CACHE: "1" },
           timeout: 120_000,
         });
@@ -328,7 +356,7 @@ export function usePiBox() {
               if (item.error) reject(new Error(item.error));
               if (item.result) resolve(item.result);
             });
-            child.send({ connectionString: environment.current.temporary.connectionString, pid: box.pid, commands: box.commands,
+            child.send({ connectionString: environment.current.temporary.connectionString, pid: box.pid, commands: box.commands, named: box.named,
               url: tunnel.url, generation: providerLeaseId, options: { ...options, runnerExecutionTarget: { ...target, runner: undefined } } });
           });
         } finally {
@@ -365,6 +393,12 @@ export function usePiBox() {
     const driverLog = async () => (await readFile(join(workspace, "driver.jsonl"), "utf8")).trim().split("\n")
       .map(line => JSON.parse(line) as DriverEntry);
     const starts = async () => (await driverLog()).filter(entry => entry.event === "start").map(({ label, command }) => ({ label, command }));
+    const named = async (name: string) => (await readFile(box.named, "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as { name: string; scores: boolean }).filter(command => command.name === name);
+    /** For each Runner launch, in order: whether its command lowers the scores of the service manager and the Runner. */
+    const launches = async () => (await named("paperclip-runner-launch")).map(command => command.scores);
+    /** How often the server read a pack's driver in the box. */
+    const driverReads = async () => (await named("paperclip-pi-driver")).length;
     /** The conversation's own transcript: its replies, in order. */
     const transcript = async () => (await readFile(transcriptPath, "utf8")).trim().split("\n")
       .map(line => JSON.parse(line) as { type: string; text?: string }).filter(entry => entry.type === "message").map(entry => entry.text);
@@ -378,7 +412,7 @@ export function usePiBox() {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
     };
-    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, transcript, close,
+    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, launches, driverReads, transcript, close,
       runner, runnerState, remoteCwd, transcriptPath, native, logs };
   }
 

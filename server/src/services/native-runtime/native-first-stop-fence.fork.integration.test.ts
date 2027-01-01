@@ -105,7 +105,7 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
     const env = { CODEX_HOME: home, PATH: process.env.PATH };
     const runner = createRunnerdCodexTransport({ ...environment.transportOptions(fixture, join(runtimeRoot, `session-${runId}`)),
       codexArgs: ["--state-file", join(root, "state.json"), "--terminal-result-file", report, "--call-log", calls, "--request-log", join(root, "requests.log"), "--durable-turn-ids"],
-      runtimeContext, runnerRuntimeContext: runtimeContext, sourceCodexHome: home, environment: env, closeGraceMs: 1_000 });
+      runtimeContext, runnerRuntimeContext: runtimeContext, sourceCodexHome: home, environment: env });
     const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId,
       environment: env, codexTransportFactory: () => runner.transport });
     let openings = 0;
