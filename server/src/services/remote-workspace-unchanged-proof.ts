@@ -11,11 +11,9 @@ import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherite
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
-import { startCouldNotReadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { attachmentNeverLeft } from "./native-runtime/undelivered-attachment.fork.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
-import { runNeverBeganAfterItsWait } from "./native-runtime/refused-waiter-end-receipt.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
@@ -87,6 +85,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
     sessionIdAfter: heartbeatRuns.sessionIdAfter, resultJson: heartbeatRuns.resultJson,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    runtimeMode: heartbeatRuns.runtimeMode, runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
     ownerFenceHeld: runOwnerFenceHeldSql() }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId)));
   if (!run || !ENDED_WITHOUT_RESULT.includes(run.status)) return { proven: false, reason: "writer_not_ended" };
@@ -154,10 +153,12 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
-    // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly || neverHadRunner || stoppedBeforeRunner || await startCouldNotReadSave(tx, run)
-      || await runNeverBeganAfterItsWait(tx, run) ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
-      and ${workspaceOperations.status} = 'succeeded')`] : []),
+    // Fork: a finished workspace_config_freshness records a comparison only (heartbeat/workspaces.ts). It is written before
+    // the files are laid out and the baseline above is published. What a Runner's start does to them afterwards has a record of
+    // its own, and a run whose runtime was not chosen yet was given to nobody. A direct adapter can write into the folder before
+    // its launch is recorded (Grok's skills over SSH), so there the comparison still holds the folder.
+    ...(input.retiredAttachmentOnly || run.runtimeMode === "native" || run.runtimeModeResolvedAt === null
+      ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness' and ${workspaceOperations.status} = 'succeeded')`] : []),
     // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
     // Only an explicit false says so. Without it the comparison is null, and the record would drop out of the search.
     ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_recovery_quarantine'
