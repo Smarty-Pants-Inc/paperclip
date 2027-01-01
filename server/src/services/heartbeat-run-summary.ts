@@ -3,6 +3,7 @@ import type {
   RunPresentationSource,
 } from "@paperclipai/shared";
 import { redactNativeReplyText } from "../redaction.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
@@ -527,6 +528,82 @@ function holdsWholeLines(text: string, part: string): boolean {
   return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
 }
 
+/** Segment every source the same way. Only full statements can cancel each
+ * other: seeing "No" in a comment or a summary must not change the meaning of
+ * "No changes needed." Keep trailing parentheticals with their sentence. */
+function replyStatements(text: string) {
+  const statements: string[] = [];
+  let start = 0;
+  for (const match of text.matchAll(/[.!?。！？]["'”’»)]*(?:[ \t]+\([^()\r\n]*\))?(?=\s|$)|\r?\n/gu)) {
+    const end = match.index + match[0].length;
+    const statement = text.slice(start, end);
+    if (statement.trim()) {
+      statements.push(statement);
+      start = end;
+    }
+  }
+  if (text.slice(start).trim()) statements.push(text.slice(start));
+  return statements;
+}
+
+/** Keep the raw text for rendering and masking. Only comparison keys use
+ * relative links and normalized spacing. Never equate two masked values. */
+function pendingReply(
+  final: string | null,
+  closing: string | null,
+  posted: readonly { id: string; body?: string | null }[],
+  companyPrefix: string | null,
+) {
+  const key = (text: string) => {
+    const stored = mayContainInventedHostLink(text)
+      ? relativizeInventedHostLinks(text, { companyPrefix, ownOrigin: instancePublicOrigin() }) : text;
+    return stored.trim().replace(/\s+/g, " ");
+  };
+  type Saved = { id: string; body: string };
+  const visible = new Map<string, Saved>();
+  for (const { id, body } of posted) {
+    if (!body?.trim()) continue;
+    for (const piece of [body, ...replyStatements(body)]) {
+      const normalized = key(piece);
+      if (!visible.has(normalized)) visible.set(normalized, { id, body });
+    }
+  }
+
+  // The final, the summary and earlier posts can group the same statements
+  // differently. Keep adjacent new statements together, with their original
+  // separators, and never repeat a final statement in the closing text.
+  const emitted = new Set<string>();
+  const missing: string[] = [];
+  let reuse: Saved | undefined;
+  for (const field of [final, closing]) {
+    if (!field) continue;
+    const whole = key(field);
+    if (emitted.has(whole)) continue;
+    const saved = visible.get(whole);
+    if (saved) {
+      reuse ??= saved;
+      continue;
+    }
+    let block = "";
+    const statements = replyStatements(field).map(raw => ({ raw, identity: key(raw) }));
+    for (const [index, { raw, identity }] of statements.entries()) {
+      const earlier = visible.get(identity);
+      if (earlier || emitted.has(identity)) {
+        reuse ??= earlier;
+        if (block) missing.push(block.trimEnd());
+        block = "";
+      } else {
+        block += !block && index > 0 ? raw.trimStart() : raw;
+      }
+    }
+    if (block) missing.push(block.trimEnd());
+    emitted.add(whole);
+    for (const { identity } of statements) emitted.add(identity);
+  }
+  if (!missing.length && reuse) return { text: reuse.body, commentId: reuse.id };
+  return { text: missing.join("\n\n"), commentId: null };
+}
+
 /**
  * Resolve durable user-facing prose independently from the semantic run status.
  * The returned text is never truncated. Callers may persist only the bounded
@@ -553,8 +630,11 @@ function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
-  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  /** Server-verified response to a direct Board comment, independent of who owns a pending card. */
   boardResponseTurnFinished?: boolean;
+  companyPrefix?: string | null;
+  /** Earlier finals in a steered turn have no closing summary of their own. */
+  beforeClosingMessage?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
@@ -565,7 +645,8 @@ function chooseHeartbeatRunResponse(input: {
   nativeFinalAnswer?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
-  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
+  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null;
+    createdAt?: Date; authorAgentId?: string | null }> | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -761,6 +842,39 @@ function chooseHeartbeatRunResponse(input: {
   }
 
   const existingText = readCommentText(input.existingComment?.body);
+  const explicitFinal = explicitProviderFinal && finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+  const native = record(resultJson.nativeResult);
+  const wait = record(native.continuation);
+  const responseWait = input.nativeFinalAnswer &&
+    ((input.boardResponseTurnFinished && resultJson.finalizationReasonCode !== "board_response_waiting") ||
+     (input.nativeConversationFinalResponse && input.conversationTurnFinished &&
+      resultJson.finalizationReasonCode === "governed_response_waiting")) &&
+    native.schema === "paperclip.run_result.v1" && native.reportedWorkDisposition === "yielded" &&
+    wait.kind === "response_wake" && Array.isArray(native.attentionRequests) && native.attentionRequests.length === 0;
+  if (responseWait) {
+    const posted = replyComments(input.runComments ?? (input.existingComment ? [input.existingComment] : []),
+      resultJson, { includeProgress: true });
+    // A compatibility item is not an explicit final. When the agent already
+    // posted its answer, keep the accepted closing text without promoting
+    // unphased narration to a reply. Never post a generated parking notice.
+    const closing = input.beforeClosingMessage || String(wait.idempotencyKey).startsWith("interaction-response:")
+      ? null : readCommentText(native.summary)?.trim() || null;
+    const final = explicitFinal ? finalAgentText : null;
+    if (final || (closing && (!input.finalAgentMessage || (compatibleTerminalAssistant && posted.some(row => row.body?.trim()))))) {
+      const reply = pendingReply(final, closing, posted, input.companyPrefix ?? null);
+      return {
+        text: reply.text,
+        decision: decision(final ? "final_agent_message" : "semantic_result_summary", {
+          sourceEventId: final ? input.finalAgentMessage?.sourceEventId : null,
+          commentAction: reply.commentId ? "reuse" : "create", commentId: reply.commentId,
+          reasonCodes: [final ? "final_agent_message_with_closing_summary" : "accepted_semantic_result_summary"],
+        }),
+      };
+    }
+  }
+  if (input.boardResponseTurnFinished && input.interactionOwnsResponse && !explicitFinal) {
+    return { text: null, decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_response"] }) };
+  }
   if (input.nativeConversationFinalResponse) {
     // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
     // card to present it. Without the flag, and for a task, the upstream rule holds.
@@ -881,11 +995,17 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     const exact = comments.find(comment => comment.clientRequestId === replyKey || comment.clientRequestId?.startsWith(`${replyKey}:`));
     if (exact) return exact;
   }
+  return replyComments(comments, resultJson, { includeProgress: false })[0] ?? null;
+}
+
+function replyComments<T extends { id: string; presentation?: unknown }>(
+  comments: readonly T[],
+  resultJson: Record<string, unknown> | null | undefined,
+  options: { includeProgress: boolean },
+): T[] {
   const completionComments = comments.filter(comment => record(comment.presentation).kind !== "system_notice");
   const receipts = resultJson?.semanticToolReceipts;
-  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts)) {
-    return completionComments[0] ?? null;
-  }
+  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts)) return completionComments;
 
   const generatedCommentIds = new Set<string>();
   for (const receipt of Object.values(receipts)) {
@@ -896,7 +1016,7 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     if (!result || typeof result !== "object" || Array.isArray(result))
       continue;
     const receiptResult = result as Record<string, unknown>;
-    if (receiptRecord.operationId === "report_progress") {
+    if (!options.includeProgress && receiptRecord.operationId === "report_progress") {
       const commentId = receiptResult.commentId;
       if (typeof commentId === "string" && commentId.length > 0) {
         generatedCommentIds.add(commentId);
@@ -918,7 +1038,5 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     }
   }
 
-  return (
-    completionComments.find((comment) => !generatedCommentIds.has(comment.id)) ?? null
-  );
+  return completionComments.filter(comment => !generatedCommentIds.has(comment.id));
 }

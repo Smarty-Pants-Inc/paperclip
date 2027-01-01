@@ -40,6 +40,7 @@ suite("masked copies of a native run's result", () => {
   async function completedRun(input: {
     result: Partial<PrpStructuredRunResult>;
     finalReply: string;
+    channel?: "final" | "unknown";
     before?: (ids: { issueId: string; runId: string }) => Promise<void>;
   }) {
     const issueId = randomUUID(), runId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -66,8 +67,11 @@ suite("masked copies of a native run's result", () => {
       sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn-1", eventType, schemaVersion: 1, priority: 0,
       emittedAt: new Date().toISOString(), payload });
     await port.appendEvent(event(1, "run.result.proposed", result as unknown as Record<string, unknown>));
-    await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
-    await port.completeRun({ result, terminal, callerResultId: `${runId}:result` });
+    if (input.finalReply) await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: input.channel ?? "final", text: input.finalReply }));
+    // Recovery verifies the accepted result against its control-plane event and the exact turn.
+    await port.appendEvent({ ...event(1, "run.result.accepted", { result }), sourceKind: "control_plane",
+      sourceInstanceId: "masked-copies-control", sourceEventId: `${runId}:accepted` });
+    await port.completeRun({ result, terminal, turnId: "turn-1", callerResultId: `${runId}:result` });
     return { issueId, runId };
   }
 
@@ -183,12 +187,12 @@ suite("masked copies of a native run's result", () => {
     expect(copy).toContain("[content omitted]");
   }, 120_000);
 
-  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {
+  async function boardAnswer(answer: string, beforeYield: (input: { issueId: string; runId: string }) => Promise<void>,
+    summary = answer, recover = false, channel: "final" | "unknown" = "final") {
     const { issueId, runId } = await completedRun({
-      finalReply: answer,
-      result: { reportedWorkDisposition: "yielded", summary: answer,
+      finalReply: answer, channel,
+      result: { reportedWorkDisposition: "yielded", summary,
         continuation: { kind: "response_wake", summary: "Wait for the Board's reply.", idempotencyKey: "masked-copies-board" } },
-      // A Board comment woke the run, and the agent posted its answer itself before yielding the same answer.
       before: async ({ issueId, runId }) => {
         const asked = new Date(Date.now() - 60_000);
         const [question] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "local-board",
@@ -198,13 +202,78 @@ suite("masked copies of a native run's result", () => {
           payload: { issueId, commentId: question!.id } }).returning();
         await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, startedAt: new Date(Date.now() - 30_000) })
           .where(eq(heartbeatRuns.id, runId));
-        await postOwnAnswer({ issueId, runId });
+        await beforeYield({ issueId, runId });
       },
     });
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
+      skipNativeResponsePresentation: recover });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
-    expect(decision?.reasonCode).toBe("board_response_waiting");
-    return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
+    if (recover) {
+      expect(decision?.reasonCode).toMatch(/^(governed_response_waiting|board_response_wait_superseded)$/);
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId)))
+        .toMatchObject([{ status: "pending" }]);
+    } else {
+      expect(decision?.reasonCode).toBe("board_response_waiting");
+    }
+    return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)))
+      .orderBy(issueComments.createdAt, issueComments.id);
+  }
+
+  const answer = "The report is ready.", question = "Send a PDF?", note = "The charts are attached.";
+  for (const when of ["prior", "own"]) {
+    it.each([
+      { scenario: "stored unphased answer", posted: [answer], channel: "unknown" as const, missing: [question] },
+      { scenario: "question already inline", posted: [answer + " " + question], final: "", missing: [] },
+      { scenario: "answer inline with note", posted: [answer + " " + note], missing: [question] },
+      { scenario: "question first", posted: [question + " " + note], final: "", missing: [] },
+      { scenario: "three statements", posted: [answer + " " + question + " " + note], missing: [] },
+      { scenario: "overlap", posted: [answer], final: answer + " " + question, summary: question + "\n\n" + note,
+        missing: [question + "\n\n" + note] },
+      { scenario: "overlap without a post", posted: [], final: answer + " " + question, summary: question + "\n\n" + note,
+        missing: [answer + " " + question + "\n\n" + note] },
+      { scenario: "don't drop a negation", posted: ["No"], final: "No changes needed.", summary: "No", missing: ["No changes needed."] },
+      { scenario: "don't remove a word in the middle", posted: ["not"], final: "Do not send it.", summary: "not", missing: ["Do not send it."] },
+      { scenario: "comment without a final", posted: [answer], final: "", missing: [question] },
+      { scenario: "summary only", posted: [], final: "", missing: [question] },
+      { scenario: "summary already posted", posted: [question, note], final: "", missing: [] },
+      { scenario: "answer in summary without a final", posted: [answer], final: "", summary: answer + " " + question, missing: [question] },
+      { scenario: "same joined text", posted: [answer], final: answer + " " + question, summary: answer + " " + question, missing: [question] },
+      { scenario: "both then same joined text", posted: [answer, question], final: answer + " " + question, summary: answer + " " + question, missing: [] },
+      { scenario: "different layout", posted: [answer, question], final: answer + " " + question, summary: answer + "\n\n" + question, missing: [] },
+      { scenario: "inline above note", posted: [answer + " " + question + "\n\n" + note], missing: [] },
+      { scenario: "both then inline", posted: [answer, question], final: answer + " " + question, missing: [] },
+      { scenario: "already inline", posted: [answer + " " + question], missing: [] },
+      { scenario: "answer then inline", posted: [answer], final: answer + " " + question, missing: [question] },
+      { scenario: "question then inline", posted: [question], final: answer + " " + question, missing: [answer] },
+      { scenario: "answer in summary", posted: [], summary: answer + "\n\n" + question, missing: [answer + "\n\n" + question] },
+      { scenario: "plain", posted: [], missing: [answer + "\n\n" + question] },
+      { scenario: "same", posted: [], summary: answer, missing: [answer] },
+      { scenario: "masked", posted: [], summary: question + " TOKEN=ab", missing: [answer + "\n\n" + question + " TOKEN=***REDACTED***"] },
+      { scenario: "answer posted", posted: [answer], missing: [question] },
+      { scenario: "answer before note", posted: [answer, note], missing: [question] },
+      { scenario: "both posted separately", posted: [answer, question], missing: [] },
+      { scenario: "only question posted", posted: [question], missing: [answer] },
+      { scenario: "same after note", posted: [note], summary: answer, missing: [answer] },
+      { scenario: "inline question", posted: [note], final: answer + " " + question, missing: [answer + " " + question] },
+      { scenario: "partial word is not the summary", posted: [], final: "Order 142", summary: "42", missing: ["Order 142\n\n42"] },
+    ])(`recovers a reply once beside the ${when} card: $scenario`, async ({ final, summary, posted, missing, channel }) => {
+      const replies = await boardAnswer(final ?? answer, async ({ issueId, runId }) => {
+        const sourceRunId = when === "own" ? runId : randomUUID();
+        if (when === "prior") {
+          await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, status: "succeeded",
+            createdAt: new Date(Date.now() - 120_000) });
+          await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+        }
+        await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId, createdByAgentId: agentId,
+          status: "pending", kind: "ask_user_questions", title: "Report title", continuationPolicy: "wake_assignee",
+          payload: { version: 1, questions: [{ id: "title", prompt: "Which title?", selectionMode: "single",
+            required: true, options: [{ id: "short", label: "Short" }, { id: "long", label: "Long" }] }] } });
+        for (const body of posted) await issueService(db).addComment(issueId, body, { agentId, runId });
+      }, summary ?? question, true, channel);
+      expect(replies.map(row => row.body)).toEqual([...posted, ...missing]);
+    }, 120_000);
   }
 
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
