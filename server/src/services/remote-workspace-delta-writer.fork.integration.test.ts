@@ -463,6 +463,11 @@ describe("a save that keeps only what has changed", () => {
     await db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId} and ${snapshots.baseSnapshotId} is not null`);
     const at = new Date(Date.now() + 400 * DAY); await remoteWorkspaceSnapshotRetentionService(db, { storage: boxes.storage, mode: "on", now: () => at }).tick();
     for (const id of [good.id, work.base.id]) expect(await save(id)).toMatchObject({ status: "superseded", deleteAfter: null });
+    // The documentation's command before the way back to a build that doesn't know the mark: its cleanup goes by the date alone.
+    await db.execute(sql`update execution_workspace_snapshots set delete_after = '9999-12-31' where metadata ? 'keptBeforeShrink' and status = 'superseded'`);
+    await db.update(snapshots).set({ metadata: sql`${snapshots.metadata} - 'keptBeforeShrink'` }).where(eq(snapshots.companyId, work.companyId));
+    for (const days of [401, 410]) await remoteWorkspaceSnapshotRetentionService(db, { storage: boxes.storage, mode: "on", now: () => new Date(Date.now() + days * DAY) }).tick();
+    expect(await save(good.id)).toMatchObject({ status: "superseded" }); expect(await opened(good.id)).toEqual(content);
     // A save after one that lost less keeps its end date.
     const next = await turn(work, root => fs.writeFile(path.join(root, "large.bin"), randomBytes(1_500_000))); await turn(work, root => fs.rm(path.join(root, ".gitignore")));
     expect((await save(next.id)).deleteAfter).toBeInstanceOf(Date);
@@ -482,7 +487,19 @@ describe("a save that keeps only what has changed", () => {
   describe("beside the whole save", () => {
     type Beside = { id: string; objectKey: string; byteSize: number; manifestDigest: string; base: { snapshotId: string }; compared?: Record<string, unknown> };
     const beside = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.beside as Beside | undefined;
-    const outcome = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.besideResult as { result: string; reason: string; base: { snapshotId: string }; heldMs: number } | undefined;
+    type Outcome = { result: string; reason: string; base: { snapshotId: string }; heldMs: number; objectKey?: string };
+    const outcome = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.besideResult as Outcome | undefined;
+    /** What a trial came to. The turn doesn't wait until that is on the row. */
+    const ended = async (id: string) => { await expect.poll(async () => outcome(await save(id))?.reason, { timeout: 30_000 }).not.toBe("server_ended"); return outcome(await save(id)); };
+    /** Whoever asks it waits until it is opened. */
+    const gate = () => { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); return { open, opened }; };
+    /** Somebody else holds a save's row from now on, until the answer is called. */
+    async function holdsRow(id: string) {
+      const held = gate(), free = gate();
+      const over = db.transaction(async tx => { await tx.select({ id: snapshots.id }).from(snapshots).where(eq(snapshots.id, id)).for("update"); held.open(); await free.opened; });
+      await Promise.race([held.opened, over]); return async () => { free.open(); await over; };
+    }
+    const waitingForRows = sql`from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike '%execution_workspace_snapshots%'`;
     /** The one question of the documentation. */
     const counted = async (work: Work) => (await db.execute<{ result: string; reason: string | null; pairs: number }>(sql`select coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result', 'not yet') as result,
       coalesce(metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason, count(*)::int as pairs from execution_workspace_snapshots
@@ -521,21 +538,48 @@ describe("a save that keeps only what has changed", () => {
       const work = await wholeSaved("beside"); await breaks(work);
       const row = await turn(work);
       expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined();
-      expect(outcome(row)).toEqual({ result: "given_up", reason, base: { snapshotId: work.base.id }, heldMs: expect.any(Number) }); expect(await counted(work)).toEqual([["given_up", reason, 1]]);
+      expect(outcome(row)).toEqual({ result: "given_up", reason, base: { snapshotId: work.base.id }, heldMs: expect.any(Number), ...(reason === "failed" ? { objectKey: expect.stringContaining(keysBeside(work)) } : {}) }); expect(await counted(work)).toEqual([["given_up", reason, 1]]);
       expect(await opened(row.id)).toEqual(await tree(work.root)); expect(await missing(work)).toEqual([]);
     }, 120_000);
 
-    it.each(["the store doesn't answer about the base", "the box takes too long to make it", "the box doesn't hand it over", "the store doesn't take it"])("holds the turn for ten seconds at most, and is given up then: %s", async where => {
-      const work = await wholeSaved("beside"), hang = new Promise<void>(() => undefined); let fetched = 0;
+    it.each(["the store doesn't answer about the base", "the box takes too long to make it", "the box doesn't hand it over", "the store doesn't take it", "the store has it and doesn't say so", "the store doesn't say how long it is",
+      "somebody else holds the save's row"])("holds the turn for ten seconds at most, and is given up then: %s", async where => {
+      const work = await wholeSaved("beside"), hang = gate(), searched = process.env.PATH!; let fetched = 0, partOf = "", free: (() => Promise<void>) | undefined;
+      const bin = path.join(boxes.directory, randomUUID()), inventories = path.join(bin, "inventories"), real = (await exec("sh", ["-c", "command -v git"])).stdout.trim(); await fs.mkdir(bin);
+      await fs.writeFile(path.join(bin, "git"), `#!/bin/sh\ncase " $* " in *" --batch-all-objects "*) echo one >> ${inventories};; esac\nexec ${real} "$@"\n`, { mode: 0o755 }); vi.stubEnv("PATH", `${bin}:${searched}`);
       // Nobody ever writes to this pipe, so whoever reads the list waits.
       if (where.includes("to make it")) { await fs.rm(baseListPath(work.root)); await exec("mkfifo", [baseListPath(work.root)]); }
-      store.onRequest = ({ method, key }) => where.includes("the base") && method === "HEAD" && key === work.base.objectKey || where.includes("take it") && method === "PUT" && key.startsWith(keysBeside(work)) ? hang : undefined;
-      // The whole archive comes first, then the delta.
-      const began = Date.now(), row = await turn(work, undefined, where.includes("hand it over") ? { onStep: step => step === "half fetched" && ++fetched === 2 ? hang : undefined } : {}), took = Date.now() - began;
-      expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined();
-      expect(outcome(row)).toMatchObject({ result: "given_up", reason: where.includes("the base") ? "base_unanswered" : "too_slow" });
-      expect(outcome(row)!.heldMs).toBeGreaterThanOrEqual(9_900); expect(outcome(row)!.heldMs).toBeLessThan(11_000); expect(took).toBeLessThan(20_000);
-      expect(await opened(row.id)).toEqual(await tree(work.root));
+      store.onRequest = async ({ method, key, at }) => {
+        if (where.includes("the base") && method === "HEAD" && key === work.base.objectKey) return hang.opened;
+        if (!key.startsWith(keysBeside(work))) return;
+        if (method === "PUT" && (where.includes("take it") || where.includes("say so") && at === "stored") || method === "HEAD" && where.includes("how long")) return hang.opened;
+        if (method === "PUT" && at === "stored" && where.includes("row")) free = await holdsRow((await current(work)).snapshotId!);
+      };
+      try {
+        // The whole archive comes first, then the delta.
+        const began = Date.now(), row = await turn(work, undefined, { onStep: (step, target) => { if (where.includes("hand it over") && step === "half fetched" && ++fetched === 2) { partOf = path.dirname(target!); return hang.opened; } } }), took = Date.now() - began;
+        expect(row).toMatchObject(WHOLE); expect(took).toBeLessThan(20_000);
+        // Nothing is left on the server, and nobody in the box counts Git's objects for a trial that has no time left.
+        if (partOf) await expect(fs.stat(partOf)).rejects.toThrow("ENOENT");
+        expect((await fs.readFile(inventories, "utf8").catch(() => "")).length > 0).toBe(!where.includes("the base"));
+        expect(free !== undefined).toBe(where.includes("row")); await free?.();
+        const result = (await ended(row.id))!; expect(result).toMatchObject({ result: "given_up", reason: where.includes("the base") ? "base_unanswered" : "too_slow" });
+        expect(result.heldMs).toBeGreaterThanOrEqual(9_900); expect(result.heldMs).toBeLessThan(10_500);
+        // What the store may have is named. Whatever answers later changes nothing. An upload that it never took was broken off.
+        expect(result.objectKey).toEqual(where.includes("store") && !where.includes("the base") || where.includes("row") ? expect.stringContaining(keysBeside(work)) : undefined);
+        if (!where.includes("take it")) hang.open(); await new Promise(resolve => setTimeout(resolve, 1_000));
+        if (partOf) await expect(fs.stat(partOf)).rejects.toThrow("ENOENT");
+        expect(beside(await save(row.id))).toBeUndefined(); expect(await ended(row.id)).toEqual(result); expect(await opened(row.id)).toEqual(await tree(work.root));
+      } finally { if (!where.includes("take it")) hang.open(); await free?.(); vi.stubEnv("PATH", searched); }
+    }, 120_000);
+
+    it("counts the wait for the save's row as time that the turn was held", async () => {
+      const work = await wholeSaved("beside"); let free: (() => Promise<void>) | undefined;
+      store.onRequest = async ({ method, key, at }) => { if (method !== "PUT" || at !== "stored" || !key.startsWith(keysBeside(work))) return;
+        free = await holdsRow((await current(work)).snapshotId!); void expect.poll(async () => (await db.execute(sql`select 1 ${waitingForRows}`)).length, { timeout: 9_000 }).toBeGreaterThan(0)
+          .then(() => new Promise(resolve => setTimeout(resolve, 3_000))).finally(() => free!()); };
+      const row = await turn(work); expect(free).toBeDefined(); expect(outcome(row)).toBeUndefined();
+      expect((beside(row) as unknown as { heldMs: number }).heldMs).toBeGreaterThanOrEqual(3_000); expect((beside(row) as unknown as { heldMs: number }).heldMs).toBeLessThan(10_000);
     }, 120_000);
 
     it.each<[string, (root: string) => Promise<unknown>]>([
@@ -568,7 +612,7 @@ describe("a save that keeps only what has changed", () => {
         vi.stubEnv(`PAPERCLIP_STORAGE_${key}`, value); vi.stubEnv(`${SETTING}_COMPARE`, "on"); };
       const compared = async (id: string) => (await expect.poll(async () => beside(await save(id))?.compared, { timeout: 90_000 }).toBeDefined(), beside(await save(id))!.compared!);
       const pairOf = async (work: Work, row: Awaited<ReturnType<typeof turn>>) => ({ companyId: work.companyId, workspaceId: (await work.workspace()).id, saveId: row.id, besideId: beside(row)!.id,
-        bytes: row.byteSize! + beside(row)!.byteSize + work.base.byteSize! });
+        bytes: row.byteSize! + beside(row)!.byteSize + work.base.byteSize!, folderBytes: (row.metadata!.folder as { bytes: number }).bytes });
       /** The processes that work for these saves just now. */
       const processes = async (...ids: string[]) => {
         const found: number[] = [];
@@ -586,7 +630,7 @@ describe("a save that keeps only what has changed", () => {
         const first = await turn(work), second = await turn(work);
         for (const row of [first, second]) { expect(beside(row)).toBeDefined(); expect(beside(row)!.compared).toBeUndefined(); }
         go();
-        for (const row of [first, second]) expect(await compared(row.id)).toEqual({ result: "equal", at: expect.any(String), seconds: expect.any(Number), entries: expect.any(Number),
+        for (const row of [first, second]) expect(await compared(row.id)).toEqual({ result: "equal", at: expect.any(String), seconds: expect.any(Number), entries: expect.any(Number), written: expect.any(Number),
           bytes: { whole: row.byteSize, delta: beside(row)!.byteSize, base: work.base.byteSize } });
         expect(await counted(work)).toEqual([["equal", null, 2]]); expect((await save(first.id)).metadata).not.toHaveProperty("besideResult");
         // Nothing of it stays on the server's disk, and the rest of the row is as it was.
@@ -599,7 +643,11 @@ describe("a save that keeps only what has changed", () => {
         ["the whole save is damaged", { result: "different", reason: "whole" }, async (work, row) => flipped(work, row.objectKey!, -40)],
         ["the base is damaged", { result: "different", reason: "base" }, async work => flipped(work, work.base.objectKey!, -40)],
         ["the two sums aren't the same", { result: "different", reason: "sum" }, async (_, row) => db.update(snapshots).set({ metadata: sql`jsonb_set(${snapshots.metadata}, '{beside,manifestDigest}', ${JSON.stringify("0".repeat(64))}::jsonb)` }).where(eq(snapshots.id, row.id))],
+        ["the two sums aren't the same and the base is gone", { result: "different", reason: "sum" }, async (work, row) => { await (await object(work.base.id)).remove();
+          await db.update(snapshots).set({ metadata: sql`jsonb_set(${snapshots.metadata}, '{beside,manifestDigest}', ${JSON.stringify("0".repeat(64))}::jsonb)` }).where(eq(snapshots.id, row.id)); }],
         ["the base is gone", { result: "not_compared", reason: "base_gone" }, async work => (await object(work.base.id)).remove()],
+        // It was there when the comparison began.
+        ["the base goes before it is read", { result: "not_compared", reason: "base_gone" }, async work => { const base = await object(work.base.id); store.onRequest = async ({ method, key }) => { if (method === "GET" && key === work.base.objectKey) await base.remove(); }; }],
         ["the delta is gone", { result: "not_compared", reason: "delta_gone" }, async (work, row) => boxes.storage.deleteObject(work.companyId, beside(row)!.objectKey)],
         ["the comparing process is killed", { result: "not_compared", reason: "process_ended" }, async (work, row) => { store.onRequest = async ({ key }) => { if (key === beside(row)!.objectKey) { for (const pid of await processes(row.id)) process.kill(pid, "SIGKILL"); refuse(); } }; }],
       ])("never calls it equal when %s", async (_, expected, breaks) => {
@@ -624,8 +672,14 @@ describe("a save that keeps only what has changed", () => {
         expect(await compared(row.id)).toMatchObject({ result: "different", reason: "whole" });
       }, 180_000);
 
-      it("never calls it equal when a start would refuse the folder for its Git objects", async () => {
-        const work = await wholeSaved("beside"); compares();
+      it.each(["", ", also if the store loses the base before it has said so"])("says that it's different when a start would refuse the folder for its Git objects%s", async loses => {
+        const work = await wholeSaved("beside"), stored = await object(work.base.id); let read = false, lost = false;
+        // The whole save is the last of the three that is read. A question about the base after that comes too late to change what was found.
+        if (loses) store.onRequest = async ({ method, key }) => {
+          if (method === "GET" && !key.startsWith(keysBeside(work)) && key !== work.base.objectKey) read = true;
+          if (read && !lost && method === "HEAD" && key === work.base.objectKey) { lost = true; await stored.remove(); }
+        };
+        compares();
         // The box is the agent's: its delta names other objects than the repository has. The list and every file are right, so nothing else sees it.
         const row = await turn(work, undefined, { handsOver: async (archivePath, stdout) => {
           const made = await workspaceArchive({ kind: "capture", cwd: work.root, archivePath }), { delta } = JSON.parse(stdout) as { delta: { name: string } };
@@ -633,7 +687,7 @@ describe("a save that keeps only what has changed", () => {
           bytes[at] = bytes[at] === 48 ? 49 : 48; await fs.writeFile(file, bytes);
           return { ...made, delta: { ...delta, sha256: createHash("sha256").update(bytes).digest("hex") } };
         } });
-        expect(await compared(row.id)).toMatchObject({ result: "different", reason: "git" });
+        expect(await compared(row.id)).toMatchObject({ result: "different", reason: "git" }); if (loses) return;
         const archivePath = path.join(boxes.directory, `${randomUUID()}.pcws`), base = baseReference(work.base)!;
         await loadWorkspaceSnapshotArchive({ storage: boxes.server(), reference: { ...besideReference(await save(row.id))!, base }, targetPath: archivePath });
         await expect(workspaceArchive({ kind: "restore", archivePath, targetDir: path.join(boxes.directory, randomUUID()), expectedManifestDigest: row.manifestDigest!, countGitObjects: true })).rejects.toThrow("git_objects_missing");
@@ -652,13 +706,32 @@ describe("a save that keeps only what has changed", () => {
         expect(results.filter(result => result === "left_out")).toHaveLength(3); expect(results.filter(result => result === "equal")).toHaveLength(6); expect(most).toBe(1);
       }, 400_000);
 
-      it("no faster than the setting lets it write, because it shares the disk with the saves", async () => {
-        const work = await wholeSaved("beside", { [`${SETTING}_COMPARE_MB_PER_SECOND`]: "1" }), rows = [await turn(work), await turn(work)]; compares();
-        const pairs = []; for (const row of rows) pairs.push(await pairOf(work, row));
-        const began = Date.now(); for (const pair of pairs) compareLater(db, pair);
-        const done = []; for (const row of rows) { const found = await compared(row.id); expect(found).toMatchObject({ result: "equal" }); done.push(Date.parse((found as { at: string }).at)); }
-        // The first one wrote each of its three objects twice. The second one has to wait until a megabyte a second covers that.
-        expect(Math.max(...done) - began).toBeGreaterThanOrEqual(2 * pairs[0]!.bytes / 1_000);
+      it("no faster than the setting lets it write, the folder's Git objects included, because it shares the disk with the saves", async () => {
+        const work = await wholeSaved("beside", { [`${SETTING}_COMPARE_MB_PER_SECOND`]: "4" }), packed = path.join(work.repo, "packed.bin");
+        // Six megabytes that only Git's pack holds. A delta as large as that makes the next save whole alone, and that one is the base of the two that count here.
+        await turn(work, async () => { await fs.writeFile(packed, randomBytes(6_000_000)); await git(work.repo, "add", "."); await git(work.repo, "commit", "-qm", "packed"); await git(work.repo, "gc", "-q"); await git(work.repo, "rm", "-q", "packed.bin"); await git(work.repo, "commit", "-qm", "gone"); });
+        const base = await turn(work), rows = [await turn(work), await turn(work)]; expect(rows.map(row => beside(row)?.base.snapshotId)).toEqual([base.id, base.id]);
+        compares(); const pairs = []; for (const row of rows) pairs.push(await pairOf({ ...work, base }, row));
+        // A comparison asks for its own delta first.
+        const began: Record<string, number> = {}; store.onRequest = ({ key }) => { if (key.startsWith(keysBeside(work))) began[key] ??= Date.now(); };
+        for (const pair of pairs) compareLater(db, pair);
+        const [first] = [await compared(rows[0]!.id), await compared(rows[1]!.id)] as Array<{ result: string; written: number }>;
+        // Each of the three objects was written twice, encrypted and not, and the pack once more for Git. The second one has to wait until four megabytes a second cover that.
+        const least = 2 * pairs[0]!.bytes + 6_000_000; expect(first).toMatchObject({ result: "equal" }); expect(first!.written).toBeGreaterThanOrEqual(least); expect(first!.written).toBeLessThan(1.1 * least);
+        expect(began[beside(rows[1]!)!.objectKey]! - began[beside(rows[0]!)!.objectKey]!).toBeGreaterThanOrEqual(least / 4_000 - 1_000);
+      }, 240_000);
+
+      it("and the result gets to the row also when the database breaks the first try off", async () => {
+        const work = await wholeSaved("beside"), row = await turn(work), second = await turn(work); compares();
+        const free = await holdsRow(row.id);
+        try {
+          compareLater(db, await pairOf(work, row)); compareLater(db, await pairOf(work, second));
+          // One that waits for a row keeps no other from its turn.
+          expect(await compared(second.id)).toMatchObject({ result: "equal" });
+          await expect.poll(async () => (await db.execute<{ ended: boolean }>(sql`select pg_cancel_backend(pid) as ended ${waitingForRows}`)).length, { timeout: 60_000, interval: 50 }).toBeGreaterThan(0);
+          expect(beside(await save(row.id))!.compared).toBeUndefined();
+        } finally { await free(); }
+        expect(await compared(row.id)).toMatchObject({ result: "equal" });
       }, 240_000);
 
       it("in a process that ends with its server and leaves nothing on the disk", async () => {

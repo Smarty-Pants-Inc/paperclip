@@ -1,5 +1,5 @@
 // Fork: the process that compares one pair (remote-workspace-delta-compare.fork.ts starts it). It only reads, in the database and in the store, and sends one answer.
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { statfs } from "node:fs/promises";
 import os from "node:os";
 import { and, eq } from "drizzle-orm";
@@ -19,7 +19,10 @@ async function compare(): Promise<Comparison> {
   const read = async (id: string) => (await db.select().from(snapshots).where(and(eq(snapshots.companyId, pair.companyId), eq(snapshots.executionWorkspaceId, pair.workspaceId), eq(snapshots.id, id))))[0];
   const row = await read(pair.saveId), beside = row && besideReference(row);
   if (!beside || beside.id !== pair.besideId || !row.objectKey) return { result: "not_compared", reason: "delta_gone" };
-  const whole = wholeReference(row), named = (row.metadata!.beside as { base: { snapshotId: string; manifestDigest: string } }).base, base = baseReference(await read(named.snapshotId));
+  const whole = wholeReference(row), named = (row.metadata!.beside as { base: { snapshotId: string; manifestDigest: string } }).base;
+  // The two sums that were made in the sandbox, over the whole folder. They stand on the row, so it counts also when a part is gone.
+  if (beside.manifestDigest !== whole.manifestDigest) return { result: "different", reason: "sum" };
+  const base = baseReference(await read(named.snapshotId));
   if (!base) return { result: "not_compared", reason: "base_gone" };
   const bytes = { whole: whole.byteSize, delta: beside.byteSize, base: base.byteSize };
   const gone = async (): Promise<Comparison | null> => {
@@ -30,20 +33,23 @@ async function compare(): Promise<Comparison> {
   };
   const missing = await gone();
   if (missing) return missing;
-  // The two sums that were made in the sandbox, over the whole folder.
-  if (beside.manifestDigest !== whole.manifestDigest || base.manifestDigest !== named.manifestDigest) return { result: "different", reason: "sum", bytes };
+  if (base.manifestDigest !== named.manifestDigest) return { result: "different", reason: "sum", bytes };
   const disk = await statfs(scratch), room = disk.bavail * disk.bsize - Math.max(2 ** 28, disk.blocks * disk.bsize / 20);
   if (bytes.whole + bytes.delta + bytes.base + Math.max(bytes.whole, bytes.base) > room) return { result: "not_compared", reason: "no_room", bytes };
   try {
     const { entries } = await compareBesideDelta({ storage, whole, beside, base, scratch });
     return { result: "equal", entries, bytes };
   } catch (error) {
-    const name = error instanceof Error ? /^remote_workspace_snapshot_(base|delta|whole|git)_invalid$/.exec(error.message)?.[1] : undefined;
-    // What was deleted meanwhile says nothing about the other one. Neither does an outage or a full disk: only a name of ours is a finding.
-    if (error instanceof Error && error.message.endsWith("no_room_to_expand")) return { result: "not_compared", reason: "no_room", bytes };
-    return await gone() ?? (name ? { result: "different", reason: name, bytes } : { result: "not_compared", reason: "failed", bytes });
+    const { message = "", cause } = (error ?? {}) as { message?: string; cause?: { status?: unknown } }, name = /^remote_workspace_snapshot_(base|delta|whole|git)_invalid$/.exec(message)?.[1];
+    if (message.endsWith("no_room_to_expand")) return { result: "not_compared", reason: "no_room", bytes };
+    // A name of ours is a finding about parts that were here. It stays, whatever the store loses afterwards.
+    if (name && cause?.status !== 404) return { result: "different", reason: name, bytes };
+    // What was deleted before it was read says nothing about the other one, and neither does an outage.
+    return await gone() ?? { result: "not_compared", reason: name ? `${name}_gone` : "failed", bytes };
   }
 }
 
+/** What this process, its threads and the Git processes that have ended in it have written. Nothing where the system doesn't count that. */
+const written = () => { try { return { written: Number(/^wchar: (\d+)$/mu.exec(readFileSync("/proc/self/io", "utf8"))![1]) }; } catch { return {}; } };
 const answer = await compare().catch((): Comparison => ({ result: "not_compared", reason: "failed" }));
-process.send!({ ...answer, seconds: Math.round((performance.now() - began) / 100) / 10 }, () => process.exit(0));
+process.send!({ ...answer, ...written(), seconds: Math.round((performance.now() - began) / 100) / 10 }, () => process.exit(0));
