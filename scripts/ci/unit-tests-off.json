@@ -44,13 +44,11 @@
     "src/frontmatter.test.ts"
   ],
   "server": [
-    "src/__tests__/agent-config-snapshot-patch.test.ts",
     "src/__tests__/agent-directory-lock-crash-point.test.ts",
     "src/__tests__/agent-skill-contract.test.ts",
     "src/__tests__/app-vite-dev-routing.test.ts",
     "src/__tests__/attention-source-lanes-overlap.test.ts",
     "src/__tests__/build-version.test.ts",
-    "src/__tests__/crash-point-call-sites.test.ts",
     "src/__tests__/db-errors.test.ts",
     "src/__tests__/dev-runner-output.test.ts",
     "src/__tests__/dev-runner-paths.test.ts",
