@@ -803,6 +803,14 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     };
   }
 
+  it("finds a copy that is already here after a Stop, and puts no other one in its place", async () => {
+    const f = await fixture(), stopped = AbortSignal.abort(new Error("native_session_cancelled"));
+    await persistNativeHarnessBackup(f);
+    const backupRoot = join(f.home, "failover-backups");
+    expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot, signal: stopped })).toBe(true);
+    await expect(restoreDurableNativeHarnessBackup({ ...f, backupRoot, signal: stopped, replaceLocal: true })).rejects.toThrow("native_session_cancelled");
+    expect(JSON.parse(await readFile(join(backupRoot, "current", "codex", "sessions", "history.json"), "utf8"))).toEqual(f.identity);
+  });
   it("names the restore phase and received bytes when the restore deadline fires", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [row] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
