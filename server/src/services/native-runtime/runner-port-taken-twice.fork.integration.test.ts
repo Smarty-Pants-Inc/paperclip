@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { and, eq, like, ne, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, onTestFinished, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import { agents, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentTaskSessions, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -187,6 +187,36 @@ describeEmbeddedPostgres("a sandbox whose Runner port stays taken", () => {
     await nextRun(5);
     await expectAnswered(first, next);
     expect([...t.boxes.keys()]).toEqual([box, next]);
+  }, 700_000);
+
+  boxIt("stays in the sandbox when another conversation of the task has answered there between the two runs that end on the port", async () => {
+    const { first, box } = await turnInSleepingBox();
+    let taken = true;
+    takePort(id => id === box && taken);
+    await t.say(WORDS);
+    await t.drain();
+    await endsOnPort(2, box);
+    // The port is free, and the next start works in the same sandbox with a conversation of its own, because the task names none.
+    taken = false;
+    const pointer = eq(agentTaskSessions.taskKey, t.issueId), [named] = await t.db.delete(agentTaskSessions).where(pointer).returning();
+    const other = await nextRun(3);
+    expect(other.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect((await saved(other)).box).toBe(box);
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    // The task names the first conversation again, as after two starts at once.
+    await t.db.update(agentTaskSessions).set({ lastRunId: named!.lastRunId, sessionDisplayId: named!.sessionDisplayId, sessionParamsJson: named!.sessionParamsJson }).where(pointer);
+    taken = true;
+    await t.say("Check May too.");
+    await t.drain();
+    await endsOnPort(4, box);
+    expect((await t.runs()).at(-1)!.nativeSessionId).toBe(first.nativeSessionId);
+    taken = false;
+    const next = await nextRun(5);
+    process.stdout.write(`BETWEEN ${JSON.stringify((await t.runs()).map(r => [r.status, r.nativeSessionId?.slice(0, 6), boxOf(r)?.slice(0, 6), r.error?.slice(0, 120)]))}\n`);
+    expect(boxOf(next), "the sandbox that the other conversation worked in").toBe(box);
+    expect([...t.boxes.keys()]).toEqual([box]);
+    expect(next).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(await t.heard("Check May too.")).toBe(1);
   }, 700_000);
 
   boxIt("starts a new conversation's Runner again in the same run and sandbox when the port is free after one fall", async () => {
