@@ -109,7 +109,7 @@ export function warmSandboxExpiryCandidateCondition() {
 
 /** A run holds the sandbox without a lease that says so: its own run is live again, or another run on the task may be about to use it. */
 function heldByRunSql() {
-  return sql`(exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
+  return sql`(exists (select 1 from heartbeat_runs run where run.company_id = ${environmentLeases.companyId} and run.id = ${environmentLeases.heartbeatRunId}
       and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
     or not ${keptSandboxToStopSql()} and exists (select 1 from heartbeat_runs other
       where other.company_id = ${environmentLeases.companyId}
@@ -266,7 +266,7 @@ async function stillExpiryCandidate(db: Db, lease: typeof environmentLeases.$inf
 async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$inferSelect, recheckAt: number) {
   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
     || ${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: recheckAt })}::jsonb` })
-    .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, lease.status),
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id), eq(environmentLeases.status, lease.status),
       lease.heartbeatRunId ? eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId) : sql`${environmentLeases.heartbeatRunId} is null`,
       sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`));
 }

@@ -325,7 +325,7 @@ export async function loadLatestInterruptionRuns(
         where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
       // Fork: whether the start before this one waited for an earlier turn whose files are not saved.
       previousTurnAtWork: sql<boolean>`coalesce(${heartbeatRuns.scheduledRetryReason} = ${PREVIOUS_TURN_WAIT_RETRY_REASON} and (
-        select waited.error_code = ${PREVIOUS_TURN_AT_WORK_CODE} from heartbeat_runs waited where waited.id = ${heartbeatRuns.retryOfRunId}), false)`,
+        select waited.error_code = ${PREVIOUS_TURN_AT_WORK_CODE} from heartbeat_runs waited where waited.company_id = ${heartbeatRuns.companyId} and waited.id = ${heartbeatRuns.retryOfRunId}), false)`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while

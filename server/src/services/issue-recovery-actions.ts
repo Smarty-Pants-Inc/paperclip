@@ -519,7 +519,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (seen) {
           const [advised] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx =>
             tx.update(issueRecoveryActions).set({ nextAction: input.nextAction, updatedAt: now,
-              evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(input.evidence ?? {})}::jsonb` }).where(and(eq(issueRecoveryActions.id, existing.id),
+              evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(input.evidence ?? {})}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
               inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]), cardUnchanged(seen))).returning(),
           { companyId: input.companyId, issueId: input.sourceIssueId });
           return advised ? toReadModel(advised) : retryUpsertSourceScoped(input, retryCount);
