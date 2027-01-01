@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import { createDb, instanceUserRoles } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, requestLog, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
@@ -28,8 +28,10 @@ beforeAll(async () => {
   db = createDb(database.connectionString);
 }, STARTUP_DEADLINE_MS);
 
+// Also after a failed case, which ends before it stops its server itself.
+afterEach(() => server?.stop());
+
 afterAll(async () => {
-  await server?.stop();
   await db?.$client.end({ timeout: 1 });
   await database?.cleanup();
   if (home) await removeTestHome(home);
