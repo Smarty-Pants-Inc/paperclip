@@ -671,6 +671,7 @@ describe("openapi routes", () => {
     expect(schema.properties).toEqual({
       publicBlockedBy: { type: "string", enum: ["parent", "project"], nullable: true },
       leavesPersonalProject: { type: "boolean" },
+      openDescendantCount: { type: "integer", minimum: 0 },
     });
     expect(schema.required).toEqual(["publicBlockedBy", "leavesPersonalProject"]);
     expect(operation.responses["403"]).toBeDefined();

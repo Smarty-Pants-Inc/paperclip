@@ -5785,6 +5785,7 @@ registry.registerPath({
     200: r.ok(z.object({
       publicBlockedBy: z.enum(["parent", "project"]).nullable(),
       leavesPersonalProject: z.boolean(),
+      openDescendantCount: z.number().int().nonnegative().optional(),
     }).strict()),
     401: r.unauthorized,
     403: r.forbidden,

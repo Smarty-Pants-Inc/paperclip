@@ -40,6 +40,11 @@ active until it is explicitly revoked. Current assignment, ownership, private-pr
 membership, and inherited access remain independent reasons for access. The
 sharing panel shows the source; revoking one grant does not remove other reasons.
 Making a parent private protects existing descendants in the same transaction.
+When a person selects **Make private**, the board reads `openDescendantCount`
+from the task's privacy constraints. It counts other open tasks reached through
+parent or creation links, once each. The board asks for confirmation unless the
+count is zero. If the count is unavailable, it asks without a number. The full
+PATCH response reports `madeDescendantsPrivate` from the write, not the preview.
 Moving a task under a private parent inherits privacy. A child cannot be made
 public while it inherits a private boundary; making a parent public leaves its
 existing private children private.

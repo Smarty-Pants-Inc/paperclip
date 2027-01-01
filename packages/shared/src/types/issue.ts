@@ -62,6 +62,8 @@ export type IssueVisibility = "open" | "private";
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  /** Present for open tasks only. Excludes the task itself and already-private descendants. */
+  openDescendantCount?: number;
 }
 export type IssueAccessGrantSubjectType = "user" | "agent";
 export type IssueAccessGrantSource = "explicit" | "assignment" | "project" | "owner";

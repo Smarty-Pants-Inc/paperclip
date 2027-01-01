@@ -16680,6 +16680,9 @@ export function issueRoutes(
       publicBlockedBy: project?.visibility === "private" && !project.personalOwnerUserId ? "project"
         : parent?.visibility === "private" || parentProject?.visibility === "private" ? "parent" : null,
       leavesPersonalProject: project?.visibility === "private" && Boolean(project.personalOwnerUserId),
+      ...(issue.visibility === "open"
+        ? { openDescendantCount: await svc.countOpenPrivacyDescendants(issue.companyId, issue.id) }
+        : {}),
     } satisfies IssuePrivacyConstraints);
     // Visibility writes still recheck these rules under the privacy-tree lock.
   });
