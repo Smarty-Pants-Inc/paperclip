@@ -228,6 +228,20 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     expect(await repliesOf(runs[0]!.id)).toEqual([SUMMARY]);
   }, 90_000);
 
+  it("answers the next comment on the same task as well", async () => {
+    const issueId = await task("Report");
+    for (const text of ["The March report is ready.", "The April report is ready, too."]) {
+      closing = text;
+      const free = await busy();
+      await assign(issueId);
+      await wake(issueId, await write(issueId));
+      await free();
+      await quiet();
+    }
+    expect((await runsOf(issueId)).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+    expect(await saidOn(issueId)).toEqual([`The March report is ready.\n\n${SUMMARY}`, `The April report is ready, too.\n\n${SUMMARY}`]);
+  }, 90_000);
+
   // The comment's own turn fails. The server starts the next one by itself; if that fails too, a person presses Retry.
   it.each([{ by: "server", text: ANSWER }, { by: "server", text: null }, { by: "person", text: ANSWER }, { by: "person", text: null }])(
     "shows the answer of a run that was started again: %j", async ({ by, text }) => {
@@ -255,17 +269,18 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
       expect(await repliesOf(answered.id)).toEqual([text ? BOTH : SUMMARY]);
     }, 90_000);
 
-  it("shows an answer once that the failed turn had posted already", async () => {
+  it.each([SUMMARY, "The report is ready.\n\nShall I send it?", "For you:\nThe report is ready.\n\nShall I send it?"])(
+    "shows an answer once that the failed turn had posted already: %j", async posted => {
     const issueId = await task("Report");
     closing = null;
     failures = 1;
-    onTurn = async run => { onTurn = async () => {}; await posts(SUMMARY)(run); };
+    onTurn = async run => { onTurn = async () => {}; await posts(posted)(run); };
     await wake(issueId, await write(issueId));
     await quiet();
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
     await quiet();
     expect((await runsOf(issueId)).map(run => run.status)).toEqual(["failed", "succeeded"]);
-    expect((await saidOn(issueId)).filter(text => text.includes(SUMMARY))).toEqual([SUMMARY]);
+    expect((await saidOn(issueId)).filter(text => text.includes("Shall I send it?"))).toEqual([posted]);
   }, 90_000);
 
   it.each([`${ANSWER}\n\nShall I send it?`, `${ANSWER} Shall I send it?`])("shows a closing line once that the summary repeats: %j", async text => {
@@ -273,9 +288,24 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     expect(await repliesOf(await joinedFollowUp({}))).toEqual([text]);
   }, 90_000);
 
-  it("shows the answer of the turn after a check that the agent had set", async () => {
+  // Short texts and code: another text that only looks alike never stands for them.
+  it.each([
+    { note: "No. 42 is the report I'm checking.", closing: "No.", summary: "No.", shown: ["No."] },
+    { note: NOTE, closing: "No.", summary: "No. 42 is the right report.", shown: ["No.\n\nNo. 42 is the right report."] },
+    { note: "I'm checking whether The report is ready. Shall I send it? is right.", closing: null, summary: SUMMARY, shown: [SUMMARY] },
+    { note: "```\nif ready:\n  send()\nlog()\n```", closing: null, summary: "```\nif ready:\n  send()\n  log()\n```",
+      shown: ["```\nif ready:\n  send()\n  log()\n```"] },
+    { note: NOTE, closing: "Done: TOKEN=ab12cd34ef56 is in the vault.", summary: "Done: TOKEN=ab12cd34ef56 is in the vault.",
+      shown: ["Done: TOKEN=***REDACTED*** is in the vault."] },
+  ])("never takes another text for the answer: $note then $summary", async scenario => {
+    summary = scenario.summary;
+    expect(await repliesOf(await joinedFollowUp({ posts: scenario.note, closing: scenario.closing }))).toEqual([scenario.note, ...scenario.shown]);
+  }, 90_000);
+
+  it.each(["Checking the build.", "The report is ready.\n\nShall I send it?"])(
+    "shows the answer of the turn after a check that the agent had set, once: %j", async first => {
     const issueId = await task("Report");
-    closing = summary = "Checking the build.";
+    closing = summary = first;
     checks = true;
     onTurn = uses("set_task_monitor", { monitor: { nextCheckAt: new Date(Date.now() + 120_000).toISOString(), notes: "Look at the build." } });
     await wake(issueId, await write(issueId));
@@ -289,7 +319,7 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     const runs = await runsOf(issueId);
     expect(runs.map(run => [run.status, run.resultJson?.finalizationReasonCode])).toEqual([
       ["succeeded", "scheduled_monitor_waiting"], ["succeeded", "response_wake_waiting_for_input"]]);
-    expect(await saidOn(issueId)).toEqual(["Checking the build.", SUMMARY]);
+    expect(await saidOn(issueId)).toEqual(first === "Checking the build." ? [first, SUMMARY] : [first]);
   }, 90_000);
 
   it("says nothing for a later turn when the comment was answered already", async () => {
