@@ -1002,6 +1002,7 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
+      if (req.actor.type === "agent") refuseShellErrorText(b.description);
       if (b.visibility === "private") assertNewPrivateRootAllowed("task");
       let labelPatch: Record<string, string> | undefined;
       if (b.labels !== undefined || b.kvLabels !== undefined) {

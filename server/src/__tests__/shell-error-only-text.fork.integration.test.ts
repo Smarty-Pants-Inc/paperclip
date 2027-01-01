@@ -81,6 +81,9 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
   let child: ChildProcess | undefined, exited: Promise<void>;
   let own: Json, other: Json, answers: Record<string, string>, bodies: string[], runs: Json[];
   let explained: Json, trailing: Json, beforeTrailing: Json, channelled: Json;
+  let quoted: Json;
+  const rejected: Record<string, { id: string; before: Json }> = {};
+  const quote = (name: string) => `note: The file is missing.\\n${gone(name)}`;
   const explanation = "Note: The report is missing.";
 
   async function api(method: string, url: string, body?: unknown): Promise<any> {
@@ -99,12 +102,15 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     const answer = JSON.parse(answers[name]);
     return JSON.parse(answer.contentItems[0].text).result;
   };
-  const readerState = async (id: string) => ({
-    priority: (await api("GET", `/issues/${id}`)).priority,
-    comments: await comments(id),
-    runs: (await api("GET", `/issues/${id}/runs`) as Json[]).map(({ runId, status }) => ({ runId, status })),
-    activity: (await api("GET", `/issues/${id}/activity`) as Json[]).map(entry => entry.id).sort(),
-  });
+  const readerState = async (id: string) => {
+    const { priority, description, kvLabels } = await api("GET", `/issues/${id}`);
+    return {
+      priority, description, kvLabels,
+      comments: await comments(id),
+      runs: (await api("GET", `/issues/${id}/runs`) as Json[]).map(({ runId, status }) => ({ runId, status })),
+      activity: (await api("GET", `/issues/${id}/activity`) as Json[]).map(entry => entry.id).sort(),
+    };
+  };
   const agent = async (name: string) => {
     const { id } = await api("POST", `/companies/${companyId}/agents`, { name, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
@@ -150,6 +156,16 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     other = await readerTask("Read the report");
     explained = await readerTask("Read the explanation");
     beforeTrailing = await readerState(trailing.id);
+    quoted = await api("POST", `/companies/${companyId}/issues`, { title: "Quoted errors", status: "backlog" });
+    const file = await readerTask("Check the file ending in a newline");
+    await until("the file reader's initial answer", async () => (await comments(file.id)).includes(FINAL));
+    rejected["trailing-file"] = { id: file.id, before: await readerState(file.id) };
+    for (const name of ["ordinary", "headless", "summary"]) {
+      const { id } = await api("POST", `/companies/${companyId}/issues`, {
+        title: `Edit via ${name} PATCH`, description: "Read the report first.", priority: "low", status: "backlog",
+      });
+      rejected[name] = { id, before: await readerState(id) };
+    }
     await api("POST", `/companies/${companyId}/channels`, { path: "build" });
     channelled = await api("POST", `/companies/${companyId}/issues`, { title: "In a channel", status: "backlog", channel: "build" });
     expect(channelled.channelId).toBeTruthy();
@@ -157,7 +173,7 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     const comment = { operationId: "POST /api/issues/{id}/comments", pathParams: { id: other.id } };
     const change = (id: string) => ({ operationId: "PATCH /api/issues/{id}", pathParams: { id } });
     const create = { operationId: "POST /api/companies/{companyId}/issues", pathParams: { companyId } };
-    writeFileSync(path.join(work, "calls.json"), JSON.stringify([
+    const calls = [
       { name: "report", tool: "report_progress", arguments: { body: gone("report"), idempotencyKey: "report" } },
       { name: "tool", tool: "comment_on_task", arguments: { taskId: other.id, body: `\n${gone("tool")}\n`, resume: true } },
       { name: "route", tool: "call_api", arguments: { ...comment, body: { body: "bash: line 1: ./report.sh: Permission denied", resume: true } } },
@@ -170,6 +186,15 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
         body: { comment: `${explanation}\\n${gone("explained")}`, priority: "high", resume: true } } },
       { name: "trailing", tool: "call_api", arguments: { ...change(trailing.id),
         body: { comment: `${gone("trailing")}\\n`, priority: "high", resume: true } } },
+      { name: "trailing-file", tool: "call_api", arguments: { ...change(rejected["trailing-file"].id),
+        body: { comment: `${gone("trailing-file")}\\n\n`, priority: "high", resume: true } } },
+      { name: "summary", tool: "call_api", arguments: { ...change(rejected.summary.id), body: { summary: gone("summary"), priority: "high" } } },
+      { name: "quote", tool: "call_api", arguments: { ...change(quoted.id), body: { comment: quote("quote") } } },
+      { name: "quote-file", tool: "call_api", arguments: { ...change(quoted.id), body: { comment: `${quote("quote-file")}\n` } } },
+      { name: "ordinary", tool: "call_api", arguments: { ...change(rejected.ordinary.id),
+        body: { description: gone("ordinary"), priority: "high", comment: "I changed the instructions." } } },
+      { name: "headless", tool: "call_api", arguments: { ...change(rejected.headless.id),
+        body: { description: gone("headless"), priority: "high", labels: { stage: "ready" } } } },
       { name: "task", tool: "create_task", arguments: { title: "Refused by the tool", description: gone("task"), status: "backlog", idempotencyKey: "task" } },
       { name: "task-route", tool: "call_api", arguments: { ...create, body: { title: "Refused by the route", description: gone("task-route"), status: "backlog" } } },
       { name: "child-route", tool: "call_api", arguments: { operationId: "POST /api/issues/{id}/children", pathParams: { id: own.id },
@@ -184,9 +209,10 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
       { name: "channel-again", tool: "comment_on_task", arguments: { taskId: channelled.id, body: besides("channel-again") } },
       { name: "keyed-again", tool: "call_api", arguments: { ...comment, body: { body: besides("keyed-again"), idempotencyKey: "keyed" } } },
       { name: "tool-again", tool: "comment_on_task", arguments: { taskId: other.id, body: besides("tool-again"), resume: true } },
-    ]));
+    ];
+    writeFileSync(path.join(work, "calls.json"), JSON.stringify(calls));
     await api("PATCH", `/issues/${own.id}`, { status: "todo" });
-    await until("the last answer", async () => lines("answers.log").length === 21);
+    await until("the last answer", async () => lines("answers.log").length === calls.length);
     runs = await settled(own.id);
     // The reader's task is done, and each comment asks to resume it. The one that is saved starts the reader. A refused one
     // before it would be in that turn or an earlier one.
@@ -233,6 +259,22 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     expect(lines("turns.log").some(turn => turn.includes("trailing.md"))).toBe(false);
   });
 
+  it.each(["trailing-file", "summary"])("refuses %s before changing priority or waking the reader", async name => {
+    expect.soft(apiAnswer(name)).toMatchObject({ status: 422, data: { code: "text_is_shell_error" } });
+    expect(await readerState(rejected[name].id)).toEqual(rejected[name].before);
+  });
+
+  it.each(["quote", "quote-file"])("accepts an explanation before an escaped line break: %s", async name => {
+    expect(apiAnswer(name).status).toBe(200);
+    const saved = (await comments(quoted.id)).find(body => body.includes(gone(name)));
+    expect(saved?.replace("\\n", "\n").trim()).toBe(quote(name).replace("\\n", "\n"));
+  });
+
+  it.each(["ordinary", "headless"])("rejects the whole %s PATCH when an agent replaces a description with an error", async name => {
+    expect.soft(apiAnswer(name)).toMatchObject({ status: 422, data: { code: "text_is_shell_error" } });
+    expect(await readerState(rejected[name].id)).toEqual(rejected[name].before);
+  });
+
   it("goes through with a sentence beside it", () => {
     expect(bodies).toEqual(expect.arrayContaining([besides("report"), `I got this: ${gone("one-line")}`, besides("tool-again"),
       `note: The file is missing.\\n${gone("written-break")}`, "Blocked: the server answers: Permission denied", besides("channel-again"), besides("keyed-again")]));
@@ -240,6 +282,17 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
 
   it("does not keep a run from ending when it is the run's last answer", () => {
     expect(runs.map(run => run.status)).toEqual(["succeeded"]);
+  });
+
+  it.each(["ordinary", "headless"])("allows a person to replace the description via %s PATCH", async name => {
+    const { id } = await api("POST", `/companies/${companyId}/issues`, { title: `Person editing via ${name} PATCH`, description: "First draft", status: "backlog" });
+    const description = gone("person-edit");
+    const labels = name === "headless" ? { labels: { stage: "ready" } } : {};
+    await api("PATCH", `/issues/${id}`, { description, comment: gone("person-comment"), ...labels });
+    const saved = await api("GET", `/issues/${id}`);
+    expect(saved.description).toBe(description);
+    if (name === "headless") expect(saved.kvLabels.stage).toBe("ready");
+    expect(await comments(id)).toEqual(name === "headless" ? [] : [gone("person-comment")]);
   });
 
   it("goes through from a person", async () => {

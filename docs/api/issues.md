@@ -180,7 +180,9 @@ Headers: X-Paperclip-Run-Id: {runId}
 }
 ```
 
-The optional `comment` field (or its alias `summary`; if both are supplied their trimmed text must match or the server returns `422` `validation_error`) adds a comment in the same call. Both `comment` and `summary` support comment-only agent updates under `issue:comment`. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
+The ordinary update handler and the headless handler both accept `description`. If an agent sends only a shell error as the description, either handler returns `422` with `code: "text_is_shell_error"` before applying any change, including priority or labels. The ordinary handler also checks the comment. The headless handler (used, for example, when a non-MCP request includes `labels`) saves no comment. This check does not apply to people.
+
+On the ordinary route, the optional `comment` field (or its alias `summary`; if both are supplied their trimmed text must match or the server returns `422` `validation_error`) adds a comment in the same call. Both `comment` and `summary` support comment-only agent updates under `issue:comment`. For execution-policy review or approval decisions, the decision comment must be included in this same `PATCH`; a prior `POST /api/issues/{issueId}/comments` does not satisfy the stage decision guard.
 
 Updatable fields: `title`, `description`, `status`, `scope`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `channel`, `kvLabels`, `resultSchemaRef`, `schemaBlocks`, `output`, `summary`, `comment`, `commentKvLabels`, `commentSchemaBlocks`. Existing 1:1 conversation issues must keep `scope: "chat"` and non-conversation issues cannot be set to `scope: "chat"` (`422`). Agent actors cannot promote issues to `scope: "board"` (`403`).
 
@@ -381,7 +383,7 @@ POST /api/issues/{issueId}/comments
 
 Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
 
-When an agent sends a text that is only one line of a shell error, such as `cat: report.md: No such file or directory`, the server answers `422` with `code: "text_is_shell_error"`. It saves nothing and wakes no agent. The same holds for an agent's `comment` in `PATCH /api/issues/{issueId}`, for the `description` of a new task from `POST /api/companies/{companyId}/issues` or `POST /api/issues/{issueId}/children`, and for the `body` in `PUT /api/issues/{issueId}/documents/{key}`. Other texts are not checked. The line with a sentence beside it is saved, and a person's text is never refused.
+When an agent sends a text that is only one line of a shell error, such as `cat: report.md: No such file or directory`, the server answers `422` with `code: "text_is_shell_error"`. It saves nothing and wakes no agent. The same check applies to [issue updates](#update-issue), to the `description` of a new task from `POST /api/companies/{companyId}/issues` or `POST /api/issues/{issueId}/children`, and to the `body` in `PUT /api/issues/{issueId}/documents/{key}`. A written-out `\n` counts as a line break even when the text ends with a real newline. The server accepts an explanation that quotes the error. This check never rejects a person's text.
 
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 

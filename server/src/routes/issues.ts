@@ -17139,7 +17139,10 @@ export function issueRoutes(
       next();
     },
     async (req, res) => {
-      if (req.actor.type === "agent") refuseShellErrorText(req.body.comment);
+      if (req.actor.type === "agent") {
+        refuseShellErrorText(req.body.comment ?? req.body.summary);
+        refuseShellErrorText(req.body.description);
+      }
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
       if (req.body.expectedExecutionPolicy !== undefined && (

@@ -9,8 +9,8 @@ const SHELL_ERROR_LINE =
   /^[^\s:A-Z][^\s:]*: (?:.*: )?(?:No such file or directory|Permission denied|Is a directory|Not a directory|command not found)$/;
 
 export function refuseShellErrorText(text: unknown): void {
-  // A written-out line break counts as one, whether or not the caller has already decoded it.
-  if (typeof text !== "string" || !SHELL_ERROR_LINE.test(normalizeEscapedLineBreaks(text).trim())) return;
+  // A final newline from a file must not disable escape decoding. Trim again for escaped trailing breaks.
+  if (typeof text !== "string" || !SHELL_ERROR_LINE.test(normalizeEscapedLineBreaks(text.trim()).trim())) return;
   throw unprocessable(
     "Nothing was saved. This text is only a shell error, so the file you wanted to send was probably not there. "
       + "Check the text and send it again. To report the error itself, add a sentence of your own.",
