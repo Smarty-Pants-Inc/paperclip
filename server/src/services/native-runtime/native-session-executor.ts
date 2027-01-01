@@ -18699,6 +18699,7 @@ async function executePaperclipNativeSessionAttempt(
           executionTargetKind: "remote",
           codeModeEnabled: input.codeModeEnabled === true,
         });
+        await emitStartupReuse(input.onEvent, "runner", { state: "fresh", reason: "replacement" });
         runnerdBackend = await createRunnerdBackend({
           ...input,
           unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
