@@ -729,3 +729,68 @@ describe("warm adapters", () => {
     expect(accepts({ ...taskDriver, supportedAdapters, warmAdapters: ["antigravity"] })).toBe(false);
   });
 });
+
+describe("webhooks.broker.provide capability", () => {
+  const baseBrokerManifest = {
+    id: "example.webhook-broker",
+    apiVersion: 1 as const,
+    version: "1.0.0",
+    displayName: "Webhook Broker",
+    description: "Generic webhook broker plugin",
+    author: "Tests",
+    categories: ["connector" as const],
+    capabilities: ["webhooks.broker.provide" as const],
+    entrypoints: { worker: "dist/worker.js" },
+  };
+
+  it("accepts webhooks.broker.provide capability with or without webhookBroker channel declaration", () => {
+    expect(pluginManifestV1Schema.safeParse(baseBrokerManifest).success).toBe(true);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-forms", "github-app", "photon-receiver"] },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("requires webhooks.broker.provide when webhookBroker is declared and rejects duplicate or unknown channels", () => {
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        capabilities: ["http.outbound"],
+        webhookBroker: { channels: ["slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["slack-events", "slack-events"] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestV1Schema.safeParse({
+        ...baseBrokerManifest,
+        webhookBroker: { channels: ["unknown-channel"] },
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("mcp.broker.provide capability", () => {
+  it("includes mcp.broker.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("mcp.broker.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.mcp-broker",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "MCP Broker",
+        description: "Generic MCP broker plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["mcp.broker.provide"],
+        entrypoints: { worker: "dist/worker.js" },
+      }).success,
+    ).toBe(true);
+  });
+});

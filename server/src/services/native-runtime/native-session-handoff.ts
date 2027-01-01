@@ -12,6 +12,7 @@ import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperc
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF, NOT_CONTINUED_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
+import { heldAndNotSettled, pendingAnswerDelivery } from "../question-response-delivery.js";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -159,10 +160,12 @@ export async function buildNativeSessionHandoff(input: {
     // connection authorization payload, credentials, or approval as live authority.
     db.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
       title: issueThreadInteractions.title,
-      body: sql<string>`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`,
+      body: sql<string>`case when ${heldAndNotSettled} then 'Answered; arrives with the person’s next message.' else
+        coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '') end`,
     }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
+      sql`not ${pendingAnswerDelivery}`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
       // A forgotten turn may have asked the question without ever hearing the answer. Only a turn that
       // actually brought the answer can put it in history beyond the current message's cutoff.

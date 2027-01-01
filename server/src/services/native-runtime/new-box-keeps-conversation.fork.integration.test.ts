@@ -1,7 +1,7 @@
 // Fork: a start that takes a new box goes on with the same conversation, at whichever try it gets that far. Real queue,
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 import { randomUUID } from "node:crypto";
-import { desc, eq, sql } from "drizzle-orm";
+import { asc, desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -9,6 +9,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -283,15 +284,25 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     return first!;
   }
 
-  boxIt("opens the saved conversation in no other box while the provider cannot confirm the stop", async () => {
+  // The run has ended, nothing was done after the save, and the box is claimed for good: so the save may go on elsewhere before the provider confirms the stop.
+  boxIt("opens the saved conversation in one other box while the provider cannot confirm the stop, and never again in the first", async () => {
     let refused = 0;
     t.provider.destroyRefused = () => ++refused > 0;
-    await cutTurnGivenUp();
+    const first = await cutTurnGivenUp(), [box] = t.boxes.keys();
     expect(refused, "the provider was asked").toBeGreaterThan(0);
     await t.say(WORDS);
-    expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "runner_harness_state_mismatch" });
-    expect((await t.opens()).map(open => open.event), "opened in its own box only").toEqual(["start"]);
-    expect(await t.heard(WORDS)).toBe(0);
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    // The provider can't put the first box away, so only this makes the rule safe: nothing works in it any more.
+    expect(t.boxes.get(box!)!.runners(), "no Runner lives in the first box").toBe(0);
+    await t.say("And May.");
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    const opens = await t.opens();
+    expect(opens.slice(1), "always the same conversation").toEqual(opens.slice(1).map(() => ({ event: "resume", thread: opens[0]!.thread })));
+    expect(await t.heard(WORDS)).toBe(1);
+    const leases = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId)).orderBy(asc(environmentLeases.createdAt));
+    expect(leases.filter(lease => lease.providerLeaseId === box).map(lease => lease.heartbeatRunId), "no later run gets the first box").toEqual([first.id]);
+    expect(leases.find(lease => lease.providerLeaseId === box)!.metadata).toHaveProperty(SUPERSEDED_REUSABLE_SANDBOX_KEY);
+    expect(new Set(leases.map(lease => lease.providerLeaseId)).size, "one other box").toBe(2);
   }, 280_000);
 
   boxIt("keeps the box of a turn that the provider ended when only that box holds the turn", async () => {

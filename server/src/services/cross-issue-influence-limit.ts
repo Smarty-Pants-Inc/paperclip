@@ -1,4 +1,5 @@
-import { and, count, eq, sql } from "drizzle-orm";
+import { and, count, eq, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT, isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
@@ -6,6 +7,7 @@ import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
+import { retryDeadlockVictim } from "./transient-lock-contention.js";
 
 /**
  * How many counted writes to other agents' tasks one run of an ordinary agent
@@ -200,7 +202,7 @@ export async function observeCrossIssueInfluence(
   // database can turn an untrusted identifier into a PostgreSQL cast error.
   if (!isUuidLike(input.runId)) throw crossIssueInfluenceRunContextError();
 
-  return db.transaction(async (tx) => {
+  const observe = () => db.transaction(async (tx) => {
     const run = await tx
       .select({
         id: heartbeatRuns.id,
@@ -319,6 +321,8 @@ export async function observeCrossIssueInfluence(
 
     return decision;
   });
+  if (is(db, PgTransaction)) return observe();
+  return retryDeadlockVictim(observe);
 }
 
 export function crossIssueInfluenceLimitError(

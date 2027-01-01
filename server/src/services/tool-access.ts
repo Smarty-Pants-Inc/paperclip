@@ -107,7 +107,7 @@ import { validateInstanceConfig } from "./plugin-config-validator.js";
 
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 
-import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { defaultConnectionAgentInstructions, isMemoryConnectorId, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
@@ -175,7 +175,9 @@ import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatc
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability, paperclipCloudConnectorCapabilitiesFromEnv, paperclipCloudMcpOAuthRelayFromEnv, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
 type ToolAccessServiceOptions = {
@@ -195,6 +197,8 @@ type ToolAccessServiceOptions = {
   composioAppToolkits?: readonly string[];
   /** Test seam for the centrally registered Gmail OAuth broker. */
   paperclipCloudConnector?: PaperclipCloudConnector | null;
+  /** Plugin worker manager used to resolve authorized `oauth.broker.provide` plugins. */
+  pluginWorkerManager?: PluginWorkerManager;
   /** Test seam for Vercel Connect without live vendor traffic. */
   vercelConnectClient?: VercelConnectClient | null;
   /** Test seam for the AWS calls behind minted AWS MCP credentials. */
@@ -552,6 +556,27 @@ function isGoogleSheetsConnectionConfig(
     configValues?.sourceTemplateKey === GOOGLE_SHEETS_GALLERY_KEY ||
     configValues?.templateId === GOOGLE_SHEETS_TEMPLATE_ID
   );
+}
+
+// Config updates replace the whole object. Only an explicit choice by an instance
+// admin may change the memory marker; ordinary settings edits must carry it over.
+function memoryConnectionConfig(
+  config: Record<string, unknown>,
+  context?: ConnectionManagementContext,
+  previous?: Record<string, unknown>,
+): Record<string, unknown> {
+  const wasMarked = previous?.holdsMemory === true || isMemoryConnectorId(previous?.sourceTemplateKey);
+  if (config.holdsMemory === undefined) {
+    return wasMarked && !isMemoryConnectorId(config.sourceTemplateKey) ? { ...config, holdsMemory: true } : config;
+  }
+  if (typeof config.holdsMemory !== "boolean") throw badRequest("holdsMemory must be a boolean.");
+  if (config.holdsMemory !== wasMarked) {
+    const actor = context?.actor;
+    if (actor?.type !== "board" || actor.source === "mcp_oauth" || !(actor.source === "local_implicit" || actor.isInstanceAdmin)) {
+      throw forbidden("Only an instance admin can change whether a connection holds shared memory.");
+    }
+  }
+  return config;
 }
 
 function normalizeGoogleSheetsConnectionConfig(
@@ -979,7 +1004,7 @@ export function toolAccessService(
   const profileResolver = createToolProfileResolver(db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry });
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
   let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const currentCloudConnector = (): PaperclipCloudConnector | null => {
+  const legacyCloudConnector = (): PaperclipCloudConnector | null => {
     if (cachedCloudConnector || connectorWasProvided)
       return cachedCloudConnector;
     const config = paperclipCloudConnectorConfigFromEnv();
@@ -988,20 +1013,47 @@ export function toolAccessService(
       : null;
     return cachedCloudConnector;
   };
-  async function appForConnectionSetup(app: AppDefinition): Promise<AppDefinition> {
+  const currentCloudConnector = (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) {
+      if (pinnedBrokerId && cachedCloudConnector?.brokerId && cachedCloudConnector.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return cachedCloudConnector;
+    }
+    return resolveOAuthBrokerConnector(db, {
+      companyId,
+      pinnedBrokerId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      getLegacyConnector: legacyCloudConnector,
+      now: () => now().getTime(),
+    });
+  };
+  async function appForConnectionSetup(app: AppDefinition, companyId?: string): Promise<AppDefinition> {
     if (!app.methods.some((method) => isPaperclipCloudConnectorStrategy(method.oauthStrategy))) {
       return app;
     }
-    const profiles = connectorWasProvided
-      ? (await currentCloudConnector()?.getCapabilities() ?? [])
-      : await paperclipCloudConnectorCapabilitiesFromEnv();
-    return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
+    const availability = await resolveOAuthBrokerAvailability(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
+    });
+    const isPluginBroker = availability.source === "plugin";
+    return appWithPaperclipCloudConnectorAvailability(
+      app,
+      availability.profiles,
+      isPluginBroker || paperclipGoogleSignInAvailable(),
+      { brokerManagedProfiles: isPluginBroker },
+    );
   }
-  async function currentMcpOAuthRelay(): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
-    if (connectorWasProvided) {
-      return (await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null;
-    }
-    return await paperclipCloudMcpOAuthRelayFromEnv();
+  async function currentMcpOAuthRelay(companyId: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+    return await resolveOAuthBrokerMcpRelayConfig(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: cachedCloudConnector } : {}),
+    });
   }
   const vercelConnect =
     options.vercelConnectClient === undefined
@@ -2038,7 +2090,7 @@ export function toolAccessService(
     if (input.galleryKey && !definition)
       throw notFound("Tool app gallery entry not found");
 
-    const galleryEntry = definition ? await appForConnectionSetup(definition) : null;
+    const galleryEntry = definition ? await appForConnectionSetup(definition, companyId) : null;
 
     let existingApplication: typeof toolApplications.$inferSelect | null = null;
     let requestedResumeConnection: typeof toolConnections.$inferSelect | null =
@@ -2334,6 +2386,25 @@ export function toolAccessService(
       !(input.applicationId && retainedConnection.credentialPolicy === "per_user")
     ) {
       retainedConnection = undefined;
+    }
+    if (!requestedResumeConnection && retainedConnection && method) {
+      const retainedMethodKey =
+        typeof asRecord(retainedConnection.config).connectionMethodKey === "string"
+          ? String(asRecord(retainedConnection.config).connectionMethodKey)
+          : null;
+      const retainedPolicyGrantKind: ConnectionGrantKind =
+        retainedConnection.credentialPolicy === "per_user"
+          ? "user"
+          : retainedConnection.credentialPolicy === "per_agent"
+            ? "agent"
+            : "organization";
+      if (
+        retainedConnection.authKind !== method.auth ||
+        (retainedMethodKey !== null && retainedMethodKey !== method.key) ||
+        (method.grantKinds && !method.grantKinds.includes(retainedPolicyGrantKind))
+      ) {
+        retainedConnection = undefined;
+      }
     }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
@@ -2756,7 +2827,7 @@ export function toolAccessService(
           manualClientRedirectUri = retainedOAuth!.clientRedirectUri;
         }
       } else if (!galleryEntry) {
-        const relay = await currentMcpOAuthRelay();
+        const relay = await currentMcpOAuthRelay(companyId);
         if (relay) {
           manualClientRedirectUri = relay.callbackUrl;
         }
@@ -3110,6 +3181,7 @@ export function toolAccessService(
         const previous = revivedConnectionPrevious;
         [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
+          config = memoryConnectionConfig(config, actor?.managementContext, (locked ?? previous).config);
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
           return tx
           .update(toolConnections)
@@ -5676,7 +5748,7 @@ export function toolAccessService(
       if (transport === "chat_sdk" || transport === "voice")
         throw unprocessable("Chat and voice connections cannot be created here");
       const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? {},
+        memoryConnectionConfig(input.config ?? input.transportConfig ?? {}, actor?.managementContext),
       );
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
@@ -5834,9 +5906,8 @@ export function toolAccessService(
         });
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
-      const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? existing.config,
-      );
+      const requestedConfig = input.config ?? input.transportConfig;
+      const config = normalizeGoogleSheetsConnectionConfig(requestedConfig ?? existing.config);
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));
@@ -5867,9 +5938,9 @@ export function toolAccessService(
         stage: "company_only",
       });
       await managementContext?.reauthorize();
-      const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
+      const transportOverride = isGoogleSheetsConnectionConfig(config) ? undefined : input.transportConfig;
       const write = async (database: Db) => {
-        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig: transportOverride ?? config }, {
           supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
           kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
         });
@@ -5880,6 +5951,17 @@ export function toolAccessService(
           allowExistingToolConnectionReuse: true,
           db: database,
         });
+        // destinationsAfterSettingsChange holds the row lock. A replacement must use
+        // the marker now on that row, not the one read before waiting for the lock.
+        let savedConfig: Record<string, unknown> | undefined;
+        if (requestedConfig) {
+          const [current] = await database.select({
+            holdsMemory: sql<boolean>`${toolConnections.config}->'holdsMemory' = 'true'::jsonb`,
+            sourceTemplateKey: sql<string | null>`coalesce(${toolConnections.config}->>'sourceTemplateKey', ${toolConnections.transportConfig}->>'sourceTemplateKey')`,
+          }).from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
+          if (!current) throw notFound("Tool connection not found");
+          savedConfig = memoryConnectionConfig(config, managementContext, current);
+        }
         return database
           .update(toolConnections)
           .set({
@@ -5888,8 +5970,7 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            ...(savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }),
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,

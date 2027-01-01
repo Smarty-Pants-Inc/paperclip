@@ -5576,6 +5576,91 @@ describe("runnerd provider runtime wiring", () => {
   });
 
   // Fork copy of upstream's case: same assertions, with the fork's sync-out provider-state read in the fixture.
+  // The archive of the run before is read only when no start came after that run: then this run's own first try put its state aside. After any
+  // other start with a Runner the archive is older than the conversation, and opening it would leave that start's turn out.
+  it.each([false, true])("reads the archived state of the run before only when no other start with a Runner came since: %s", async later => {
+    const priorId = `prior-archived-${randomUUID()}`;
+    const current = scopedNativeExecution(`archived-since-${later}`);
+    const priorIdentity = {
+      runId: priorId,
+      normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "archived-codex",
+      environmentLeaseId: "archived-lease",
+      turnId: `turn-${priorId}`,
+      itemId: `item-${priorId}`,
+    };
+    const root = await initializeScopedRunnerRoot(current, priorIdentity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(priorIdentity)));
+    const suspendedRunnerState = {
+      ...durableRunnerState(priorIdentity, "suspended"),
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: null,
+    };
+    const priorDigest = createHash("sha256").update(JSON.stringify(priorIdentity)).digest("hex").slice(0, 24);
+    const archivedEpochSuffix = `authority-epochs/epoch-${priorDigest}/runner-state.json`;
+    const baseDb = leaseDb(current);
+    const db = new Proxy(baseDb as unknown as Record<string | symbol, unknown>, {
+      get(target, prop) {
+        if (prop === "select") {
+          return () => ({
+            from: (table: unknown) => ({
+              where: () => {
+                const rows = table === heartbeatRuns
+                  ? later ? [{ id: "later-run", issueId: current.binding.issueId, normalizedSessionId: current.session.normalizedSessionId,
+                      runnerInstanceId: "later-codex", launched: true, reported: false }] : []
+                  : table === nativeRunFinalizations
+                  ? [{
+                      companyId: current.binding.companyId, issueId: current.binding.issueId, runId: priorId,
+                      phase: "committed", resultId: "res-1", leaseOwner: null, leaseExpiresAt: null, recoveryState: null,
+                    }]
+                  : table === environmentLeases
+                    ? [{
+                        status: "active", metadata: { remoteCwd: "/workspace" },
+                        providerLeaseId: "sandbox", releasedAt: null, cleanupStatus: null,
+                      }]
+                    : [];
+                return Object.assign(Promise.resolve(rows), { limit: async () => rows });
+              },
+            }),
+          });
+        }
+        return target[prop];
+      },
+    }) as never;
+    const execute = vi.fn(async (req: { args?: string[] }) => {
+      const script = (req.args ?? []).join(" ");
+      if (script.includes(archivedEpochSuffix)) {
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(suspendedRunnerState)).toString("base64") };
+      }
+      if (script.includes("runner-state.json")) {
+        return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+      }
+      return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+    });
+    const restored = restoreRemoteSuspendedRunnerCheckpoint({
+      db,
+      execution: { ...current, session: { ...current.session, lifecyclePolicy: { mode: "per_turn" as const, idleTimeoutMs: null } } },
+      runnerExecutionTarget: {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        remoteCwd: "/workspace",
+        environmentId: "environment",
+        leaseId: priorIdentity.environmentLeaseId,
+        providerKey: "daytona",
+        sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "sandbox" },
+        runner: { execute } as never,
+      } as never,
+    }, root);
+    if (later) await expect(restored).rejects.toThrow("runner_remote_state_unavailable");
+    else await expect(restored).resolves.toBeUndefined();
+    expect(execute.mock.calls.some(([req]) => (req.args ?? []).join(" ").includes(archivedEpochSuffix))).toBe(!later);
+    if (later) return;
+    const saved = JSON.parse(await readFile(join(root, "plugin-runner-state.json"), "utf8"));
+    expect(saved).toMatchObject({ runId: priorId, lifecycle: "suspended" });
+  });
+
   it.each(["pendingProviderCleanup", "pendingTerminalDelivery", "ready_interrupted_cleanup_stop"] as const)(
     "admits staged remote reattachment when a suspended source left an undelivered %s suspend fence with unexecuted probes",
     async mode => {

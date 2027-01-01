@@ -2,9 +2,9 @@
 // agent's "done" has no checked proof. The run ends well, with its answer, files and save, but its record says `retryable_failure` and not
 // `committed`. Another server that takes the next start knows nothing of the last Runner's end and asks that record. Real queue, workers, PostgreSQL, object store, executor and Runner on two
 // servers; the sandbox provider and the model are stand-ins.
-import { eq, sql } from "drizzle-orm";
+import { eq, ne, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { issues, nativeHarnessBackups, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+import { agents, issues, nativeHarnessBackups, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -16,7 +16,12 @@ describeEmbeddedPostgres("the start after a turn whose task could not be settled
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    // The cases share a company. Work that an earlier one left waiting must not start in this one.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+  });
   afterEach(async () => { await t?.close(); });
 
   const records = () => t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, t.issueId));
@@ -28,6 +33,8 @@ describeEmbeddedPostgres("the start after a turn whose task could not be settled
     await t.wake();
     for (const end = Date.now() + 60_000; Date.now() < end && (await t.runs()).filter(run => run.status === "succeeded").length < 2;) {
       await t.drain();
+      // The server's own worker starts the follow-up; this play runs without it.
+      await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     const runs = await t.runs(), last = runs.at(-1)!;

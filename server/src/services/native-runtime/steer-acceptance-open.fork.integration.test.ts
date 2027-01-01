@@ -2,15 +2,17 @@
 // executor and Runner; the other server is a process of its own. Only the provider and the model are stand-ins. Each moment is
 // held open: nothing here depends on which side is faster.
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunnerCheckpoints, runIdentityContexts,
-  toolApplications, toolConnections } from "@paperclipai/db";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { stoppedTurnTiming } from "@paperclipai/paperclip-runner";
+import { agents, authUsers, companyMemberships, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues,
+  issueThreadInteractions, nativeRunFinalizations, nativeRunnerCheckpoints, runEventsDb, runIdentityContexts, toolApplications, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
@@ -18,18 +20,20 @@ import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
 import { errorHandler } from "../../middleware/index.js";
 import { actorMiddleware } from "../../middleware/auth.js";
 import { createBoardQueuedCommentSteering } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
-import { createQueuedCommentQueue, readBoardQueuedComments } from "../../modules/wake-queue/index.js";
+import { createQueuedCommentQueue, readBoardQueuedComments, reconsiderQueuedCommentSteering } from "../../modules/wake-queue/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
-import { awaitAcceptanceLeftOpen, giveUpPlace, settleAcceptanceLeftOpen } from "../open-steering-acceptance.fork.js";
+import { awaitAcceptanceLeftOpen, giveUpPlace, settleAcceptanceLeftOpen, settleFailedAcceptance } from "../open-steering-acceptance.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { answerCustody, questionResponseDeliveryValues } from "../question-response-delivery.js";
 import { reserveSteeredIdentity } from "../run-identity.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { decryptNativeRunnerCheckpointParts } from "./native-runner-checkpoint.js";
+import { detachNativeSessionsForRestart } from "./native-session-executor.js";
 
 type Wakeup = Awaited<ReturnType<typeof refusingSandboxTask>>["heartbeat"]["wakeup"];
 const WORDS = "And April, please.";
@@ -37,7 +41,7 @@ const WORDS = "And April, please.";
 describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), ben: string;
   beforeEach(async () => {
     if (!boxSupported) return;
@@ -117,6 +121,26 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     return t.runs();
   }
   const delivered = async () => ({ steered: (await t.steers()).filter(e => e.text!.includes(WORDS)).length, opened: await t.heard(WORDS) });
+
+  const BLUE = "Which colour?: Blue";
+  /** Ben has answered a question card, and has stopped the turn that was to take his answer. It waits for his next message. */
+  async function stoppedAnswer() {
+    const scope = { companyId: t.companyId, issueId: t.issueId };
+    const card = await t.db.transaction(async tx => {
+      const [card] = await tx.insert(issueThreadInteractions).values({ ...scope, createdByAgentId: t.agentId, kind: "ask_user_questions", status: "answered",
+        resolvedByUserId: ben, resolvedAt: new Date(Date.now() - 1_000),
+        payload: { version: 1, questions: [{ id: "q", prompt: "Which colour?", selectionMode: "single", options: [{ id: "blue", label: "Blue" }] }] },
+        result: { version: 1, answers: [{ questionId: "q", optionIds: ["blue"] }] } }).returning();
+      await tx.insert(issueQuestionResponseDeliveries).values({ ...questionResponseDeliveryValues(card as never), status: "pending" });
+      await answerCustody.hold(tx, { ...scope, agentId: t.agentId, runId: randomUUID() }, new Date().toISOString());
+      return card!;
+    });
+    const row = async () => (await t.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id)))[0]!;
+    const saved = (await row()).attemptCount;
+    return { status: async () => (await row()).status, /** How often it was taken along or given back. */ moves: async () => (await row()).attemptCount - saved,
+      /** What the model was given with the answer in it: into a running turn, and as the opening of a turn. */
+      told: async () => ({ steered: (await t.steers()).filter(e => e.text!.includes(BLUE)).length, opened: await t.heard(BLUE) }) };
+  }
 
   const madeFor = async () => (await t.db.select().from(issues).where(and(eq(issues.companyId, t.companyId), eq(issues.parentId, t.issueId))))
     .map(task => [task.title, nameOf(task.responsibleUserId)]);
@@ -287,7 +311,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect(await delivered(), "Ben's own run answers it").toEqual({ steered: 1, opened: 1 });
   }, 280_000);
 
-  it.each([["when it is reserved after the next server has the run", false], ["while that sender can still send it", true]])("is left to its sender %s", async (_name, asLeftOpen) => {
+  inParts(it, 3).each([["when it is reserved after the next server has the run", false], ["while that sender can still send it", true]])("is left to its sender %s", async (_name, asLeftOpen) => {
     if (!boxSupported) return;
     const run = await annasTurn();
     // The sender has reserved the message's place, looks for its files, and has sent nothing.
@@ -439,6 +463,11 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   }, 200_000);
 
   boxIt("does nothing for a call that waits when a person stops the run", async () => {
+    // The held turn may never report its end after Stop. Let the real
+    // driver expire that wait before fixture cleanup runs out of time.
+    const limit = stoppedTurnTiming.limitMs;
+    onTestFinished(() => { stoppedTurnTiming.limitMs = limit; });
+    stoppedTurnTiming.limitMs = 3_000;
     const run = await openSteer();
     const call = asks(run, "April");
     await expect.poll(async () => (await t.db.execute(sql`select 1 from run_identity_contexts where status = 'pending' and run_id = ${run.id}`)).length).toBe(1);
@@ -596,14 +625,31 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     void send();
     const waiting = async () => await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
       and query like '%issue_attachments%' and query not like 'lock table%'`) as unknown as Array<{ pid: number }>;
-    await expect.poll(async () => (await t.db.execute(sql`select 1 from agent_wakeup_requests where payload->>'issueId' = ${t.issueId} and payload->'queuedSteeringReservations' <> '{}'::jsonb`)).length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(async () => onRecord((await t.runs())[0]!), { timeout: 30_000 }).toBe(true);
     await expect.poll(async () => (await waiting()).length, { timeout: 15_000 }).toBe(1);
     expect(await steered()).toEqual([["Ben", "pending"]]);
     const [{ pid }] = await waiting() as [{ pid: number }];
     process.kill(pid, "SIGSTOP");
     await locker.execute(sql`rollback`);
     await locker.$client.end();
-    return { answers: () => { process.kill(pid, "SIGCONT"); } };
+    return { answers: () => { process.kill(pid, "SIGCONT"); }, /** The question is never answered: its connection breaks. The sender sends nothing. */ async breaks() {
+      await t.db.execute(sql`select pg_terminate_backend(${pid})`);
+      process.kill(pid, "SIGCONT");
+    } };
+  }
+  /** This server has the run now, and hasn't written that into the run's log yet. Only after that does it look for what the earlier owner has left. */
+  async function claims(run: { id: string }) {
+    const client = runEventsDb(t.db).$client, unsafe = client.unsafe, state = { waits: false };
+    let go!: () => void;
+    const opened = new Promise<void>(resolve => { go = resolve; });
+    client.unsafe = ((...query: Parameters<typeof unsafe>) => {
+      if (!JSON.stringify(query[1] ?? []).includes("native.recovery.transition")) return unsafe(...query);
+      state.waits = true;
+      return opened.then(() => unsafe(...query));
+    }) as typeof unsafe;
+    const taken = takesOver(run);
+    await expect.poll(() => state.waits, { timeout: 30_000 }).toBe(true).finally(() => { client.unsafe = unsafe; });
+    return { looks: () => dialled(async () => { go(); await taken; }) };
   }
 
   boxIt("keeps the place the next owner gave it when its first sender fails later", async () => {
@@ -621,6 +667,43 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     await refusedFor(run, "March");
     await t.release("steer");
     await becomesBens(run);
+  }, 200_000);
+
+  boxIt("takes the person's stopped answer along when the next owner sends it, also when its first sender fails later", async () => {
+    const other = await t.otherServer(), answer = await stoppedAnswer(), run = await annasTurn(other.wakeup);
+    const first = await hangs(() => writes(ben, WORDS, other.wakeup));
+    expect(await answer.status()).toBe("reserved");
+    try {
+      await t.hold("steer");
+      await dialled(() => takesOver(run));
+      await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+      expect(await answer.told(), "his words come with his answer").toEqual({ steered: 1, opened: 0 });
+    } finally { first.answers(); }
+    // The first sender, which has lost the run, takes nothing back from the next owner.
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+    expect([await steered(), await answer.status(), await answer.moves()]).toEqual([[["Ben", "pending"]], "reserved", 3]);
+    await t.release("steer");
+    await becomesBens(run);
+    expect([await answer.status(), await answer.told()]).toEqual(["delivered", { steered: 1, opened: 0 }]);
+  }, 200_000);
+
+  boxIt("brings the person's stopped answer once when its server died after it had sent it", async () => {
+    const answer = await stoppedAnswer(), run = await diesUnanswered();
+    await dialled(() => takesOver(run));
+    expect([await steered(), await answer.status()], "the model can have both").toEqual([[["Ben", "pending"]], "reserved"]);
+    await t.release("steer");
+    await becomesBens(run);
+    expect([await answer.status(), await answer.moves(), await answer.told()]).toEqual(["delivered", 1, { steered: 1, opened: 0 }]);
+  }, 200_000);
+
+  boxIt("keeps the person's stopped answer for his own run when the Runner refuses it in the next server's hands", async () => {
+    const answer = await stoppedAnswer(), run = await diesUnanswered();
+    await dialled(() => takesOver(run));
+    await t.refuseSteer();
+    await t.release("steer");
+    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "rejected"]]);
+    expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+    expect([await delivered(), await answer.told(), await answer.status()]).toEqual([{ steered: 1, opened: 1 }, { steered: 1, opened: 1 }, "delivered"]);
   }, 200_000);
 
   boxIt("keeps the place of a second press of Steer when the first one, on a server that lost the run, fails later", async () => {
@@ -718,14 +801,15 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       const value = Reflect.get(target, key) as unknown;
       if (key === "$client" && what === "event") return new Proxy(value as typeof target.$client, { get: (client, name) => name !== "unsafe" ? Reflect.get(client, name)
         : async (...query: Parameters<typeof client.unsafe>) => { await wait(); return client.unsafe(...query); } });
-      if (key === "transaction" && what === "transaction") return async (...work: Parameters<typeof target.transaction>) => { await wait(); return target.transaction(...work); };
+      // A receipt that settles an answer, too, is written in a transaction that heartbeat-run-events.ts opens. Others go on.
+      if (key === "transaction" && (what === "transaction" || new Error().stack?.includes("heartbeat-run-events"))) return async (...work: Parameters<typeof target.transaction>) => { await wait(); return target.transaction(...work); };
       return typeof value === "function" ? value.bind(target) : value;
     } });
     return { db, go, untilHeld: () => expect.poll(() => state.waits, { timeout: 30_000 }).toBe(true) };
   }
 
   const onRecord = async (run: { id: string }) => (await t.db.execute(sql`select 1 from heartbeat_runs where id = ${run.id}
-      and result_json->'nativeSteeringCommands' @> '[{"state":"pending","reserved":true}]'
+      and (result_json->'nativeSteeringCommands' @> '[{"state":"pending","reserved":true}]' or result_json->'automaticSteeringSends' @> '[{"state":"pending"}]')
     union all select 1 from agent_wakeup_requests where payload->>'issueId' = ${t.issueId} and payload->'queuedSteeringReservations' <> '{}'::jsonb`)).length > 0;
   /** The run's saved log is finished: the server found each event of the run in order. */
   async function logIsWhole(run: { id: string }) {
@@ -844,7 +928,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
       leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString);
     });
-    afterEach(async () => { await leave?.(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); });
+    afterEach(async () => { if (boxSupported) await untilPressed(false); await leave?.(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); });
 
     orders(true);
 
@@ -917,6 +1001,208 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       await expect.poll(async () => (await t.runs()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)]), { timeout: 60_000 })
         .toEqual([[run.id, "succeeded", "Anna"]]);
       expect(await delivered(), "the model was asked once, and got nothing").toEqual({ steered: 1, opened: 0 });
+    }, 200_000);
+
+    /** From `begin` on, the sender of the queue's messages waits before its next transaction, so without any lock. Everybody else goes on. */
+    function holdSender() {
+      let go!: () => void;
+      const opened = new Promise<void>(resolve => { go = resolve; }), transaction = t.db.transaction.bind(t.db), state = { begun: false, waits: false };
+      t.db.transaction = (async (...work: Parameters<typeof transaction>) => {
+        if (state.begun && new Error().stack?.includes("queued-comment-board-postgres")) { state.waits = true; await opened; }
+        return transaction(...work);
+      }) as typeof t.db.transaction;
+      return { go, begin: () => { state.begun = true; }, untilHeld: () => expect.poll(() => state.waits, { timeout: 15_000 }).toBe(true) };
+    }
+    /** Ben writes while his stopped answer waits. His words go by themselves, or he presses Steer. */
+    async function writesBesideAnswer(run: { id: string }, presses: boolean) {
+      const message = await writes(ben, WORDS);
+      if (!presses) return;
+      // Until his message is in the queue, his page shows the answer there.
+      await expect.poll(async () => (await t.db.execute(sql`select 1 from agent_wakeup_requests where status = 'deferred_issue_execution' and payload->>'commentId' = ${message.id}`)).length, { timeout: 15_000 }).toBe(1);
+      void (await bensPage(run)).press();
+    }
+    /** Ben's words went into Anna's turn with his stopped answer, by themselves or by his press. Here is their sender. */
+    async function openWithAnswer(presses: boolean) {
+      const answer = await stoppedAnswer(), sender = holdSender();
+      await untilPressed(presses);
+      await t.hold("steer");
+      const run = await annasTurn();
+      await writesBesideAnswer(run, presses);
+      await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+      expect([await steered(), await answer.status(), await answer.told()]).toEqual([[["Ben", "pending"]], "reserved", { steered: 1, opened: 0 }]);
+      return { run, answer, sender, /** The Runner refuses the words. Their sender knows it, and has not cleaned up yet. */ async refuse() {
+        sender.begin();
+        await t.refuseSteer();
+        await t.release("steer");
+        await expect.poll(async () => (await steerCommand(run))?.status, { timeout: 15_000 }).toBe("failed");
+        await sender.untilHeld();
+      } };
+    }
+    /** The sender has written down that its send has failed. */
+    const cleanedUp = (run: { id: string }) => expect.poll(async () => {
+      const { automaticSteeringSends = [], nativeSteeringCommands = [] } = (await t.runs()).find(row => row.id === run.id)!.resultJson as Record<string, Array<{ state: string }>>;
+      return [...automaticSteeringSends, ...nativeSteeringCommands].map(send => send.state);
+    }, { timeout: 15_000 }).toEqual(["rejected"]);
+    /** Anna's turn goes on to its end. Ben's own run then opens with his words and his answer, each once. */
+    async function bensRunHasBoth(answer: Awaited<ReturnType<typeof stoppedAnswer>>) {
+      const before = [await steered(), await answer.status(), await answer.moves()];
+      expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+      expect({ before, words: await delivered(), answer: await answer.told(), after: await answer.status() }, "taken along once, given back once, and then with his words")
+        .toEqual({ before: [[["Ben", "rejected"]], "held", 2], words: { steered: 1, opened: 1 }, answer: { steered: 1, opened: 1 }, after: "delivered" });
+    }
+
+    for (const [name, presses] of [["it went by itself", false], ["Ben pressed Steer", true]] as const) {
+      boxIt(`keeps the person's stopped answer when a call ends its place before its sender has cleaned up: ${name}`, async () => {
+        try {
+          const { run, answer, sender, refuse } = await openWithAnswer(presses), call = asks(run, "March");
+          await refuse();
+          expect(await call.answer).toMatchObject({ status: 201 });
+          expect(await madeFor()).toEqual([["March", "Anna"]]);
+          expect(await steered(), "the call has ended the place").toEqual([["Ben", "rejected"]]);
+          sender.go();
+          await cleanedUp(run);
+          await bensRunHasBoth(answer);
+        } finally { await untilPressed(false); }
+      }, 200_000);
+
+      boxIt(`keeps the person's stopped answer when its sender cleans up first: ${name}`, async () => {
+        try {
+          const { run, answer, sender, refuse } = await openWithAnswer(presses), call = held("transaction");
+          await refuse();
+          // The call has read the refusal, and hangs before it takes the locks.
+          const ends = settleFailedAcceptance(call.db, run.id);
+          await call.untilHeld();
+          sender.go();
+          await expect.poll(steered, { timeout: 15_000 }).toEqual([["Ben", "rejected"]]);
+          await cleanedUp(run);
+          call.go();
+          expect(await ends, "the place was gone").toBe(false);
+          await bensRunHasBoth(answer);
+        } finally { await untilPressed(false); }
+      }, 200_000);
+
+      boxIt(`keeps the person's stopped answer when a call and its sender end its place in the same moment: ${name}`, async () => {
+        try {
+          const { run, answer, sender, refuse } = await openWithAnswer(presses);
+          await refuse();
+          // The call holds the locks, and its write waits. The sender comes, and waits for the locks.
+          const ending = await holdWrites("run_identity_contexts", "new.status = 'rejected'", "update"), ends = settleFailedAcceptance(t.db, run.id);
+          await expect.poll(ending.waiting, { timeout: 15_000 }).toBe(1);
+          sender.go();
+          await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and wait_event <> 'advisory'`)).length, { timeout: 15_000 }).toBeGreaterThan(0);
+          await ending.release();
+          expect(await ends, "the call has ended the place").toBe(true);
+          await cleanedUp(run);
+          await ending.end();
+          await bensRunHasBoth(answer);
+        } finally { await untilPressed(false); }
+      }, 200_000);
+    }
+
+    boxIt("keeps the person's stopped answer when a call finds the first send's refusal while the message is on its way a second time", async () => {
+      const { run, answer } = await openWithAnswer(false), holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+      await t.refuseSteer();
+      await t.release("steer");
+      await cleanedUp(run);
+      expect([await steered(), await answer.status()]).toEqual([[["Ben", "rejected"]], "held"]);
+      // Now the model would take it. The message has its place and the answer again, and its sender still looks for files.
+      await rm(join(dirname(t.controller), "model/refuse-steer"));
+      await holder.execute(sql`begin`);
+      await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+      try {
+        void reconsiderQueuedCommentSteering(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId });
+        await expect.poll(steered, { timeout: 15_000 }).toEqual([["Ben", "pending"]]);
+        expect(await answer.status()).toBe("reserved");
+        expect(await settleFailedAcceptance(t.db, run.id), "the call has ended the place").toBe(true);
+        expect([await steered(), await answer.status()]).toEqual([[["Ben", "rejected"]], "held"]);
+      } finally { await holder.execute(sql`rollback`); await holder.$client.end(); }
+      await expect.poll(async () => ((await t.runs())[0]!.resultJson?.automaticSteeringSends as Array<{ state: string }>).map(send => send.state), { timeout: 15_000 }).toEqual(["rejected", "rejected"]);
+      expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
+      expect([await delivered(), await answer.told(), await answer.status(), await answer.moves()], "the model was asked once in Anna's turn").toEqual([{ steered: 1, opened: 1 }, { steered: 1, opened: 1 }, "delivered", 5]);
+    }, 200_000);
+
+    /** Given back, and taken along again. A press is tried again each second until the Runner is there, and gives the answer back each time. */
+    const takenAgain = async (answer: Awaited<ReturnType<typeof stoppedAnswer>>, presses = false) =>
+      expect([await answer.told(), await answer.status(), presses || await answer.moves()]).toEqual([{ steered: 1, opened: 0 }, "delivered", presses || 3]);
+    /** A sender that failed for certain has written that down. */
+    const givenUp = () => expect.poll(async () => ((await t.runs())[0]!.resultJson?.automaticSteeringSends as Array<{ state: string }>)[0]!.state, { timeout: 15_000 }).toBe("rejected");
+
+    for (const [name, presses] of [["it goes by itself", false], ["Ben pressed Steer", true]] as const) {
+      boxIt(`takes the person's stopped answer along when the other server dies before it has sent it: ${name}`, async () => {
+        await untilPressed(presses);
+        const other = await t.otherServer(), answer = await stoppedAnswer(), run = await annasTurn(other.wakeup);
+        const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+        await holder.execute(sql`begin`);
+        await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+        await writesBesideAnswer(run, presses);
+        await expect.poll(answer.status, { timeout: 30_000 }).toBe("reserved");
+        await dies(other);
+        await holder.execute(sql`rollback`);
+        await holder.$client.end();
+        expect([await steered(), await t.steers()]).toEqual([[["Ben", "pending"]], []]);
+        await dialled(() => takesOver(run));
+        await becomesBens(run);
+        await takenAgain(answer, presses);
+      }, 200_000);
+
+      boxIt(`takes the person's stopped answer along when its first sender fails after the run has another owner and before that one looks: ${name}`, async () => {
+        await untilPressed(presses);
+        const other = await t.otherServer(), answer = await stoppedAnswer(), run = await annasTurn(other.wakeup);
+        const first = await hangs(() => writesBesideAnswer(run, presses));
+        expect(await answer.status()).toBe("reserved");
+        const next = await claims(run);
+        await first.breaks();
+        // A press stays on record for whoever has the run, and its first sender writes nothing down.
+        await (presses ? new Promise(resolve => setTimeout(resolve, 3_000)) : givenUp()); // test-budget:allow-sleep: the first sender writes nothing down here, so there is nothing to wait for
+        await next.looks();
+        await becomesBens(run);
+        await takenAgain(answer, presses);
+      }, 200_000);
+
+      boxIt(`leaves the person's stopped answer with the next owner's send when its first sender fails after that: ${name}`, async () => {
+        await untilPressed(presses);
+        const other = await t.otherServer(), answer = await stoppedAnswer(), run = await annasTurn(other.wakeup);
+        const first = await hangs(() => writesBesideAnswer(run, presses));
+        try {
+          await t.hold("steer");
+          await dialled(() => takesOver(run));
+          await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+        } finally { await first.breaks(); }
+        await new Promise(resolve => setTimeout(resolve, 5_000)); // test-budget:allow-sleep: shows that the failed first sender moves nothing
+        expect([await steered(), await answer.told(), await answer.status()]).toEqual([[["Ben", "pending"]], { steered: 1, opened: 0 }, "reserved"]);
+        await t.release("steer");
+        await becomesBens(run);
+        await takenAgain(answer, presses);
+      }, 200_000);
+    }
+
+    for (const [name, looksFirst] of [["before it looks", false], ["after it has looked", true]] as const) boxIt(`takes the person's stopped answer along when the same server has taken the run over again, and its first sender fails ${name}`, async () => {
+      const answer = await stoppedAnswer(), run = await annasTurn(), first = await hangs(() => writesBesideAnswer(run, false));
+      expect(await answer.status()).toBe("reserved");
+      // What a server does when its lease of the run is over. It is still the same process when it takes the run again.
+      expect((await detachNativeSessionsForRestart([run.id], undefined, { ownerLost: true })).detachedRunIds).toEqual([run.id]);
+      const next = await claims(run);
+      if (looksFirst) await next.looks();
+      await first.breaks();
+      await givenUp();
+      if (!looksFirst) await next.looks();
+      await becomesBens(run);
+      await takenAgain(answer);
+    }, 200_000);
+
+    boxIt("brings the person's stopped answer once when its server has lost the run after it had sent it", async () => {
+      const other = await t.otherServer(), answer = await stoppedAnswer();
+      await t.hold("steer");
+      const run = await annasTurn(other.wakeup);
+      await writesBesideAnswer(run, false);
+      await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+      await dialled(() => takesOver(run));
+      // The first sender waits 10 s for the model's answer. Its server lives, and has lost the run.
+      await new Promise(resolve => setTimeout(resolve, 12_000)); // test-budget:allow-sleep: the first sender really waits 10 s for the answer
+      expect([await steered(), await answer.status()], "the model can have both").toEqual([[["Ben", "pending"]], "reserved"]);
+      await t.release("steer");
+      await becomesBens(run);
+      expect([await answer.told(), await answer.status(), await answer.moves()]).toEqual([{ steered: 1, opened: 0 }, "delivered", 1]);
     }, 200_000);
 
     boxIt("goes on here when the other server dies with the acceptance open", async () => {

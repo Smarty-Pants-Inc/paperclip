@@ -42,6 +42,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { isVerifiedPreDispatchTaskWaitRun } from "./heartbeat/run-failure-cause.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -205,6 +206,9 @@ type ProjectionState = {
    * remote environment, or a scheduled close in this process. Without one,
    * nothing settles the gate by itself, so Retry is the way forward. */
   cleanupSettling?: boolean;
+  /** A queued run is held because the previous run's in-process session
+   * cleanup requires operator attention (`nativeSessionCleanupBlock === "operator_required"`). */
+  predecessorCleanupRequired?: boolean;
   /** The fresh-continuation fallback is continuing this run's task (recorded,
    * not yet started) or will check it again at `nextCheckAt`. */
   freshContinuation?: { state: "continuing"; pendingSince?: number } | { state: "scheduled"; nextCheckAt: number; backoff?: boolean };
@@ -512,6 +516,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
   // Intentional Stop is not an unsuccessful attempt unless it stranded a
   // person-accepted confirmation card (which has no draft to re-send). This is
   // presentation only; physical containment and pending cleanup keep their
@@ -578,6 +583,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && Number.isFinite(interruptAt) && now - interruptAt < QUEUED_INTERRUPT_HANDOFF_GRACE_MS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
+  if (run.status === "queued" && input.predecessorCleanupRequired) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.",
+      },
+    };
+  }
   // Fork: a message or Retry waits for the start the server owes after a crash.
   if (crashStartWaitShown(issue, run, [wait, retryWait], now)) return { ...base, state: "working", canRetry: false, observedRunStartOwed: true };
   const waiting = input.waitingContinuation;
@@ -1390,6 +1406,8 @@ export async function taskInterruptionPresentations(
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
+      predecessorCleanupRequired: facts.run?.status === "queued"
+        && nativeSessionCleanupBlock({ companyId, issueId: facts.run.nativeIssueId ?? issue.id }) === "operator_required",
       aiAuthenticationRepaired: facts.run ? repairedAiAuth.repairedRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
       restoreHoldCandidate: restoreHoldCandidateIssueIds.has(issue.id),
       hasUnreconciledExecutionHold: facts.run ? unreconciledHoldRunKeys.has(`${issue.id}:${facts.run.id}`) : false,

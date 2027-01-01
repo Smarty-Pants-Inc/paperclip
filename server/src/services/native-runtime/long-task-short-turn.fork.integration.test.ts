@@ -7,7 +7,8 @@ import express from "express";
 import { expect, onTestFinished } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations } from "@paperclipai/db";
-import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt as nativeTest,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -41,6 +42,8 @@ const IN_STOPPED_TURN = "A person stopped the turn that carried these messages. 
 // Fork suite. A task with a long history keeps one provider conversation over many wakes. Real heartbeat, queue admission,
 // runnerd, PRP and run completion on a real database; the provider command is a proxy around the fake app server that
 // records the text of every turn the Runner starts. Each assertion reads that text: what the conversation was told.
+const realProcessIt = inParts(nativeTest, 2);
+
 describeEmbeddedPostgres("a long task's kept conversation is told only what is new (fork)", () => {
   const fixture = nativeRestartFixture();
 
@@ -881,6 +884,9 @@ child.on('exit', code => process.exit(code ?? 0));
     await t.failTurns(true);
     const mail = await t.say("Send the mail to the printer.");
     await t.wake(mail.id);
+    await t.drain();
+    // The server's own worker starts the task's next turn; this play runs without it.
+    await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
     await t.drain();
     await t.failTurns(false);
     expect((await t.runs()).at(-1)!.status).toBe("failed");

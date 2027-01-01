@@ -29,7 +29,6 @@ import {
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { SidebarSection } from "./SidebarSection";
-import { warmNewIssueDialog } from "./BoardDialogs";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { SidebarAgents } from "./SidebarAgents";
 import { SidebarProjects } from "./SidebarProjects";
@@ -196,8 +195,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
         <div className={primarySidebarStyles.group}>
           {/* New Task button aligned with nav items */}
           <button
-            onMouseEnter={warmNewIssueDialog}
-            onFocus={warmNewIssueDialog}
             onClick={() => openNewIssue()}
             data-slot="icon-button"
             className="flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-(length:--text-compact) font-medium text-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"

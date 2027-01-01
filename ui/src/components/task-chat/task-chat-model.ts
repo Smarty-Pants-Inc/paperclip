@@ -17,6 +17,8 @@ import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
   TaskBrowser,
@@ -294,6 +296,11 @@ export interface TaskChatToolItem {
   target?: string;
   /** Ours: `target` lists the call's raw arguments, because none of them names its subject. */
   targetIsArguments?: true;
+  /**
+   * What identifies the call for retry matching when its shown target does not: a Paperclip API call's raw
+   * operation, whose plain-words target can be shared by different operations. Never rendered.
+   */
+  retryIdentity?: string;
   /**
    * Task the call is about, when its input named one by UUID. Rows show the
    * task's identifier for it; the UUID itself is never rendered.
@@ -795,6 +802,7 @@ export type TaskChatItem =
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
   | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

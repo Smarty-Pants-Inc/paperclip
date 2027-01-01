@@ -9,7 +9,6 @@ import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { ObjectJournalConflictError } from "../object-byte-journal.js";
 import type { RunLogHandle, RunLogReadOptions, RunLogStore } from "../run-log-store.js";
-import { readArchivedRunLogExcerpts } from "../run-log-excerpts.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { canonicalNativeRunLogRedactionForms, redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
@@ -147,14 +146,12 @@ async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, l
   if (!newest || newest.seq <= lastLogged) return logBytes;
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, logStore: heartbeatRuns.logStore,
-    logRef: heartbeatRuns.logRef, logBytes: heartbeatRuns.logBytes, logSha256: heartbeatRuns.logSha256, logExcerptRef: heartbeatRuns.logExcerptRef,
+    logRef: heartbeatRuns.logRef, logBytes: heartbeatRuns.logBytes, logSha256: heartbeatRuns.logSha256,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
   if (!run) return logBytes;
   // Another read was first.
   if (run.logBytes !== logBytes) return run.logBytes;
   if (await reopenedDigest(db, companyId, agentId, runId, logBytes, newest.seq) === run.logSha256) return logBytes;
-  // The run's excerpts can be a reference into the closed log, which only its recorded size makes readable. The row gets the text.
-  const excerpts = await readArchivedRunLogExcerpts(run, { signal, store });
   const reopened = await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     // Fence the same seal under the event allocator's lock. The append reserves the sequence and
@@ -163,7 +160,6 @@ async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, l
       endedNativeRunLog(companyId, agentId, runId, logRef),
       eq(heartbeatRuns.logBytes, logBytes),
       sql`${heartbeatRuns.logSha256} is not distinct from ${run.logSha256}`,
-      sql`${heartbeatRuns.logExcerptRef} is not distinct from ${run.logExcerptRef === null ? null : JSON.stringify(run.logExcerptRef)}::jsonb`,
       sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
     )).for("no key update");
     if (!locked) return false;
@@ -176,7 +172,7 @@ async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, l
       message: "Reopened a short native run log",
       payload: { reason: REOPENED, oldLogBytes: logBytes, oldLogSha256: run.logSha256,
         lastLoggedSeq: lastLogged || null, newestSourceSeq: latest.seq },
-      runUpdate: { logBytes: null, logSha256: null, ...(excerpts ? { ...excerpts, logExcerptRef: null } : {}) },
+      runUpdate: { logBytes: null, logSha256: null },
     });
     return true;
   });

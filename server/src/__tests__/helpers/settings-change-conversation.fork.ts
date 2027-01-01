@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
-import { afterEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings,
   companySkillTestRuns, companySkillVersions, createDb,
   heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
@@ -38,6 +38,8 @@ export const ENV_KEY = "DEPLOY_TOKEN";
 export function settingsChangeFixture() {
   const fixture = nativeRestartFixture({});
   const cleanups: Array<() => Promise<void>> = [];
+  // No scheduler runs here, so the finished run itself starts what follows it (heartbeat/runtime-execution.ts).
+  beforeEach(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", "false"); });
   afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
   /** One provider program per open or recover; a turn on a held session runs in the program that is still up. */
@@ -192,9 +194,13 @@ export function settingsChangeFixture() {
     return { factory, turns, programs, gate };
   }
 
-  async function seed(options: { warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string; pluginWorkerManager?: HeartbeatServiceOptions["pluginWorkerManager"] } = {}) {
-    const { companyId, temporary } = fixture.current;
+  async function seed(options: { separateCompany?: boolean; warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string; pluginWorkerManager?: HeartbeatServiceOptions["pluginWorkerManager"] } = {}) {
+    const { temporary } = fixture.current;
     const db = createDb(temporary.connectionString, { maxConnections: 6 });
+    const companyId = options.separateCompany ? randomUUID() : fixture.current.companyId;
+    if (options.separateCompany) await db.insert(companies).values({
+      id: companyId, name: "Isolated settings", issuePrefix: `SET${companyId.slice(0, 8).toUpperCase()}`, requireBoardApprovalForNewAgents: false,
+    });
     const envKey = options.envKey ?? ENV_KEY;
     const agentId = randomUUID(), issueId = randomUUID(), projectId = randomUUID(), owner = randomUUID();
     const fake = provider(db, envKey);

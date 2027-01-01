@@ -4,14 +4,19 @@
 600-message, 300-run synthetic conversation. Completed runs have valid native
 assistant events; there are no model calls. It verifies recent-only startup,
 one backward page per upward gesture, delayed/error recovery, an unobscured latest reply, retained rows and
-drafts, Back, older links, one saved live message, and sending before the first upward scroll. The send check uses separate retained fixture files per browser project so queued board input cannot alter the main history dataset. The live-message check posts one reply with a temporary key for the fixture agent, then revokes it. It starts no agent execution. Delayed inline images verify both following the latest reply and retaining an unpinned reading anchor. Additional checks keep message paging available during a receipts outage and verify that successive pages request each newly revealed metadata id once and avoid rereading previously hydrated terminal streams. Native stream recovery still refreshes on retry, resume, mode change, or reconnect. The disposable board user dismisses the current optional announcement before the journeys.
+drafts, Back, older links, one saved live message, and sending before the first upward scroll. The send check uses separate retained fixture files per browser project so queued board input cannot alter the main history dataset. The live-message check posts one reply with a temporary key for the fixture agent, then tries to revoke it. If the creation response is lost, the spec looks up the key by its unique name. It reports a failed revoke. It starts no agent execution. Delayed inline images verify both following the latest reply and retaining an unpinned reading anchor. Additional checks keep message paging available during a receipts outage and verify that successive pages request each newly revealed metadata id once and avoid rereading previously hydrated terminal streams. Native stream recovery still refreshes on retry, resume, mode change, or reconnect. The disposable board user dismisses the current optional announcement before the journeys.
 
-Use a disposable loopback instance with Agent Chat enabled. The first seed needs
-its matching PostgreSQL URL, with a database name ending in `_test`:
+Use a disposable loopback instance in `local_trusted` mode with Agent Chat enabled;
+the spec does not sign in. The first seed needs the instance's PostgreSQL URL: a
+loopback host, a database name ending in `_test`, and no query or fragment. The
+database clients read `host`, `database` and other settings from the query. The
+spec checks any supplied URL before it changes server settings, even with a saved
+chat. Verify that the server uses the same disposable database. The URL check
+cannot verify the server's configuration:
 
 ```sh
 PAPERCLIP_ISSUE_PERF_BASE_URL=http://127.0.0.1:3221 \
-PAPERCLIP_CHAT_PERF_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:55503/fast_chat_preview_test \
+PAPERCLIP_CHAT_PERF_DATABASE_URL=postgres://paperclip@127.0.0.1:55503/fast_chat_preview_test \
   pnpm exec playwright test --config tests/perf/agent-chat/playwright.config.ts
 ```
 

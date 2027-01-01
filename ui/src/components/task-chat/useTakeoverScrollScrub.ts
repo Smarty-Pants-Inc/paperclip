@@ -1,3 +1,4 @@
+import { bindScrubLayout } from "@/lib/layout-flag";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { uiRefresh } from "@/lib/ui-refresh";
@@ -14,6 +15,7 @@ const BOTTOM_RESET_PX = 12;
 const TOUCH_DRAG_SLOP_PX = 4;
 const FOLD_AFTER_PX = 78;
 const BODY_FADE_FRACTION = 0.7;
+const BOUNDARY_MOMENTUM_COOLDOWN_MS = 400;
 // A question needs its header, one line of choices and its controls. Give the conversation at least as much room.
 const MIN_QUESTION_HEIGHT_PX = 144;
 const MIN_QUESTION_ROOM_PX = 2 * MIN_QUESTION_HEIGHT_PX;
@@ -92,28 +94,37 @@ function wheelDeltaPx(event: WheelEvent, scroller: HTMLElement): number {
   return event.deltaY * unit;
 }
 
-/**
- * Finds the nearest scrollable element from `start` up through and including
- * `boundary` that can still scroll in `deltaY`'s direction. Including
- * `boundary` ensures tall desktop takeover cards (`overflow-y-auto` on the
- * takeover section itself) scroll internally before forwarding to the thread.
- */
+type ScrollAbsorption = "descendant-scroll" | "descendant-boundary" | "boundary" | null;
+
+function isVerticallyScrollable(node: HTMLElement): boolean {
+  const style = window.getComputedStyle(node);
+  return (
+    (style.overflowY === "auto" || style.overflowY === "scroll") &&
+    node.scrollHeight > node.clientHeight + 1
+  );
+}
+
 function findAbsorbingScroller(
   start: EventTarget | null,
   boundary: HTMLElement,
   deltaY: number,
-): HTMLElement | null {
-  let node = start instanceof HTMLElement ? start : null;
+): ScrollAbsorption {
+  let node: HTMLElement | null =
+    start instanceof HTMLElement
+      ? start
+      : start instanceof Node
+        ? start.parentElement
+        : null;
   while (node) {
-    const style = window.getComputedStyle(node);
-    const canScrollY =
-      (style.overflowY === "auto" || style.overflowY === "scroll") &&
-      node.scrollHeight > node.clientHeight + 1;
-    if (canScrollY) {
+    if (isVerticallyScrollable(node)) {
       const atTop = node.scrollTop <= 0;
       const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
-      if ((deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom)) {
-        return node;
+      const canScrollInDirection = (deltaY < 0 && !atTop) || (deltaY > 0 && !atBottom);
+      if (node !== boundary) {
+        return canScrollInDirection ? "descendant-scroll" : "descendant-boundary";
+      }
+      if (canScrollInDirection) {
+        return "boundary";
       }
     }
     if (node === boundary) break;
@@ -377,6 +388,7 @@ export function useTakeoverScrollScrub({
     dockRef.current = dock;
     scrollerRef.current = scroller;
     thread.dataset.takeoverScrollScrub = "true";
+    const releaseLayout = bindScrubLayout(thread);
 
     // A phone question survives a send. Its spacer must give back the height of
     // the draft and the status line when they shrink, even in the original UI.
@@ -439,7 +451,7 @@ export function useTakeoverScrollScrub({
           const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
           restingDockHeightRef.current = spacer;
           thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
-          if (pinned) scroller.scrollTop = scroller.scrollHeight;
+          if (pinned) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
         }
         thread.style.setProperty("--task-composer-dock-height", `${Math.round(liveHeight) + otherHeight}px`);
         if (!resting) return;
@@ -557,11 +569,34 @@ export function useTakeoverScrollScrub({
       });
     };
 
+    let lastBoundaryScroll: { direction: -1 | 1; at: number } | null = null;
+
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.defaultPrevented) return;
       const deltaPx = wheelDeltaPx(event, scroller);
       if (deltaPx === 0) return;
-      if (findAbsorbingScroller(event.target, takeoverEl, deltaPx)) return;
+      const direction: -1 | 1 = deltaPx < 0 ? -1 : 1;
+      const absorbing = findAbsorbingScroller(event.target, takeoverEl, deltaPx);
+      if (absorbing === "descendant-boundary") {
+        event.preventDefault();
+        return;
+      }
+      if (absorbing) {
+        if (absorbing === "boundary") {
+          lastBoundaryScroll = { direction, at: Date.now() };
+        }
+        return;
+      }
+      if (
+        isVerticallyScrollable(takeoverEl) &&
+        lastBoundaryScroll &&
+        lastBoundaryScroll.direction === direction &&
+        Date.now() - lastBoundaryScroll.at < BOUNDARY_MOMENTUM_COOLDOWN_MS
+      ) {
+        lastBoundaryScroll.at = Date.now();
+        return;
+      }
+      lastBoundaryScroll = null;
       event.preventDefault();
       scroller.scrollTop += deltaPx;
     };
@@ -639,7 +674,7 @@ export function useTakeoverScrollScrub({
       measureResting();
       markMoreChoices();
       if (!restore) return;
-      if (wasPinned) scroller.scrollTop = scroller.scrollHeight;
+      if (wasPinned) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       else syncFromScroll(0, true);
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
@@ -675,6 +710,7 @@ export function useTakeoverScrollScrub({
       takeoverEl.removeEventListener("touchmove", onTouchMove);
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
+      releaseLayout?.();
       if (measureRoom) takeoverEl.style.removeProperty("--tc-takeover-room");
       clearInlineScrubStyles();
       dockRef.current = null;

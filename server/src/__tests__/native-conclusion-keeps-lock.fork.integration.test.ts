@@ -5,6 +5,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, controllerInstances, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { activeRunExecutions } from "../services/live-run-executions.js";
 import { settleIssueLock } from "../services/recovery/issue-lock-settlement.js";
 import { NATIVE_CONCLUSION_LIMIT_MS } from "../services/recovery/native-conclusion.fork.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -75,9 +76,12 @@ describeEmbeddedPostgres("a finished run's task while its server still writes th
   it("a server frees the task of its own run only once it no longer executes that run", async () => {
     const f = await finished({ boot: currentControllerBootId() });
     expect((await sweep(f, [f.runId])).freed).toBe(false);
-    // The settle of the ownership report does not know what this server executes.
-    await settleIssueLock(db, { companyId: f.companyId, issueId: f.issueId, owner: { kind: "run", runId: f.runId } } as never, { now: new Date(), proof: {} as never });
-    expect(await freed(f.issueId)).toBe(false);
+    // The settle of the ownership report looks at what this server executes, too.
+    activeRunExecutions.add(f.runId);
+    try {
+      await settleIssueLock(db, { companyId: f.companyId, issueId: f.issueId, owner: { kind: "run", runId: f.runId } } as never, { now: new Date(), proof: {} as never });
+      expect(await freed(f.issueId)).toBe(false);
+    } finally { activeRunExecutions.delete(f.runId); }
     expect((await sweep(f)).freed).toBe(true);
   });
 });

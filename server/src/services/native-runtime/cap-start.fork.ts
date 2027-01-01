@@ -1,6 +1,7 @@
 import { and, desc, eq, exists, gt, inArray, ne, sql, isNull } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
+import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { redactNativeResultText } from "../../redaction.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -76,10 +77,11 @@ async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, e
   if (question) return "hold";
   if (await hasUnstartedChildReport(tx, scope)) return "input";
   // Input that only a run started otherwise may take along starts nothing itself: the continuation takes it.
+  // An answer that its author's Stop holds starts nothing either, until that person's next message.
   const [wake] = await tx.execute(sql`select 1 from ${agentWakeupRequests}
     where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
       and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId}
-      and coalesce(payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb limit 1`);
+      and coalesce(payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb and ${notStopHeldAnswer} limit 1`);
   return wake ? "input" : null;
 }
 

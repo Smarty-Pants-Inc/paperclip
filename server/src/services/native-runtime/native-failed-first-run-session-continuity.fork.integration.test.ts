@@ -3,14 +3,15 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
-import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { requestTaskRetry } from "../task-retry.js";
 
@@ -183,12 +184,34 @@ child.on('exit', code => process.exit(code ?? 0));
     } });
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
       .orderBy(asc(heartbeatRuns.createdAt));
-    async function drain() {
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
-      // A provider killed mid-turn leaves a transport that cannot suspend; the run already failed on it.
-      for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
-      return runs();
+    async function drain(delivery?: "status" | "worker") {
+      try {
+        if (delivery === "worker") {
+          // No manual dispatch on this path. The controller must deliver the retry exactly once.
+          expect(process.env.HEARTBEAT_SCHEDULER_ENABLED).not.toBe("false");
+          const errors: unknown[] = [];
+          const worker = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+          try {
+            await heartbeat.registerQueuedRunDispatchWork(worker, () => true).ready;
+            await heartbeat.registerDeferredReceiptWork(worker, () => true).ready;
+            await waitForCondition("the status worker's retry", async () => (await runs())[1]?.status === "succeeded", 60_000);
+          } finally {
+            await worker.stop();
+          }
+          expect(errors).toEqual([]);
+        } else {
+          await heartbeat.resumeQueuedRuns();
+          if (delivery === "status") {
+            await heartbeat.drainActiveRunExecutions();
+            await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+          }
+        }
+        await heartbeat.drainActiveRunExecutions();
+        return await runs();
+      } finally {
+        // A provider killed mid-turn leaves a transport that cannot suspend; the run already failed on it.
+        for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
+      }
     }
     const pointer = async () => (await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.agentId, agentId),
       eq(agentTaskSessions.taskKey, issueId))))[0] ?? null;
@@ -241,7 +264,13 @@ child.on('exit', code => process.exit(code ?? 0));
 
   realProcessIt("a native status retry continues the session of a first run whose accepted result failed", async () => {
     const t = await firstRun("fail");
-    const [first, retry] = await t.drain();
+    const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    expect(await holds()).toEqual([]);
+    const completed = await t.drain("worker");
+    // Check history, not just active rows: even a transient escalation is wrong.
+    expect(await holds()).toEqual([]);
+    expect(completed).toHaveLength(2);
+    const [first, retry] = completed;
     expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
     expect(await t.coordinator(first!.id)).toMatchObject({ phase: "committed" });
     // The status decision keeps the work and schedules the task's retry from the failed run's own commit. A retry
@@ -256,6 +285,50 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(retry).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
     expect(retry!.resultJson?.configFreshness).toMatchObject({ session: { reset: false, taskSessionReused: true } });
     expect(await t.opens()).toEqual(["thread/start:-", "fail", "thread/resume:codex-thread-1"]);
+  }, 120_000);
+
+  realProcessIt("one board action remains due when the scheduled retry is cancelled before admission", async () => {
+    const t = await firstRun("fail");
+    const scope = { companyId: t.companyId, issueId: t.issueId };
+    const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    const initial = await t.drain();
+    expect(initial).toMatchObject([{ status: "failed" }]);
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+    expect(await holds()).toEqual([]);
+    // A terminal dispatch refusal after release, not a person's Stop or an
+    // explicit replacement. No later run takes over the failed turn's work.
+    const cancelled = await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
+      eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.agentId, t.agentId),
+      eq(agentWakeupRequests.status, "queued"), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+      sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusRetry,sourceRunId}' = ${initial[0]!.id}`,
+    )).returning({ id: agentWakeupRequests.id });
+    expect(cancelled).toHaveLength(1);
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope);
+    expect(await t.runs()).toHaveLength(1);
+    expect(await holds()).toMatchObject([{ kind: "stranded_assigned_issue", status: "active", ownerType: "board",
+      evidence: { latestRunId: initial[0]!.id } }]);
+  }, 120_000);
+
+  realProcessIt.each([true, false])("the status worker settles only its own earlier stranded action (same source: %s)", async sameSource => {
+    const t = await firstRun("fail");
+    // Stop between release and worker admission, as on upgrade from a writer
+    // that raised a board action before the scheduled retry was consumed.
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    const initial = await t.runs();
+    expect(initial).toMatchObject([{ status: "failed" }]);
+    const first = initial[0]!;
+    const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    expect(await holds()).toEqual([]);
+    const latestRunId = sameSource ? first.id : randomUUID();
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId,
+      kind: "stranded_assigned_issue", cause: "stranded_assigned_issue", ownerType: "board", status: "active",
+      previousOwnerAgentId: t.agentId, returnOwnerAgentId: t.agentId, fingerprint: `stranded:${latestRunId}`,
+      evidence: { latestRunId }, nextAction: "Review the failed turn" });
+    expect(await t.drain("worker")).toMatchObject([{ id: first.id, status: "failed" },
+      { status: "succeeded", nativeSessionId: first.nativeSessionId }]);
+    expect(await holds()).toMatchObject([sameSource ? { status: "resolved", outcome: "restored" } : { status: "active" }]);
   }, 120_000);
 
   realProcessIt("a first run that the executor ends after its resumes are used up saves its own session", async () => {
@@ -299,7 +372,7 @@ child.on('exit', code => process.exit(code ?? 0));
   realProcessIt.each([false, true])(
     "on an organization AI key, a failed first run publishes its conversation's audience record (read as its person: %s)", async readAsPerson => {
       const t = await firstRun("fail", "ok", { readAsPerson });
-      const [first, retry] = await t.drain();
+      const [first, retry] = await t.drain("status");
       expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed", responsibleUserId: t.owner });
       // When the status decision schedules the retry, the row names the session with who it was for, and whether it read as them.
       expect((await t.probes()).find(probe => probe.moment === "decision:run_failed_partial_evidence_preserved")).toMatchObject({
@@ -317,7 +390,7 @@ child.on('exit', code => process.exit(code ?? 0));
   ] as const)("on an organization AI key, another person's next run %s a failed first run's conversation (read as its person: %s)",
     async (_outcome, readAsPerson) => {
       const t = await firstRun("fail", "ok", { readAsPerson });
-      const [first] = await t.drain();
+      const [first] = await t.drain("status");
       const runs = await t.wakeAsNextPerson();
       const next = runs.at(-1)!;
       // That run is the other person's, through the product's own wake, claim and session preparation.

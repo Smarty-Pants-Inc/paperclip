@@ -516,7 +516,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       replies: "Beans north, peas south, water at seven, all in blue.", owed: [] });
   }, 120_000);
 
-  it("the person answers the card and then stops the turn: the answer still starts the next one, and only what waited goes back to the person", async () => {
+  it("the person answers the card and then stops the turn: the answer waits for their next message and comes with it, and only what waited goes back to the person", async () => {
     const f = await chat();
     let returned: unknown;
     script = async turn => {
@@ -532,9 +532,16 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       await turn.final("Stopped.");
     };
     await f.send("Where do the beans go?");
+    await f.settledFrom(1);
+    expect({ returned, turns: turns.length, waiting: await f.waiting() }).toEqual({ returned: [], turns: 1, waiting: 1 });
+    // The press above is dated a second ahead, and only a message sent after it brings the answer.
+    await waitForCondition("the press to lie behind", async () => (await db.execute<{ over: boolean }>(sql`select bool_and(held_at < now()) as over from issue_question_response_deliveries
+      where company_id = ${f.companyId}`))[0]!.over, 5_000);
+    await f.send("Go on, please.");
     await waitForCondition("the answer's reply", async () => (await f.replies()).includes("Blue it is."), 40_000);
     await f.settled();
-    expect({ returned, turns: turns.length, waiting: await f.waiting() }).toEqual({ returned: [], turns: 2, waiting: 0 });
+    const opening = turns[1]!.opening;
+    expect({ turns: turns.length, answer: opening.includes("Which colour?: Blue"), note: opening.includes("already answered this card") }).toEqual({ turns: 2, answer: true, note: false });
   }, 120_000);
 
   it.each([["fell", "the answer to its question"], ["fell", "a message"], ["fell", "a cancel of its question and then a message"],
@@ -808,7 +815,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const open = async () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`));
     let most = 0, watching = true;
     const watch = (async () => { while (watching) { most = Math.max(most, (await open()).length); await new Promise(resolve => setTimeout(resolve, 50)); } })();
-    const heard = (words: string) => turns.slice(1).filter(turn => turn.opening.includes(words)).length, blue = `"interactionId":"${card!.id}"`;
+    const heard = (words: string) => turns.slice(1).filter(turn => turn.opening.includes(words)).length, blue = stop ? "Which colour?: Blue" : `"interactionId":"${card!.id}"`;
     /** The time to the next try is over at once. */
     const tries = async () => { for (const end = Date.now() + 40_000; Date.now() < end;) {
       const rows = await open();
@@ -826,12 +833,18 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       word.resolve(); sandboxes.says = null;
       await tries();
       sandboxes.refuses = 0;
-      if (!heard(blue)) { await f.send("Are you there?"); await tries(); }
-      expect({ most, answer: heard(blue), message: stop ? 1 : heard("And the peas?"), waiting: await f.waiting(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, stop ? [] : [message]) })
+      if (stop) {
+        // The stopped answer doesn't go to the agent by itself. It waits for the person's next message.
+        expect({ heard: heard(blue), waiting: await f.waiting(), open: await open() }).toEqual({ heard: 0, waiting: 1, open: [] });
+        await f.send("Are you there?");
+        await tries();
+      }
+      // A Stop holds the answer until the person's next message. Its receipt closes on the Runner's report of the opening it sent, which this stand-in doesn't give.
+      expect({ most, answer: heard(blue), message: stop ? 1 : heard("And the peas?"), waiting: stop ? 0 : await f.waiting(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, stop ? [] : [message]) })
         .toEqual({ most: 1, answer: 1, message: 1, waiting: 0, unanswered: [] });
       // The turn before the answer's own knows of it.
       const told = turns.map(turn => turn.opening.includes("already answered this card") && turn.opening.includes("Which colour?"));
-      expect(stop ? told.slice(0, 1) : told).toEqual(stop ? [false] : [false, true, false]);
+      expect(told).toEqual(stop ? [false, false] : [false, true, false]);
     } finally { watching = false; await watch; }
   }, 150_000);
 

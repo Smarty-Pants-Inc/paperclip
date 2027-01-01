@@ -972,6 +972,15 @@ enum AmbiguousTurnMessage {
     ReconciledNeedsStart { provider_turn_id: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBootstrapTiming {
+    pub spawn_ms: u64,
+    pub initialize_ms: u64,
+    pub thread_open_ms: u64,
+    pub thread_read_ms: u64,
+    pub total_ms: u64,
+}
+
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
@@ -1034,6 +1043,7 @@ pub struct CodexProvider {
     last_receive_timed_out: bool,
     /// Diagnostic only: when the provider last wrote a stdout line.
     last_stdout_at: Option<std::time::Instant>,
+    bootstrap_timing: Option<CodexBootstrapTiming>,
     /// Fork: the last read of a completed turn's late reports ended because they kept coming, not because one was unsafe.
     completed_tail_not_quiet: bool,
     /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
@@ -1384,6 +1394,7 @@ impl CodexProvider {
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
         }
+        let bootstrap_started_at = std::time::Instant::now();
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
@@ -1467,6 +1478,7 @@ impl CodexProvider {
                 return Err(error);
             }
         };
+        let spawn_ms = bootstrap_started_at.elapsed().as_millis() as u64;
         if let Err(error) = observe(ProviderStartupObservation::Spawned {
             process_id: process.id(),
             process_group_id: process.process_group_id(),
@@ -1544,12 +1556,14 @@ impl CodexProvider {
             last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            bootstrap_timing: None,
             completed_tail_not_quiet: false,
             start_deadline,
             start_stop,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
+            let initialize_started_at = std::time::Instant::now();
             let initialized = provider
                 .request_classified_until(
                     "initialize",
@@ -1568,6 +1582,7 @@ impl CodexProvider {
                 )
                 .map_err(ProviderRequestError::into_inner)?;
             provider.send_frame(&json!({"method": "initialized"}))?;
+            let initialize_ms = initialize_started_at.elapsed().as_millis() as u64;
 
             let mut params = json!({
                 "cwd": config.cwd,
@@ -1632,9 +1647,11 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            let thread_open_started_at = std::time::Instant::now();
             let opened = provider
                 .request_classified_until(method, params, startup_deadline)
                 .map_err(ProviderRequestError::into_inner)?;
+            let thread_open_ms = thread_open_started_at.elapsed().as_millis() as u64;
             provider.thread_id = opened
                 .pointer("/thread/id")
                 .or_else(|| opened.get("threadId"))
@@ -1662,9 +1679,12 @@ impl CodexProvider {
                 .filter(|value| !value.is_empty() && value.len() <= 240)
                 .map(str::to_owned);
 
+            let mut thread_read_ms = 0u64;
             if resume_thread_id.is_some() {
                 stage = ProviderStartupStage::ThreadRead;
+                let thread_read_started_at = std::time::Instant::now();
                 let snapshot = provider.read_thread()?;
+                thread_read_ms = thread_read_started_at.elapsed().as_millis() as u64;
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
@@ -1674,6 +1694,13 @@ impl CodexProvider {
                     None
                 };
             }
+            provider.bootstrap_timing = Some(CodexBootstrapTiming {
+                spawn_ms,
+                initialize_ms,
+                thread_open_ms,
+                thread_read_ms,
+                total_ms: bootstrap_started_at.elapsed().as_millis() as u64,
+            });
             Ok(())
         })();
         if let Err(error) = initialized_result {
@@ -1728,6 +1755,10 @@ impl CodexProvider {
 
     pub fn observed_model(&self) -> Option<&str> {
         self.observed_model.as_deref()
+    }
+
+    pub(crate) fn take_bootstrap_timing(&mut self) -> Option<CodexBootstrapTiming> {
+        self.bootstrap_timing.take()
     }
 
     pub(crate) fn take_provider_trace_frame_id(&mut self) -> Option<u64> {

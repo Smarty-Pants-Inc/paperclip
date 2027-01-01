@@ -12,6 +12,7 @@ import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failu
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
+import { answerCustody, heldAndNotSettled } from "../question-response-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
@@ -37,6 +38,10 @@ import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
@@ -675,6 +680,7 @@ export type StrandedRecoveryCause =
   | "codex_output_inactivity_monitor"
   | "workspace_validation_failed"
   | "configuration_incomplete"
+  | "dot_remote_workspace_access_unavailable"
   | "native_session_interrupted"
   | "native_runner_process_exited"
   | "provider_transport_failed"
@@ -734,6 +740,8 @@ function recoveryCauseTitle(cause: StrandedRecoveryCause) {
       return "workspace validation failed";
     case "configuration_incomplete":
       return "configuration incomplete";
+    case "dot_remote_workspace_access_unavailable":
+      return "dot workspace access unavailable";
     case "execution_review_participant_recovery":
       return "reviewer recovery failed";
     case "provider_quota":
@@ -966,6 +974,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
   CLAUDE_CODE_VERSION_FAILURE,
+  "dot_remote_workspace_access_unavailable",
   "agent_not_invokable",
   "agent_not_found",
   "budget_blocked",
@@ -1004,6 +1013,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // A low-trust secret binding denial repeats until a person changes the
   // agent's secrets or its trust preset.
   "binding_not_allowed",
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,
 ]);
 
@@ -1051,7 +1062,8 @@ export function classifyAdapterFailureForRecovery(
   // An engine prerequisite cannot be repaired by asking the same unavailable
   // engine to retry. Use the existing configuration-blocker path.
   if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
-      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE) {
+      || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE
+      || latestRun.errorCode === "dot_remote_workspace_access_unavailable") {
     return { kind: "configuration_incomplete" };
   }
   if (
@@ -2515,7 +2527,7 @@ export function recoveryService(
         and(
           eq(issueThreadInteractions.companyId, companyId),
           eq(issueThreadInteractions.issueId, issueId),
-          inArray(issueThreadInteractions.status, ["accepted", "answered"]),
+          inArray(issueThreadInteractions.status, ["accepted", "answered"]), sql`not ${heldAndNotSettled}`,
           inArray(issueThreadInteractions.continuationPolicy, [
             "wake_assignee",
             "wake_assignee_on_accept",
@@ -3500,6 +3512,8 @@ export function recoveryService(
         })
         .returning()
         .then((rows) => rows[0]!);
+      if (input.latestRun) await answerCustody.inherit(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+        agentId: input.agentId, runId: scheduledRun.id }, input.latestRun.id);
       await tx
         .update(agentWakeupRequests)
         .set({ runId: scheduledRun.id, updatedAt: now })
@@ -4090,6 +4104,8 @@ export function recoveryService(
               })
               .returning()
               .then((rows) => rows[0]!);
+            if (input.latestRun) await answerCustody.inherit(tx, { companyId: input.issue.companyId, issueId: input.issue.id,
+              agentId, runId: run.id }, input.latestRun.id);
             await tx
               .update(agentWakeupRequests)
               .set({ runId: run.id, updatedAt: now })
@@ -8133,7 +8149,15 @@ export function recoveryService(
       // newer terminal status. Do not test claim ownership using the old status.
       const owner = originalOwner ? { ...originalOwner,
         status: runStatusById.get(originalOwner.id) ?? originalOwner.status } : undefined;
+      const taskClosed = issue.status === "done" || issue.status === "cancelled";
       if (owner && isExplicitContinuationRetryClaim(issue, owner)) {
+        // The server still finishing this run plans its next start itself, then
+        // re-enters this policy. Settling first gives up the task before that.
+        const settlingUntil = taskClosed ? null : await terminalRunSettlingUntil(issue.companyId, owner.id, owner);
+        if (settlingUntil) {
+          opts?.onDeferredDeadline?.(settlingUntil.getTime());
+          continue;
+        }
         // A terminal row can still own cleanup and a pending bounded retry.
         // Re-enter the same policy rather than erasing its exact-owner proof.
         // That policy handles pending cleanup, newer input, and final denial.
@@ -8146,7 +8170,6 @@ export function recoveryService(
       ) {
         continue;
       }
-      const taskClosed = issue.status === "done" || issue.status === "cancelled";
       if (!taskClosed && [issue.checkoutRunId, issue.executionRunId]
         .some(runId => runId !== null && pendingResumeRunIds.has(runId))) {
         continue;

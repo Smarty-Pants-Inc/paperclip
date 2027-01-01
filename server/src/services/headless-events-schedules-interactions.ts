@@ -52,6 +52,7 @@ import {
   authorizationService,
   issueReadSqlCondition,
   primaryAgentOwners,
+  primaryAgentProtectionOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
 } from "./authorization.js";
@@ -78,6 +79,7 @@ import {
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { withholdHeldAnswers } from "./held-answer-reads.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -290,10 +292,11 @@ export async function askOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
@@ -537,10 +540,11 @@ export async function confirmOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
@@ -1235,7 +1239,7 @@ export async function createSchedule(
       await assertIssueChannelScopeAccess(tx, issue, actor);
       await opts.assertMayPostToIssue?.(issue.id);
       if (actor.agentId && issue.conversationAgentId && actor.agentId !== issue.conversationAgentId) {
-        const owners = await primaryAgentOwners(tx, companyId, issue.conversationAgentId);
+        const owners = await primaryAgentProtectionOwners(tx, companyId, issue.conversationAgentId);
         if (owners.length) {
           if (!owners.some(owner => owner.userId === issue.conversationUserId)
               || effectiveAuthActor.agentId !== actor.agentId || !effectiveAuthActor.runId) {
@@ -1606,7 +1610,7 @@ async function scheduledPostConversationRefusal(
       ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
         companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  const owners = await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId);
+  const owners = await primaryAgentProtectionOwners(tx, issue.companyId, issue.conversationAgentId);
   // A checked reminder must not become an ordinary post when the recipient changes
   // primary agents. Include all creation records so a duplicate cannot grant delivery.
   const created = row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
@@ -1618,7 +1622,9 @@ async function scheduledPostConversationRefusal(
   if (owners.length === 0 && created.length < 2 && !created[0]?.runId) return null;
   const ownersOwnChat = owners.some(owner => owner.userId === issue.conversationUserId);
   if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
-  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId) {
+  // Another agent's post also needs the chat's person to be an active owner now; a suspended or pending owner only protects.
+  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
+    && (await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId)).some(owner => owner.userId === issue.conversationUserId)) {
     const proof = created.length === 1 ? created[0] : null;
     if (proof?.actorType === "agent" && proof.actorId === row.authorAgentId && proof.runId) {
       if (proof.details?.forChatOwner === true) {
