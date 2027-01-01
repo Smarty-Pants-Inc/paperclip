@@ -11,7 +11,9 @@ import { activityLog, agents, agentWakeupRequests, approvals, assets, authUsers,
 import { createWakeQueue, handOverWaitingStarts, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, readBoardQueuedComments, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { toEnvironmentLease } from "../services/environments.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
-import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { readNativeMonitorDelivery, readNativeMonitorSource } from "../services/native-runtime/native-monitor-delivery.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
@@ -26,6 +28,7 @@ import { createStorageService } from "../storage/service.js";
 import { waitForCondition } from "./helpers/native-restart.js";
 import { issueService } from "../services/issues.js";
 import { claimFirstTurnQueuedInput, type FirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { ensureSteeredWakeRelease, pendingSteeredWakeReleases } from "../services/pending-steered-wake-release.js";
@@ -332,12 +335,27 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.owners()).toEqual({ runs: 1, waiting: 0 });
   });
 
-  async function lostSteer(outcome: "installed" | "stopped" | "unread") {
-    const f = await lost({ running: true, steered: true });
+  async function addBoardOwner(companyId: string) {
+    await db.insert(authUsers).values({ id: "sam", name: "Sam", email: "sam@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalId: "sam", principalType: "user", status: "active", membershipRole: "owner" });
+  }
+
+  type Watch = { id: string; name: string; at: string };
+  async function lostSteer(outcome: "installed" | "stopped" | "unread", watch?: Watch) {
+    const f = await lost({ running: true, steered: true, owner: watch ? "sam" : undefined });
     const now = new Date();
     await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, f.wakeId));
     if (outcome === "installed") await installed(f);
-    await f.ends(f.first, "failed", { queuedSteeringAcknowledgements: { [f.messageId]: {
+    if (watch) {
+      const { companyId, agentId, taskId: issueId, first: runId } = f;
+      await addBoardOwner(companyId);
+      await db.insert(issues).values({ id: watch.id, companyId, identifier: watch.name, title: "Source", status: "in_progress" });
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(),
+        monitor: { nextCheckAt: watch.at, notes: "Check the result", wakeWhen: [watch.name] } } });
+    }
+    const prior = watch ? (await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.first)))[0]?.result : null;
+    await f.ends(f.first, "failed", { ...prior, queuedSteeringAcknowledgements: { [f.messageId]: {
       status: "acknowledged", queueId: f.wakeId, turnId: `turn-of-${f.first}`, afterEventSeq: 1, acknowledgedAt: now.toISOString() } },
       ...(outcome === "stopped" ? { personStop: { requestedAt: now.toISOString(), userId: "sam" } } : {}) });
     return f;
@@ -453,9 +471,9 @@ const support = await getEmbeddedPostgresTestSupport();
     onTestFinished(() => { vi.unstubAllEnvs(); });
   }
 
-  async function finishedTaskTurn(copied = true) {
+  async function finishedTaskTurn(copied = true, watch?: Watch) {
     queueOnApi();
-    const f = await lostSteer(copied ? "installed" : "unread");
+    const f = await lostSteer(copied ? "installed" : "unread", watch);
     const { companyId, taskId: issueId, agentId, first: runId } = f;
     const turnId = `turn-of-${runId}`;
     await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, eventType: "item.completed", sourceEventId: randomUUID(),
@@ -465,8 +483,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await ensureSteeredWakeRelease(db, { companyId, runId });
     expect(await pendingSteeredWakeReleases(db, { companyId })).toHaveLength(1);
     await db.update(issues).set({ executionRunId: null, responsibleUserId: "sam" }).where(eq(issues.id, issueId));
-    await db.insert(authUsers).values({ id: "sam", name: "Sam", email: "sam@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
-    await db.insert(companyMemberships).values({ companyId, principalId: "sam", principalType: "user", status: "active", membershipRole: "owner" });
+    if (!watch) await addBoardOwner(companyId);
     await db.update(companies).set({ defaultResponsibleUserId: "sam" }).where(eq(companies.id, companyId));
     await db.update(agents).set({ status: "idle", adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('checked')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));
@@ -536,6 +553,59 @@ const support = await getEmbeddedPostgresTestSupport();
     return at;
   }
 
+  async function interruptMonitorClear(check: () => Promise<unknown>) {
+    await db.execute(sql`create function refuse_clear() returns trigger language plpgsql as $$
+      begin if new.monitor_next_check_at is null then raise exception 'test interrupted clear'; end if; return new; end $$`);
+    await db.execute(sql`create trigger refuse_clear before update of monitor_next_check_at on issues
+      for each row execute function refuse_clear()`);
+    try { await check(); }
+    finally {
+      await db.execute(sql`drop trigger refuse_clear on issues`);
+      await db.execute(sql`drop function refuse_clear()`);
+    }
+  }
+
+  it.each(["deferred", "already queued", "release before tick", "failed event clear"])(
+    "a watched task closes after Check now saved a file-held booking: %s", async mode => {
+      const at = new Date(Date.now() + 600_000).toISOString();
+      const watch = { id: randomUUID(), name: `T${randomUUID().slice(0, 8).toUpperCase()}-1`, at };
+      const f = await finishedTaskTurn(true, watch);
+      const { companyId, taskId, agentId } = f;
+      const api = board(companyId);
+      await interruptMonitorClear(async () => api.post(`/api/issues/${taskId}/monitor/check-now`).send({}).expect(500));
+      const checks = async () => (await f.receipts()).filter(w => w.reason === "issue_monitor_due");
+      const [saved] = await checks();
+      expect(saved?.status).toBe("deferred_issue_execution");
+      if (mode === "already queued") await sweep(companyId);
+      await api.patch(`/api/issues/${watch.id}`).send({ status: "done" }).expect(200);
+      const current = async () => (await db.select().from(issues).where(eq(issues.id, taskId)))[0]!;
+      expect((await current()).monitorNextCheckAt!.getTime()).toBeLessThan(Date.parse(at));
+      if (mode === "release before tick") await sweep(companyId);
+      if (mode === "failed event clear") await interruptMonitorClear(() => f.heartbeat.tickIssueMonitors());
+      const tick = new Date(Date.now() + 360_000);
+      await Promise.all([f.heartbeat.tickIssueMonitors(tick), heartbeatService(db).tickIssueMonitors(tick)]);
+      await sweep(companyId);
+      expect((await current()).monitorNextCheckAt).toBeNull();
+      vi.unstubAllEnvs();
+      const controller = heartbeatService(db);
+      await controller.resumeQueuedRunsForAgent(companyId, agentId);
+      await controller.drainActiveRunExecutions();
+      const runs = (await f.next()).filter(row => row.context?.wakeReason === "issue_monitor_due");
+      const event = { monitorEvent: watch.name + " is done.", monitorBookedFor: at };
+      console.log("OBS watched check", mode, JSON.stringify(runs.map(run => [run.status, !!run.startedAt, run.context?.monitorEvent])));
+      expect(runs).toMatchObject([{ wake: saved!.id, status: "succeeded", startedAt: expect.any(Date),
+        context: { ...event, nextCheckAt: at, manualTrigger: true } }]);
+      const delivered = await checks();
+      expect(delivered).toMatchObject([{ id: saved!.id, idempotencyKey: `issue-monitor:${taskId}:${at}`,
+        payload: { ...event, nextCheckAt: at, _paperclipWakeContext: event } }]);
+      const runId = delivered[0]!.runId!;
+      expect(await readNativeMonitorSource(db, { companyId, issueId: taskId, runId })).toBe(f.first);
+      expect(await readNativeMonitorDelivery(db, { companyId, issueId: taskId, runId: f.first }))
+        .toEqual({ wakeId: saved!.id, successorRunId: runId });
+      const payload = await buildPaperclipWakePayload({ db, companyId, contextSnapshot: runs[0]!.context! });
+      expect(renderPaperclipWakePrompt(payload)).toContain(event.monitorEvent);
+    }, 90_000);
+
   it.each(["different notes", "same notes", "replace after failed clear", "reclaim after failed clear"])(
     "Check now and a second booking at the same instant: %s", async mode => {
       const f = await finishedTaskTurn();
@@ -560,15 +630,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const first = "Check March", second = mode === "different notes" ? "Check April" : first;
       await book(first);
       if (mode.endsWith("failed clear")) {
-        await db.execute(sql`create function refuse_clear() returns trigger language plpgsql as $$
-          begin if new.monitor_next_check_at is null then raise exception 'test interrupted clear'; end if; return new; end $$`);
-        await db.execute(sql`create trigger refuse_clear before update of monitor_next_check_at on issues
-          for each row execute function refuse_clear()`);
-        try { await api.post(path + "/monitor/check-now").send({}).expect(500); }
-        finally {
-          await db.execute(sql`drop trigger refuse_clear on issues`);
-          await db.execute(sql`drop function refuse_clear()`);
-        }
+        await interruptMonitorClear(async () => api.post(path + "/monitor/check-now").send({}).expect(500));
         expect((await current()).monitorNextCheckAt).toEqual(at);
       } else {
         await api.post(path + "/monitor/check-now").send({}).expect(200);

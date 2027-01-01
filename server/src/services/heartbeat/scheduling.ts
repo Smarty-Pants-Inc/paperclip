@@ -445,7 +445,7 @@ export function createHeartbeatScheduling(
         sql`${agentWakeupRequests.payload}->>'issueId' = ${input.claimed.id}`,
         sql`${agentWakeupRequests.status} <> 'skipped'`)).limit(1);
     let saved = false;
-    const prior = accepted ?? await savedMonitorStart(input.claimed, input.claimed.assigneeAgentId!, input.scheduledAtIso, recoveryKey);
+    const prior = accepted ?? await savedMonitorStart(input.claimed, input.claimed.assigneeAgentId!, "issue-monitor-recovery", input.monitor);
     const wake = prior ?? await enqueueWakeup(input.claimed.assigneeAgentId!, {
       onDeferredIssueWake: reason => { saved = reason === "steered_task_wait"; },
       issueStateGuard: { statuses: [input.claimed.status], assigneeAgentId: input.claimed.assigneeAgentId!,
@@ -742,12 +742,20 @@ export function createHeartbeatScheduling(
   // A scheduler can die after committing a deferred start and before consuming its
   // booking. Reclaiming the issue row serializes with admission. The saved request
   // still owns that check, even if the release worker has already promoted it.
-  async function savedMonitorStart(claimed: IssueMonitorDispatchRow, agentId: string, at: string, key: string) {
+  async function savedMonitorStart(claimed: IssueMonitorDispatchRow, agentId: string,
+    kind: "issue-monitor" | "issue-monitor-recovery", monitor: IssueExecutionMonitorPolicy | null) {
+    // A watched event moves the deadline, not the booking. Check both possible
+    // admission times, keeping each key paired with its own locked time proof.
+    const bookedFor = monitor?.wakeBooking?.event ? parseMonitorDate(monitor.wakeBooking.bookedFor) : null;
+    const at = (date: Date) => and(
+      eq(agentWakeupRequests.idempotencyKey, `${kind}:${claimed.id}:${date.toISOString()}`),
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,monitorNextCheckAt}' = ${date.toISOString()}`,
+    );
     const [saved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.idempotencyKey, key), sql`${agentWakeupRequests.payload}->>'issueId' = ${claimed.id}`,
+      or(at(claimed.monitorNextCheckAt!), bookedFor ? at(bookedFor) : undefined),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${claimed.id}`,
       sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'steered_task_wait'`,
-      sql`${agentWakeupRequests.payload}#>>'{executionWait,monitorNextCheckAt}' = ${at}`,
       // A reclaimed booking retains its ID. A new one never matches an older
       // receipt, including one saved before IDs were recorded.
       sql`${agentWakeupRequests.payload}#>>'{executionWait,monitorBookingId}' is not distinct from ${monitorBookingId(claimed)}::text`,
@@ -831,7 +839,7 @@ export function createHeartbeatScheduling(
       : {};
 
     const bookingKey = `issue-monitor:${claimed.id}:${scheduledAtIso}`;
-    const savedStart = await savedMonitorStart(claimed, targetAgentId, scheduledAtIso, bookingKey);
+    const savedStart = await savedMonitorStart(claimed, targetAgentId, "issue-monitor", monitor);
     // A retry may already be past the timeout. Do not issue a second, recovery
     // wake for a check that was accepted before that deadline.
     if (clearReason && !savedStart) {

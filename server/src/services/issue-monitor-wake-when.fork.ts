@@ -99,9 +99,10 @@ export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
       and agents.id = w.assignee_agent_id and agents.company_id = w.company_id
       and ${monitorRecipientCanRead(sql`${booking}->'userIds'`)}
   )` : sql``;
-  const moved = await tx.execute(sql`
+  const moved = await tx.execute<{ id: string; agent: string; booking: string | null; original: string }>(sql`
     with matched as (
-      select w.id from issues w
+      select w.id, to_char(w.monitor_next_check_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as original
+      from issues w
       where w.company_id = ${input.companyId} and w.monitor_next_check_at is not null
         ${input.waitingIssueId ? sql`and w.id = ${input.waitingIssueId}` : sql``}
         and w.monitor_next_check_at > ${now}::timestamptz and w.monitor_wake_requested_at is null
@@ -126,8 +127,40 @@ export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
           'bookedFor', w.execution_policy #>> '{monitor,nextCheckAt}'
           ${input.checkEnded ? sql`, 'checkEnded', true` : sql.empty()})),
       execution_state = jsonb_set(w.execution_state - 'monitorDeferral', '{monitor,nextCheckAt}', to_jsonb(${now}::text))
-    from matched where w.id = matched.id returning w.id`);
-  if (moved.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+    from matched where w.id = matched.id
+    returning w.id, w.assignee_agent_id as agent, w.execution_state#>>'{monitor,bookingId}' as booking, matched.original`);
+  if (moved.length) {
+    // Check now may have saved this booking behind a file return, then lost
+    // the schedule-clear write. Attach the news under the waiting task lock
+    // before release can promote the request, even if it beats the next tick.
+    // Keep the original requester, time and key for the controller's checks.
+    await tx.execute(sql`
+      with advanced as (
+        select b.*, jsonb_build_object('monitorEvent', ${input.message}::text, 'monitorBookedFor', b.original) as event
+        from jsonb_to_recordset(${JSON.stringify(moved)}::jsonb) b(id uuid, agent uuid, booking text, original text)
+      ), saved as (
+        update agent_wakeup_requests r
+        set payload = jsonb_set(r.payload || a.event, '{_paperclipWakeContext}', (r.payload->'_paperclipWakeContext') || a.event)
+        from advanced a
+        where r.company_id = ${input.companyId}::uuid and r.agent_id = a.agent and r.payload->>'issueId' = a.id::text
+          and r.idempotency_key = 'issue-monitor:' || a.id::text || ':' || a.original
+          and r.reason = 'issue_monitor_due' and r.payload->>'nextCheckAt' = a.original
+          and ((r.status = 'deferred_issue_execution' and r.run_id is null)
+            or (r.status = 'queued' and exists (select 1 from heartbeat_runs queued
+              where queued.id = r.run_id and queued.wakeup_request_id = r.id and queued.company_id = r.company_id
+                and queued.agent_id = r.agent_id and queued.status = 'queued' and queued.started_at is null)))
+          and r.payload#>>'{_paperclipWakeContext,source}' = 'issue.monitor'
+          and r.payload#>>'{executionWait,reason}' = 'steered_task_wait'
+          and r.payload#>>'{executionWait,monitorNextCheckAt}' = a.original
+          and r.payload#>>'{executionWait,monitorBookingId}' is not distinct from a.booking
+        returning r.id, r.company_id, r.agent_id, r.run_id, a.event
+      )
+      update heartbeat_runs h set context_snapshot = h.context_snapshot || s.event
+      from saved s where h.id = s.run_id and h.wakeup_request_id = s.id
+        and h.company_id = s.company_id and h.agent_id = s.agent_id
+        and h.status = 'queued' and h.started_at is null`);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+  }
   return moved.length;
 }
 
