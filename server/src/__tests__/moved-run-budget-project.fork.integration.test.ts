@@ -59,7 +59,7 @@ describe("a moved task's run is charged, held and checked against the project it
   const move = (issueId: string, projectId: string | null) => s.api("move task", "PATCH", `/issues/${issueId}`, { projectId });
   const setBudget = (c: Company, projectId: string, amount: number) => s.api<Json>("set project budget", "POST", `/companies/${c.id}/budgets/policies`,
     { scopeType: "project", scopeId: projectId, amount, reservationCents: String(HOLD_CENTS), hardStopEnabled: true });
-  const costsOf = async (runId: string) => (await s.db.execute<Json>(sql`select project_id, cost_cents from cost_events where heartbeat_run_id = ${runId}`))
+  const costsOf = async (companyId: string, runId: string) => (await s.db.execute<Json>(sql`select project_id, cost_cents from cost_events where company_id = ${companyId} and heartbeat_run_id = ${runId}`))
     .map(row => ({ project: (row.project_id ?? null) as string | null, cents: Number(row.cost_cents) }));
 
   /** A company with projects A, B and C, plenty of budget in A and B, and one agent that does one run at a time. */
@@ -70,7 +70,7 @@ describe("a moved task's run is charged, held and checked against the project it
     const agentId = (await s.api<Json>("create agent", "POST", `/companies/${c.id}/agents`, { name: `${label} agent`, role: "engineer", adapterType: "claude_local", runner: "legacy",
       adapterConfig: { engine: "cli", command: "claude", model: "made-up-model", cwd: s.agentDir, env: { ANTHROPIC_API_KEY: { type: "plain", value: "made-up-fixture-key" } } },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } })).id as string;
-    await until("the agent's setup", async () => (await s.db.execute(sql`select 1 from agents where id = ${agentId} and lifecycle_state = 'ready'`)).length);
+    await until("the agent's setup", async () => (await s.db.execute(sql`select 1 from agents where company_id = ${c.id} and id = ${agentId} and lifecycle_state = 'ready'`)).length);
     const makeTask = async (title: string, projectId: string | null) => (await s.api<Json>("create task", "POST", `/companies/${c.id}/issues`,
       { title: `${label} ${title}`, projectId, assigneeAgentId: agentId, status: "todo" })).id as string;
     const find = async (issueId: string, wanted: (run: Run) => unknown) => (await runsOf(s, c.id, issueId)).find(wanted);
@@ -82,7 +82,7 @@ describe("a moved task's run is charged, held and checked against the project it
         return heldAfterwards || !rows.some(row => row.endsWith(":held")) ? { rows } : null;
       });
       const result = { status: run.status, ledger: run.ledger === undefined ? "unprepared" : c.name(run.ledger), holds: holds.rows,
-        costs: (await costsOf(runId)).filter(cost => cost.cents > 0).map(cost => `${c.name(cost.project)}:${cost.cents}`), turns: claude.turns(runId) };
+        costs: (await costsOf(c.id, runId)).filter(cost => cost.cents > 0).map(cost => `${c.name(cost.project)}:${cost.cents}`), turns: claude.turns(runId) };
       process.stdout.write(`OBS ${JSON.stringify({ case: label, run: runId.slice(0, 8), ...result, error: run.error })}\n`);
       return result;
     };
@@ -91,7 +91,9 @@ describe("a moved task's run is charged, held and checked against the project it
 
   const chargedTo = (project: string) => ({ status: "succeeded", ledger: project, holds: [`${project}:settled`], costs: [`${project}:${COST_CENTS}`], turns: 1 });
 
-  /** A run queued behind the agent's other run, whose task then moves. */
+  /** A run queued behind the agent's other run, whose task then moves. The run still names the project it was queued in.
+   * Paperclip's own budget-cancellation.test.ts lets the project that a waiting wake names win over its task's, and that
+   * stays. What these cases show differs for a run: until its provider work starts, its task's project wins. */
   async function queuedThenMoved(label: string, from: "A" | "none", to: "B" | "C" | "none", exhausted?: "A" | "B") {
     const t = await setUp(label);
     claude.busy(true);
@@ -100,6 +102,7 @@ describe("a moved task's run is charged, held and checked against the project it
     await until("the other run to work", () => t.find(other, r => claude.turns(r.id)));
     const issueId = await t.makeTask("moved while queued", from === "A" ? t.A : null);
     const queued = await until("the task's run to queue", () => t.find(issueId, r => r.status === "queued"));
+    expect(t.c.name(queued.stored), "the project the queued run names").toBe(from);
     await move(issueId, to === "none" ? null : t[to]);
     if (exhausted) await exhaust(t.c, t[exhausted]);
     claude.busy(false);
@@ -112,7 +115,7 @@ describe("a moved task's run is charged, held and checked against the project it
     await s.api("report a cost", "POST", `/companies/${c.id}/cost-events`, { agentId: agent!.id, projectId, provider: "made-up", model: "made-up-model",
       inputTokens: 1, outputTokens: 1, costCents: 5, occurredAt: new Date().toISOString() });
     await setBudget(c, projectId, 1);
-    await until("the project's budget pause", async () => (await s.db.execute(sql`select 1 from projects where id = ${projectId} and paused_at is not null`)).length, 60_000);
+    await until("the project's budget pause", async () => (await s.db.execute(sql`select 1 from projects where company_id = ${c.id} and id = ${projectId} and paused_at is not null`)).length, 60_000);
   }
 
   describe("a queued run", () => {
@@ -142,7 +145,7 @@ describe("a moved task's run is charged, held and checked against the project it
     let release!: () => void, locked!: () => void;
     const released = new Promise<void>(resolve => { release = resolve; }), hasLock = new Promise<void>(resolve => { locked = resolve; });
     const transaction = s.db.transaction(async tx => {
-      await tx.execute(sql`select id from projects where id = ${t.A} for no key update`);
+      await tx.execute(sql`select id from projects where company_id = ${t.c.id} and id = ${t.A} for no key update`);
       locked();
       await released;
     });

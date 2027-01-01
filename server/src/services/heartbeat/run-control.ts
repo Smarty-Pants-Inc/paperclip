@@ -2021,10 +2021,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const wakeIssueId = sql<
       string | null
     >`${agentWakeupRequests.payload} ->> 'issueId'`;
-    // No run exists yet: the task's current project decides, not the one the wake was sent with.
     const effectiveProjectId = sql<
       string | null
-    >`case when ${issues.id} is not null then ${issues.projectId}::text else ${agentWakeupRequests.payload} ->> 'projectId' end`;
+    >`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
 
     const rows = await database
       .selectDistinctOn([agentWakeupRequests.id], {
