@@ -422,11 +422,12 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
   }, 180_000);
 
   // With several servers the press waits on the run for the one that has the turn. That server is gone, so the press reached nobody.
-  realProcessIt.each(["was in the run that fell", "waits beside it"])("a press of Stop that no server carried out: nothing starts while it is undecided, and then the message that %s is answered once, in the saved conversation", async where => {
-    const t = await task("exit", where === "waits beside it" ? "workspace" : "opening");
+  realProcessIt.each([["was in the run that fell", "a server settles it"], ["was in the run that fell", "nobody does"], ["waits beside it", "a server settles it"], ["waits beside it", "nobody does"],
+    ["was in the run that fell", "it was sent, and nobody heard the answer"], ["waits beside it", "it was sent, and nobody heard the answer"]])("a press of Stop that is undecided when the run falls: nothing starts before it is decided, and the message that %s is answered once in the saved conversation, unless the press can have landed (%s)", async (where, how) => {
+    const t = await task("exit", where === "waits beside it" ? "workspace" : "opening"), sent = how.startsWith("it was sent");
     if (where === "waits beside it") await t.write(VIOLET);
     await writeFile(t.mode, "ok");
-    const pressedAt = new Date().toISOString(), attempt = { companyId: t.companyId, attemptId: randomUUID(), turnId: "turn", state: "pending" };
+    const pressedAt = new Date().toISOString(), attempt = { companyId: t.companyId, attemptId: randomUUID(), turnId: "turn", state: "pending", ...(sent ? { dispatchedAt: pressedAt } : {}) };
     await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
       personStop: { requestedAt: pressedAt, userId: t.owner, interrupt: attempt }, personStopAttempts: [attempt],
       personStopPresses: [{ pressId: randomUUID(), requestId: null, userId: t.owner, pressedAt, target: "turn", attemptId: attempt.attemptId }] })}::jsonb` })
@@ -434,10 +435,19 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.passes();
     expect(await t.runs()).toHaveLength(2);
     expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.cause)).toEqual(["native_provider_process_crashed"]);
-    expect(await t.db.transaction(tx => settleOvertakenPersonStop(tx, t.companyId, t.crashed.id)), "it missed").toBe(true);
-    // The next look, which would come by its own time.
-    await t.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'` }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    // The next look, which would come by its own time: soon after a server settled the press, or at the end of the wait.
+    const check = issueRecoveryActions.evidence;
+    if (how === "a server settles it") {
+      expect(await t.db.transaction(tx => settleOvertakenPersonStop(tx, t.companyId, t.crashed.id)), "it missed").toBe(true);
+      await t.db.update(issueRecoveryActions).set({ evidence: sql`${check} - 'freshContinuationCheck'` }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    } else await t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(jsonb_set(${check}, '{freshContinuationCheck,firstPendingAt}', to_jsonb(${Date.now() - 16 * 60_000}::bigint)),
+      '{freshContinuationCheck,nextCheckAt}', to_jsonb(${Date.now() - 1_000}::bigint))` }).where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), sql`${check} ? 'freshContinuationCheck'`));
     await t.passes();
+    if (sent) {
+      expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed"]);
+      expect((await t.holds()).find(hold => hold.cause === "native_provider_process_crashed")).toMatchObject({ status: "resolved", outcome: "cancelled", resolutionNote: "Stopped by a person." });
+      return;
+    }
     expect((await t.runs()).map(run => [run.status, run.nativeSessionId])).toEqual(["succeeded", "failed", "succeeded"].map(status => [status, t.first.nativeSessionId]));
     expect(sum((await t.heard()).violet)).toBe(1);
     expect(await t.waiting()).toEqual([]);
