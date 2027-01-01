@@ -680,6 +680,18 @@ export async function pendingFailedWriterCapture(db: Pick<Db, "select">, run: Pi
   return capture && ["scheduled", "running", "awaiting_evidence"].includes(capture.state) ? capture : null;
 }
 
+/** Fork: the same for a run that was stopped, by an Emergency STOP say: its last files are in its sandbox only. It counts until the
+ * capture has settled, not only while the run still holds the folder: the save is there a moment before its receipt is. */
+export async function pendingStoppedWriterCapture(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) {
+  const [hold] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.runtimeMode, "native"),
+    eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace' IS NOT NULL`))
+    .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`)))
+    .orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
+  const capture = hold ? readSystemRecovery(hold.evidence) : null;
+  return capture && ["scheduled", "running", "awaiting_evidence"].includes(capture.state) ? capture : null;
+}
+
 /**
  * Whether the save a failed native writer owes is the system's to record (read only, the durable preservation
  * work's own rule): the coordinator holds no result whose finalizer keeps the files, and it has ended, or the run's
