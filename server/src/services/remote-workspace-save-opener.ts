@@ -17,6 +17,8 @@ import type { StorageService } from "../storage/types.js";
  */
 const LIMITS = { entries: 500_000, manifestBytes: 64 * 1024 ** 2, expandedBytes: 64 * 1024 ** 3, idleMs: 60_000, memoryMb: 1024 };
 const READ_PERMISSION_SECONDS = 300;
+/** Node's permission model without any exception: no files, child processes, worker threads or add-ons. */
+export const WITHOUT_RIGHTS = ["--permission", "--no-warnings"] as const;
 
 export type OpenedSave = { outcome: "opened"; files: number; bytes: number }
   /** The save is bad: it can't be restored, or holds something else than its list says. */
@@ -94,7 +96,7 @@ export async function openSaveApart(storage: StorageService, ref: WorkspaceSnaps
   try {
     return await new Promise<OpenedSave>(resolve => {
       const root = process.getuid?.() === 0;
-      const child = spawn(process.execPath, ["--permission", "--no-warnings", `--max-old-space-size=${memoryMb}`, "-e", PROGRAM], {
+      const child = spawn(process.execPath, [...WITHOUT_RIGHTS, `--max-old-space-size=${memoryMb}`, "-e", PROGRAM], {
         cwd: folder, stdio: ["pipe", "pipe", "ignore"], ...(root ? { uid: 65534, gid: 65534 } : {}),
         // Nothing of the server's environment. A store with a certificate of its own needs the operator's authority file.
         env: process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {} });

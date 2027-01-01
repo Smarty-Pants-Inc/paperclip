@@ -23,7 +23,7 @@ import type { StorageService } from "../storage/types.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { forgetDirectSaves, missedChanges } from "./remote-workspace-direct-save.js";
 import { directSaveCheckService } from "./remote-workspace-save-check.js";
-import { openSaveApart } from "./remote-workspace-save-opener.js";
+import { openSaveApart, WITHOUT_RIGHTS } from "./remote-workspace-save-opener.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { directSaveMark, enterDirectUpload, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
@@ -566,6 +566,11 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     await largeFolder(run.root);
     const saved = await run.save(), good = await reference(saved), body = Buffer.from("made-up content\n");
     expect(await openSaveApart(storage, good)).toMatchObject({ outcome: "opened", files: expect.any(Number) });
+    for (const attempt of ["require('fs').readFileSync('/etc/hostname')", "require('fs').writeFileSync('written','')", "require('child_process').execSync('true')",
+      "new (require('worker_threads').Worker)('',{eval:true})"]) {
+      const { stdout } = await exec(process.execPath, [...WITHOUT_RIGHTS, "-e", `try{${attempt};console.log('allowed')}catch(error){console.log(error.code)}`], { cwd: directory });
+      expect(stdout.trim(), attempt).toBe("ERR_ACCESS_DENIED");
+    }
     const folder = { path: "a", type: "directory", mode: 0o755 }, link = (name: string, target: string) => ({ path: name, type: "symlink", target });
     const bomb = deflateRawSync(Buffer.alloc(50 * MB));
     const bad: Array<[string, Buffer, string, Parameters<typeof badSave>[2]?, Parameters<typeof openSaveApart>[2]?]> = [
