@@ -1530,7 +1530,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
         buildExecution,
       };
-      let nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         ...checkpointSelection,
         previousRun: previousNativeRun,
       });
@@ -1538,7 +1538,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       if (crash !== undefined && !nativeExecutionWithCheckpoint.checkpoint
           && await withdrawKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }, context)) {
         Object.assign(checkpointSelection, { requireSameSession: keptSessionBlockerContinuation, keptPiCrash: undefined });
-        nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({ ...checkpointSelection, previousRun: previousNativeRun });
+        Object.assign(nativeExecutionWithCheckpoint, buildNativeExecutionWithCheckpoint({ ...checkpointSelection, previousRun: previousNativeRun }));
       }
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;

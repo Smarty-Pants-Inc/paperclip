@@ -1002,7 +1002,7 @@ it("wires exact-session recovery and guarded selected identity into heartbeat pe
   expect(source).toContain("nativeSessionId: persistedNativeSessionId,");
   expect(source).toContain("lockedProfile.sessionCheckpoint != null");
   const build = source.slice(
-    source.indexOf("let nativeExecutionWithCheckpoint ="),
+    source.indexOf("const nativeExecutionWithCheckpoint ="),
     source.indexOf("const nativeSandboxLifecycle ="),
   );
   expect(build).toContain("previousRun: previousNativeRun,");
