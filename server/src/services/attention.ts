@@ -1420,6 +1420,7 @@ export async function resolveIssueAudienceContextMap(
   type ChainNode = { parentId: string | null; instigatorSelf: string | null; personSelf: string | null };
   const chain = new Map<string, ChainNode>();
   const starterContext = new Map<string, {
+    readableCreatorUserId: string | null;
     conversationUserId: string | null;
     assigneeUserId: string | null;
     responsibleUserId: string | null;
@@ -1477,6 +1478,8 @@ export async function resolveIssueAudienceContextMap(
           createdByUserId: issues.createdByUserId,
           humanCreated: humanCreatedIssueCondition(issues),
           personCreated: person0,
+          readableCreatorUserId: sql<string | null>`case when ${person0} and ${isActiveUserMember(companyId, issues.createdByUserId)}
+            and ${memberIssueReadSqlCondition(sql`${issues.createdByUserId}`)} then ${issues.createdByUserId} end`,
           responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null
             and ${isActiveUserMember(companyId, issues.responsibleUserId)}
             and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
@@ -1516,6 +1519,7 @@ export async function resolveIssueAudienceContextMap(
     for (const row of initialRows) {
       applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated, row.personCreated);
       starterContext.set(row.id, {
+        readableCreatorUserId: row.readableCreatorUserId,
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
         responsibleUserId: row.responsibleUserId,
@@ -1576,6 +1580,7 @@ export async function resolveIssueAudienceContextMap(
     }
     const context = starterContext.get(start);
     result.set(start, {
+      readableCreatorUserId: context?.readableCreatorUserId ?? null,
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
@@ -1757,6 +1762,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const {
         pre: {
           recoveryRows,
+          allActiveRecoveryIssueIds,
           reviewRows,
           companyAgentMap,
           visibleInteractionRows,
@@ -1994,14 +2000,21 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             }),
           ),
         );
+        // Fork: a board hold on a person's own task counts at their Inbox, unless the work has gone on or the sweep goes on with it by itself.
+        const heldTasks = recoveryRows.flatMap(row => row.ownerType === "board" && getRecoveryIssue(row.sourceIssueId)?.conversationAgentId == null
+          ? [row.sourceIssueId] : []);
+        const goingOn = heldTasks.length ? await (await import("./recovery/goes-on-by-itself.fork.js"))
+          .createdTasksThatGoOn(readDb, companyId, heldTasks, new Date(now)) : new Set<string>();
         for (const recovery of recoveryRows) {
           const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getRecoveryIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
           const isChat = sourceIssue.conversationAgentId != null;
-          const chatPersonActionable = isChat
-            && isPersonActionableChatRecovery(recovery.cause, recovery.evidence);
-          const activeChatPerson = chatPersonActionable
+          const actionable = isPersonActionableChatRecovery(recovery.cause, recovery.evidence);
+          const taskFailure = !isChat && actionable && !goingOn.has(recovery.sourceIssueId) && recovery.ownerType === "board"
+            && (recovery.kind === "active_run_watchdog" || recovery.kind === "stranded_assigned_issue")
+            && recovery.cause !== "native_provider_usage_limit" && !["done", "cancelled"].includes(sourceIssue.status);
+          const activeChatPerson = isChat && actionable
             ? activeChatUserId(sourceIssue.conversationUserId, chatMembershipStatuses)
             : null;
           const activeHoldOwner = isChat && recovery.ownerType === "user"
@@ -2066,23 +2079,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             ...issueContext(sourceIssue),
             detail: genericDetail(shownNextAction, []),
           }), (() => {
-            if (!isChat) {
-              return {
-                issueId: recovery.sourceIssueId,
-                ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
-                companyScoped: recovery.ownerType === "board" && !providerLimit,
-              };
+            if (isChat && recovery.ownerType === "board") {
+              return actionable
+                ? { issueId: recovery.sourceIssueId, chatAudience: { activeUserId: activeChatPerson } }
+                : { issueId: recovery.sourceIssueId, companyScoped: true };
             }
-            if (recovery.ownerType === "board") {
-              if (chatPersonActionable) {
-                return {
-                  issueId: recovery.sourceIssueId,
-                  chatAudience: { activeUserId: activeChatPerson },
-                };
-              }
-              return { issueId: recovery.sourceIssueId, companyScoped: true };
-            }
-            if (recovery.ownerType === "user" && recovery.ownerUserId) {
+            if (isChat && recovery.ownerType === "user" && recovery.ownerUserId) {
               return activeHoldOwner
                 ? { issueId: recovery.sourceIssueId, ownerUserId: activeHoldOwner, companyScoped: false }
                 : { issueId: recovery.sourceIssueId, chatAudience: { activeUserId: null } };
@@ -2091,13 +2093,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               issueId: recovery.sourceIssueId,
               ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
               companyScoped: recovery.ownerType === "board" && !providerLimit,
+              taskFailure,
             };
           })(), {
             // Escalation and a new next action are important; retry attempts
             // that only move `updatedAt` are not.
             content: { status: recovery.status, nextAction: recovery.nextAction },
             since: recovery.createdAt,
-          });
+          }, taskFailure ? { key: `blocked:${recovery.sourceIssueId}`, anchor: true } : null);
         }
 
         const stopAddressees = await loadStopBlockAddressees(readDb, companyId, blockedIssues);
@@ -2389,7 +2392,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               failureReasonExcerpt: excerpt((run.error ? withoutSqlStatementText(run.error) : null) ?? run.exhaustionMessage ?? run.errorCode),
               images: [],
             },
-          }), { issueId, companyScoped: !providerLimit }, {
+          }), {
+            issueId,
+            companyScoped: !providerLimit,
+            // An active hold decides whether the creator can act. Its run shares that placement.
+            taskFailure: !!issueId && !providerLimit && !allActiveRecoveryIssueIds.has(issueId),
+          }, {
             // Each failed run is its own card; nothing about it changes later.
             content: null,
             since: run.finishedAt ?? run.updatedAt ?? run.createdAt,
@@ -2540,7 +2548,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (!input.issueId) return [];
           if (summaryOnly) {
             const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
-            if (!needsAudienceContextInSummary(input, change, now, ATTENTION_STALE_AFTER_DAYS)) return [];
+            if (!input.taskFailure && !needsAudienceContextInSummary(input, change, now, ATTENTION_STALE_AFTER_DAYS)) return [];
           }
           return [input.issueId];
         });
