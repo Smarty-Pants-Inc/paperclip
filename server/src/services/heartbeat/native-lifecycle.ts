@@ -1,4 +1,4 @@
-import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
+import { resolveRunnerIdleTimeoutMs } from "../runner-environment-lifecycle.js";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import {
   defaultsRemoteSandboxRunToWarm, defaultsToWarmFollowUp, requiresPerTurnNativeSession, requiresPerTurnOutsideTaskHost,
@@ -24,8 +24,7 @@ export function resolveHeartbeatNativeLifecyclePolicy(input: {
    * The run executes in a remote sandbox (not a plugin task). `reusableLease`
    * is true only when the acquired lease is reusable: configured, and
    * supported by the sandbox provider. `idleTimeoutMs` is the environment's
-   * configured window, which wins over the agent's for the default, as in the
-   * window the environment view forwards to the provider.
+   * configured window, inherited when the agent has no valid override.
    */
   remoteSandboxTarget?: { reusableLease: boolean; idleTimeoutMs?: number };
 }): NativeLifecyclePolicy {
@@ -42,22 +41,18 @@ export function resolveHeartbeatNativeLifecyclePolicy(input: {
   });
   const agentMode = explicit ? input.agentMode
     : input.adapterType === "paperclip_runner" && (localDefault || remoteDefault) ? "warm" : "per_turn";
-  // An explicit warm choice honors the agent's idle window. The remote default
-  // uses the window the environment view forwards to the provider: the
-  // environment's, then the agent's.
-  const defaultIdleTimeoutMs = resolveDefaultPaperclipRunnerIdleTimeoutMs();
-  const agentPolicy: NativeLifecyclePolicy = agentMode === "warm"
-    ? { mode: "warm", idleTimeoutMs: explicit ? resolvePaperclipRunnerIdleTimeoutMs(input.agentIdleTimeoutMs, defaultIdleTimeoutMs)
-      : remoteDefault ? resolvePaperclipRunnerIdleTimeoutMs(input.remoteSandboxTarget?.idleTimeoutMs ?? input.agentIdleTimeoutMs, defaultIdleTimeoutMs)
-        : defaultIdleTimeoutMs }
-    : { mode: "per_turn", idleTimeoutMs: null };
   const supportsManagedWarm = input.adapterType === "paperclip_runner" && (input.taskOwned ||
     supportsManagedNativeWarmSession(profile, input.managedAiAttribution));
   // A harness qualified only per-turn runs per-turn even when a saved policy
   // says warm: no release admitted a warm turn for it, so none can be live.
   if (requiresPerTurnNativeSession(profile)) return { mode: "per_turn", idleTimeoutMs: null };
-  return input.persistedPolicy ??
-    ((input.managedAiSelected && !supportsManagedWarm) || (!input.taskOwned && requiresPerTurnOutsideTaskHost(profile))
-      ? { mode: "per_turn", idleTimeoutMs: null }
-      : input.environmentPolicy ?? agentPolicy);
+  if (input.persistedPolicy) return input.persistedPolicy;
+  if ((input.managedAiSelected && !supportsManagedWarm) || (!input.taskOwned && requiresPerTurnOutsideTaskHost(profile))) {
+    return { mode: "per_turn", idleTimeoutMs: null };
+  }
+  // A plugin task already bound its policy into the task placement fingerprint.
+  if (input.taskOwned && input.environmentPolicy) return input.environmentPolicy;
+  if ((input.environmentPolicy?.mode ?? agentMode) !== "warm") return { mode: "per_turn", idleTimeoutMs: null };
+  const environmentMs = input.environmentPolicy?.idleTimeoutMs ?? input.remoteSandboxTarget?.idleTimeoutMs;
+  return { mode: "warm", idleTimeoutMs: resolveRunnerIdleTimeoutMs(input.agentIdleTimeoutMs, environmentMs) };
 }
