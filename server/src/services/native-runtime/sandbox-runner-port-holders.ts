@@ -244,12 +244,9 @@ export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntime
   if (!read || !read.starts.every(start => start.boot !== read.current)) return false;
   if (!expected) return true;
   // Fork: the idle close belongs to one exact predecessor, never to a
-  // different Runner merely because its marker survived a reboot. A boot ends
-  // it whether its files read as idle or not: a Runner that was started once
-  // more unheard keeps that one report in its outbox. Whether the turn is
-  // settled is asked by the caller's save, of the files that it reads itself.
+  // different Runner merely because its marker survived a reboot.
   const match = read.starts.find(({ holder }) => holder.identityPath === expected.identityPath)?.holder;
-  if (!expected.missing) return Boolean(match && match.runId === expected.runId && match.nonce === expected.nonce
+  if (!expected.missing) return Boolean(match && match.idle && match.runId === expected.runId && match.nonce === expected.nonce
     && match.runnerInstanceId === expected.runnerInstanceId && match.pid === expected.pid
     && match.processStartFingerprint === expected.processStartFingerprint);
   // A marker missing on the *second* probe still has a checked start on

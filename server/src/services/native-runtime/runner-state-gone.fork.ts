@@ -32,9 +32,8 @@ const at=entry=>{try{return fs.lstatSync(entry)}catch(error){if(error.code==='EN
  while(!at(near)){missing=near;near=path.dirname(near);}
  const list=fs.readdirSync(near);
  if(path.relative(folder,near).startsWith('..')||list.includes(path.basename(missing)))throw Error('undecided');
- const state=path.basename(file)==='runner-state.json';
- if(state&&near===runner&&list.some(name=>name.startsWith('runner-state.json.before-restore-')))return 'aside';
- if(state&&at(epochs))for(const name of fs.readdirSync(epochs))if(at(path.join(epochs,name,'runner-state.json')))return 'aside';
+ if(near===runner&&list.some(name=>name.startsWith('runner-state.json.before-restore-')))return 'aside';
+ if(at(epochs))for(const name of fs.readdirSync(epochs))if(at(path.join(epochs,name,'runner-state.json')))return 'aside';
  for(const place of [folder,near]){const mount=await rootMount(place);if(!mount||onFuse(mount))throw Error('undecided');}
  return 'gone';
 })().then(word=>process.stdout.write(word),()=>process.exit(3));`;
@@ -46,15 +45,6 @@ async function look({ runner, statePath }: Asked): Promise<"there" | "aside" | "
   const seen = await runner.execute({ command: "node", args: ["-e", lookScript(), folder, statePath], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
   const word = seen?.exitCode === 0 && !seen.timedOut ? seen.stdout.trim() : null;
   return word === "there" || word === "aside" || word === "gone" ? word : null;
-}
-
-/** Whether this file of the conversation is gone for good: the disk itself said so at every look for 60 seconds. */
-export async function staysGone(where: Asked, signal?: AbortSignal): Promise<boolean> {
-  for (const until = Date.now() + RUNNER_STATE_LOOK.forMs; ;) {
-    if (await look(where) !== "gone" || signal?.aborted) return false;
-    if (Date.now() >= until) return true;
-    if (!await delay(RUNNER_STATE_LOOK.everyMs, true, { signal }).catch(() => false)) return false;
-  }
 }
 
 /** Runs what a start reads before it claims its conversation, and once more when a state that was missing is there after all. */

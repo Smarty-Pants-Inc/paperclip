@@ -62,7 +62,7 @@ import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { clearSaveUploads, noteSaveUpload, nothingLeftInSandbox, personStoppedRun, COPY_SUM, whileRunIsOwn, removeSaveUploads, SAVE_INTO_PLACE, SAVE_UPLOAD_TRIES, saveUploadsThatFell, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
+import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { recordRunnerLaunch, startsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -496,7 +496,7 @@ import {
   savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { lookingForRunnerState, stateNotRead, staysGone } from "./runner-state-gone.fork.js";
+import { lookingForRunnerState, stateNotRead } from "./runner-state-gone.fork.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
@@ -12199,13 +12199,6 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   })) return;
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
   if (opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding))) return;
-  // Fork: that Runner never worked in this sandbox, so none of its files can be here, whether its own sandbox is proven stopped yet or not. Whether
-  // its save may be brought in from there is asked where that is done.
-  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId) {
-    const workedIn = await input.db.select({ providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
-      .where(and(eq(environmentLeases.companyId, input.execution.binding.companyId), eq(environmentLeases.heartbeatRunId, prior.runId)));
-    if (workedIn.length && workedIn.every(lease => lease.providerLeaseId !== null && lease.providerLeaseId !== target.sandboxLeaseAcquisition!.providerLeaseId)) return;
-  }
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
@@ -14403,17 +14396,6 @@ function deterministicProviderStartupFailure(error: unknown): boolean {
     isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } })
     || failure.retryability === "requires_action" && ["authentication", "permission", "invalid_request"].includes(failure.category)
   );
-}
-
-/** Fork: the end of the text when the sandbox no longer has the conversation's files (fresh-continuation-fallback.ts reads it). */
-const CONVERSATION_FILES_GONE = "its_files_are_gone";
-
-/** Fork: before any Runner signed in, the server itself found that this save cannot be opened. A read that may pass on
- * another try has already failed the run (recoverSession); a closing server keeps its own error. */
-function savedConversationUnusable(failure: { reason?: string; cause?: unknown }): boolean {
-  const code = nativeSessionFailureSourceCode(failure.cause);
-  return code === NATIVE_HARNESS_STATE_MISMATCH || code === "local_runtime_api_listener_unavailable"
-    || /native_runner_state_quarantined|runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable: its_files_are_gone)/.test(failure.reason ?? "");
 }
 
 /** The Runner transport proved the failed runner settled and its process exited. */
@@ -17512,13 +17494,6 @@ async function executePaperclipNativeSessionAttempt(
   }
   if (input.useRunnerd) {
     try {
-      // Fork: before this start reads anything there. It can be what fills the sandbox, and a swap that was cut has moved the Runner's files away.
-      // A conversation that is new since then clears it as well.
-      if (restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox" && restartedTarget.runner
-        && input.execution.provider.kind === "pi_rpc" && !warmNativeSessions.has(restartedOwnerScope)) {
-        await clearSaveUploads(input.db, { ...input.execution.binding, leaseOwner: input.leaseOwner ?? input.restartRecovery?.leaseOwner ?? null }, { sandbox: sandboxProviderLeaseId(restartedTarget),
-          session: nativeSessionKey(input.execution), runner: restartedTarget.runner });
-      }
       await timeController("warm_restore", () => lookingForRunnerState({ db: input.db, run: input.execution.binding,
         signal: nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal }, () => restoreWarmRunnerdController(
         replayPortablePreparation
@@ -17661,8 +17636,6 @@ async function executePaperclipNativeSessionAttempt(
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
   let remoteWarmRecovery: RemoteWarmSessionRecovery | undefined;
-  /** Fork: the save got into the sandbox in none of its tries. The next start begins a new conversation, as after any Runner that is gone. */
-  let saveGivenUp = false;
   let pluginTaskDescription: PluginTaskDescription | undefined;
   let portableSource: Awaited<ReturnType<typeof readyPortableTaskSource>>;
   if (portableTarget?.runnerTask && portableTarget.leaseId) {
@@ -19642,13 +19615,10 @@ async function executePaperclipNativeSessionAttempt(
       if (event) current.emitted = current.emitted.then(() => sink(event)).catch(() => undefined);
     };
     let currentLaunchRequestSeq: number | undefined;
-    let goesOnFromSave: Parameters<typeof createRunnerdBackend>[0]["goesOnFromSave"];
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
       onTransportState,
       currentLaunchRequestSeq: () => currentLaunchRequestSeq,
-      goesOnFromSave,
-      onSaveGivenUp: () => { saveGivenUp = true; },
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
@@ -20201,10 +20171,7 @@ async function executePaperclipNativeSessionAttempt(
           return executionContext ? executionContext.wait(createExecutionBackend) : createExecutionBackend();
         });
       } catch (error) {
-        const recovery = remoteWarmRecovery;
-        goesOnFromSave = error instanceof RemoteWarmRunnerGoneButSavedError && recovery ? { ...error.left, revalidate: () => recovery.revalidate(leaseOwner), leaseOwner } : undefined;
-        if (!(error instanceof RemoteWarmRunnerSuspendedError || goesOnFromSave) || !remoteWarmRecovery || remoteWarmRecovery.portableSourceTaskId) throw error;
-        if (goesOnFromSave) await input.onLog?.("stdout", `[paperclip-runner] This conversation's Runner is gone and left its files unsettled, but nothing of a turn is in them, and its last turn is saved. Never delivered: ${goesOnFromSave.unheard}. Going on from that save.\n`);
+        if (!(error instanceof RemoteWarmRunnerSuspendedError) || !remoteWarmRecovery || remoteWarmRecovery.portableSourceTaskId) throw error;
         // The box, not the older server checkpoint, owns its lifecycle. It is
         // settled but no longer live-adoptable: use the ordinary no-owner
         // restore/resume path without abandoning this provider session.
@@ -20650,33 +20617,21 @@ async function executePaperclipNativeSessionAttempt(
             },
             // Fork: a Runner that never authenticated cannot have rejected Pi state.
             retryRunnerSignIn: async (failure, saved, retried) => {
-              if (failure.failureClass || failure.providerFailure) return false;
-              const pi = runnerExecution.provider.kind === "pi_rpc", signIn = pi ? failedRunnerSignIn(failure.cause) : undefined;
+              if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
+              const signIn = failedRunnerSignIn(failure.cause);
               // The monitor can report an exit before sign-in fails. Spend the second try's replacement launch
               // on the undelivered attachment instead. The message selects the failure; only the handle proves exit.
               const target = input.runnerExecutionTarget;
-              const exited = pi && !signIn && !retried && attempt === 2 && runnerExitBeforeSessionOpenMessage(failure.cause)
+              const exited = !signIn && !retried && attempt === 2 && runnerExitBeforeSessionOpenMessage(failure.cause)
                 && saved.providerRecoveryPolicy === "allow_replacement_after_resume_failure"
                 && (input.restartRecovery?.kind === "reattach_remote_runner" || returnsToSavedConversation)
                 && target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask
                 && target.reusableLeaseConfigured === true && target.sandboxLeaseAcquisition?.outcome === "resumed"
                 ? runnerdBackend?.exitedRunnerAuthority?.() : undefined;
               const authority = signIn ?? exited;
-              // No failure before the sign-in may replace the conversation: the run fails with its reason, and its ordinary
-              // retry opens the same one. A save the server itself found unusable still gives way.
-              const keepsUnreadConversation = () => {
-                if (saved.providerRecoveryPolicy === "allow_replacement_after_resume_failure" && !executionContext?.signal.aborted
-                  && runnerdBackend?.resumeEndedBeforeSignIn?.() && !savedConversationUnusable(failure)) {
-                  throw Object.assign(new Error(`native_session_recovery_failed: ${failure.reason ?? "unknown"}`, { cause: failure.cause }),
-                    failure.runnerExitConfirmed ? { runnerExitConfirmed: true } : {});
-                }
-              };
               // A second unclassified launch failure (e.g. acquiring the endpoint)
               // is not a provider rejection either. Never fall through to a third launch.
-              if (!authority && !retried) {
-                keepsUnreadConversation();
-                return false;
-              }
+              if (!authority && !retried) return false;
               if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
               // Don't repeat a sign-in wait on a restored backup. While the Runner may still run, no other one starts.
               if (returnsToSavedConversation && !retried && signIn) {
@@ -20706,10 +20661,7 @@ async function executePaperclipNativeSessionAttempt(
                 }
                 piSignInWait = remote ? "await_remote_stop" : "process_exit";
               }
-              if (exited) { // No exact attachment to reopen; leave replacement to the existing policy.
-                keepsUnreadConversation();
-                return false;
-              }
+              if (exited) return false; // No exact attachment to reopen; leave replacement to the existing policy.
               signInStopped = true;
               if (authority) throw failure.cause;
               throw new Error("Runner could not restart the saved Pi conversation after sign-in failed.", { cause: failure.cause });
@@ -22049,8 +22001,7 @@ async function executePaperclipNativeSessionAttempt(
         const unusedStart = sourceFailureCode !== "runner_remote_provider_verification_unavailable"
           && attempt === 1 && startupAtFailure && !startupAtFailure.sessionPublished && !startupAtFailure.providerWorkMayPrecede
           && !input.restartRecovery && !scheduledResumeContinuation && !activeAtFailure && !startupUnsettled
-          // A start that gave the save up keeps nothing: the next one begins anew.
-          && !saveGivenUp && turnStartedAtMs === null
+          && turnStartedAtMs === null
           && !runBeforeWrite?.resultJson?.firstTurnDispatchCommitted && !recoveryEvidence.providerEventsExist;
         const beforeFirstTurn = unusedStart && !existingWarmSession && !remoteWarmRecovery;
         // Fork: with a Runner of the turn before still about, only this shows that the start had asked nobody for anything:
@@ -25252,45 +25203,6 @@ class RemoteWarmRunnerSuspendedError extends Error {
   }
 }
 
-/** Fork: what a start found of a Runner that is gone, whose last turn is saved: what was never delivered, and the print of the files that were
- * compared with the save (LEFT_FILES_PRINT). */
-type LeftByGoneRunner = { unheard: string; print: string };
-
-/** Fork: one line for the Runner's file, the provider's file and the lines of the conversation as they lie there. */
-const LEFT_FILES_PRINT = '{ cd -- "$dir" && sha256sum -- runner-state.json "$provider" pi-sessions/*/session.jsonl; } 2>/dev/null | sha256sum | cut -c1-64';
-
-/** Fork: all that a Runner changes in its file by being started once more, and the word that puts it away. */
-const CHANGED_BY_A_START = ["lifecycle", "generation", "reconnectCount", "diagnostics", "outbox", "nextSourceSeq", "peakOutboxBytes"];
-/** Fork: whether the save is of the very state that the Runner left: each order, each receipt and each number that was heard is the same in both,
- * and so is all of the provider's file. What such a file gets later counts as well. */
-function savedAtTheSameCut(left: Record<string, unknown>, saved: Record<string, unknown>, provider: unknown, savedProvider: unknown): boolean {
-  const kept = (state: Record<string, unknown>) => canonicalJson(Object.fromEntries(Object.entries(state).filter(([field]) => !CHANGED_BY_A_START.includes(field))));
-  return kept(left) === kept(saved) && canonicalJson(provider) === canonicalJson(savedProvider);
-}
-
-/** Fork: how many events of each type a Runner still has to deliver, for the run's log. */
-function undelivered(runner: Record<string, unknown>): string {
-  const types = (Array.isArray(runner.outbox) ? runner.outbox : []).map(event => String(record(event).eventType));
-  return [...new Set(types)].map(type => `${type} x${types.filter(other => other === type).length}`).join(", ");
-}
-
-/** Fork: a Runner that is started again says so in one 'runner.reconciled'. This is the state without those that nobody received, as if each
- * had been. Unchanged when the outbox holds anything else, or its numbers don't follow on what was received: then it isn't settled. */
-function withoutUnheardStarts(runner: Record<string, unknown>): Record<string, unknown> {
-  const { outbox, ackedSourceSeq: heard, nextSourceSeq: next } = runner;
-  return Array.isArray(outbox) && Number(heard) + outbox.length + 1 === next && outbox.every((event, index) =>
-    record(event).eventType === "runner.reconciled" && record(event).sourceSeq === Number(heard) + index + 1)
-    ? { ...runner, outbox: [], ackedSourceSeq: Number(next) - 1 } : runner;
-}
-
-/** Fork: the warm Runner is gone and what it left can't be opened, but its last turn is saved. The conversation goes on from that save. */
-class RemoteWarmRunnerGoneButSavedError extends Error {
-  constructor(cause: unknown, readonly left: LeftByGoneRunner) {
-    super("runner_state_identity_mismatch: remote_warm_session_gone_but_saved", { cause });
-    this.name = "RemoteWarmRunnerGoneButSavedError";
-  }
-}
-
 function remoteRunnerRecoveryTarget(target: AdapterExecutionTarget | null | undefined) {
   if (target?.kind !== "remote") return null;
   if (target.transport === "ssh") {
@@ -26529,10 +26441,6 @@ export async function createRunnerdBackend(input: {
    * claim launches a replacement Runner with the newly resolved environment. Absent outside heartbeat. */
   admitReplacementRunnerLaunch?: () => Promise<void>;
   durableEnvironmentLeaseId?: string;
-  /** Fork: this start found the conversation's Runner gone and its last turn saved (RemoteWarmRunnerGoneButSavedError). `revalidate` throws when the
-   * start has lost its run or its sandbox since, or a person has stopped it. */
-  goesOnFromSave?: LeftByGoneRunner & { revalidate: () => Promise<void>; leaseOwner: string };
-  onSaveGivenUp?: () => void;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
     launchOwner?: { leaseOwner: string; bootId: string; generation: number };
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
@@ -26853,8 +26761,6 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   providerAdmissionRequired?(): boolean;
   providerTurnNeverIssued?(): boolean;
   exitedRunnerAuthority?(): DurablePrpControlPlane | undefined;
-  /** Fork: the last resume ended before any Runner signed in, so nothing has looked at the saved conversation yet. */
-  resumeEndedBeforeSignIn?(): boolean;
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
   warmAttachState?: WarmAttachReusableState;
 };
@@ -28679,7 +28585,6 @@ async function createRunnerdBackendWithinSessionClaim(
   // transient cause across the transport's recovered:false conversion so the
   // server can take the existing fail-and-product-retry road, under any policy.
   let transientResumeProviderStateReadFailure: Error | undefined;
-  let lastStartupStep: Parameters<typeof recordNativeRunnerStartupStep>[1] | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
     // Fork: idle_exited is for a Runner proven gone. It reads as idle_ready, or as one whose permit ended without a server.
@@ -28885,9 +28790,7 @@ async function createRunnerdBackendWithinSessionClaim(
     } catch (error) {
       logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       const refusal = remoteProviderStateUnreadable(error);
-      // Fork: only the file's own bytes say something about the save. That it could not be fetched, for whatever reason, can pass.
-      const ownBytes = error instanceof Error && /^runner_remote_provider_state_unavailable: (?:invalid_json|file_exceeds_16_mib)$/.test(error.message);
-      if (transientReadRefused || (source === "host_preparation" && !ownBytes)) transientResumeProviderStateReadFailure = refusal;
+      if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
     if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState, expectedLifecycle)) {
@@ -29028,54 +28931,6 @@ async function createRunnerdBackendWithinSessionClaim(
       bypassSession: true, timeoutMs: 10_000 });
     if (aside.exitCode !== 0 || aside.timedOut) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
     return aside.stdout.trim() === "moved";
-  };
-
-  /**
-   * Fork: the last step of a start that goes on from the save (goneButSaved). The save lies whole beside the session's folder. Only now that
-   * folder is set aside, as it is, and the save takes its place. Until then nothing in the sandbox has changed, so a start that ends earlier
-   * leaves the next one what it found itself. The copy must be the whole save, by one sum over all of it (COPY_SUM). The upload can have taken minutes. So all that spoke for the save is asked once more here, and the
-   * moving command itself compares the files with what the start had found. While it runs, no other server can take this run over: the row that names
-   * its owner is locked. A provider can run a command twice: the second time finds it done. One that was cut between its two moves is undone by the
-   * next start, also by one of another server, before that reads anything (clearSaveUploads).
-   */
-  const putSaveInPlace = async (beside: string, backup: VerifiedHarnessBackup): Promise<void> => {
-    const { unheard, print, revalidate, leaseOwner } = input.goesOnFromSave!;
-    const folders = persistenceProfile.directories.map(directory => directory.name), stateFolder = posix.basename(remoteStateDirectory!);
-    const [saved, copied] = await Promise.all([
-      execFileBuffered(process.execPath, ["-e", COPY_SUM, backup.root, ...folders], { maxBuffer: 1024 }).then(out => out.toString().trim()),
-      remoteCommandRunner!.execute({ command: "sh", args: ["-c", `exec node -e '${COPY_SUM}' "$@"`, "paperclip-runner-copy-of-save", beside, ...folders], bypassSession: true, timeoutMs: 180_000 }),
-    ]);
-    if (copied.exitCode !== 0 || copied.timedOut || !/^[0-9a-f]{64}$/.test(saved) || copied.stdout.trim() !== saved) throw new Error("runner_harness_state_mismatch: restored_copy_differs_from_the_save");
-    // What the moving command asks once more of the copy: its Runner's file, its provider's file and its conversations.
-    const provider = runnerProviderStateFilename(input.execution), sum = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
-    const talks = (await savedConversationFiles(backup.root, nativeSessionKey(input.execution))).map(({ path }) => path).sort();
-    const copyPrint = sum((await Promise.all(["runner-state.json", provider, ...talks].map(async file => `${sum(await readFile(join(backup.root, stateFolder, file)))}  ${file}\n`))).join(""));
-    if (await hasWorkSinceIdleSave(input.db, input.execution.binding, backup.manifest as unknown as Parameters<typeof hasWorkSinceIdleSave>[2])
-      || !await nothingLeftInSandbox(remoteTarget, nativeSessionKey(input.execution))) throw new Error("runner_harness_state_mismatch: restore_target_changed");
-    const aside = `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`;
-    // Files that the agent wrote after the save are only there from now on, and no later save of the conversation lets go of this hold.
-    await holdSandboxForHome(input.db, { id: remoteTarget!.leaseId!, companyId: input.execution.binding.companyId }, posix.basename(aside));
-    // After all that takes time.
-    await revalidate();
-    const moved = await whileRunIsOwn(input.db, input.execution.binding, leaseOwner, () => remoteCommandRunner!.execute({ command: "sh", args: ["-c",
-        'if test -d "$1" && test -d "$3" && test ! -e "$2"; then exit 0; fi; for folder in "$1" "$2"; do test -d "$folder" && test ! -L "$folder" || exit 1; done; '
-        + `test ! -e "$3" && test ! -L "$3" || exit 1; dir=$4 provider=$5; test "$(${LEFT_FILES_PRINT})" = "$6" || exit 3; dir=$2/$7; test "$(${LEFT_FILES_PRINT})" = "$8" || exit 4; exec node -e '${SAVE_INTO_PLACE}' "$1" "$2" "$3"`,
-        "paperclip-runner-save-in-place", remoteSessionRoot!, beside, aside, remoteStateDirectory!, provider, print, stateFolder, copyPrint],
-        bypassSession: true, timeoutMs: 20_000 }));
-    if (moved.exitCode !== 0 || moved.timedOut) throw new Error(`runner_harness_state_mismatch: ${moved.exitCode === 4 ? "restored_copy_differs_from_the_save" : moved.exitCode === 3 ? "restore_target_changed" : "restore_target_unavailable"}`);
-    await input.onLog?.("stdout", `[paperclip-runner] The saved turn is in place. What the Runner had left was set aside in ${aside} (never delivered: ${unheard}).\n`);
-  };
-
-  const saveDigest = (backup: VerifiedHarnessBackup) => nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json")));
-  /** Fork: the save didn't get into its place. What came of its upload goes away again, or the next start clears it first: always when the last
-   * step fell, for that can still be under way. After the second such start nobody tries that save any more. */
-  const saveUploadFell = async (upload: { folder: string; save: string }, uploaded: boolean, error: unknown): Promise<void> => {
-    if (!uploaded) await removeSaveUploads(remoteCommandRunner!, [upload.folder]);
-    const tries = await saveUploadsThatFell(input.db, input.execution.binding, upload.save);
-    if (tries >= SAVE_UPLOAD_TRIES) input.onSaveGivenUp?.();
-    await input.onLog?.("stderr", `[paperclip-runner] The saved turn could not be put into the sandbox (try ${tries} of ${SAVE_UPLOAD_TRIES}): ${
-      redactSensitiveText(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").slice(0, 200)}. ${
-      tries >= SAVE_UPLOAD_TRIES ? "The conversation begins anew." : "The next start tries it once more."}\n`);
   };
 
   type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
@@ -29474,12 +29329,6 @@ async function createRunnerdBackendWithinSessionClaim(
     // to this invocation or to a later invocation of the same retry run.
     await recordHarnessBackupStampForCurrentLease(backup);
     harnessStateRestored = true;
-    // A name of its own for each try: a server that lost this run can still be clearing what it had uploaded.
-    const upload = input.goesOnFromSave && remoteSessionRoot ? { folder: `${remoteSessionRoot}.save-for-${input.execution.binding.runId}-${randomUUID().slice(0, 8)}`,
-      sandbox: sandboxProviderLeaseId(remoteTarget), save: saveDigest(backup) } : null;
-    let uploaded = false;
-    // Written down before it begins, so that a server that ends in the middle has counted it too.
-    if (upload) await noteSaveUpload(input.db, input.execution.binding, { ...upload, lies: true });
     await measureNativeRunnerSpan(
       input.trace,
       "harness_state.failover_restore",
@@ -29493,14 +29342,10 @@ async function createRunnerdBackendWithinSessionClaim(
             target: remoteTarget,
             runner: remoteCommandRunner,
             sourcePath: resolve(backup.root, directory.name),
-            targetPath: upload ? posix.join(upload.folder, directory.name) : targetPath,
+            targetPath,
             mode: 0o700,
           });
         }
-        if (!upload) return;
-        uploaded = true;
-        await putSaveInPlace(upload.folder, backup);
-        await noteSaveUpload(input.db, input.execution.binding, { ...upload, save: null, lies: false });
       },
       {
         attributes: {
@@ -29511,10 +29356,7 @@ async function createRunnerdBackendWithinSessionClaim(
           bytesTransferred: backup.bytes,
         },
       },
-    ).catch(async error => {
-      if (upload) await saveUploadFell(upload, uploaded, error);
-      throw error;
-    });
+    );
     const restored = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState());
     if (
       !restored.complete ||
@@ -29800,7 +29642,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       input.remoteWarmRecovery!.revalidate(),
                     );
                     await input.onLog?.("stdout", "[paperclip-runner] Starting a new warm runner from the saved state of the exited runner.\n");
-                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !adoptedProcess && (input.goesOnFromSave || await putCrashedSessionAside())) {
+                  } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !adoptedProcess && await putCrashedSessionAside()) {
                     await restoreVerifiedHarnessBackup();
                   } else if (sandboxLeaseAcquisition?.outcome === "resumed" && !unsentAttachPending()
                       && (interruptedStart = await loadBackupAndClearInterruptedStart())) {
@@ -29840,8 +29682,6 @@ async function createRunnerdBackendWithinSessionClaim(
                         state = await inspectResumed();
                       }
                     }
-                    // Fork: a sandbox that was just woken can hide a file for a moment. It is asked once more.
-                    if (state.incompleteReason === "unavailable" && !state.readTimedOut) state = await inspectResumed();
                     if (
                       !state.complete ||
                       !state.runnerState ||
@@ -29865,16 +29705,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
                         await logMissingHarnessState();
-                        // Fork: a sandbox that no longer has them says the same at each start. One that only hides them for a while doesn't.
-                        const looksAgain = state.incompleteReason === "unavailable" && !state.readTimedOut && !!remoteCommandRunner;
-                        const gone = looksAgain && (await Promise.all(
-                          ["runner-state.json", runnerProviderStateFilename(input.execution)].map(file => staysGone({ runner: remoteCommandRunner!, statePath: posix.join(remoteStateDirectory!, file) })))).includes(true);
-                        // What came back during that look is read after all.
-                        if (looksAgain && !gone) state = await inspectResumed();
-                        if (!state.complete || !state.runnerState || !state.providerSessionIdentity) {
-                          throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}${gone ? `: ${CONVERSATION_FILES_GONE}` : ""}`);
-                        }
-                        await recordInPlaceHarnessReuse(state.providerSessionIdentity, reuseStartedAtMs);
+                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
                     } else {
                       await recordInPlaceHarnessReuse(
@@ -30765,7 +30596,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
           // the settled state away with it, and this run's Runner found none.
           const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
-            && (!!input.goesOnFromSave || opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding)));
+            && opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding));
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,
@@ -31021,7 +30852,6 @@ async function createRunnerdBackendWithinSessionClaim(
   // and both the Runner and provider journals are idle and settled at the acknowledged cut under the claimed identity,
   // which the private copy below also keeps before anything touches the box. Anything else keeps today's failure.
   let checkedIdleRunner: CheckedIdleRunner | undefined;
-  let idleProofRefusal: string | undefined;
   const bootProofEligible = remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat"
     && input.execution.provider.kind === "pi_rpc";
   const exitedIdleWarmPredecessorApplies = (
@@ -31049,7 +30879,6 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!exitedIdleWarmPredecessorApplies(error, recovery)
       || !remoteCommandRunner || !remoteStateDirectory || !remoteBinary) return null;
     const refuse = async (reason: string) => {
-      idleProofRefusal = reason;
       await input.onLog?.("stderr", `[paperclip-runner] The gone warm Runner was not relaunched to save its turn: ${reason}\n`);
       return null;
     };
@@ -31097,60 +30926,6 @@ async function createRunnerdBackendWithinSessionClaim(
         .replace(/[\r\n]+/g, " ").slice(0, 200)}`);
     }
   };
-  // Fork: an idle Runner whose turn was saved can be gone and leave files that prove nothing: it was started once more, for example on a port that
-  // another one held, and nobody received its word. The conversation goes on from the save when the save is of this very Runner's last turn and
-  // nothing in the sandbox is newer: no event of a turn, no line of the conversation, no folder of the home, and no process that could still write one:
-  // either the sandbox booted anew, or its end and that of all it had started is proven (proveExitedIdleWarmPredecessor).
-  // Answers what was never delivered. Null, and nothing was touched: the start ends as it did, and the next one says why its conversation is new.
-  const goneButSaved = async (error: unknown, recovery: NonNullable<typeof input.remoteWarmRecovery>): Promise<LeftByGoneRunner | null> => {
-    if (input.execution.provider.kind !== "pi_rpc" || !exitedIdleWarmPredecessorApplies(error, recovery) || !remoteCommandRunner || !remoteStateDirectory
-      || idleProofRefusal !== "journals_not_idle_settled") return null;
-    const refuse = async (reason: string) => {
-      await input.onLog?.("stderr", `[paperclip-runner] The saved turn does not take the place of what the gone Runner left: ${reason}\n`);
-      return null;
-    };
-    const identity = recovery.identity as RunnerdDurableIdentity;
-    const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId, start: input });
-    if (!backup || runnerdAuthorityLifecycle(backup.root, identity) !== "suspended") return await refuse("no_save_of_its_last_turn");
-    if (backup.manifest.homeLeftOut) return await refuse("save_lacks_home_folders");
-    if (await saveUploadsThatFell(input.db, input.execution.binding, saveDigest(backup)) >= SAVE_UPLOAD_TRIES) return await refuse("save_never_got_into_the_sandbox");
-    const control = runnerControlPlane?.store.state ?? readRunnerdControlPlaneState(root) as unknown as DurablePrpControlPlane["store"]["state"];
-    if (!Number.isSafeInteger(control.ackedSourceSeq) || nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root, controllerState: control })
-      || await hasWorkSinceIdleSave(input.db, input.execution.binding, backup.manifest as unknown as Parameters<typeof hasWorkSinceIdleSave>[2])) return await refuse("server_knows_more_than_the_save");
-    const read = { runner: remoteCommandRunner, stateDirectory: remoteStateDirectory, execution: input.execution };
-    // Before the first of them is read: whatever changes from here on is seen by the last step (putSaveInPlace).
-    const printed = await remoteCommandRunner.execute({ command: "sh", args: ["-c", `dir=$1 provider=$2; ${LEFT_FILES_PRINT}`, "paperclip-runner-left-files",
-      remoteStateDirectory, runnerProviderStateFilename(input.execution)], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
-    const print = printed?.exitCode === 0 && !printed.timedOut ? printed.stdout.trim() : "";
-    if (!/^[0-9a-f]{64}$/.test(print)) return await refuse("left_files_unreadable");
-    const [left, provider] = await Promise.all([readRemoteRunnerState(read), readRemoteRunnerProviderState(read)]).catch(() => []);
-    if (!left || !provider) return await refuse("left_files_unreadable");
-    // Settled as it is: the proof failed for a moment, and is tried again.
-    if (Array.isArray(left.outbox) && !left.outbox.length) return await refuse("no_unheard_start");
-    if (REMOTE_RUNNER_IDENTITY_FIELDS.some(field => left[field] !== identity[field]) || !idleReadyHarnessStateIsSettled(withoutUnheardStarts(left), provider)) {
-      return await refuse(`turn_left_open (never delivered: ${undelivered(left)})`);
-    }
-    const inSave = async (file: string) => record(JSON.parse(await readFile(join(backup.root, "runner", file), "utf8")));
-    if (!savedAtTheSameCut(left, await inSave("runner-state.json"), provider, await inSave(runnerProviderStateFilename(input.execution)))) return await refuse("save_is_of_another_state");
-    // A sandbox that was just woken can show an older version of the file: a beginning of the saved one is enough.
-    const talks = await remoteCommandRunner.execute({ command: "sh", args: ["-c", 'cd -- "$1/pi-sessions" || exit 1; for talk in */session.jsonl; do '
-      + 'test -f "$talk" && test ! -L "$talk" || exit 1; echo "$(wc -c < "$talk") $(sha256sum < "$talk") $talk"; done', "paperclip-runner-left-conversation", remoteStateDirectory],
-      bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
-    const saved = await savedConversationFiles(backup.root, identity.normalizedSessionId);
-    if (talks?.exitCode !== 0 || talks.timedOut) return await refuse("left_conversation_unreadable");
-    const lines = talks.stdout.trim().split("\n");
-    const known = await Promise.all(saved.map(async ({ path }) => {
-      const bytes = await readFile(join(backup.root, "runner", path));
-      return lines.some(line => {
-        const [size, sha256, , name] = line.trim().split(/\s+/);
-        return `pi-sessions/${name}` === path && Number(size) <= bytes.length
-          && createHash("sha256").update(bytes.subarray(0, Number(size))).digest("hex") === sha256;
-      });
-    }));
-    if (!lines.length || lines.length !== saved.length || known.includes(false)) return await refuse("conversation_differs_from_the_save");
-    if (!await nothingLeftInSandbox(remoteTarget, nativeSessionKey(input.execution))) return await refuse("something_may_live_in_the_sandbox");
-    return { unheard: undelivered(left), print };
-  };
   const localRecoveryProcess =
     input.restartRecovery?.kind === "reattach_existing_runner"
       ? input.restartRecovery.process
@@ -31171,15 +30946,7 @@ async function createRunnerdBackendWithinSessionClaim(
         const predecessorLeaseId = recovery.onExitedIdlePredecessor ? await measureNativeRunnerSpan(input.trace,
           "runner.exited_idle_predecessor.prove", () => proveExitedIdleWarmPredecessor(error, recovery)) : null;
         if (!predecessorLeaseId || !recovery.onExitedIdlePredecessor ||
-            (savedIdleProof && savedIdleProof.leaseId !== predecessorLeaseId)) {
-          // A store, a database or a sandbox that doesn't answer decides as well: this start ends as it did, and the next one begins a new conversation.
-          const left = await goneButSaved(error, recovery).catch(async (failure: unknown) => {
-            logger.warn({ ...boundedErrorFields(failure), runId: input.execution.binding.runId }, "could not ask whether a conversation can go on from its save");
-            await input.onLog?.("stderr", "[paperclip-runner] The saved turn does not take the place of what the gone Runner left: the question failed\n");
-            return null;
-          });
-          throw left ? new RemoteWarmRunnerGoneButSavedError(error, left) : error;
-        }
+            (savedIdleProof && savedIdleProof.leaseId !== predecessorLeaseId)) throw error;
         exitedIdlePredecessor = { runId: recovery.identity.runId, leaseId: predecessorLeaseId,
           runnerInstanceId: recovery.identity.runnerInstanceId, normalizedSessionId: recovery.identity.normalizedSessionId };
         relaunchesSettledRemoteRunner = true;
@@ -31345,10 +31112,8 @@ async function createRunnerdBackendWithinSessionClaim(
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         onCloseWait: wait => logger.debug({ runId: input.execution.binding.runId, phase: wait.phase, ms: wait.ms }, "Native session close wait"),
         // Remote launchers record their own stage and launch spans.
-        onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) => {
-          lastStartupStep = step;
-          recordNativeRunnerStartupStep(input.trace, step, remoteTarget ? "remote" : "local");
-        },
+        onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
+          recordNativeRunnerStartupStep(input.trace, step, remoteTarget ? "remote" : "local"),
         onSpawn,
         ...(input.execution.provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in input.execution.provider && input.execution.provider.webSearch === "disabled" } : {}),
         homeMode: preconfiguredHome ? "preconfigured" : "isolated",
@@ -31855,9 +31620,6 @@ async function createRunnerdBackendWithinSessionClaim(
     providerTurnNeverIssued: () => replacementBackend?.providerTurnNeverIssued
       ? replacementBackend.providerTurnNeverIssued()
       : runnerControlPlane !== undefined && runnerdStateHasNoProviderTurn(runnerControlPlane.store.state as unknown as Record<string, unknown>),
-    // The launch step ends well only when the Runner signs in; the session is loaded after it.
-    resumeEndedBeforeSignIn: () => lastStartupStep?.mode === "resume" && lastStartupStep.outcome === "failed"
-      && lastStartupStep.name !== "provider.session.load",
     providerAdmissionRequired: () => replacementBackend?.providerAdmissionRequired
       ? replacementBackend.providerAdmissionRequired()
       : Boolean(artifactStorage && (providerArtifacts || !legacyProviderContinuity && !liveProviderRecovery)),
@@ -31996,7 +31758,6 @@ async function createRunnerdBackendWithinSessionClaim(
       await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
-      lastStartupStep = undefined;
       try {
         openingSaved = input.execution.provider.kind === "pi_rpc" && (!input.restartRecovery || input.returnsToSavedConversation === true)
           && !input.remoteWarmRecovery && !input.unsentAttachAfterRetiredRunnerExit
