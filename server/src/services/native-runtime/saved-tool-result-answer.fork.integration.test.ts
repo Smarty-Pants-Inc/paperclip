@@ -303,7 +303,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       expect(others.every(answer => JSON.parse(answer.text).artifact)).toBe(true);
     });
-    expect(answers.filter(answer => JSON.parse(answer.text).responseCaptureError === "tool_result_not_saved")).toHaveLength(2);
+    // The open upload was given up at the stop, too: this store only answers later.
+    expect(answers.filter(answer => JSON.parse(answer.text).responseCaptureError === "tool_result_not_saved")).toHaveLength(3);
   }, 90_000);
 
   it.each([3, 8])("saves each of %i large files read at once, runs each read once, and closes the session", async (count) => {
