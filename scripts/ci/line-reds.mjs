@@ -10,7 +10,8 @@
  *            this commit, on every landing between the two runs and on the older run's commit.
  *   tell     names a landing in one clear case only (see findLanding), and comments on its pull request. Everything else is
  *            open: listed with its link, what was seen and the landings in between. That makes this step red, and a person
- *            reads it. Nothing is left out as "by chance" or "renamed".
+ *            reads it, unless every red was green when it ran again. Nothing is left out of the list.
+ * Only what was read to its end counts, in the full runs and in the repeats.
  * Every report names the last full run that finished and its age. Older than six hours although something has landed since is
  * a red of its own.
  *
@@ -109,6 +110,9 @@ async function readRun(id, known, dirs) {
     if (!['success', 'failure'].includes(job.conclusion)) run.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`);
     let log;
     try { log = await ask(`${api}/actions/jobs/${job.id}/logs`, { json: false }); } catch (error) { run.unread.push(`${job.name}: no log (${error.message.slice(0, 120)})`); return; }
+    // Each start of Vitest ends with a count of its files, or says that it found none. Without that the log was cut off, and what came after is unknown.
+    const plainLog = log.replace(/\x1b\[[0-9;]*m/g, '');
+    if ((plainLog.match(/^\S+ +RUN +v\d/gm) ?? []).length > (plainLog.match(/^\S+ +(?:Test Files +.*\(\d+\)|No test files found)/gm) ?? []).length) run.unread.push(`${job.name}: not read to its end`);
     for (const file of filesRun(log, dirs)) run.ran.add(file);
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
     for (const failure of readFailures(log, dirs)) {
@@ -198,8 +202,10 @@ async function compare() {
   // By the title alone: a case that was red before in another file, or with another error, is no clear case either.
   const titleOf = (name) => name.split(' > ').slice(1).join(' > ') || name;
   const titles = new Set([...then.names].map(titleOf));
+  // "Not red before" needs proof: its file ran, and no lane was lost, cut off or red without naming a case.
+  const readWhole = !then.unread.length && ![...then.names].some((name) => name.startsWith('job '));
   state.reds = [...now.reds.values()].filter((red) => !red.key || !then.reds.has(red.key))
-    .map((red) => ({ ...red, redBefore: titles.has(titleOf(red.name)), repeat: canRepeat(red) }));
+    .map((red) => ({ ...red, redBefore: titles.has(titleOf(red.name)), ruledOut: readWhole && then.ran.has(red.file) && !then.names.has(red.file), repeat: canRepeat(red) }));
   const files = [...new Set(state.reds.filter((red) => red.repeat).map((red) => red.file))].sort();
   for (const red of state.reds) if (files.indexOf(red.file) >= MOST_FILES) red.repeat = false;
   output(state, 'again', machines(run.head_sha, files.slice(0, MOST_FILES)));
@@ -230,7 +236,8 @@ function readAlone(log, dirs, machine) {
         if (sign !== '×') pass[sign === '✓' ? 'green' : 'skipped'].add(name);
       }
     }
-    passes.push(pass);
+    // A file counts only when it was read to its end.
+    if (/^\S+ +Test Files +.*\(\d+\)/m.test(chunk) && /^\S+ +Tests +.*\(\d+\)/m.test(chunk)) passes.push(pass);
   }
   return passes;
 }
@@ -255,11 +262,12 @@ async function results(state, kind) {
   const jobs = values.watch ? (await pages(`${api}/actions/runs/${values.watch}/jobs`, 'jobs')).flatMap((job) => {
     const id = new RegExp(`^${kind} (\\d+)$`).exec(job.name)?.[1];
     const machine = id === undefined ? null : state[kind][Number(id)];
-    return machine ? [{ id: job.id, sha: machine.sha }] : [];
+    return machine ? [{ id: job.id, sha: machine.sha, conclusion: job.conclusion }] : [];
   }) : values.log.map((pair) => ({ sha: git('rev-parse', pair.split('=')[0]), id: pair.split('=')[1] }));
-  await eachOf(jobs, async ({ id, sha }) => {
+  await eachOf(jobs, async ({ id, sha, conclusion }) => {
     if (!found.has(sha)) found.set(sha, []);
-    // A machine that was lost leaves no log. Its cases stay without a result, and the report says so.
+    // Red tests don't make such a job red. So any other end means that it was lost or stopped, and nothing in its log counts.
+    if ((conclusion ?? (await ask(`${api}/actions/jobs/${id}`)).conclusion) !== 'success') { console.log(`Job ${id} did not get to its end`); return; }
     const log = await ask(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
     found.get(sha).push(...readAlone(log, dirs, id));
   });
@@ -295,6 +303,7 @@ function findLanding(red, commits, seen, landed) {
   const first = at.findIndex(({ kind }) => kind !== 'green');
   const clear = first > 0 && at.every(({ kind, times }, index) => kind === (index < first ? 'green' : 'red') && times >= 2);
   if (red.redBefore) return { row, why: 'a case of this title was red in the older full run, too' };
+  if (!red.ruledOut) return { row, why: 'the older full run was not read whole, so this title can have been red there' };
   return clear ? { row, landing: landed.find((landing) => landing.sha === commits[first]) } : { row, why: 'no clear change from green to red' };
 }
 
@@ -395,9 +404,11 @@ async function tell() {
   if (values.report) writeFileSync(values.report, JSON.stringify(report, null, 1));
   // Red while somebody still has to look: nobody was told of these, a part of either run can't be read, or no full run gets to its end.
   // Two fixed lines, numbers only, for whoever reads this job's annotations: these reds belong to no pull request.
-  if (report.open.length) console.log(`::error title=line-reds open::run=${state.run.id} new reds without a landing=${report.open.length}`);
+  // Nobody is called for reds that were all green when they ran again. They stay in the list, with their count.
+  const unsettled = report.open.filter((red) => red.again !== 'green').length;
+  if (unsettled) console.log(`::error title=line-reds open::run=${state.run.id} new reds without a landing=${unsettled}`);
   if (state.age.stale) console.log(`::error title=line-reds stale::last=${state.age.id ?? 'none'} hours=${state.age.hours ?? 'none'} landings since=${state.age.since ?? 'none'}`);
-  if (report.open.length || state.run?.unread.length || state.before?.unread.length || state.age.stale) process.exitCode = 1;
+  if (unsettled || state.run?.unread.length || state.before?.unread.length || state.age.stale) process.exitCode = 1;
 }
 
 await { compare, narrow, tell }[positionals[0]]();
