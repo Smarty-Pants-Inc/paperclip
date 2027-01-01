@@ -21,6 +21,10 @@ import {
   automaticRunBrakes,
   channelAccessMembers,
   channels,
+  chatConversations,
+  chatEndpoints,
+  chatExternalPrincipals,
+  chatIdentityLinks,
   companies,
   companyMemberships,
   completionContracts,
@@ -36,10 +40,14 @@ import {
   personStopReceipts,
   principalPermissionGrants,
   projects,
+  toolApplications,
+  toolConnections,
   userCompanyPreferences,
   workspaceOperations,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { createChatInboundAuthority } from "../services/chat-channels/inbound/authorization.js";
+import { stopActiveConversationWork } from "../services/chat-channels/inbound/stop.js";
 import { grantsForHumanRole } from "../services/company-member-roles.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -1125,6 +1133,36 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
       expect([name, answer.status], JSON.stringify(answer.body)).toEqual([name, 202]);
     }
   }, 180_000);
+
+  it("T20e: /stop in a connected chat is that person's Stop: his agent's press waits for his newer message, and the server starts nothing by itself", async () => {
+    const w = await world(), { db } = server, { companyId } = w;
+    expect((await switchTo(w, w.P, true)).status).toBe(200);
+    const task = await workingTask(w), tag = randomUUID().slice(0, 8);
+    // P is known in a Telegram chat that belongs to the task.
+    const [application] = await db.insert(toolApplications).values({ companyId, name: `Chat ${tag}`, type: "rest_api" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: `Chat ${tag}`, uid: `chat-${tag}`,
+      connectionPurpose: "channel", transport: "chat_sdk" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection!.id, assignedAgentId: w.B, provider: "telegram",
+      publicId: `pub-${tag}`, providerAccountId: "T1", status: "active", allowDirectMessages: true }).returning();
+    const [conversation] = await db.insert(chatConversations).values({ companyId, endpointId: endpoint!.id, issueId: task.issueId, externalConversationId: tag,
+      externalThreadId: `telegram:${tag}`, externalLabel: "Pat", isDirectMessage: true, state: "active" }).returning();
+    const [principal] = await db.insert(chatExternalPrincipals).values({ companyId, provider: "telegram", providerAccountId: "T1", externalId: `U${tag}` }).returning();
+    await db.insert(chatIdentityLinks).values({ companyId, endpointId: endpoint!.id, principalId: principal!.id, paperclipUserId: w.P, status: "linked", confirmedAt: new Date() });
+    const { lockCurrentPrincipalAuthorization } = createChatInboundAuthority(db, {} as never), heartbeat = heartbeatService(db);
+    expect(await stopActiveConversationWork(db, { endpoint: endpoint!, conversationId: conversation!.id, issueId: task.issueId, principalId: principal!.id,
+      lockCurrentPrincipalAuthorization, heartbeat })).toMatchObject({ authorized: true, stoppedRuns: 1 });
+    expect(await untilEnded(task.runId)).toMatchObject({ status: "cancelled", resultJson: { cancelledByActorType: "user", cancelledByUserId: w.P } });
+    await refusedWith(w, asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P), task, "retry_stopped_by_person");
+    // The server's own passes leave it alone, too.
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    await heartbeat.reconcileStrandedAssignedIssues();
+    await heartbeat.resumeQueuedRuns();
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.issueId}`)).toEqual([{ id: task.runId }]);
+    const turn = await chatTurn(w, "Please go on with the page.");
+    const pressed = await press(turn.headers, task.issueId, task.runId);
+    expect(pressed.status, JSON.stringify(pressed.body)).toBe(202);
+    await turn.end();
+  }, 120_000);
 
   it("T20d: a Stop after an accepted press ends the press while it waits; one from before it, which P's message had answered, doesn't", async () => {
     for (const stop of ["after", "before"] as const) {

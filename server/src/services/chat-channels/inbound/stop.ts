@@ -271,6 +271,7 @@ export async function stopActiveConversationWork(
 
     return {
       authorized: true as const,
+      userId: authorization.userId,
       activeRuns,
       cancelledWakeups: cancelledWakeups.length,
       cancelledInboundActions: cancelledInbound.length,
@@ -286,12 +287,16 @@ export async function stopActiveConversationWork(
     };
   }
 
+  // The run names the person who stopped it, as after the Stop on the page: without that the server takes the end for its own,
+  // may start the work again by itself, and an agent's Retry doesn't see that a person stopped it.
+  const stoppedBy = { cancelledByActorType: "user", cancelledByUserId: prepared.userId };
   let stoppedRuns = 0;
   for (const run of prepared.activeRuns) {
     if (input.heartbeat?.cancelRun) {
       try {
         await input.heartbeat.cancelRun(run.id, reason, {
           errorCode: "cancelled",
+          resultJson: stoppedBy,
         });
         stoppedRuns += 1;
       } catch (error) {
@@ -317,6 +322,7 @@ export async function stopActiveConversationWork(
           status: "cancelled",
           errorCode: "cancelled",
           error: reason,
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(stoppedBy)}::jsonb`,
           finishedAt: new Date(),
           updatedAt: new Date(),
         })
