@@ -9,16 +9,25 @@ name: e2e native
 # stays a copy of upstream's pull-request suite. A push to a ci/native-e2e/*
 # branch runs it too, to prove a change to this job or its list before it
 # lands (dispatch needs the file on the default branch).
+# Fix-line CI calls it for the configs marked "journeys", so that the count of own reds reads them before a merge.
 on:
+  workflow_call:
+    inputs:
+      journeys:
+        description: Run only the configs marked "journeys" in tests/e2e/native-configs.json.
+        type: boolean
+        default: false
   push:
-    branches: [fix-line, "ci/native-e2e/**"]
+    branches: [fix-line, future-line, "ci/native-e2e/**"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: e2e-native-${{ github.ref }}
+  # In a call github.workflow is the caller's name, so a call never waits for a push run of this workflow.
+  # As in fix-line-ci.yml: each landing on future-line has its own. One group for all cancelled the journeys of four in an hour.
+  group: e2e-native-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/future-line' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -261,7 +270,7 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: node scripts/native-e2e.mjs ${{ inputs.journeys && '--journeys' || '' }}
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
