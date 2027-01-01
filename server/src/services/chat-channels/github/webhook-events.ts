@@ -5,8 +5,8 @@ import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
-import { claimGitHubReviewRequest, githubReviewSweepDelivery } from "./review-sweep.js";
-import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { claimGitHubReviewRequest, githubReviewRequestMessageId, githubReviewSweepDelivery, githubReviewThreadId } from "./review-sweep.js";
+import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubAutomaticReviewPolicy, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
@@ -40,8 +40,9 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       repository_disabled: "Destination is not enabled in Paperclip",
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
       fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
-      head_already_assessed: "This commit already has an assessment, so marking the pull request ready starts no second review. Mention the bot to request a new one.",
-      review_in_progress: "A review of this commit, started again by the review sweep, is already queued or running, so this event starts no second one.",
+      head_already_assessed: "This commit already has an assessment, so this event starts no second review. Mention the bot to request a new one.",
+      review_in_progress: "A review of this commit is already queued or running, so this event starts no second one.",
+      label_not_required: "The added label is not one of this repository's required labels, so it starts no review.",
     };
     await db.transaction(async (tx) => {
       const current = await runtimeCallbackEndpoint(tx, endpoint.id, runtimeContext, ["verifying", "active"]);
@@ -126,6 +127,13 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     if (request.headers.get("x-github-event") === "pull_request") {
       const event = githubAutomaticReviewEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
+      // A label added to a pull request is the lost `opened` notice only when it
+      // is one of the required labels; any other label starts nothing.
+      if (event.addedLabel !== undefined &&
+        !(await githubAutomaticReviewPolicy(db, endpoint, event.repositoryId))?.requiredLabels.includes(event.addedLabel)) {
+        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "label_not_required", runtimeContext);
+        return new Response("ignored", { status: 200 });
+      }
       return await startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext)
         ? new Response("accepted", { status: 202 })
         : new Response("ignored", { status: 200 });
@@ -140,31 +148,33 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
   async function startGitHubAutomaticReview(
     endpoint: EndpointRow, event: GitHubReviewEventContext, endpointRuntime: ChatEndpointRuntime, runtimeContext: RuntimeContext,
   ): Promise<boolean> {
-    // Marking a pull request ready does not change its code. When this exact
-    // head is already assessed, its review and check stand as they are.
-    if (event.event === "ready_for_review" &&
-      await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
-      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
+    const skip = async (reason: string | undefined) => {
+      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", reason, runtimeContext);
       return false;
-    }
+    };
+    // No event changes the code of an assessed head: its review and check stand as they are.
+    if (await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha))
+      return skip("head_already_assessed");
     const admission = await githubAutomaticAdmission(db, endpoint, event);
-    // One review request per head across deliveries and the review sweep: while
-    // the other path's request for this head is live, its review and check stand.
-    if (admission?.allowed && !await claimGitHubReviewRequest(db, endpoint, event)) {
-      if (!githubReviewSweepDelivery(event.deliveryId))
-        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "review_in_progress", runtimeContext);
-      return false;
-    }
-    if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
+    const checks = githubReviewCheckService(db, fetchImpl);
     if (!admission?.allowed) {
-      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);
-      return false;
+      if (admission) await checks.enqueue(endpoint, event, false, admission.reason);
+      return skip(admission?.reason);
     }
+    // One review request per head across deliveries and the review sweep: while
+    // another request for this head is live, its review and check stand. The
+    // request and its check are recorded together, or not at all.
+    const held = await claimGitHubReviewRequest(db, endpoint, event, {
+      start: (tx, replacesReviewId) => checks.enqueue(endpoint, event, true, admission.reason, { tx, replacesReviewId }),
+      keep: (tx, deliveryId) => checks.keep(tx, endpoint, event, deliveryId),
+    });
+    // The sweep keeps its own line of what it started.
+    if (held) return githubReviewSweepDelivery(event.deliveryId) ? false : skip(held);
     const previousAssessment = await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber);
     if (previousAssessment) event.priorReviewedHeadSha = previousAssessment.headSha;
-    const thread = endpointRuntime.thread(`github:${event.repository}:${event.pullNumber}`);
+    const thread = endpointRuntime.thread(githubReviewThreadId(event));
     const message = {
-      id: `pr-event:${event.deliveryId}`, threadId: thread.id, text: githubReviewPrompt(event, admission.policy, admission.revision),
+      id: githubReviewRequestMessageId(event.deliveryId), threadId: thread.id, text: githubReviewPrompt(event, admission.policy, admission.revision),
       formatted: { type: "root", children: [] }, raw: {},
       author: { userId: event.author.id, userName: event.author.login, fullName: event.author.login, isBot: false, isMe: false, isSystem: false },
       metadata: { dateSent: new Date(), edited: false }, attachments: [], links: [], isMention: true,

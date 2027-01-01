@@ -111,7 +111,15 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(await send("synchronize")).toBe(202);
       await waitForReview(1);
       if (providerCase === "same-head") {
+        // The branch leaves the head and comes back to it. The check worker sees it away and ends the first request's
+        // check, so the reopen asks for a second review of the head while the first one's wake still waits. The older
+        // check is open again, as a server that let two requests hold one head leaves it.
+        pull.head.sha = "c".repeat(40);
+        await githubReviewCheckService(db, f.providerFetch).processPending();
+        pull.head.sha = "b".repeat(40);
         expect(await reopen()).toBe(202);
+        await db.update(chatActions).set({ status: "received", result: null }).where(and(eq(chatActions.endpointId, f.endpoint.id),
+          eq(chatActions.kind, "github_review_check"), eq(chatActions.status, "cancelled")));
         await waitForReview(2);
       }
     } else if (providerCase === "lost-receipt" || retryShared) {

@@ -11,11 +11,11 @@ type Scope = { companyId: string; endpointId?: string; repositoryId?: string; nu
 type Entry = Scope & { id: string; dueAt: number; stateRead: boolean };
 
 const reviewIssueIdSql = sql<string | null>`(select r.issue_id from ${chatGitHubReviews} r
-  where r.endpoint_id = ${chatActions.endpointId}
+  where r.company_id = ${chatActions.companyId} and r.endpoint_id = ${chatActions.endpointId}
     and r.repository_id = ${chatActions.payload}->'event'->>'repositoryId'
     and r.pull_number = (${chatActions.payload}->'event'->>'pullNumber')::integer
     and r.head_sha = ${chatActions.payload}->'event'->>'headSha'
-  order by r.created_at desc limit 1)`;
+  order by r.created_at desc, r.id desc limit 1)`;
 
 const leaseExpiresAtSql = sql<string | null>`(select max(l.expires_at) from ${chatEndpointLeases} l
   where l.company_id = ${chatActions.companyId} and l.endpoint_id = ${chatActions.endpointId}
@@ -28,6 +28,7 @@ const reviewCheckActionByIdStatement = preparedStatement((db) =>
     .where(and(
       sql`${chatActions.kind} = 'github_review_check'`,
       sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
+      eq(chatActions.companyId, sql.placeholder("companyId")),
       eq(chatActions.id, sql.placeholder("actionId")),
     ))
     .orderBy(asc(chatActions.id))
@@ -49,17 +50,15 @@ export async function notifyGitHubReviewChecks(tx: object, scope: Scope) {
 export function registerGitHubReviewCheckWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  dispatch: (id: string, canContinue: () => boolean) => Promise<unknown>,
+  dispatch: (id: string, canContinue: () => boolean, companyId: string) => Promise<unknown>,
   canRun: () => boolean,
 ) {
-  async function page(scope?: Scope, cursor?: string, actionId?: string) {
-    if (!scope && !cursor && actionId) {
-      return reviewCheckActionByIdStatement(db).execute({ actionId });
-    }
+  const pending = ({ companyId, id }: Entry) => reviewCheckActionByIdStatement(db).execute({ companyId, actionId: id });
+  async function page(scope?: Scope, cursor?: string) {
     let issueReviewEndpoints: string[] | undefined;
     let issueReviewRepos: string[] | undefined;
     let issueReviewShas: string[] | undefined;
-    if (scope?.issueId && !actionId) {
+    if (scope?.issueId) {
       // Probe chat_github_reviews by (company_id, issue_id) first so
       // run-milestone wakes on non-GitHub issues short-circuit in one index
       // lookup instead of scanning every open github_review_check action and
@@ -96,7 +95,7 @@ export function registerGitHubReviewCheckWork(
       issueReviewShas ? sql`(${chatActions.payload}->'event'->>'headSha') = any(${sql.param(issueReviewShas)}::text[])` : undefined,
       scope?.number ? sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(scope.number)}` : undefined,
       scope?.issueId ? sql`${reviewIssueIdSql} = ${scope.issueId}` : undefined,
-      cursor ? gt(chatActions.id, cursor) : undefined, actionId ? eq(chatActions.id, actionId) : undefined,
+      cursor ? gt(chatActions.id, cursor) : undefined,
     )).orderBy(asc(chatActions.id)).limit(100);
   }
   /** `readState` compares the current check status with the published one, so
@@ -150,11 +149,11 @@ export function registerGitHubReviewCheckWork(
       throw signal?.reason ?? new Error("GitHub review check recovery stopped");
     },
     check: async (value: Entry, signal?: AbortSignal) => {
-      const [row] = await page(undefined, undefined, value.id);
+      const [row] = await pending(value);
       const current = row ? await entry(row) : null;
       if (!current || current.dueAt > Date.now() || !canRun() || signal?.aborted) return current;
-      await dispatch(current.id, () => canRun() && !signal?.aborted);
-      const [remaining] = await page(undefined, undefined, value.id);
+      await dispatch(current.id, () => canRun() && !signal?.aborted, current.companyId);
+      const [remaining] = await pending(value);
       return remaining ? entry(remaining) : null;
     },
   }, canRun);

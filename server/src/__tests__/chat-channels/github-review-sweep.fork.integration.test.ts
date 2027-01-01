@@ -337,7 +337,8 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect(f.checkWrites).toHaveLength(writes);
     const settled = (await f.checkActionsOf(head)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     expect(settled.map(row => [(row.payload.event as { deliveryId: string }).deliveryId, row.status])).toEqual([
-      [first!.event.deliveryId, "processed"], [retried!.event.deliveryId, "processed"]]);
+      [first!.event.deliveryId, "cancelled"], [retried!.event.deliveryId, "processed"]]);
+    expect(settled[0]!.result).toMatchObject({ code: "review_replaced", replacedBy: settled[1]!.id });
     expect(settled[1]!.result).toMatchObject({ code: "assessment_owns_check", reviewId: retried!.id });
   });
 
