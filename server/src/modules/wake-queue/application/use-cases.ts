@@ -481,7 +481,11 @@ async function promoteDeferredWake(
   let shouldReopen = false;
   const freshDeferredCommentIds = workingCandidate.deferredCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
   const freshQueuedCommentIds = workingCandidate.queuedCommentIds.filter(id => !bindingOnlyCommentIds.has(id));
+  // Fork: nothing that waited when a person said Done opens the task again.
+  const closedByPerson = currentIssue.status === "done" && !workingCandidate.authorizedFailedChatRetry &&
+    await ports.transaction.personClosedWhileWaiting({ companyId: run.companyId, issueId: currentIssue.id, wakeId: workingCandidate.id });
   if (
+    !closedByPerson &&
     !workingCandidate.authorizedFailedChatRetry &&
     freshDeferredCommentIds.length > 0 &&
     currentIssue.status === "done"
@@ -524,6 +528,7 @@ async function promoteDeferredWake(
   let reopenForAnswer = false;
   if (
     !shouldReopen &&
+    !closedByPerson &&
     currentIssue.status === "done" &&
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
