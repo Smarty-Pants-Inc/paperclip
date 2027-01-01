@@ -815,7 +815,16 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
-      if (readiness.unresolvedBlockerIssueIds.length === 0) return "deliver";
+      const confirmation = payload.interactionStatus === "accepted" && ["request_confirmation", "request_checkbox_confirmation"].includes(response.source.interactionKind);
+      if (confirmation) {
+        // The system line is also the once-only receipt. Read it under the same
+        // issue lock as the promotion, even if a later run has since failed.
+        const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+          eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+          eq(issueComments.clientRequestId, `confirmation-reopen:${response.source.interactionId}`))).limit(1);
+        if (prior) return null;
+      }
+      if (readiness.unresolvedBlockerIssueIds.length === 0) return confirmation ? "confirmation" : "deliver";
       return await answerGoesOnWhileBlocked(tx, { companyId, issueId, interactionId: response.source.interactionId }) ? "while_blocked" : "blocked";
     },
 
@@ -940,8 +949,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return toIssueSnapshot(updated as unknown as IssueRow);
     },
 
-    async reopenIssue({ companyId, issueId, status = "todo" }) {
+    async reopenIssue({ companyId, issueId, status = "todo", confirmationId }) {
       const updated = await issuesSvc.updateForCompany(issueId, companyId, { status, executionState: null }, tx);
+      if (updated && confirmationId) await issuesSvc.addComment(issueId, "Reopened to carry out your yes", {},
+        { authorType: "system", clientRequestId: `confirmation-reopen:${confirmationId}` }, tx);
       return updated ? toIssueSnapshot(updated as unknown as IssueRow) : null;
     },
 

@@ -10,7 +10,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
-import { buildExecutionContinuation } from "../execution-continuation.js";
+import { buildExecutionContinuation, submitsNoTaskOpening } from "../execution-continuation.js";
+import { confirmationTurns } from "../queued-interaction-response.js";
 import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
@@ -41,7 +42,7 @@ type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecu
 
 export interface HeartbeatTaskContextInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id"> &
-    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runnerProfileJson">>;
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runnerProfileJson" | "responsibleUserId">>;
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> &
     Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
   task: {
@@ -181,6 +182,20 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before any
     // copy of the context is built or masked.
     if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
+    if (issueRef) {
+      const cards = Array.isArray(context.interactionIds) ? context.interactionIds.filter((id): id is string => typeof id === "string") : [];
+      // Only the assignee's run that opens the task's work can carry one out, not one that controls the session.
+      const works = agent.adapterType === "paperclip_runner" && !input.policy.recovering && !submitsNoTaskOpening(context);
+      // Read once: the opening names these cards and the continuation leaves the same ones out, whatever happens to their starts meanwhile.
+      const turns = await confirmationTurns(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, mode: issueRef.workMode === "planning" && isConversation(issueContext) ? "standard" : issueRef.workMode,
+        personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, givesBack: works,
+        ownIds: interactionId ? [interactionId, ...cards] : cards });
+      // An accepted confirmation whose own start fell comes with this run, as its own turn would have brought it: a kept
+      // conversation is given only what is new, and that start never told it. Other adapters get every decision in each turn's text.
+      if (turns.bring.length) context.interactionIds = [...cards, ...turns.bring];
+      if (agent.adapterType === "paperclip_runner") context.confirmationTurns = turns;
+      else context.confirmationTurns = { later: turns.later };
+    }
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {

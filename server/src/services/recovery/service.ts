@@ -7,6 +7,7 @@ import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-h
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
+import { confirmationAskedIn, confirmationHadItsTurn, confirmationIsReadable, confirmationStartFell, confirmationWorksFor, giveBackConfirmationStart, settledConfirmation, wakeBearingConfirmation } from "../queued-interaction-response.js";
 import { ensureModelSelectionFailureNotice, isModelSelectionFailureCode } from "../model-selection-failure.js";
 import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
@@ -2495,6 +2496,12 @@ export function recoveryService(
         kind: issueThreadInteractions.kind,
         status: issueThreadInteractions.status,
         continuationPolicy: issueThreadInteractions.continuationPolicy,
+        card: issueThreadInteractions,
+        askedIn: confirmationAskedIn,
+        worksFor: confirmationWorksFor,
+        confirmation: sql<boolean>`${wakeBearingConfirmation}`,
+        settled: sql<boolean>`(${settledConfirmation(companyId, issueId)} OR ${confirmationHadItsTurn(companyId, issueId)}
+          OR ${confirmationStartFell(companyId, issueId, true)} AND NOT ${confirmationStartFell(companyId, issueId, false)})`,
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
@@ -6285,7 +6292,22 @@ export function recoveryService(
             CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE,
             acceptedInteractionResolvedAt,
           );
-        const successfulRunSinceResolution = await hasSuccessfulIssueRunSince(
+        // This recovery continues the task's latest run, in the name of its person. Another person's yes gets its own start back instead.
+        const giver = acceptedContinuationInteraction.confirmation && !acceptedContinuationInteraction.settled
+          ? acceptedContinuationInteraction.card.resolvedByUserId : null;
+        const [foreign] = giver ? await db.select({ personId: heartbeatRuns.responsibleUserId, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+          gte(heartbeatRuns.createdAt, acceptedInteractionResolvedAt))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1) : [];
+        const anotherPersons = !!giver && !!foreign?.personId && ![giver, acceptedContinuationInteraction.worksFor].includes(foreign.personId);
+        // In Ask mode an order to work stays for the next working turn. One that nobody can read would only fail.
+        const notNow = !!giver && (issue.workMode === "ask" && acceptedContinuationInteraction.askedIn !== "ask" || !confirmationIsReadable(acceptedContinuationInteraction.card));
+        if (anotherPersons && !notNow && agentInvokable && foreign.status === "succeeded" && await giveBackConfirmationStart(db,
+          { companyId: issue.companyId, issueId: issue.id, card: acceptedContinuationInteraction.card }) === "later") {
+          result.continuationRequeued += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
+        const successfulRunSinceResolution = anotherPersons || notNow || acceptedContinuationInteraction.settled || await hasSuccessfulIssueRunSince(
           issue.companyId,
           issue.id,
           agentId,
