@@ -5,6 +5,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-u
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
+import { fallenStartsSql, type NextRun } from "./fallen-starts.js";
 import { runModelMakerSql } from "./run-model.js";
 import { engineerRoleSql, modelRoomSql, personStartSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
@@ -75,6 +76,16 @@ export const cutOffSql = (run: Record<"id" | "companyId" | "agentId", SQLWrapper
       and before.agent_id = ${run.agentId} and before.started_at is not null and before.id <> ${run.id} ${earlier}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
 
+/** Since when a run counts as waiting: it goes on with the time that the starts before it had waited which fell before the agent
+ * could begin. Only time in the line counts, not the time between two of them, and time that two of them waited side by side
+ * counts once. After `CUT_OFF_IN_A_ROW` such falls in a row it waits anew: one that never gets through must not keep the longest
+ * wait's place. */
+export const waitsSinceSql = (run: NextRun, issueId: SQLWrapper) => sql<Date>`coalesce((select case when count(*) < ${CUT_OFF_IN_A_ROW}
+    then ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0') end
+  from (select fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
+      max(least(fallen.started_at, ${run.createdAt})) over (order by fallen.created_at, fallen.id rows between unbounded preceding and 1 preceding) as counted
+    from ${fallenStartsSql(run, issueId, CUT_OFF_IN_A_ROW)} fallen) waited), ${run.createdAt})`;
+
 /** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
@@ -103,7 +114,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     .leftJoin(work, eq(work.agentId, r.agentId))
     .where(and(sql`${r.status} = 'queued'`, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
-    .orderBy(r.createdAt, r.id);
+    .orderBy(waitsSinceSql(r, i.id), r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
   return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
     || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));
