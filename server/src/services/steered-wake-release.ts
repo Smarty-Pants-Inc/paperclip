@@ -18,6 +18,7 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./native-runtime/live-native-finalization.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { isCanonicalUuid } from "../database-id-filter.js";
+import { turnStopped, turnStoppedAtSql } from "./person-stop-clock.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
@@ -637,7 +638,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       noted: sql<boolean>`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`,
       status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, CONTEXT_KEYS_READ),
-      personStop: sql<unknown>`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}'` })
+      personStop: turnStoppedAtSql })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
@@ -662,7 +663,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     const result = record(current?.resultJson);
-    const stopped = typeof record(result.personStop).requestedAt === "string";
+    const stopped = turnStopped(result);
     const cut = isRunCutByPause({ status: run.status, errorCode: run.errorCode, resultJson: result });
     const executionWait = cut ? deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused", savedAtPauseStop: true }) : undefined;

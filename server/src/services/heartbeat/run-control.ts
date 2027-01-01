@@ -2415,11 +2415,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         // The board route supplies this person's own time. Routed cancellations
         // carry the entire attempt's last time; their owner records each
         // press separately. Never attribute the group's cutoff to one user.
+        // `byCancel`: the press has its time here, but no turn gave anything back (turnStopped).
         const at = options.personStopPressedAt, userId = attribution.cancelledByUserId;
         const press = reason === "Cancelled by a user" && at && typeof userId === "string" && userId && currentRun.runtimeMode === "native"
           && currentRun.status === "running" && !options.expectedStatus && !committedBudgetCancellation
           ? sql`jsonb_build_object('personStop', ${JSON.stringify({ userId, requestedAt: at })}::jsonb
-            || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb) || ${advancePress(at, userId)})`
+            || coalesce(${heartbeatRuns.resultJson}->'personStop', '{"byCancel": true}'::jsonb) || ${advancePress(at, userId)})`
           : sql`'{}'::jsonb`;
         const [fenced] = await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({

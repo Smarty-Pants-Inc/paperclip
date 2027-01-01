@@ -119,7 +119,7 @@ describe("an answer given to a card just before the person's Stop", () => {
     /** The answers a run opens with that nobody was given before: those reserved for it, those its executor gives the model as answers to their
      * cards, and in a task those in its history. */
     const opensWith = async (one: typeof heartbeatRuns.$inferSelect) => {
-      const own = one.contextSnapshot?.interactionId, { cardIds } = await answersNotBrought(db, { companyId, issueId, agentId, runId: one.id });
+      const own = one.contextSnapshot?.interactionId, { cardIds } = await answersNotBrought(db, { companyId, issueId, agentId, runId: one.id, personId: one.responsibleUserId });
       const shown = [...(await materializeNativeInteractionResponses({ db, companyId, issueId, runId: one.id, agentId,
         interactionIds: [...cardIds, ...(typeof own === "string" ? [own] : [])] })).map(({ interactionId }) => interactionId),
       ...(kind === "chat" ? [] : (await continuationOf(one)).humanResponses ?? []).map(({ id }) => id)];
@@ -453,6 +453,24 @@ describe("an answer given to a card just before the person's Stop", () => {
     await f.finishNext();
     await f.say("What else?");
     expect((await f.heard()).at(-1)).toEqual({ by: f.ann, answers: [] });
+  }, 90_000);
+
+  it("two people: a yes to a card whose start fell waits for the person who gave it, also behind a colleague's finished turn", async () => {
+    const f = await ownStart("task"), { companyId, issueId, agentId } = f, yes = randomUUID(), at = new Date();
+    await db.insert(issueThreadInteractions).values({ id: yes, companyId, issueId, sourceRunId: f.runId, sourceCommentId: f.opening, createdByAgentId: agentId,
+      kind: "request_confirmation", status: "accepted", resolvedByUserId: f.ann, resolvedAt: at, payload: { version: 1, prompt: "Shall I?" }, result: { version: 1, outcome: "accepted" } });
+    const turn = async (by: string, status: string, minutes: number, card?: string) => (await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+      responsibleUserId: by, status, createdAt: new Date(+at + minutes * 60_000), contextSnapshot: { issueId, ...(card ? { interactionId: card, interactionStatus: "accepted" } : {}) } }).returning())[0]!;
+    await turn(f.ann, "failed", 1, yes);
+    const his = await turn(f.bob, "queued", 2), owed = (run: typeof his) => answersNotBrought(db, { companyId, issueId, agentId, runId: run.id, personId: run.responsibleUserId });
+    expect((await owed(his)).cardIds, "Bob's turn, with Bob's access").toEqual([]);
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: his.id, agentId, seq: 1, eventType: "turn.started", sourceEventId: "turn-2", payload: { prpEvent: { turnId: "turn-2" } } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: at, finishedAt: new Date() }).where(eq(heartbeatRuns.id, his.id));
+    const hers = await turn(f.ann, "queued", 3);
+    expect((await owed(hers)).cardIds).toEqual([yes]);
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: hers.id, agentId, seq: 1, eventType: "turn.started", sourceEventId: "turn-3", payload: { prpEvent: { turnId: "turn-3" } } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: at, finishedAt: new Date() }).where(eq(heartbeatRuns.id, hers.id));
+    expect((await owed(await turn(f.ann, "queued", 4))).cardIds, "once").toEqual([]);
   }, 90_000);
 
   it.each(["/new", "/new\n"])("a refused answer stays in the conversation that %j has ended", async reset => {

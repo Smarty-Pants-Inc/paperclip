@@ -7,6 +7,7 @@ import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js"
 import { authoredReportReplySql, firstTurnJoinAnsweredSql, reportRunNamesSql } from "./queued-comment-delivery.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
+import { turnStoppedAtSql } from "./person-stop-clock.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -253,7 +254,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
-      sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
+      sql`${turnStoppedAtSql} is null`,
       // A turn that failed reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
       // But the planned retry of such a turn, as after a full provider, begins with that opening again.
       sql`(((${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')

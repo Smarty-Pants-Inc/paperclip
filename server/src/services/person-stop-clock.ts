@@ -34,6 +34,15 @@ export function authorStopPress(result: Record<string, unknown> | null | undefin
   return stop.lastUserId === author ? stopPress(result, false) : null;
 }
 
+/** When a person's Stop ended the turn itself: what it hadn't taken in is the Stop's then, and goes back to its sender. A run that was
+ * cancelled as a whole keeps the time of the press only (`byCancel`). Nobody gave its messages back, so the run's end does. */
+export const turnStoppedAtSql = sql<string | null>`case when ${heartbeatRuns.resultJson}#>'{personStop,byCancel}' = 'true'::jsonb then null
+  else ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}' end`;
+export function turnStopped(result: Record<string, unknown> | null | undefined) {
+  const stop = result?.personStop as { requestedAt?: unknown; byCancel?: unknown } | null | undefined;
+  return typeof stop?.requestedAt === "string" && stop.byCancel !== true;
+}
+
 // Merge inside the same guarded write, never a stale read followed by a second update.
 export function advancePress(at: string, userId: string | null) {
   const last = sql`${heartbeatRuns.resultJson}#>>'{personStop,lastPressedAt}'`;
