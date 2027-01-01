@@ -54,7 +54,7 @@ export class Person {
       const asked = route.request(), without = (all: Record<string, string>, ...names: string[]) => Object.fromEntries(Object.entries(all).filter(([name]) => !names.includes(name)));
       try {
         const answer = await fetch(asked.url(), { method: asked.method(), headers: { ...without(await asked.allHeaders(), "connection", "content-length"), ...PROXY, origin: ORIGIN },
-          body: asked.postDataBuffer() ?? undefined, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+          body: (asked.postDataBuffer() ?? undefined) as Uint8Array<ArrayBuffer> | undefined, redirect: "manual", signal: AbortSignal.timeout(30_000) });
         await route.fulfill({ status: answer.status, body: Buffer.from(await answer.arrayBuffer()),
           headers: { ...without(Object.fromEntries(answer.headers), "content-encoding", "content-length", "transfer-encoding", "set-cookie"),
             ...(answer.headers.getSetCookie().length ? { "set-cookie": answer.headers.getSetCookie().join("\n") } : {}) } });
