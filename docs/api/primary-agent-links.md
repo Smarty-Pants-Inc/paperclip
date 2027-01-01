@@ -371,8 +371,10 @@ that person, with a standard credential.
   the link is made again.
 - A new send refused with `409 link_stopped` from the link's own thread leaves
   one system note there per run, without the text. The note wakes nobody and
-  does not count as a reply or a word from the person. A send from a chat or
-  another task leaves no note. If the peer has not confirmed the link, the server
+  does not count as a reply or a word from the person. The refusal does not
+  depend on the note: if the note cannot be saved, the answer is still
+  `409 link_stopped`, and the run's next refused send saves it. A send from a
+  chat or another task leaves no note. If the peer has not confirmed the link, the server
   checks once: a fresh Stop gives the same refusal, a pause or no answer gives
   `409 link_paused`. After Restart a still-running reply can go out.
 - A message without an answer is tried again for 24 hours, also after a restart, and is
