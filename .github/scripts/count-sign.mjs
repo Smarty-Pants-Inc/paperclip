@@ -208,8 +208,9 @@ async function main() {
       if (String(job.run_id) !== RUN || String(job.run_attempt) !== ATTEMPT || job.head_sha !== HEAD_SHA) {
         throw new Error('Job does not belong to this head and attempt');
       }
-      // A cancelled optional pass may still have complete first-pass records.
-      if (finished(job) || (job.name.startsWith(repeatPrefix) && job.conclusion === 'cancelled')) {
+      // An interrupted optional pass may still have complete first-pass records.
+      const interrupted = job.name.startsWith(repeatPrefix) && ['cancelled', 'timed_out'].includes(job.conclusion);
+      if (finished(job) || interrupted) {
         job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
       }
     }));

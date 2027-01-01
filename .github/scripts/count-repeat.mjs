@@ -50,17 +50,26 @@ function readBatch(job, sha, files, problems) {
         if (file !== files[results.size]) throw Error();
         current = { file, cases: new Map() };
       } else if (current && line === 'COUNT clipped') {
-        current.clipped = true;
+        current.invalid = true;
       } else if (current && line.startsWith('COUNT case ')) {
-        const item = JSON.parse(line.slice('COUNT case '.length));
-        if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !item[0]) throw Error();
-        const [name, status] = item;
-        if (current.cases.has(name) || !['passed', 'failed', 'skipped'].includes(status)) throw Error();
-        current.cases.set(name, status);
-      } else if (current && line.startsWith('COUNT end ')) {
-        const { file, cases, clipped } = current;
-        if (clipped || !cases.size || line !== 'COUNT end ' + cases.size) throw Error();
-        results.set(file, cases);
+        let item;
+        try {
+          item = JSON.parse(line.slice('COUNT case '.length));
+        } catch {
+          current.invalid = true;
+          continue;
+        }
+        if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !item[0] ||
+            current.cases.has(item[0]) || !['passed', 'failed', 'skipped'].includes(item[1])) {
+          current.invalid = true;
+        } else current.cases.set(item[0], item[1]);
+      } else if (current && /^COUNT end -?\d+$/.test(line)) {
+        // A closed invalid record consumes its planned slot, never its
+        // neighbour's. Without a boundary we cannot safely advance.
+        const { file, cases, invalid } = current;
+        const valid = !invalid && cases.size && line === 'COUNT end ' + cases.size;
+        if (!valid) problems.add('No result: ' + file + ' in ' + job.name);
+        results.set(file, valid ? cases : undefined);
         current = undefined;
       } else throw Error();
     }
@@ -119,7 +128,7 @@ function collect({ files, groups }, { jobs, commits }, runs, problems) {
 
 function hint(title, results = [], name) {
   const values = [0, 1, 2, 3].map(i => results[i]?.get(name));
-  const color = value => value === 'failed' ? 'red' : value === 'passed' ? 'green' : value ?? '?';
+  const color = value => value === 'failed' ? 'red' : value === 'passed' ? 'green' : value ?? 'no result';
   const finished = i => ['failed', 'passed'].includes(values[i]);
   const once = finished(0) && finished(2);
   const twice = once && finished(1) && finished(3);
@@ -180,7 +189,7 @@ export function repeatHints(own, repeats, jobs, dirs, estimates) {
     }
   }
   const notes = own.length ? ['### Repeat hints only — decide each original failure by hand.',
-    'Colors apply to one case, not a whole file or the cause. ? means no usable result.',
+    'Colors apply to one case, not a whole file or the cause.',
     ...plan.manual.map(file => 'Read by hand (over 480 seconds): ' + file),
     ...caseHints(own, runs, plan.data, problems), ''] : [];
   return { notes, problems: [...problems] };

@@ -104,18 +104,18 @@ def checkout():
     require("git", "init", "-q")
     require("git", "remote", "add", "origin", url)
     require("git", "fetch", "-q", "--no-tags", "--depth=1", "origin", *dict.fromkeys([head, commit]))
-    validate(head)
+    missing = set(files) - regular_files(head)
+    if missing:
+        raise RuntimeError("Not regular files on the head: " + ", ".join(sorted(missing)))
     require("git", "checkout", "--detach", "-q", commit)
     if side == "base":
         require("git", "restore", "--source", head, "--", *files)
 
 
-def validate(head):
+def regular_files(head):
     # Validate every entry against the head tree before running any install hook.
     tree = subprocess.check_output(["git", "ls-tree", "-z", head, "--", *files], cwd=root, env=child_env)
-    regular = {entry.split(b"\t", 1)[1].decode() for entry in tree.split(b"\0") if entry.startswith(b"100")}
-    if set(files) != regular:
-        raise RuntimeError("Not regular files on the head: " + ", ".join(sorted(set(files) - regular)))
+    return {entry.split(b"\t", 1)[1].decode() for entry in tree.split(b"\0") if entry.startswith(b"100")}
 
 
 def install():
@@ -186,7 +186,9 @@ def test():
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, env=child_env).decode().strip()
         if sha != request["sha"] or not 1 <= len(files) <= 40:
             raise RuntimeError("Wrong repeat checkout or file count")
-        validate(sha)
+        # A new test can be absent on the base. Do not overlay it or
+        # discard the other files assigned to this worker.
+        eligible = regular_files(sha).intersection(files)
         if second:
             try:
                 if not first_round_complete():
@@ -202,10 +204,11 @@ def test():
                 child_env[name] = os.environ[name]
     else:
         checkout()
-    if not second:
+        eligible = files
+    if not second and eligible:
         install()
         require("node", "scripts/ensure-plugin-build-deps.mjs")
-        if any(f.startswith(("server/", "packages/paperclip-runner/")) for f in files):
+        if any(f.startswith(("server/", "packages/paperclip-runner/")) for f in eligible):
             for task in ("ensure:eval-build-deps", "build:rust"):
                 require("pnpm", "--filter", "@paperclipai/paperclip-runner", "run", task)
 
@@ -215,6 +218,11 @@ def test():
         for index, path in enumerate(files):
             if repeat:
                 print("COUNT file " + path, flush=True)
+                if path not in eligible:
+                    print("| No result: not a regular file at this revision.")
+                    print("COUNT end -1", flush=True)
+                    incomplete = True
+                    continue
             package = (root / path).parent
             while package != root and not (package / "package.json").is_file():
                 package = package.parent
