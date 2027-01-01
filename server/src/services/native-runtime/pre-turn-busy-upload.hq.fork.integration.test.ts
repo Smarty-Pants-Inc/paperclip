@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
@@ -49,7 +49,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   afterAll(() => { Object.assign(onlyCopyWait, copyWait); });
   let t: Task;
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
-  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; Object.assign(keptPredecessorStop, usualWait); await t?.close(); });
+  afterEach(async () => {
+    warmIdleCloseRetryTiming.retryMs = idleRetryMs; Object.assign(keptPredecessorStop, usualWait);
+    try { if (t) await rest(); } finally { await t?.close(); }
+  }, 180_000);
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   // In five parts: the files with ".part-2" to ".part-5" in their names play the other cases. All of them in one process fill
@@ -64,6 +67,26 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await t.db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(and(eq(issues.companyId, t.companyId), ne(issues.id, t.issueId), isNull(issues.conversationAgentId)));
     resetBacklogContinuationPacingForTests(t.db);
   });
+
+  /** The cases share one database, and each sweep works on every task in it. A case that fell leaves its task owing
+   * a save or a start: a later case would do that work and count it as its own. Close the task, then wait for its end. */
+  async function rest() {
+    const open = async () => (await t.runs()).filter(run => ["queued", "scheduled_retry", "running"].includes(run.status));
+    t.provider.refuse = () => false;
+    await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+    // An open chat can't be closed, so it ends as a chat as well.
+    const tasks = (await t.db.update(issues).set({ status: "cancelled", conversationAgentId: null, conversationUserId: null,
+      conversationState: null }).where(eq(issues.assigneeAgentId, t.agentId))
+      .returning({ id: issues.id })).map(task => task.id);
+    await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(
+      eq(agentWakeupRequests.agentId, t.agentId), inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"])));
+    await t.heartbeat.drainActiveRunExecutions();
+    for (const run of await open()) await t.heartbeat.cancelRun(run.id, "The case is over");
+    await t.heartbeat.drainActiveRunExecutions();
+    await expect.poll(async () => (await open()).map(run => run.status), { timeout: 30_000 }).toEqual([]);
+    await t.db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() }).where(and(
+      inArray(issueRecoveryActions.sourceIssueId, tasks), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+  }
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {

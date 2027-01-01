@@ -32,10 +32,17 @@ import { reconcileRetainedWorkspaces, recoverRetainedWorkspace } from "./workspa
 import { verifiedWorkspaceRepairReceipt, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
+/** Runs something around the real booking, at the moment the recovery reaches it. */
+const booking = vi.hoisted(() => ({ around: null as null | ((book: (connection: typeof db) => Promise<unknown>) => Promise<unknown>) }));
+vi.mock("./workspace-recovery-saved-stop.js", async importOriginal => {
+  const real = await importOriginal<typeof import("./workspace-recovery-saved-stop.js")>();
+  return { ...real, bookSavedStop: (...[connection, ...rest]: Parameters<typeof real.bookSavedStop>) =>
+    booking.around ? booking.around(other => real.bookSavedStop(other, ...rest)) : real.bookSavedStop(connection, ...rest) };
+});
 
 describe("a saved remote workspace waiting only for its stop", () => {
   useWorkspaceRecoveryFixture(targets);
-  afterEach(() => { vi.useRealTimers(); });
+  afterEach(() => { vi.useRealTimers(); booking.around = null; });
 
   async function scene(proveExit = true) {
     const f = await acceptedRemoteExport();
@@ -140,20 +147,12 @@ describe("a saved remote workspace waiting only for its stop", () => {
       status: "queued", nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId } }).returning();
     await db.update(issues).set({ status: "in_progress", executionRunId: waiting!.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
     f.runtime.retryPendingSandboxTeardown.mockResolvedValue({ providerLeaseId: f.providerLeaseId, state: "stopped" });
-    // The save is committed and the booking, a transaction of its own, stands still at its first row.
-    await db.execute(sql`create function hold_stop_booking() returns trigger language plpgsql as $$ begin
-      if new.phase = 'workspace_recovery' then perform pg_advisory_xact_lock(42088); end if; return new; end $$`);
-    await db.execute(sql`create trigger hold_stop_booking before insert on workspace_operations for each row execute function hold_stop_booking()`);
-    const holder = createDb(connectionString);
-    let release!: () => void, held!: () => void;
-    const locked = new Promise<void>(resolve => { held = resolve; });
-    const holding = holder.transaction(async tx => {
-      await tx.execute(sql`select pg_advisory_xact_lock(42088)`);
-      held();
-      await new Promise<void>(resolve => { release = resolve; });
-    });
+    // The save is committed and the booking, a transaction of its own, is about to begin. Once it has, it holds the task, and a
+    // start that is looked at meanwhile is only asked again a moment later.
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    booking.around = async book => { await released; return book(db); };
     try {
-      await locked;
       const saving = f.start();
       await waitForReal(async () => expect((await run(f.runId)).runnerProfileJson).toMatchObject({ remoteWorkspace: { state: "saved" } }), { timeout: 15_000 });
       expect(await f.state()).toMatchObject({ state: "running" });
@@ -165,7 +164,6 @@ describe("a saved remote workspace waiting only for its stop", () => {
       if (!booked) expect(await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId, actionId: f.actionId,
         status: "resolved", outcome: "restored", resolutionNote: "new_source_execution_path" })).not.toBeNull();
       release();
-      await holding;
       await saving;
       if (!booked) {
         // No rescue takes up a resolved hold any more, so nobody would ever let the start go. The files are saved all the same.
@@ -174,13 +172,7 @@ describe("a saved remote workspace waiting only for its stop", () => {
         expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
         return;
       }
-    } finally {
-      release();
-      await holding;
-      await holder.$client.end();
-      await db.execute(sql`drop trigger hold_stop_booking on workspace_operations`);
-      await db.execute(sql`drop function hold_stop_booking()`);
-    }
+    } finally { release(); }
     expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
     // No writer was in the way and no card is left. The result itself isn't applied: a newer start overtakes it (newerResultAttempt).
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
@@ -419,4 +411,40 @@ describe("a saved remote workspace waiting only for its stop", () => {
       expect(f.runtime.resumeRunLease).toHaveBeenCalledOnce();
     } finally { await successor.$client.end(); }
   }, 30_000);
+
+  // The sweeps of ended runs lock the task and then its run. The booking has to come in the same order, or PostgreSQL
+  // ends one of the two. Whose deadlock detector wakes first is chance in real work: here each side has its turn.
+  it.each(["booking", "sweep"] as const)("books the stop beside a sweep that holds the task and asks for the run, the %s's detector first", async first => {
+    const f = await scene();
+    const patience = (side: typeof first) => sql.raw(`set local deadlock_timeout = '${side === first ? "1s" : "30s"}'`);
+    let sweep!: Promise<unknown>, booked: unknown;
+    booking.around = async book => {
+      let holdsTask!: () => void;
+      const held = new Promise<void>(resolve => { holdsTask = resolve; });
+      sweep = db.transaction(async tx => {
+        await tx.execute(patience("sweep"));
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+        const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        holdsTask();
+        await waitForReal(async () => expect(await db.execute(
+          sql`select pid from pg_stat_activity where ${self!.pid} = any(pg_blocking_pids(pid))`)).toHaveLength(1), { timeout: 20_000 });
+        return tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)).for("update");
+      }).catch((error: unknown) => error);
+      await held;
+      const patient = { transaction: (write: (tx: typeof db) => Promise<unknown>) => db.transaction(async tx => {
+        await tx.execute(patience("booking"));
+        return write(tx as unknown as typeof db);
+      }) } as unknown as typeof db;
+      return booked = await book(patient).catch((error: unknown) => { booked = error; throw error; });
+    };
+    await f.start();
+    expect.soft(await sweep).toEqual([{ id: f.runId }]);
+    expect.soft(booked).toMatchObject({ next: { state: "awaiting_evidence" } });
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", attempts: 1, retriesUsed: 0 });
+    vi.setSystemTime(f.now + 17_000);
+    await f.confirm();
+    await f.pass();
+    expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
+    expect(f.downloads).toHaveLength(1);
+  }, 60_000);
 });
