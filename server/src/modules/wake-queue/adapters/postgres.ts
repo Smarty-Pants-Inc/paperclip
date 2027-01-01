@@ -41,7 +41,8 @@ import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
-import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemBeginsAnewCondition, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { asksAboutComment } from "../../../services/native-runtime/comment-after-crash.fork.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -1574,13 +1575,18 @@ async function recordNativeTerminalRecoveryIfNeeded(
 
   // A resolved workspace hold can also match the query below. Only this run's active
   // watchdog authorizes leaving the status alone while the system resumes the session.
-  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+  // Fork: nor does the run of a comment that the server is about to bring back for a new conversation.
+  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE || run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED) {
     const [watchdog] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), systemHeldProviderCrashCondition(),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), or(systemHeldProviderCrashCondition(), systemBeginsAnewCondition(),
+        // Or a person has just stopped that. The Stop leaves the status alone as well.
+        sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb and ${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'person_stop'`),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`)).limit(1);
     if (watchdog) return true;
   }
+  // Fork: nor does the new conversation of such a comment, when that falls as well. Then a person is asked.
+  if (issue.status === "in_review" && await asksAboutComment(tx, run, issue.id)) return true;
   const existing = await tx
     .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence, ownerType: issueRecoveryActions.ownerType })
     .from(issueRecoveryActions)
