@@ -396,5 +396,10 @@
   "server/src/services/native-runtime/agent-program-ended.fork.integration.test.ts",
   "server/src/services/heartbeat/blocker-removed-while-claiming.fork.integration.test.ts",
   "server/src/services/native-runtime/message-after-stop-on-first-start.fork.integration.test.ts",
-  "server/src/services/native-runtime/withdrawn-try-keeps-conversation.fork.integration.test.ts"
+  "server/src/services/native-runtime/withdrawn-try-keeps-conversation.fork.integration.test.ts",
+  "server/src/__tests__/queued-turn-current-blockers.fork.integration.test.ts",
+  "server/src/services/native-runtime/chat-message-unheard.fork.integration.test.ts",
+  "server/src/services/native-runtime/message-waits-for-result-retry.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-harness-restore-later-save.fork.integration.test.ts",
+  "server/src/services/native-runtime/sandbox-access.fork.integration.test.ts"
 ]
