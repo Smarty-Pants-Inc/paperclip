@@ -561,7 +561,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
    * hashes the stored original. Where the rendering is exactly the masked original, record the original's revision, so
    * an answer that holds a registered value is still recognised as delivered. A bounded rendering keeps its own hash.
    */
-  const originalOpeningWitness = async (executor: Db, witness: Record<"bootstrap" | "resume", Record<string, string>> | null) => {
+  type OpeningWitness = Record<"bootstrap" | "resume", Record<string, string>> & { deferred?: string[] };
+  const originalOpeningWitness = async (executor: Db, witness: OpeningWitness | null) => {
     if (!witness || !issueRef) return witness;
     const ids = [...new Set([...Object.keys(witness.bootstrap ?? {}), ...Object.keys(witness.resume ?? {})])];
     if (ids.length === 0) return witness;
@@ -569,7 +570,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       eq(issueThreadInteractions.issueId, issueRef.id), inArray(issueThreadInteractions.id, ids)));
     const stripControl = (value: unknown) => JSON.parse(JSON.stringify(value, (_key, item) =>
       typeof item === "string" ? item.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : item));
-    const out = { bootstrap: { ...(witness.bootstrap ?? {}) }, resume: { ...(witness.resume ?? {}) } };
+    const out = { ...witness, bootstrap: { ...(witness.bootstrap ?? {}) }, resume: { ...(witness.resume ?? {}) } };
     for (const row of rows) {
       const original = projectHumanInteractionResponse(row);
       if (!original) continue;
@@ -603,7 +604,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
-  const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
+  const openingResponsesByPrompt = new Map<string, OpeningWitness>();
   let toolRefreshOnResume: boolean | undefined;
   let piLegacyMcpDigest: string | undefined;
   let allowPiConnectionNotice: ReadonlyArray<ConnectionReplay> | undefined;
@@ -1325,9 +1326,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         });
       }
       // Ours: as it stands now, not when this run was made: it can have waited long for its machine.
+      const promised = await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id });
       const onTheWay = [
         await answersMaybeUsed(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, cardIds: interactionResponses.map(response => response.interactionId) }),
-        await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id }),
+        promised?.note,
       ].filter(Boolean).join("\n") || null;
       if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
@@ -1397,7 +1399,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             }
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
-              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
+              // Keep the history witness (it also prevents steering), but record which answers this opening told the agent to leave alone.
+              onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt,
+                promised ? { ...responses, deferred: promised.cardIds } : responses),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,

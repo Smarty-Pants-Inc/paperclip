@@ -51,8 +51,8 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
  * asked, and can write that nobody has answered. The answer itself stays with its own turn, so it is told once.
  * Not one that a Stop holds: it gets no turn of its own. It comes with its author's next message, and until then the agent isn't told of it.
  */
-export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string }): Promise<string | null> {
-  const cards = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions).where(and(
+export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string }) {
+  const cards = await db.select({ id: issueThreadInteractions.id, title: issueThreadInteractions.title }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.createdByAgentId, input.agentId),
     isNotNull(issueThreadInteractions.resolvedByUserId), inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]),
     sql`exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
@@ -61,8 +61,9 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
   )).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(5);
   if (!cards.length) return null;
   const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
-  return `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
+  const note = `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
     + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
+  return { note, cardIds: cards.map(card => card.id) };
 }
 
 /**

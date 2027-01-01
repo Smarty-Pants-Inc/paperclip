@@ -1056,8 +1056,11 @@ async function accept(tx: Store, event: Evidence) {
     if (!opening) return;
     // An unrelated run's accepted opening (fresh bootstrap or resume) may already carry an unheld answer.
     // Settle it on that accepted evidence so a later Stop does not re-hold it and the next Send does not replay it.
-    const witness = opening.branch ? record(record(run?.openingResponses)[opening.branch]) : {};
-    const witnessIds = Object.keys(witness).filter(isUuidLike);
+    const responses = record(run?.openingResponses);
+    const witness = opening.branch ? record(responses[opening.branch]) : {};
+    // History is not delivery when this opening promised the answer a separate turn.
+    const deferred = Array.isArray(responses.deferred) ? responses.deferred : [];
+    const witnessIds = Object.keys(witness).filter(id => isUuidLike(id) && !deferred.includes(id));
     const preparedMatches = opening.branch === "bootstrap"
       ? (typeof run?.preparedPrompt !== "string" || opening.prompt.includes(run.preparedPrompt))
       : opening.branch === "resume"
