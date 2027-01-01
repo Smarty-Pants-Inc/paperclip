@@ -70,20 +70,36 @@
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
-      "reason": "composer-stop.spec.ts:136 times out on its run predicate (:49) on fix-line 712c573a"
+      "reason": "upstream suite, Runner case: the config holds every fixture turn, the agent setup check too, so the agent never gets ready and its run is not claimed (composer-stop.spec.ts:49). The spec also expects 'Run cancelled' where this fork shows 'Stopped after Ns'. playwright-composer-stop.fork.config.ts covers it"
+    },
+    {
+      "config": "playwright-composer-stop.fork.config.ts",
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-transcript-delivery.config.ts",
       "mode": "report",
       "native": true,
-      "reason": "the journey never finds 'Could not load events. Try again.' on fix-line 712c573a"
+      "reason": "the upstream journey forces a 503, which the UI treats as transient (ui/src/api/errors.ts:45), so it never shows the inline events error; the fork journey in playwright-transcript-delivery-events-error.fork.config.ts covers both the error and the transient path"
+    },
+    {
+      "config": "playwright-transcript-delivery-events-error.fork.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-multiuser-settings.config.ts",
+      "mode": "strict",
+      "server": "local_trusted",
+      "port": 3107
     },
     {
       "config": "playwright-multiuser.config.ts",
       "mode": "report",
       "server": "local_trusted",
       "port": 3104,
-      "reason": "7 to 9 of 20 fail against a local_trusted server on fix-line 712c573a"
+      "reason": "upstream suite, 7 stale cases: 4 expect the old invite screens (multiuser-settings.fork.journey.ts covers today's); 3 change the caller's own role or status, which the server refuses on purpose (that journey and access-routes-permissions-upgrade.test.ts cover the refusal)"
     },
     {
       "config": "playwright-multiuser-authenticated.config.ts",
