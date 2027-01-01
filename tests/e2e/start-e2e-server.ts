@@ -213,8 +213,7 @@ async function startFastDisposablePostgres(
             await closeRegisteredClients(connectionString).catch(() => {});
           } finally {
             // A database that others start from has to end cleanly, with everything written; if it doesn't, it isn't kept.
-            if (DATABASE_KEEP) await instance.stopGracefully();
-            else if (DATABASE_FROM) await instance.stop();
+            if (DATABASE_KEEP || DATABASE_FROM) await instance.stopGracefully();
             else await instance.stop().catch(() => {});
             if (DATABASE_KEEP) await fs.promises.cp(dataDir, DATABASE_KEEP, { recursive: true });
             await fs.promises.rm(dataDir, { recursive: true, force: true });

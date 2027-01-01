@@ -61,11 +61,18 @@ const turnOff: Steps = async (x) => {
 const token: Steps = async (x) => {
   await x.go(`/apps/gateways/${x.extra.gateway}/tokens`);
   await x.step('named', async () => { await button(x.main, NAME.issue).click(); await x.main.getByRole('textbox', { name: NAME.tokenName }).fill('The printer'); });
+  // The page shows the key once. It is taken off the page as soon as it is there and before anything is painted, so no picture,
+  // text or report of this flow can hold it, not even when the flow fails.
+  await x.browser.evaluate(() => {
+    new MutationObserver(() => {
+      for (const { firstChild: text } of document.querySelectorAll('code')) if (/^pcgw_[\w-]{36}\./.test(text?.nodeValue ?? '')) { (window as any).newKey = text!.nodeValue!.trim(); text!.nodeValue = 'pcgw_ (taken)'; }
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    return null;
+  });
   let shown = '';
   await x.step('shown once', async () => {
-    await button(x.main, NAME.issue).last().click(); await x.see(NAME.copyNow); shown = (await x.main.getByText(/^pcgw_/).first().textContent())!.trim();
-    // the picture is taken at the end of the step: no key in it
-    await button(x.main, NAME.dismiss).click(); await expect(x.main.getByText(shown)).toHaveCount(0);
+    await button(x.main, NAME.issue).last().click(); await x.see(NAME.copyNow); await x.see('pcgw_ (taken)'); shown = await x.browser.evaluate(() => (window as any).newKey);
+    await button(x.main, NAME.dismiss).click(); await expect(x.main.getByText(NAME.copyNow)).toHaveCount(0);
   });
   expect(await uses(x, shown)).toBe(200); expect(await uses(x, `${shown}x`)).toBe(401);
 };

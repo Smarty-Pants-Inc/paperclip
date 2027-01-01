@@ -17,7 +17,8 @@ Linux, Python 3.9 or newer and Node as in `.nvmrc`. Once, and after each change 
 server looks first.
 
 ```sh
-NODE_ENV=production node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir   # in the repository
+node scripts/ensure-plugin-build-deps.mjs                                                                     # in the repository
+NODE_ENV=production node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir   # there, too
 npm ci --ignore-scripts && npx e2e-web install chromium                                                       # here, once
 ```
 

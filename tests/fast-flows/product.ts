@@ -195,8 +195,8 @@ export const pluginId = async (admin: Api, key: string): Promise<string> => (awa
 const home = (state: string) => path.join(state, 'home');
 const config = (state: string) => path.join(home(state), 'instances', instance, 'config.json');
 
-// Server mode "authenticated": the flows sign in, as people do. The keys are drawn anew for each made state and worth nothing
-// outside it: they open only the throwaway servers on this machine's own loopback.
+// Server mode "authenticated": the flows sign in, as people do. Each machine draws its own keys: those of the first server are gone
+// when it has ended, so the state that goes from machine to machine holds none.
 function keys(state: string): Record<string, string> {
   const file = path.join(state, 'keys');
   if (!fs.existsSync(file)) fs.writeFileSync(file, ['BETTER_AUTH_SECRET', 'PAPERCLIP_AGENT_JWT_SECRET', 'PAPERCLIP_DECISION_SIGNING_SECRET', 'PAPERCLIP_TOOL_ACTION_SIGNING_SECRET'].map((k) => `${k}=${randomBytes(32).toString('hex')}\n`).join(''), { mode: 0o600 });
@@ -241,7 +241,11 @@ async function start(state: string, how: { fresh?: boolean; log: string }) {
     const code = await child.done;
     // 0 is said only by a server that has ended everything in order, its database too
     if (early || code !== 0) throw Error(`server exit ${code}${early ? ' before stop' : ''}; see ${how.log}`);
+    // the server itself goes on when a step of its ending fails or takes too long, and only its log says so
+    const failed = fs.readFileSync(how.log, 'utf8').split('\n').filter((l) => /"shutdown step (failed|timed out)/.test(l)).map((l) => /"step":"([^"]*)"/.exec(l)?.[1]);
+    if (failed.length) throw Error(`the server did not end in order (${failed.join(', ')}); see ${how.log}`);
     if (how.fresh && !fs.existsSync(path.join(database, 'PG_VERSION'))) throw Error(`database was not kept; see ${how.log}`);
+    if (how.fresh) for (const key of [path.join(state, 'keys'), path.join(path.dirname(config(state)), 'secrets', 'master.key')]) fs.rmSync(key);
   };
   for (let k = 0; k < 6000 && !exited; k++) {
     if (await answers()) return { stop };
@@ -259,6 +263,12 @@ const MEMBER: Record<string, string> = { administrator: 'owner', owner: 'owner',
 const abc = 'BCDEFGHIJKLMNOPQRSTUVWXY', letters = (i: number) => [0, 1, 2].map((k) => abc[Math.floor(i / abc.length ** k) % abc.length]).join('');
 const sideBySide = async <T>(list: T[], n: number, does: (item: T) => Promise<unknown>) => { let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < list.length) await does(list[i++]); })); };
 const email = (person: string) => `${person}@example.test`;
+
+async function signBackIn(person: string): Promise<Api> {
+  const api = new Api();
+  await api.post('/api/auth/sign-in/email', { email: email(person), password: PASSWORD });
+  return api;
+}
 
 async function signUp(person: string): Promise<Api> {
   const api = new Api();
@@ -287,7 +297,7 @@ const members = async (admin: Api, w: World): Promise<any[]> => (await admin.get
 const memberOf = async (admin: Api, w: World, person: string) => (await members(admin, w)).find((m) => m.user?.email === email(person));
 
 async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>, before?: Made<World>): Promise<Made<World>> {
-  const admin = before ? new Api(before.people.admin) : await administrator(state), people: Record<string, Api> = {};
+  const admin = before ? await signBackIn('admin') : await administrator(state), people: Record<string, Api> = {};
   const worlds: Record<string, World> = { ...before?.worlds }, taken = Object.keys(worlds).length;
   // two parts of the app are switched off on a new server: work folders and chat with Slack
   if (!before) { await install(admin); await admin.patch('/api/instance/settings/experimental', { enableIsolatedWorkspaces: true, enableChatConnectors: true }); }
