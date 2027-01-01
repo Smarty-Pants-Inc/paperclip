@@ -95,9 +95,9 @@ describe("the answer to a card withdrawal names the way out of an empty review",
   // Keep the agent's one slot occupied so a wake can be observed without dispatching a worker.
   const runtimeConfig = { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } };
   const enableWakes = (f: Fixture) => server.db.update(agents).set({ runtimeConfig }).where(eq(agents.id, f.agentId));
-  const wakes = async (f: Fixture) => (await server.db.select().from(agentWakeupRequests)
+  const wakes = async (f: Fixture, id = f.blockerId) => (await server.db.select().from(agentWakeupRequests)
     .where(eq(agentWakeupRequests.companyId, f.companyId)))
-    .filter(w => w.payload?.issueId === f.blockerId && ["queued", "deferred_issue_execution", "claimed"].includes(w.status));
+    .filter(w => w.payload?.issueId === id && ["queued", "deferred_issue_execution", "claimed"].includes(w.status));
   async function reviewPaths(f: Fixture) {
     const read = await call(f, "plain API", "GET /api/issues/{id}", { id: f.blockerId });
     expect(read.status).toBe(200);
@@ -164,10 +164,10 @@ describe("the answer to a card withdrawal names the way out of an empty review",
     expect(answer.data).not.toHaveProperty("guidance");
   });
 
-  async function claimedWake(f: Fixture, runId: string) {
+  async function claimedWake(f: Fixture, runId: string, id = f.blockerId) {
     const [wake] = await server.db.insert(agentWakeupRequests).values({
       companyId: f.companyId, agentId: f.agentId, source: "assignment", status: "claimed",
-      claimedAt: new Date(), runId, payload: { issueId: f.blockerId },
+      claimedAt: new Date(), runId, payload: { issueId: id },
     }).returning();
     return wake!;
   }
@@ -204,16 +204,21 @@ describe("the answer to a card withdrawal names the way out of an empty review",
     expect(answer.data).not.toHaveProperty("guidance");
   });
 
-  it("stays away and preserves a person's queued comment and its queued run", async () => {
-    const f = await fixture();
-    const card = await reviewedTask(f);
-    await enableWakes(f);
-    const response = await fetch(`${server.apiUrl}/api/issues/${f.blockerId}/comments`, {
+  /** A person comments through their own route. */
+  async function personComments(f: Fixture, id: string) {
+    const response = await fetch(`${server.apiUrl}/api/issues/${id}/comments`, {
       method: "POST", body: JSON.stringify({ body: "Please check one more detail." }),
       headers: { "Content-Type": "application/json", Origin: server.apiUrl, Cookie: await server.humanSession(f.responsibleUserId!) },
     });
     expect(response.status).toBe(201);
-    const comment = await response.json() as { id: string };
+    return await response.json() as { id: string };
+  }
+
+  it("stays away and preserves a person's queued comment and its queued run", async () => {
+    const f = await fixture();
+    const card = await reviewedTask(f);
+    await enableWakes(f);
+    const comment = await personComments(f, f.blockerId);
     await expect.poll(() => wakes(f), { timeout: 10_000 }).toMatchObject([{
       requestedByActorType: "user", payload: { commentId: comment.id }, status: "queued", runId: expect.any(String),
     }]);
@@ -225,6 +230,23 @@ describe("the answer to a card withdrawal names the way out of an empty review",
       expect.objectContaining({ kind: "queued_wake", ref: queued!.id }),
       expect.objectContaining({ kind: "active_run", ref: queued!.runId }),
     ]));
+    expect(answer.data).not.toHaveProperty("guidance");
+  });
+
+  it("stays away from the task's own run while a person's comment waits for its turn", async () => {
+    const f = await fixture();
+    const card = await ask(f, f.issueId);
+    await server.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+    await enableWakes(f);
+    const comment = await personComments(f, f.issueId);
+    await expect.poll(() => wakes(f, f.issueId), { timeout: 10_000 }).toMatchObject([{
+      requestedByActorType: "user", payload: { commentId: comment.id }, status: "deferred_issue_execution", runId: null,
+    }]);
+    const waiting = await wakes(f, f.issueId);
+    const answer = await withdraw(f, "call_api", f.issueId, card);
+    expect(answer).toMatchObject({ status: 200, data: { id: card, status: "cancelled" } });
+    expect(await statusOf(f.issueId)).toBe("in_review");
+    expect(await wakes(f, f.issueId), "the comment still gets its turn").toEqual(waiting);
     expect(answer.data).not.toHaveProperty("guidance");
   });
 
@@ -383,8 +405,9 @@ describe("the answer to a card withdrawal names the way out of an empty review",
   it.each(["call_api", "plain API"] as const)("from the task's own run (%s): finish, because a status PATCH gets 409", async (way) => {
     const f = await fixture();
     const card = await ask(f, f.issueId);
-    // A run woken on a task in review works while the task stays in review.
+    // A run woken on a task in review works while the task stays in review. The wake that started it is no waiting one.
     await server.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+    await claimedWake(f, f.runId, f.issueId);
     const answer = await withdraw(f, way, f.issueId, card);
     expect(answer.status).toBe(200);
     expect(answer.data.guidance).toContain('paperclip_finish as "done"');

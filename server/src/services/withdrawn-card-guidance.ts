@@ -57,26 +57,51 @@ function readSnapshot<T>(db: Db, read: (tx: Db) => Promise<T>): Promise<T> {
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
-type ReviewedIssue = {
-  id: string; companyId: string; statusVersion: number; checkoutRunId: string | null; executionRunId: string | null;
-};
+type ReviewedIssue = NonNullable<Awaited<ReturnType<ReturnType<typeof issueService>["getById"]>>>;
+
+type Withdrawer = { agentId: string; runId?: string | null };
 
 /**
- * Whether the task is still in the review that the snapshot shows, held by the
- * same run. The withdrawal can wake a run that takes the task out of review
- * meanwhile. The version also tells a review that ended and began again in
- * between, and a new assignee.
+ * Whether a wake waits for its turn on the task, such as a person's comment or
+ * a wake from this withdrawal. Marking the task done could cancel it. The wake
+ * that the withdrawing run itself has claimed is listed, too, but doesn't wait.
  */
-async function isStillInSameReview(db: Db, issue: ReviewedIssue): Promise<boolean> {
-  const [current] = await readSnapshot(db, (tx) => tx
-    .select({
-      status: issueRows.status, statusVersion: issueRows.statusVersion,
-      checkoutRunId: issueRows.checkoutRunId, executionRunId: issueRows.executionRunId,
-    })
-    .from(issueRows)
-    .where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId))));
-  return current?.status === "in_review" && current.statusVersion === issue.statusVersion &&
-    current.checkoutRunId === issue.checkoutRunId && current.executionRunId === issue.executionRunId;
+async function hasWaitingWake(db: Db, issue: ReviewedIssue, actor: Withdrawer): Promise<boolean> {
+  const attention = (await issueService(db).listReviewAttention(issue.companyId, [issue])).get(issue.id);
+  const wakes = attention?.paths.filter((path) => path.kind === "queued_wake") ?? [];
+  if (wakes.length === 0) return false;
+  if (!actor.runId) return true;
+  const ownWakes = await db
+    .select({ id: agentWakeupRequests.id })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, issue.companyId),
+      eq(agentWakeupRequests.agentId, actor.agentId),
+      eq(agentWakeupRequests.runId, actor.runId),
+      eq(agentWakeupRequests.status, "claimed"),
+    ));
+  return wakes.some((path) => !ownWakes.some((wake) => wake.id === path.ref));
+}
+
+/**
+ * The final read: whether the task is still in the review that the first
+ * snapshot shows, held by the same run, and no wake waits there. The withdrawal
+ * can wake a run that takes the task out of review meanwhile. The version also
+ * tells a review that ended and began again in between, and a new assignee.
+ */
+async function isStillInSameEmptyReview(db: Db, issue: ReviewedIssue, actor: Withdrawer): Promise<boolean> {
+  return await readSnapshot(db, async (tx) => {
+    const [current] = await tx
+      .select({
+        status: issueRows.status, statusVersion: issueRows.statusVersion,
+        checkoutRunId: issueRows.checkoutRunId, executionRunId: issueRows.executionRunId,
+      })
+      .from(issueRows)
+      .where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
+    return current?.status === "in_review" && current.statusVersion === issue.statusVersion &&
+      current.checkoutRunId === issue.checkoutRunId && current.executionRunId === issue.executionRunId &&
+      !(await hasWaitingWake(tx, issue, actor));
+  });
 }
 
 /**
@@ -94,7 +119,7 @@ export async function withdrawnCardGuidance(
   if (!agentId) return null;
   try {
     const found = await readSnapshot(db, (tx) => guidanceInSnapshot(tx, issueId, { agentId, runId }));
-    return found && await isStillInSameReview(db, found.issue) ? found.guidance : null;
+    return found && await isStillInSameEmptyReview(db, found.issue, { agentId, runId }) ? found.guidance : null;
   } catch (err) {
     logger.warn({ err, issueId }, "failed to check the task's review after a card withdrawal");
     return null;
@@ -104,7 +129,7 @@ export async function withdrawnCardGuidance(
 async function guidanceInSnapshot(
   db: Db,
   issueId: string,
-  actor: { agentId: string; runId?: string | null },
+  actor: Withdrawer,
 ): Promise<{ issue: ReviewedIssue; guidance: string } | null> {
   const issues = issueService(db);
   const issue = await issues.getById(issueId);
@@ -135,30 +160,10 @@ async function guidanceInSnapshot(
       "If the question moved to a card on another task, call set_dependencies with that task's id and every id " +
       "the task already waits for (it replaces the list), then paperclip_block." };
   }
-  // Another run may already be answering, or a wake (even from this withdrawal)
-  // may be waiting for its turn. Marking the task done could cancel that wake.
+  // Another run may already be answering.
   if (attention.paths.some((path) =>
     path.kind === "active_run" && (!actor.runId || path.ref !== actor.runId)
   )) return null;
-
-  // A running agent's own claimed wake still appears as queued_wake.
-  // Its ref is the wake id, not the run id. No second wake can be exempt.
-  const wakes = attention.paths.filter((path) => path.kind === "queued_wake");
-  if (wakes.length > 0) {
-    const wakeId = wakes[0]?.ref;
-    if (wakes.length !== 1 || !wakeId || !actor.runId) return null;
-    const [ownWake] = await db
-      .select({ id: agentWakeupRequests.id })
-      .from(agentWakeupRequests)
-      .where(and(
-        eq(agentWakeupRequests.id, wakeId),
-        eq(agentWakeupRequests.companyId, issue.companyId),
-        eq(agentWakeupRequests.agentId, actor.agentId),
-        eq(agentWakeupRequests.runId, actor.runId),
-        eq(agentWakeupRequests.status, "claimed"),
-      ));
-    if (!ownWake) return null;
-  }
 
   const later = actor.agentId === issue.assigneeAgentId
     ? ` or set_task_monitor with taskId "${issue.id}" (later). A monitor without the status change keeps it in review.`
