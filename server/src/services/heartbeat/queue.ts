@@ -3476,8 +3476,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const pauseLiftedIssues = new Set<string>();
     for (const { wake: due } of pauseLifted) {
-      // A cut turn gives several messages back at once (steered-wake-release.ts). They keep the order of their requests: those that
-      // joined it as they were sent, then the turn's own opening.
+      // A cut turn gives several messages back at once (steered-wake-release.ts). They keep the order of their requests:
+      // a chat's stand where the person wrote the first of them.
       const cutRunId = due.payload?.steeredWakeReleasedFromRun;
       const wake = cutRunId ? pauseLifted.map(row => row.wake).filter(other => other.agentId === due.agentId
         && other.payload?.steeredWakeReleasedFromRun === cutRunId).sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())[0]! : due;

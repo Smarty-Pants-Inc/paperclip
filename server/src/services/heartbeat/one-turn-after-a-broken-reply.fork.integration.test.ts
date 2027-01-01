@@ -6,7 +6,7 @@ import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issues, provisionProcessWorkClaims } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, issueThreadInteractions, provisionProcessWorkClaims } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart-fixture.js";
 import { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
@@ -19,6 +19,7 @@ import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } 
 import { deliverConversationComments, undeliveredConversationComments } from "../agent-conversations.js";
 import { heartbeatService, type HeartbeatServiceOptions } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { getNativeSessionSteeringState } from "../native-runtime/native-session-executor.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerNativeCancellationDelivery } from "../native-runtime/native-cancellation-delivery.js";
@@ -437,6 +438,9 @@ describe("next chat turn after an interrupted reply", () => {
       chatDelivery: { mode: "queue", runId: (await f.turn(0)).id } }).expect(201);
     f.labels.set(nova.body.id, "NOVA");
     await f.join(0, "BETA");
+    // The person puts NOVA first in the line, or the messages of the broken turn would go before it.
+    await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{_paperclipDispatchSlot}',
+      jsonb_build_array(0, ${agentWakeupRequests.id}::text))` }).where(eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + nova.body.id));
     (await f.turn(0)).finish("break");
     const front = await f.turn(1);
     await withdrawRetry(f);
@@ -474,6 +478,34 @@ describe("next chat turn after an interrupted reply", () => {
     await f.join(0, "LIME", false);
     (await f.turn(0)).finish("reply");
     expect(await f.drain()).toEqual([["ALPHA"], ["BETA"], ["LIME"]]);
+  }, 60_000);
+
+  it("brings the first message and those that joined back together when the reply ends without a word, in front of one he wrote since", async () => {
+    const f = await chat();
+    const nova = await f.web().post(f.route + "/comments").send({ body: "NOVA", clientRequestId: randomUUID(),
+      chatDelivery: { mode: "queue", runId: (await f.turn(0)).id } }).expect(201);
+    f.labels.set(nova.body.id, "NOVA");
+    await f.join(0, "BETA");
+    await f.join(0, "LIME");
+    (await f.turn(0)).finish("silent");
+    expect((await f.drain()).filter(opening => opening[0] !== "AUTO")).toEqual([["ALPHA"], ["ALPHA", "BETA", "LIME"], ["NOVA"]]);
+  }, 60_000);
+
+  for (const gone of ["ALPHA", "BETA"]) it("lets the person discard " + gone + " while the three wait together", async () => {
+    const f = await chat();
+    await f.join(0, "BETA");
+    await f.join(0, "LIME");
+    await f.db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    (await f.turn(0)).finish("silent");
+    const queue = async () => (await f.web().get(f.route + "/queued-comments").expect(200)).body as
+      { queueId: string; revision: string; entries: { comment: { id: string; body: string } }[] };
+    await expect.poll(async () => (await queue()).entries?.map(entry => entry.comment.body), deadline).toEqual(["ALPHA", "BETA", "LIME"]);
+    await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+    const { queueId, revision, entries } = await queue();
+    await f.web().delete(f.route + "/queued-comments/" + entries.find(entry => entry.comment.body === gone)!.comment.id).send({ queueId, revision }).expect(200);
+    await f.db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect((await f.drain()).filter(opening => opening[0] !== "AUTO")).toEqual([["ALPHA"], ["ALPHA", "BETA", "LIME"].filter(body => body !== gone)]);
   }, 60_000);
 
   it("does not put an inbound message on the shared request", async () => {
@@ -584,10 +616,76 @@ describe("next chat turn after an interrupted reply", () => {
         const turns = (await f.drain()).slice(2), later = turns.flat().filter(label => label !== "AUTO");
         // The messages that opened the turn together come back together, in the order they were sent.
         expect(turns.filter(opening => opening.includes("ALPHA") || opening.includes("BETA")).map(opening => opening.slice(0, 2))).toEqual([["ALPHA", "BETA"]]);
+        // So does what joined them, unless the turn's own question held it: the person's answer to that is newer.
+        if (action !== "question") expect(turns.filter(opening => opening.includes("LIME"))).toEqual([["ALPHA", "BETA", "LIME"]]);
         expect(later.sort()).toEqual(expected.sort());
       }, 150_000);
     }
   }
+
+  // ALPHA opens and BETA joins; the agent asks, and the person answers. Nobody writes while the answer's turn works, and it ends without a reply.
+  for (const about of ["ALPHA", "BETA"]) for (const then of ["a second question, put away", "a second question, answered", "nothing", "a break"]) {
+    it("keeps both messages through the answer to a question about " + about + ", then " + then, async () => {
+      const f = await chat("pi_rpc");
+      await f.join(0, "BETA");
+      const first = await ask(f, 0);
+      // The route binds a card to the newest message the model has read. An agent can also ask about the one before.
+      if (about === "ALPHA") await f.db.update(issueThreadInteractions).set({ sourceCommentId: [...f.labels].find(([, body]) => body === "ALPHA")![0] }).where(eq(issueThreadInteractions.id, first));
+      // The web server's own worker has no scripted provider: it may queue the next turn, not start it.
+      const press = async (id: string, button: "respond" | "dismiss") => {
+        const free = await reserveSlot(f);
+        await f.web().post(f.route + "/interactions/" + id + "/" + button).send(button === "respond" ? { answers: [{ questionId: "bed", optionIds: ["north"] }] } : {}).expect(200);
+        if (button === "respond") await questionResponseDeliveryService(f.db, { heartbeat: f.heartbeat }).deliver(id);
+        await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+        await free();
+        await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      };
+      (await f.turn(0)).finish("silent");
+      await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+      await press(first, "respond");
+      const asks = then.startsWith("a second"), turn = await f.turn(1);
+      const second = asks ? await ask(f, 1) : null;
+      turn.finish(then === "a break" ? "break" : "silent");
+      if (second) {
+        await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+        expect(f.turns, "nothing starts while the question waits").toHaveLength(2);
+        await press(second, then.endsWith("answered") ? "respond" : "dismiss");
+      }
+      await f.drain();
+      const named = (await f.runs()).filter(run => f.turns.some(t => t.id === run.id)).map(run => [run.contextSnapshot?.interactionId ? "answer" : run.contextSnapshot?.nativeStatusRetry ? "auto" : "turn",
+        ...[run.contextSnapshot?.wakeCommentIds, run.contextSnapshot?.carriedQuestionCommentIds].map(ids => (ids as string[] ?? []).map(id => f.labels.get(id)))]);
+      const later = named.slice(2), heard = new Set(later.flat(2));
+      if (then === "a break") expect(later, "the turn's own retry goes on, and nothing else").toEqual([["auto", [], []]]);
+      else if (then.endsWith("answered")) expect([later.length, heard.has("ALPHA"), heard.has("BETA")], "the answer's turn has both").toEqual([1, true, true]);
+      else expect(later, "one turn more, in order").toEqual([["turn", ["ALPHA", "BETA"], []]]);
+    }, 90_000);
+  }
+
+  for (const then of ["put away", "answered", "answered while it still works"]) it("keeps both messages that opened a turn together when its question is " + then, async () => {
+    const f = await broken(true, false, "pi_rpc");
+    await withdrawRetry(f);
+    const id = await ask(f), early = then.endsWith("works"), answers = then.startsWith("answered");
+    const end = async () => {
+      (await f.turn(1)).finish("silent");
+      await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+    };
+    if (!early) {
+      await end();
+      expect(f.turns, "nothing starts while the question waits").toHaveLength(2);
+    }
+    const free = await reserveSlot(f);
+    await f.web().post(f.route + "/interactions/" + id + (answers ? "/respond" : "/dismiss")).send(answers ? { answers: [{ questionId: "bed", optionIds: ["north"] }] } : {}).expect(200);
+    if (answers) await questionResponseDeliveryService(f.db, { heartbeat: f.heartbeat }).deliver(id);
+    if (early) await end();
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await free();
+    await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+    await f.drain();
+    const later = (await f.runs()).filter(run => f.turns.slice(2).some(t => t.id === run.id)).map(run =>
+      [run.contextSnapshot?.wakeCommentIds, run.contextSnapshot?.carriedQuestionCommentIds].flatMap(ids => (ids as string[] ?? []).map(id => f.labels.get(id))));
+    if (early) expect([...new Set(later.flat())].sort(), JSON.stringify(later)).toEqual(["ALPHA", "BETA"]);
+    else expect(later.map(ids => [...new Set(ids)].sort())).toEqual([["ALPHA", "BETA"]]);
+  }, 90_000);
 
   for (const fails of [false, true]) it("restores only the two joined messages after the daily limit lifts" + (fails ? ", also when the first return fails" : ""), async () => {
     const f = await chat();
@@ -648,12 +746,12 @@ describe("next chat turn after an interrupted reply", () => {
     // Stage the other possible admission order: dispatch has a queued run before
     // BETA gets its place back. Restore BETA's original slot before either claim.
     const wake = eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + id);
-    const [receipt] = await f.db.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(wake);
-    await f.db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() + 120_000) }).where(wake);
+    await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{_paperclipDispatchSlot}',
+      jsonb_build_array(extract(epoch from now() + interval '120 seconds')::numeric(20, 6), ${agentWakeupRequests.id}::text))` }).where(wake);
     (await f.turn(0)).finish("break");
     await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
     expect.soft((await f.runs()).some(r => r.status === "queued" && r.contextSnapshot?.nativeStatusRetry)).toBe(true);
-    await f.db.update(agentWakeupRequests).set({ requestedAt: receipt!.at }).where(wake);
+    await f.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - '_paperclipDispatchSlot'` }).where(wake);
     await free();
     const second = heartbeatService(createDb(fixture.current.temporary.connectionString), { nativeSessionBackendFactory: f.backend });
     await Promise.all([f.heartbeat, second].map(h => h.resumeQueuedRunsForAgent(f.companyId, f.agentId)));

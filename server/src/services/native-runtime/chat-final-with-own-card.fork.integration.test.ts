@@ -449,7 +449,8 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   it("a message acknowledged into the turn but never read by the model is not answered by prose written before it: no prose is posted and its wake is released", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "unread" });
     expect(settled.bodies).toEqual([]);
-    expect(settled.released).toEqual([settled.steerId]);
+    // The turn is over without an answer: its opening comes back, too.
+    expect(settled.released.toSorted()).toEqual([settled.openingId, settled.steerId].toSorted());
     expect(settled.wakeStatus).toBe("deferred_issue_execution");
     expect(settled.owed).toBe(true);
   }, 60_000);

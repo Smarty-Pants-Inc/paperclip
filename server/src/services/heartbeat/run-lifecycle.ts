@@ -4,7 +4,7 @@ import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-r
 import { WORKSPACE_SAVE_EVENT_TYPE } from "../native-runtime/workspace-save-event.fork.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
-import { mayOweSteeredRelease, noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
+import { beganWithMore, mayOweSteeredRelease, noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -1197,8 +1197,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
       const written = await write(tx);
-      if (written && mayOweSteeredRelease(written) && isHeartbeatRunTerminalStatus(status)) {
-        await noteSteeredWakeRelease(tx, { companyId: written.companyId, runId: written.id });
+      if (written && (mayOweSteeredRelease(written) || beganWithMore(written.contextSnapshot)) && isHeartbeatRunTerminalStatus(status)) {
+        await noteSteeredWakeRelease(tx, { companyId: written.companyId, runId: written.id, joined: mayOweSteeredRelease(written) });
       }
       return written;
     });

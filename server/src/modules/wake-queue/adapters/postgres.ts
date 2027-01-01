@@ -14,6 +14,7 @@ import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../
 import { steeredReleaseHoldsChat } from "../../../services/pending-steered-wake-release.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
+import { moveToFirstReturnedMessage } from "./returned-place.fork.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
@@ -562,9 +563,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             }
             const normalized = await this.normalizeDeferredWakeCommentIds({ companyId, wakeId: row.id,
               payload: remaining.payload, liveCommentIds: remaining.ids, now: new Date() });
-            if (!normalized) continue;
+            if (!normalized || await moveToFirstReturnedMessage(tx, companyId, row.id, remaining.ids)) continue;
             return { ...normalized, authorizedFailedChatRetry };
           }
+          if (row.payload?.steeredWakeReleasedFromRun && await moveToFirstReturnedMessage(tx, companyId, row.id, candidate.queuedCommentIds)) continue;
           return { ...candidate, authorizedFailedChatRetry };
         } catch (error) {
           // Retire only a proven denial. Transient failures roll back this

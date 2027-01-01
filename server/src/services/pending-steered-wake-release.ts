@@ -7,6 +7,7 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 // task with a message that has files.
 const pending = sql`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`;
 const chat = sql`${heartbeatRuns.contextSnapshot}->>'issueId'`;
+const inChat = sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`;
 const joined = sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`;
 /** On a task a text that joined counts as read. A message with files is still owed until its files were copied
  * (steered-wake-release.ts, owedForItsFiles), whether it joined the turn at work or went in as the turn began. */
@@ -19,10 +20,24 @@ const tookFilesOnTask = sql`(${heartbeatRuns.contextSnapshot}->>'conversationSes
 const ended = sql`${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.status} in ('succeeded','failed','cancelled','interrupted','timed_out')`;
 
 type Turn = { companyId: string; runId: string };
-function needsNote(input: Turn) {
+/** The turn began with more than the one message that opened it: with what a card's answer carried into it, or with several at once and a card of its
+ * own about them. Nobody else owns those, so its end has to settle them, also when nothing joined it since. A run that was stopped, paused or refused
+ * before its turn began has heard nothing: its request still has them all. */
+export const beganWithMoreSql = sql`((${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'->0 is not null
+    or (${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null and exists (select 1 from issue_thread_interactions own_card
+      where own_card.company_id = ${heartbeatRuns.companyId} and own_card.source_run_id = ${heartbeatRuns.id}
+        and own_card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation'))))
+  and exists (select 1 from heartbeat_run_events began where began.company_id = ${heartbeatRuns.companyId} and began.run_id = ${heartbeatRuns.id}
+    and began.event_type in ('turn.accepted', 'turn.started')))`;
+/** Whether that can be at all, from the context alone. */
+export const beganWithMore = (context: Record<string, unknown> | null | undefined) =>
+  [[context?.carriedQuestionCommentIds, 0], [context?.wakeCommentIds, 1]].some(([ids, more]) => Array.isArray(ids) && ids.length > Number(more));
+function needsNote(input: Turn & { lateStart?: boolean }) {
   return and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), ended,
-    sql`${chat} is not null and ((${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null and ${joined}) or ${tookFilesOnTask})`,
-    sql`not coalesce(${pending}, false)`);
+    sql`not coalesce(${pending}, false)`,
+    input.lateStart
+      ? sql`${chat} is not null and ${inChat} and ${beganWithMoreSql} and ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}' is null`
+      : sql`${chat} is not null and ((${inChat} and (${joined} or ${beganWithMoreSql})) or ${tookFilesOnTask})`);
 }
 
 /** Whether the turn may owe a hand-back at its end: asked of the row just written, so that most ends make no query. */
@@ -32,11 +47,12 @@ export const mayOweSteeredRelease = (run: { resultJson?: unknown; contextSnapsho
 
 /** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
  * even when it is the only message. */
-export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn) {
-  await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
-  await tx.update(heartbeatRuns).set({
+export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn & { joined?: boolean; lateStart?: boolean }) {
+  const written = await tx.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"steeredWakeReleasePending":true}'::jsonb`,
-  }).where(needsNote(input));
+  }).where(needsNote(input)).returning({ id: heartbeatRuns.id });
+  // A turn that two messages opened and that asked nothing owes nothing. Don't wake a pass for it, which would run beside a Stop of that turn.
+  if (written.length || input.joined) await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
 }
 
 /** An older server may have ended the turn without leaving a note. */

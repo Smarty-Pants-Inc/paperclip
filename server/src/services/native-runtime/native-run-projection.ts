@@ -2,7 +2,7 @@ import { notifyExternalConversationSettlement } from "../external-conversation-s
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { promoteDeferredWorkIntents, promoteDeferredWorkIntentsAfterCommit } from "../work-intent-outbox.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
-import { mayOweSteeredRelease, noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
+import { beganWithMore, mayOweSteeredRelease, noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
@@ -47,7 +47,7 @@ function claimedNativeWakeNeedsSettlement() {
 export async function settleNativeTerminalWake(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "wakeupRequestId" | "runtimeMode" | "status" | "finishedAt" | "error" | "resultJson" | "contextSnapshot">) {
   if (run.runtimeMode !== "native" || !run.finishedAt || !["succeeded", "failed", "cancelled"].includes(run.status)) return;
-  if (mayOweSteeredRelease(run)) await noteSteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id });
+  if (mayOweSteeredRelease(run) || beganWithMore(run.contextSnapshot)) await noteSteeredWakeRelease(tx, { companyId: run.companyId, runId: run.id, joined: mayOweSteeredRelease(run) });
   if (!run.wakeupRequestId) return;
   const claim = and(eq(agentWakeupRequests.id, run.wakeupRequestId),
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
