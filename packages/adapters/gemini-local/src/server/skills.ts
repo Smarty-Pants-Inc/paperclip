@@ -9,6 +9,8 @@ import type {
 import {
   buildPersistentSkillSnapshot,
   ensurePaperclipSkillSymlink,
+  // Fork: use the same link ownership check as other persistent adapters.
+  isManagedSkillLink,
   isPaperclipSkillSourceMissing,
   readPaperclipRuntimeSkillEntries,
   readInstalledSkillTargets,
@@ -86,14 +88,16 @@ export async function syncGeminiSkills(
   for (const available of availableEntries) {
     if (!desiredSet.has(available.key)) continue;
     const target = path.join(skillsHome, available.runtimeName);
-    await ensurePaperclipSkillSymlink(available.source, target);
+    // Fork: pass the entry to migrate pre-upgrade links.
+    await ensurePaperclipSkillSymlink(available, target);
   }
 
   for (const [name, installedEntry] of installed.entries()) {
     const available = availableByRuntimeName.get(name);
     if (!available) continue;
     if (desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
+    // Fork: also remove links from the old per-skill directory.
+    if (!isManagedSkillLink(installedEntry, available)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 

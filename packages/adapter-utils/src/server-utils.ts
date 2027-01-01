@@ -6,7 +6,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
+// Fork: legacy version directories are named by UUID.
+import { CONNECTION_INTENT_AGENT_GUIDANCE, isUuidLike } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
@@ -275,6 +276,8 @@ export interface PaperclipSkillEntry {
   key: string;
   runtimeName: string;
   source: string;
+  // Fork: recognize links left by the old per-skill layout.
+  legacyVersionsDir?: string;
   versionId?: string | null;
   currentVersionId?: string | null;
   sourceStatus?: "available" | "missing";
@@ -4354,6 +4357,16 @@ export function buildRuntimeMountedSkillSnapshot(
   };
 }
 
+// Fork: only a version directly under this skill's old directory identifies a legacy link.
+function isLegacySkillTarget(target: string, entry: PaperclipSkillEntry): boolean {
+  return path.dirname(target) === entry.legacyVersionsDir && isUuidLike(path.basename(target));
+}
+
+export function isManagedSkillLink(link: InstalledSkillTarget | null | undefined, entry: PaperclipSkillEntry): boolean {
+  if (link?.kind !== "symlink" || !link.targetPath) return false;
+  return link.targetPath === entry.source || isLegacySkillTarget(link.targetPath, entry);
+}
+
 export async function syncPersistentSkillLinks(
   skillsHome: string,
   availableEntries: PaperclipSkillEntry[],
@@ -4363,11 +4376,12 @@ export async function syncPersistentSkillLinks(
   await fs.mkdir(skillsHome, { recursive: true });
   const installed = await readInstalledSkillTargets(skillsHome);
   for (const entry of availableEntries) {
-    if (isPaperclipSkillSourceMissing(entry)) continue;
+    // Fork: a legacy link can be removed even before the new source is materialized.
     const target = path.join(skillsHome, entry.runtimeName);
     if (desired.has(entry.key)) {
-      await ensurePaperclipSkillSymlink(entry.source, target);
-    } else if (installed.get(entry.runtimeName)?.targetPath === entry.source) {
+      if (isPaperclipSkillSourceMissing(entry)) continue;
+      await ensurePaperclipSkillSymlink(entry, target);
+    } else if (isManagedSkillLink(installed.get(entry.runtimeName), entry)) {
       await fs.unlink(target).catch(() => {});
     }
   }
@@ -4419,10 +4433,12 @@ export function buildPersistentSkillSnapshot(
     let managed = false;
     let detail: string | null = null;
 
-    if (installedEntry?.targetPath === available.source) {
+    // Fork: a pre-upgrade link is managed but does not serve the listed folder.
+    if (isManagedSkillLink(installedEntry, available)) {
+      const current = installedEntry?.targetPath === available.source;
       managed = true;
-      state = desired ? "installed" : "stale";
-      detail = installedDetail ?? null;
+      state = desired && current ? "installed" : "stale";
+      detail = current ? installedDetail ?? null : "This link still points to a pre-upgrade skill folder.";
     } else if (installedEntry) {
       state = "external";
       detail = desired ? externalConflictDetail : externalDetail;
@@ -4520,6 +4536,8 @@ function normalizeConfiguredPaperclipRuntimeSkills(
       key,
       runtimeName,
       source,
+      // Fork: preserve the server's per-skill path during adapter configuration.
+      ...(typeof entry.legacyVersionsDir === "string" ? { legacyVersionsDir: entry.legacyVersionsDir } : {}),
       versionId:
         typeof entry.versionId === "string" && entry.versionId.trim().length > 0
           ? entry.versionId.trim()
@@ -4794,14 +4812,17 @@ export function writePaperclipSkillSyncPreference(
   return next;
 }
 
+// Fork: persistent adapters pass the entry so we can also recognize its legacy directory.
 export async function ensurePaperclipSkillSymlink(
-  source: string,
+  skill: string | PaperclipSkillEntry,
   target: string,
   linkSkill: (source: string, target: string) => Promise<void> = (
     linkSource,
     linkTarget,
   ) => fs.symlink(linkSource, linkTarget),
 ): Promise<"created" | "repaired" | "skipped"> {
+  // Fork: keep source-only callers on their original path.
+  const source = typeof skill === "string" ? skill : skill.source;
   const existing = await fs.lstat(target).catch(() => null);
   if (!existing) {
     await linkSkill(source, target);
@@ -4824,7 +4845,8 @@ export async function ensurePaperclipSkillSymlink(
     .stat(resolvedLinkedPath)
     .then(() => true)
     .catch(() => false);
-  if (linkedPathExists) {
+  // Fork: replace a live link only when it points into this skill's old versions directory.
+  if (linkedPathExists && (typeof skill === "string" || !source || !isLegacySkillTarget(resolvedLinkedPath, skill))) {
     return "skipped";
   }
 
