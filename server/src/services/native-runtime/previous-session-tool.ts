@@ -25,6 +25,8 @@ export const PREVIOUS_SESSION_DEFINITION = {
   } },
 };
 const args = z.object({ offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(25).default(10) }).strict();
+// The whole answer, as JSON: its entries, its note and the offset of the next page.
+const PAGE_BYTES = 32_000;
 class InvalidHistory extends Error {}
 
 // Never project arbitrary JSON, tool arguments/results, thinking or provider metadata.
@@ -44,11 +46,13 @@ function* messages(session: Buffer) {
     if (role !== "user" && role !== "assistant") continue;
     const text = typeof content === "string" ? content : Array.isArray(content)
       ? content.flatMap(part => part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("") : "";
-    if (text) yield { role: String(role), text };
+    // The Runner refuses half a letter, and the database a NUL as well: either one would end the run that reads.
+    if (text) yield { role: String(role), text: text.replace(/[\p{Surrogate}\0]/gu, "\ufffd") };
   }
 }
 
-async function page(db: Db, { companyId, issueId, runId }: SessionCaller, ids: string[], session: Buffer, offset: number, limit: number) {
+async function page(db: Db, { companyId, issueId, runId }: SessionCaller, ids: string[], session: Buffer, offset: number, limit: number,
+  note: { note?: string }) {
   // The values registered for every run of this task, whoever's it was, and for the run that asks. The runs are chosen as for a person's input on
   // its way to a provider (provider-input-redaction.ts). Read once for each page, from both registries: one that cannot be read refuses the page.
   const taskRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
@@ -62,26 +66,27 @@ async function page(db: Db, { companyId, issueId, runId }: SessionCaller, ids: s
   const values = [...new Set(ids.flatMap(id => registered.get(id) ?? []))];
   const currentUser = { enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs };
   const entries: { role: string; text: string }[] = [];
-  let position = 0, remaining = 32_000;
+  let position = 0, remaining = PAGE_BYTES - Buffer.byteLength(JSON.stringify({ ...note, entries: [], nextOffset: Number.MAX_SAFE_INTEGER }));
   for (const message of messages(session)) {
     if (position < offset) { position++; continue; }
-    if (entries.length === limit) return { entries, nextOffset: position };
+    if (entries.length === limit) return { ...note, entries, nextOffset: position };
     if (unsafeField(message.text, screen) || productWouldRedact(message.text)) { position++; continue; }
     const sanitized = String(redactEventPayload({ text: message.text })?.text ?? "");
     const text = redactRegisteredSecretValues(redactCurrentUserValue({ id: ids[0]!, text: sanitized }, currentUser).text, values);
     if (unsafeField(text, screen)) { position++; continue; }
     const entry = { role: message.role, text };
-    const size = Buffer.byteLength(JSON.stringify(entry));
-    if (size > remaining && entries.length) return { entries, nextOffset: position };
+    const bytes = () => Buffer.byteLength(JSON.stringify(entry)) + 1; // With the comma that parts it from the next one.
+    const size = bytes();
+    if (size > remaining && entries.length) return { ...note, entries, nextOffset: position };
     position++;
     if (size > remaining) {
-      entry.text = text.slice(0, 4000) + " [message truncated]";
+      entry.text = text.slice(0, 4000).replace(/\p{Surrogate}$/u, "") + " [message truncated]"; // Not half of a letter.
       if (unsafeField(entry.text, screen)) continue;
     }
-    remaining -= Buffer.byteLength(JSON.stringify(entry));
+    remaining -= bytes();
     entries.push(entry);
   }
-  return { entries, nextOffset: null };
+  return { ...note, entries, nextOffset: null };
 }
 
 export async function readPreviousSession(db: Db, caller: SessionCaller & { storage?: StorageService }, input: unknown,
@@ -108,8 +113,8 @@ export async function readPreviousSession(db: Db, caller: SessionCaller & { stor
       storage: caller.storage ?? getStorageService(), cipher: createLocalEncryptedCipher("read", { readOnly: true }),
       signal: AbortSignal.timeout(60_000) });
     const missing = await newestTurnIsMissing(db, { companyId, ids: prior.ids, savedRunId: backup.runId });
-    const result = { ...(missing ? { note: LAST_TURN_NOT_IN_COPY } : {}),
-      ...await page(db, caller, prior.ids, session, parsed.data.offset, parsed.data.limit) };
+    const result = await page(db, caller, prior.ids, session, parsed.data.offset, parsed.data.limit,
+      missing ? { note: LAST_TURN_NOT_IN_COPY } : {});
     const current = await previousSession(db, caller);
     if (!current || current.refusal || current.backupId !== prior.backupId || current.nativeId !== prior.nativeId || current.providerId !== prior.providerId || current.ids.join() !== prior.ids.join()
       || (await readableRuns(db, await authorize(), companyId, current.ids)).size !== current.ids.length) return previousSessionRefusal("not_yours");

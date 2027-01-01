@@ -21,7 +21,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
-import { readPreviousSession } from "../services/native-runtime/previous-session-tool.js";
+import { READ_PREVIOUS_SESSION } from "../services/native-runtime/previous-session-tool.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { ENV_KEY, settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -501,11 +501,18 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     await report(earlier, 0);
     await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
     t.gate.answers = () => asking;
-    const next = await t.run(), caller = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: next.row.id };
+    // The turn itself asks, through the server's own authority: it checks the run, its person and the task as for each call of an agent.
+    let read: unknown;
+    t.gate.afterAnswer = async () => {
+      const { companyId, agentId, issueId, runId } = t.programs.at(-1)!.launch.binding;
+      await expect.poll(async () => ((await t.runs())[1]?.runnerProfileJson?.providerResponseModel as { name: string } | undefined)?.name ?? null, { timeout: 20_000 }).toBe(asking);
+      const authority = new PaperclipRunnerToolAuthority(t.db, { companyId, agentId, issueId, runId, previousSessionOffered: true });
+      try { read = await authority.execute({ tool: READ_PREVIOUS_SESSION, callId: randomUUID(), arguments: {} }); } finally { authority.close(); }
+    };
+    const next = await t.run();
     expectNewConversation(first, next, t.first);
     await report(asking, 1);
     // This provider seals no copy. So the reader's answer tells whether the session counts as the agent's own.
-    const read = await readPreviousSession(t.db, caller, {}, async () => ({ type: "agent" }) as never);
     expect(read).toMatchObject({ outcome: "failed", code });
     // The opening says the same, as far as it can: no model has answered the new conversation yet.
     expect(next.turn!.message.includes("No previous session is available to this run."), "told that there is none").toBe(code === "not_yours" && asking === null);

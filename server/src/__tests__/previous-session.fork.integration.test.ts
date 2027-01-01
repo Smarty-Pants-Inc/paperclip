@@ -257,7 +257,12 @@ describe("previous session on a fresh native turn", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let root = "", origin = "", env: NodeJS.ProcessEnv;
-  const storage = createMaintenanceS3Boundary({ maxObjects: 16_384 });
+  // Each store takes as many objects as one ordinary suite needs. This one is longer, so each company's objects go to one of several.
+  const stores = Array.from({ length: 8 }, () => createMaintenanceS3Boundary());
+  const storeOf = (url: URL) => {
+    const company = /[0-9a-f]{8}-[0-9a-f]{4}-/i.exec(decodeURIComponent(url.pathname + url.search))?.[0];
+    return stores[company ? Number.parseInt(company.slice(0, 8), 16) % stores.length : 0]!;
+  };
   // Faults at the object store boundary only. Damage bytes in transit, never the sealed object.
   let fault: "refuse" | "away" | "damage" | "unconfirmed" | undefined, faultCount = 0;
   let targetObject: string | undefined;
@@ -278,7 +283,7 @@ describe("previous session on a fresh native turn", () => {
       res.writeHead(403).end();
       return;
     }
-    const upstream = request({ host: "127.0.0.1", port: (storage.server.address() as AddressInfo).port,
+    const upstream = request({ host: "127.0.0.1", port: (storeOf(url).server.address() as AddressInfo).port,
       path: url.pathname + url.search, method: req.method, headers: req.headers }, reply => {
       // The store has the copy, and the server never hears of it.
       if (backup && fault === "unconfirmed" && req.method === "PUT") { faultCount++; reply.resume(); return; }
@@ -369,7 +374,7 @@ describe("previous session on a fresh native turn", () => {
       }` });
     await writeFile(join(root, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
     // A sandbox's task directory is saved to object storage.
-    await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
+    for (const store of stores) await new Promise<void>(resolve => store.server.listen(0, "127.0.0.1", resolve));
     await new Promise<void>(resolve => endpoint.listen(0, "127.0.0.1", resolve));
     origin = `http://127.0.0.1:${port}`;
     await writeFile(join(root, "config.json"), JSON.stringify({
@@ -434,15 +439,14 @@ describe("previous session on a fresh native turn", () => {
   });
 
   afterAll(async () => {
-    const { objects } = storage.snapshot();
-    console.info("the store at the end", { objects: objects.length, bytes: objects.reduce((sum, object) => sum + object.bytes, 0) });
+    const held = stores.map(store => store.snapshot().objects), objects = held.flat();
+    console.info("the stores at the end", { each: held.map(store => store.length), objects: objects.length, bytes: objects.reduce((sum, object) => sum + object.bytes, 0) });
     for (const child of running) await kill(child);
     // A Runner outlives its server. Every one that is left has a sandbox of this file in its command.
     if (root) spawnSync("pkill", ["-KILL", "-f", root]);
     endpoint.closeAllConnections();
     endpoint.close();
-    storage.server.closeAllConnections();
-    storage.server.close();
+    for (const store of stores) { store.server.closeAllConnections(); store.server.close(); }
     await db?.$client.end();
     await database?.cleanup();
     // The server keeps some of its files read-only.
@@ -1308,7 +1312,44 @@ return true;`, { companyId: c.companyId, runId: other.id, long, short });
     expect(pages.map(page => page.nextOffset)).toEqual([2, 4, 5, null]);
     expect(pages.map(page => page.entries.map(entry => entry.text)).slice(1)).toEqual([[says[1], says[2]], [says[3]],
       [says[4]!.slice(0, 4_000) + " [message truncated]", "Span inspected."]]);
-    for (const page of pages) expect(Buffer.byteLength(JSON.stringify(page.entries))).toBeLessThan(33_000);
+    for (const page of pages) expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(32_000);
+  }, CASE_MS);
+
+  // The answer goes through the Runner and into the database. Neither takes half a letter, and the database takes no NUL: one of them ended the run.
+  it.each([
+    ["is cut in the middle of an emoji", "a" + "🌉".repeat(9_000), "a" + "🌉".repeat(1_999) + " [message truncated]"],
+    ["is cut between two emojis", "🌉".repeat(9_000), "🌉".repeat(2_000) + " [message truncated]"],
+    ["has half an emoji of its own", "before \ud83c after", "before \ufffd after"],
+    ["has a NUL", "before \0 after", "before \ufffd after"],
+  ])("reads on when an earlier message %s", async (_, said, read) => {
+    const c = await company(), before = randomUUID(), after = randomUUID();
+    await writeFile(join(root, "says"), JSON.stringify([before, said, after]));
+    const first = await c.firstTurn();
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2), { reads } = await records(next.id);
+    expect((await c.runs(c.issueId)).map(run => [run.id, run.status])).toEqual([[first.id, "succeeded"], [next.id, "succeeded"]]);
+    const pages = reads.map(row => row.result as { entries: { text: string }[] });
+    expect(pages.flatMap(page => page.entries.map(entry => entry.text)).slice(1)).toEqual([before, read, after, "Span inspected."]);
+  }, CASE_MS);
+
+  it("counts the whole answer, not only its messages, when a page is nearly full", async () => {
+    const entry = (text: string) => Buffer.byteLength(JSON.stringify({ role: "assistant", text }));
+    // Two messages that fit together by three bytes, and not with what the answer puts around them.
+    // Letters of two, three and four bytes: the limit counts bytes, not characters.
+    const text = () => {
+      const start = randomUUID() + " Brücke, 橋, 🌉.".repeat(600);
+      return start + "a".repeat(15_998 - entry(start));
+    };
+    const c = await company(), says = [randomUUID(), text(), text()];
+    expect(entry(says[1]!) + entry(says[2]!) + 1).toBe(31_997);
+    await writeFile(join(root, "says"), JSON.stringify(says));
+    await c.firstTurn();
+    await c.comment("Check the second span.");
+    const { reads } = await records((await c.ended(c.issueId, 2)).id);
+    const pages = reads.map(row => row.result as { entries: { text: string }[]; nextOffset: number | null });
+    for (const page of pages) expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(32_000);
+    expect(pages.map(page => page.nextOffset)).toEqual([2, 3, null]);
+    expect(pages.flatMap(page => page.entries.map(entry => entry.text)).slice(1)).toEqual([...says, "Span inspected."]);
   }, CASE_MS);
 
   it.each([
@@ -1356,7 +1397,9 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(line, said.stderr.slice(-2000)).toBeTruthy();
     return JSON.parse(line!.slice("RESULT ".length)) as T;
   }
-  /** The server's reader itself, called for this run. Without an offer no agent gets that far, so this shows what the reader alone refuses. */
+  /** The server's reader itself, called for this run. Without an offer no agent gets that far, so this shows what the reader alone refuses.
+   * The run has ended, and the server's tool authority answers only a run at work: so this actor is the one that it makes for such a run.
+   * The server decides its access for itself. Calls through that authority are in settings-change-keeps-conversation. */
   const callReader = (c: Company, run: Run) => inServer<Record<string, unknown>>(`return await readPreviousSession(db, input, {}, async () => ({ type: "agent", source: "agent_jwt",
   companyId: input.companyId, agentId: input.agentId, runId: input.runId, keyScope: { kind: "standard" }, onBehalfOfUserId: input.person }) as never);`,
     { companyId: c.companyId, agentId: c.agentId, issueId: c.issueId, runId: run.id, person: run.responsibleUserId });
