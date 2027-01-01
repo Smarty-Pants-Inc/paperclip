@@ -2038,7 +2038,11 @@ jobs:
           git rev-parse --verify HEAD^2 >/dev/null || exit 0
           git diff --quiet HEAD^1 HEAD || status=$?
           [[ "${status:-0}" == 1 ]] || exit 0
+          # Include the packaging helpers called directly by scripts/release.sh.
           if git diff --quiet --no-renames HEAD^1 HEAD -- 'scripts/release*' \
+              scripts/build-npm.sh scripts/build-standalone-public-packages.mjs \
+              scripts/prepare-server-ui-dist.sh scripts/prepare-bundled-package.mjs \
+              packages/paperclip-runner/scripts/stage-release-runner-binaries.mjs \
               '.github/workflows/*release*' '.github/workflows/*canary*' \
               ':(glob)**/package.json' ':(glob)**/pnpm-lock.yaml'; then
             echo "No release inputs changed; skipping Canary Dry Run."
@@ -2435,7 +2439,11 @@ jobs:
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
           # Playwright exits zero for an empty --shard, so check its test list first.
           parallel=(--project fork-parallel --shard="$shard/$count")
-          FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" --list --reporter=list | grep -E '^Total: [1-9]'
+          FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" --list --reporter=list | grep -E '^Total: [1-9]' || {
+            echo "Error: missing journeys on shard $shard/$count (empty list or listing failed)"
+            ended journeys 1
+            exit 1
+          }
           code=0; FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" || code=$?
           ended journeys "$code"
           if (( shard == 5 )); then
