@@ -328,6 +328,7 @@ import { assertAssigneesNotRetired, lockAgentWork } from "./hiring-manager.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
+  nativeClosingReplyKey,
 } from "./heartbeat-run-summary.js";
 import {
   deriveIssueCommentRunLogAttribution,
@@ -16643,6 +16644,7 @@ export function issueService(db: Db) {
               // Event-keyed replies may repeat the same words for distinct inputs, and so may a primary agent's
               // messages to another person's primary agent: each idempotency key is its own message.
               actor.agentId && (options?.clientRequestId?.startsWith("native-final:")
+                || (options?.completionReply && options.clientRequestId === nativeClosingReplyKey(createdByRunId))
                 || options?.clientRequestId?.startsWith(PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX))
                 ? eq(issueComments.clientRequestId, options.clientRequestId) : undefined,
               isNull(issueComments.deletedAt),
