@@ -1,3 +1,4 @@
+import { instanceSettingsService } from "../instance-settings.js";
 import { endRunSandboxUse } from "../run-sandbox-use.fork.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier, appliedRunnerEventIds, recordRunnerJournalGap } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
@@ -24,6 +25,7 @@ import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
 import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, type NativePostResultFailureDiagnostic } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
+import { piToolsRaiseTheirScore, type PiDriver } from "./pi-tool-score.js";
 import { canRestoreMigratedNativeSession } from "./native-workspace-migration.js";
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES, nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
@@ -79,7 +81,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
 import { measureRunnerOperation, measureRunnerOperationForRun, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
-import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { isOwnComputerBinding, notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { releaseRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { registerIdleLocalWorkProbe, type IdleLocalWork } from "../idle-local-work.js";
@@ -16177,7 +16179,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     );
     if ((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") && isCloudManagedInstance()
         && (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote"
-          || input.runnerExecutionTarget.transport !== "sandbox")) {
+          || input.runnerExecutionTarget.transport !== "sandbox")
+        && !(input.execution.provider.kind === "muse" && await isOwnComputerBinding(input.db, input.execution.binding,
+          input.execution.provider.binding, await instanceSettingsService(input.db).getReadOnly()))) {
       throw new Error(input.execution.provider.kind === "muse" ? "muse_cloud_requires_managed_runner" : "dot_cloud_requires_managed_runner");
     }
     if (!input.useRunnerd) {
@@ -24529,7 +24533,29 @@ function retiredAttachCheck(cut: RetiredAttachCut): string {
     (cut.markerSha256 ? check("runner-process.identity", cut.markerSha256) : "");
 }
 
-const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
+/**
+ * Fork: a sandbox that runs out of memory must not lose the Runner in the middle of a turn. The user's service manager
+ * stands at 100 and the Runner at 0, so the kernel can end either for a container's memory, and the Runner goes with its
+ * manager. This lowers both to -400, just before the script becomes the Runner; the provider process inherits it. The
+ * manager comes first, and the Runner follows only if that held: a Runner at -400 under a manager at 100 is worse off than
+ * one at 0, because the kernel then always takes the manager first. A lower score stays. Lowering needs `sudo -n`. Without
+ * it, or where anything can't be found, read or written, the Runner starts as before and nothing is printed.
+ *
+ * It is only for a pack whose tools raise their own score, see pi-tool-score.ts. Any other pack would hand -400 on to its
+ * tools, and then the kernel would end the sandbox's own services before a tool, so nothing is lowered for it.
+ */
+const REMOTE_RUNNER_OOM_SCORE = -400;
+const REMOTE_RUNNER_OOM_SCORE_SCRIPT =
+  '{ unit="/user@$(id -u).service" && cgroup= && ' +
+  'while IFS= read -r line; do case "$line" in "0::"*"$unit/"*) cgroup=${line#0::} ;; esac; done < /proc/self/cgroup && test -n "$cgroup" && ' +
+  // The manager's own scope holds the manager and its PAM helper, nothing else. Bound sudo with KILL as well: one that
+  // ignores TERM would hold the start past RUNNER_LISTEN_WAIT_MS.
+  "timeout -k 0.1 1 sudo -n sh -c '" +
+  `set -eu; lower() { read -r score < "/proc/$1/oom_score_adj"; test "$score" -le ${REMOTE_RUNNER_OOM_SCORE} || echo ${REMOTE_RUNNER_OOM_SCORE} > "/proc/$1/oom_score_adj"; }; ` +
+  'found=; while read -r pid; do lower "$pid"; found=1; done < "$1"; test -n "$found"; lower "$2"' +
+  `' lower-oom-score "/sys/fs/cgroup\${cgroup%%"$unit/"*}$unit/init.scope/cgroup.procs" "$$"; } </dev/null >/dev/null 2>&1 || :; `;
+
+const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut, toolsRaiseTheirScore = false) =>
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
@@ -24544,7 +24570,8 @@ const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
   'stderr_size=0; if test -f "$stderr_log"; then stderr_size=$(wc -c < "$stderr_log" | tr -d " "); fi; ' +
   `if test "\${stderr_size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES}; then mv -f -- "$stderr_log" "$stderr_log.1"; fi; ` +
   `( ( exec sh -c '${REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT}' paperclip-runner-stderr-trim "$pid" "$stderr_log" </dev/null >/dev/null 2>&1 ) & ); fi; ` +
-  'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
+  'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; ' +
+  (toolsRaiseTheirScore ? REMOTE_RUNNER_OOM_SCORE_SCRIPT : "") + 'exec "$@" 2>>"$stderr_log"';
 
 export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
 
@@ -25276,6 +25303,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   runnerInstanceId: string;
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
+  /** Managed sandboxes only: the staged Pi driver. Whether its tools raise their own memory-killer score is read from it. */
+  toolScoreSource?: () => PiDriver | undefined;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
   idleTurnFence?: () => IdleTurnLaunchFence | undefined;
   /** A follow-up's unsent attachment after its retired Runner's exit: rechecked under the claim at dispatch. */
@@ -25418,6 +25447,8 @@ export function createRemoteRunnerProcessLauncher(input: {
           }
         }
       }
+      const piDriver = pendingSignal || input.target.transport !== "sandbox" ? undefined : input.toolScoreSource?.();
+      const toolsRaiseTheirScore = piDriver !== undefined && await piToolsRaiseTheirScore(runner, piDriver);
       if (pendingSignal) return cancelledBeforeDispatch();
       // runnerd-codex-transport issues a 60s bootstrap ticket. Count from before refresh, including
       // its checkpoint flush, and reserve the remote launch RPC's 20s budget for startup.
@@ -25490,7 +25521,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             input.processIdentityPath,
             identityNonce,
             input.runnerInstanceId,
-            cut ? remoteRunnerChildLaunchScript(cut) : REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT,
+            remoteRunnerChildLaunchScript(cut, toolsRaiseTheirScore),
             input.diagnosticsDirectory,
             input.remoteBinary,
             ...remoteArgs,
@@ -29911,6 +29942,13 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined;
 
   const inheritControllerNetworkSettings = !(await hostProcessesRestricted());
+  // Only a pack that the server has itself is read. A follow-up may not have looked at the server's copy yet, and it can be gone.
+  const serverHasThisPack = () => {
+    try { return resolveCurrentProviderPackManifest().digest === expectedProviderPackManifest?.digest; } catch { return false; }
+  };
+  // An older runnerd keeps the driver of the conversation's first pack, also on the turns after the move.
+  const startsThisPacksDriver = () =>
+    piPackDriver(runnerControlPlane?.store.state.runAttachTemplate, activeRemoteProviderPackRoot)?.insideAdmittedPack === true;
   const remoteProcessLauncher =
     remoteTarget && remoteCommandRunner && remoteBinary && remoteStateDirectory
       ? createRemoteRunnerProcessLauncher({
@@ -29925,6 +29963,11 @@ async function createRunnerdBackendWithinSessionClaim(
           diagnosticsDirectory: posix.join(remoteSessionRoot!, "diagnostics"),
           runnerInstanceId: stagedRecovery?.targetIdentity.runnerInstanceId ?? effectiveRunnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
+          toolScoreSource: () => {
+            const driver = expectedProviderPackManifest?.payload.artifacts.piProxy;
+            return input.execution.provider.kind === "pi_rpc" && activeRemoteProviderPackRoot && driver && serverHasThisPack() && startsThisPacksDriver()
+              ? { path: posix.join(activeRemoteProviderPackRoot, driver.path), sha256: driver.sha256, packDigest: expectedProviderPackManifest!.digest } : undefined;
+          },
           idleTurnFence: () => savedIdleProof?.dispatch,
           // With a granted receipt the launch always goes through its fence; without host preparation's proof it refuses.
           retiredAttachFence: () => unsentAttachPending()
