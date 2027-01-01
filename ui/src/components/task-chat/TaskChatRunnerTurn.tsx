@@ -3,6 +3,7 @@ import { TaskChatAnswerSlot, TaskChatPlacedGroup, taskChatAuthoredAt, taskChatAu
 import { RunnerReasoningDisplay, useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatCompactWorkRow, TaskChatRunnerTimeline, useTaskChatCompactWork } from "./TaskChatRunnerTimeline";
 import { useTaskChatExpansion } from "./expansion-state";
+import { isCreationCard } from "./task-creation-order";
 import { useTaskChatReaderAway } from "./reader-position";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
@@ -42,6 +43,9 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
     default: m.PluginChatTurnEmbeds,
   })),
 );
+const LazyTaskChatProjectCreatedCard = lazy(() =>
+  import("./TaskChatProjectCreatedCard").then((module) => ({ default: module.TaskChatProjectCreatedCard })),
+);
 const LazyTaskChatTaskCreatedCard = lazy(() =>
   import("./TaskChatTaskCreatedCard").then((m) => ({
     default: m.TaskChatTaskCreatedCard,
@@ -70,8 +74,7 @@ function currentActivityStatusItems(
     if (
       item.kind === "message" ||
       item.kind === "plan_document" ||
-      item.kind === "task_handoff" ||
-      item.kind === "task_created" ||
+      isCreationCard(item) ||
       (item.kind === "protocol" &&
         (item.surface === "runtime_request" ||
           item.surface === "run_result" ||
@@ -513,17 +516,17 @@ function RunnerTurnContent({
     !terminal && status !== "stopping",
     Boolean(final),
   ));
-  // A reply that created tasks keeps every step drawn, so each card stays at the step that made it.
-  const carriesTaskCards = timelineRows.some(row => row.kind === "task_handoff" || row.kind === "task_created");
+  // A reply that created tasks or a project keeps every step drawn, so each card stays at the step that made it.
+  const carriesCreationCards = timelineRows.some(isCreationCard);
   // Only a real final answer folds the work rows. Streaming prose is drawn (as the answer's shell) but is not
   // the end of the work, so it must not fold what is above it.
-  const finalAnswered = !failed && !personStopped && !carriesTaskCards && Boolean(final || savedResponses?.length);
+  const finalAnswered = !failed && !personStopped && !carriesCreationCards && Boolean(final || savedResponses?.length);
   // A settled turn with no answer (it failed, or it yielded to a card) and no loaded work opens its
   // work from the same disclosure as an answered run's.
   // Once the person opens it, the read work stays under this fold (the read settled: no message), so
   // that one click shows the work and the fold closes again, as an answered run's does.
   const failedWorkDisclosure = terminal && (failed || workHistory?.withoutAnswer === true) && !personStopped &&
-    !carriesTaskCards && Boolean(workHistory?.label) &&
+    !carriesCreationCards && Boolean(workHistory?.label) &&
     (!workHistory?.message || !timelineRows.some(row => row.kind === "activity_phase" && row.items.length > 0));
   // A reader who has scrolled away from the end of a running reply keeps its work rows drawn: folding them
   // would make the thread shorter under the text they are reading. The fold waits until they are back at
@@ -552,6 +555,7 @@ function RunnerTurnContent({
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
       : row.kind === "task_created" ? <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={row} /></Suspense>
+      : row.kind === "project_created" ? <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={row} /></Suspense>
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
       : row.kind === "protocol" ? (
@@ -744,7 +748,7 @@ function RunnerTurnContent({
     // Only the answer's own placement block can put its activity below it.
     // Never move work across a question, a steering boundary or a task card.
     const work = (part: AnswerGroupPart) => part.timeline || part.key.startsWith("inspect-work-history");
-    const appendWork = opening && !carriesTaskCards && parts.some(part => part.key === "response-shell");
+    const appendWork = opening && !carriesCreationCards && parts.some(part => part.key === "response-shell");
     const ordered = appendWork ? [...parts.filter(part => !work(part)), ...parts.filter(work)] : parts;
     for (const part of ordered) {
       if (part.timeline && groups.at(-1)?.at(-1)?.timeline) groups.at(-1)!.push(part);

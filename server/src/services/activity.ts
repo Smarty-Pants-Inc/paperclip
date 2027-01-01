@@ -742,6 +742,8 @@ export function activityService(db: Db) {
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),
         );
+      // `limit` counts the task's own entries. What the task created comes on top: a chat draws a card for each,
+      // and the card must not go because more was said since.
       const combined = limit === undefined
         ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase, routineBranchBase)
           .orderBy(...orderCols)
@@ -752,8 +754,7 @@ export function activityService(db: Db) {
             recordBranchBase.orderBy(...orderCols).limit(limit),
             routineBranchBase.orderBy(...orderCols).limit(limit),
           )
-          .orderBy(...orderCols)
-          .limit(limit);
+          .orderBy(...orderCols);
       return combined;
     },
 

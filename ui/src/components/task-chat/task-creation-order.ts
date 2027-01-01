@@ -1,9 +1,13 @@
 import type { TaskChatItem } from "./task-chat-model";
 
-type CreationCard = Extract<TaskChatItem, { kind: "task_handoff" | "task_created" }>;
-const issueIdFor = (card: CreationCard) => card.kind === "task_handoff" ? card.handoff.issueId : card.task.id;
+export type CreationCard = Extract<TaskChatItem, { kind: "task_handoff" | "task_created" | "project_created" }>;
+export const isCreationCard = (item: TaskChatItem): item is CreationCard =>
+  item.kind === "task_handoff" || item.kind === "task_created" || item.kind === "project_created";
+const createdIdFor = (card: CreationCard) => card.kind === "task_handoff" ? card.handoff.issueId : card.kind === "task_created" ? card.task.id : card.projectId;
+const toolFor = (card: CreationCard) => card.kind === "project_created" ? "create_project" : "create_task";
 const timeFor = (card: CreationCard) => Date.parse(card.kind === "task_handoff" ? card.handoff.createdAt : card.timestamp);
-const keyFor = (card: CreationCard) => `${card.kind === "task_handoff" ? card.handoff.sourceRunId : card.originRunId}:${issueIdFor(card)}`;
+export const creationRunIdFor = (card: CreationCard) => card.kind === "task_handoff" ? card.handoff.sourceRunId : card.originRunId;
+const keyFor = (card: CreationCard) => `${creationRunIdFor(card)}:${createdIdFor(card)}`;
 export type TaskCreationAnchors = Map<string, { id: string; atMs: number }>;
 
 function confirmsTaskCreation(result: string, issueId: string): boolean {
@@ -33,21 +37,22 @@ export function embedTaskHandoffsAtCreateBoundaries(
       : activity?.status === "running" ? undefined : activity?.updatedAtMs;
     const authoredAt = "atMs" in item ? item.atMs : start;
     return { id: item.id, segment, index, start, end, authoredAt, tool: item.kind === "tool" || !!activity,
-      creation: !!name?.replaceAll("-", "_").toLowerCase().match(/(^|[_.])create_task$/),
+      creation: name?.replaceAll("-", "_").toLowerCase().match(/(?:^|[_.])(create_(?:task|project))$/)?.[1],
       completed: (item.kind === "tool" ? item.status : activity?.status) === "completed",
       result: item.kind === "tool" ? item.detail ?? "" : activity?.output ?? "" };
   }));
   const firstDated = positions.find(position => position.start != null);
   const calls = positions.filter(position => position.tool);
-  const creations = calls.filter(call => call.creation);
   const matched = unique.map(card => {
+    const creations = calls.filter(call => call.creation === toolFor(card));
     if (card.kind === "task_created") {
       return card.originRunId ? creations.find(call => call.completed && confirmsTaskCreation(call.result, card.task.id)) : undefined;
     }
     const retained = anchors.get(keyFor(card));
-    return retained ? calls.find(call => call.id === retained.id)
-      : calls.find(call => (call.start == null || call.start <= timeFor(card))
-        && call.result.includes(issueIdFor(card)));
+    if (retained) return calls.find(call => call.id === retained.id);
+    const names = (call: (typeof calls)[number]) => (call.start == null || call.start <= timeFor(card)) && call.result.includes(createdIdFor(card));
+    // A script returns what the calls inside it returned. The card belongs to the call inside, which starts after the script.
+    return creations.find(names) ?? calls.findLast(names);
   });
   const used = new Set(matched.filter(call => !!call));
   const after = new Map<string, CreationCard[]>();
@@ -63,12 +68,14 @@ export function embedTaskHandoffsAtCreateBoundaries(
     const retained = anchors.get(keyFor(card));
     const at = timeFor(card);
     if (!call && !retained) {
+      const creations = calls.filter(candidate => candidate.creation === toolFor(card));
+      const own = creations[unique.slice(0, ordinal).filter(earlier => toolFor(earlier) === toolFor(card)).length];
       const available = creations.filter(candidate => !used.has(candidate) && (candidate.start == null || candidate.start <= at));
-      call = available.includes(creations[ordinal]) ? creations[ordinal] : available[0];
+      call = available.includes(own) ? own : available[0];
       if (call) used.add(call);
     }
     const placementAt = retained?.atMs ?? at;
-    const anchor = call ?? (!retained ? calls.find(candidate => candidate.start != null && candidate.start <= at && (candidate.end == null || candidate.end >= at)) : undefined)
+    const anchor = call ?? (!retained ? calls.findLast(candidate => candidate.start != null && candidate.start <= at && (candidate.end == null || candidate.end >= at)) : undefined)
       ?? positions.findLast(position => position.start != null && position.start <= placementAt);
     // A bounded log can start after earlier creations. Their cards belong
     // before the first surviving dated row, not after later creation cards.
@@ -79,8 +86,9 @@ export function embedTaskHandoffsAtCreateBoundaries(
     // Keep the card on the same heard-input side as its whole creating call,
     // even when the result arrives after another input acknowledgement.
     const atMs = retained?.atMs ?? call?.authoredAt ?? call?.start ?? at;
-    // A transcript substitution may change result text, never creation ownership.
-    if (!retained && anchor?.tool) anchors.set(keyFor(card), { id: anchor.id, atMs });
+    // A transcript substitution may change result text, never creation ownership. A call that only ran at that
+    // time, such as the script around a creating call that isn't drawn yet, is no owner.
+    if (!retained && call) anchors.set(keyFor(card), { id: call.id, atMs });
     after.set(key, [...(after.get(key) ?? []), { ...card, atMs }]);
   });
   if (!clean.length) clean.push([]);

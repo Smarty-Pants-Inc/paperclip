@@ -190,7 +190,7 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
-import { embedTaskHandoffsAtCreateBoundaries, orderTaskCreationItems, taskCreationSourceRunId, type TaskCreationAnchors } from "@/components/task-chat/task-creation-order";
+import { creationRunIdFor, embedTaskHandoffsAtCreateBoundaries, orderTaskCreationItems, taskCreationSourceRunId, type TaskCreationAnchors } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
   shouldHideInteractionCard,
@@ -2217,6 +2217,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const card of createdTaskItems) if (card.originRunId) byRun.get(card.originRunId)?.push(card);
     return byRun;
   }, [runs, createdTaskItems]);
+  // A native run's turn draws the project cards it made, each at its call. Other project cards keep their own time.
+  const nativeProjectItems = useMemo(() => createdProjectItems.filter(item => nativeTaskCardsByRun.has(item.originRunId ?? "")),
+    [createdProjectItems, nativeTaskCardsByRun]);
+  // A new read of the activity makes new items; the runs to read follow only when a card comes or goes.
+  const nativeProjectRunIds = nativeProjectItems.map(creationRunIdFor).join();
   // Creation cards, heard steers and a person's Stop sit inside their run's work,
   // so a compact open needs that run's tool calls and read points, not only its answer.
   // So does an earlier answer of a turn that wrote a later one: only the last is saved,
@@ -2224,10 +2229,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const placedWorkRunIds = useMemo(() => new Set([
     ...taskHandoffs.handoffs.map(handoff => handoff.sourceRunId),
     ...[...nativeTaskCardsByRun].flatMap(([id, cards]) => cards.length ? [id] : []),
+    ...nativeProjectRunIds.split(","),
     ...projectedComments.map(comment => comment.deletedAt ? undefined : comment.steeredIntoRunId),
     ...(linkedRuns ?? []).filter(run => isPersonStoppedRun(run)).map(run => run.runId),
     ...(linkedRuns ?? []).filter(run => run.workPreview?.some(mark => mark.kind === "answer")).map(run => run.runId),
-  ]), [taskHandoffs.handoffs, nativeTaskCardsByRun, projectedComments, linkedRuns]);
+  ]), [taskHandoffs.handoffs, nativeTaskCardsByRun, nativeProjectRunIds, projectedComments, linkedRuns]);
   const deferredTranscriptRunIds = useMemo(() => {
     const deferred = new Set<string>();
     if (!deferSavedCompletedTranscripts) return deferred;
@@ -3743,26 +3749,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         },
       });
     }
-    for (const item of createdProjectItems) {
-      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
-    }
-    for (const item of createdSkillItems) {
-      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
-    }
-    for (const item of recordActivityItems) {
-      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
-    }
-    for (const item of routineEditItems) {
-      entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
-    }
     for (const item of createdTaskItems) {
       entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 3 });
     }
-    // Older sessions arrive with their surrounding messages when history is
+    // Older sessions and cards arrive with their surrounding messages when history is
     // paged in; otherwise they would collect above the loaded conversation.
     const historyStart = hasOlderComments
       ? Math.min(...visibleComments.map((comment) => toMs(comment.conversationAnchorAt ?? comment.createdAt)))
       : -Infinity;
+    for (const item of [...createdProjectItems, ...createdSkillItems, ...recordActivityItems, ...routineEditItems]) {
+      if (toMs(item.timestamp) >= historyStart) entries.push({ id: item.id, item, ms: toMs(item.timestamp), order: 2 });
+    }
     for (const [index, browser] of browsers.entries()) {
       if (toMs(browser.createdAt) < historyStart) continue;
       const id = `browser:${browser.sessionId}`;
@@ -4408,7 +4405,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           },
         });
       }
-      const handoffs = taskHandoffItems.filter(item => item.handoff.sourceRunId === source.id);
+      const handoffs = [...taskHandoffItems, ...nativeProjectItems].filter(item => creationRunIdFor(item) === source.id);
       // A compact open can show the saved answer before it reads this run's activity.
       const hasFinalTranscript = entries.some(entry => entry.kind === "assistant" &&
         entry.channel === "final" && !entry.delta && Boolean(entry.text.trim()));
@@ -4642,7 +4639,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? { ...item, streaming: false } : item), segment.entries, runtimeRequests, openSegments)),
         [...(nativeTaskCardsByRun.get(source.id) ?? []), ...handoffs], creationHistory.current.anchors), source.id);
       handoffs.forEach(item => embeddedHandoffIds.add(item.id));
-      const handoffIssueIds = new Set(handoffs.map(item => item.handoff.issueId));
+      const handoffIssueIds = new Set(handoffs.map(item => item.kind === "task_handoff" ? item.handoff.issueId : null));
       for (const card of nativeTaskCardsByRun.get(source.id) ?? []) if (handoffIssueIds.has(card.task.id)) embeddedHandoffIds.add(card.id);
       const projectedSegments = segments.map((segment, index) => {
         const parsedTranscript = parsedSegments[index]!;
@@ -5247,6 +5244,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     savedStopMarkerOwners,
     taskHandoffItems,
     nativeTaskCardsByRun,
+    nativeProjectItems,
     coveredAttemptIds,
     endingOwnedElsewhereIds,
     failureNoticeIds,
@@ -5409,11 +5407,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const item of items) {
       if (item.kind === "turn" && !runnerSegmentsById.has(item.id) && (runChainIdsById.get(tailRunId) ?? [tailRunId])
         .some((id) => item.id.startsWith(`${id}:turn`) && !(id === liveRun?.id && isNativePaperclipRunnerRun(liveRun) && item.id.startsWith(`${id}:turn:`)))) continue;
-      if (item.kind === "task_handoff" && item.handoff.sourceRunId === tailRunId) continue;
+      if ((item.kind === "task_handoff" || item.kind === "project_created" && nativeProjectItems.includes(item)) && creationRunIdFor(item) === tailRunId) continue;
       (coordinatorEnabled && taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
     return [body, tail];
-  }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
+  }, [items, nativeProjectItems, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -5637,7 +5635,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         tailSegments.map((segment, index) => index === tailSegmentIndex || !paperclipRunnerTail
           ? parsed : transcriptToTaskChatItems(segment.entries, { runId: tailRunId, running: false })),
         [...(paperclipRunnerTail ? tailCardSource.flatMap(item => item.kind === "task_created" && item.originRunId === tailRunId ? [item] : []) : []),
-          ...taskHandoffItems.filter(item => item.handoff.sourceRunId === tailRunId)],
+          ...[...taskHandoffItems, ...nativeProjectItems].filter(item => creationRunIdFor(item) === tailRunId)],
         creationHistory.current.anchors,
       );
       const withCards = cardSegments[paperclipRunnerTail ? tailSegmentIndex : 0] ?? parsed;
@@ -5657,6 +5655,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       tailAgentName,
       tailPlanContentKey,
       taskHandoffItems,
+      nativeProjectItems,
       threadItems,
     ],
   );
