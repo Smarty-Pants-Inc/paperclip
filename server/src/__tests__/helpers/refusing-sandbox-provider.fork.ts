@@ -607,8 +607,6 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     cannotInspect?: boolean;
     /** A wake hands back all it was given with the lease, as one of the providers does. */
     handsBack?: boolean;
-    /** Commands run as an ordinary user: a file that its owner closed can't be read. */
-    ordinaryUser?: boolean;
     /** A stop is over when this is. */
     stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -667,10 +665,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     provider.onBoxCommand?.(command, args);
     // Use the router already inside this box. Forking nsenter from the
     // whole Vitest worker for every command dwarfs many commands themselves.
+    // Everything in the box runs without special rights, so a file that its owner closed can't be read there.
     return runBoxCommand(box.commands, {
-      command: provider.ordinaryUser ? "setpriv" : command,
-      args: provider.ordinaryUser ? ["--bounding-set=-dac_override,-dac_read_search", "--", command, ...args] : args,
-      cwd: cwd ?? HOME, stdin, timeoutMs: timeoutMs ?? 30_000,
+      command, args, cwd: cwd ?? HOME, stdin, timeoutMs: timeoutMs ?? 30_000,
       env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env },
     });
   }
