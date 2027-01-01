@@ -6,6 +6,7 @@ import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-bus
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
+import { nativeTurnWorkSql } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
 import { isUnstartedAttempt } from "../../../services/unstarted-run-permission.fork.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
@@ -31,7 +32,7 @@ import { isSupersededReviewStop } from "../../../services/superseded-review-stop
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
-import { and, asc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -1226,13 +1227,18 @@ export function createPostgresRunDispatchAdapter(
       }
 
       let gate = decideScheduledRetryGate(factsResult.facts, now);
-      // Fork: a newer start in this chat has taken this one's message along (interruptedCommentsForFollowup). It is settled when that one ended well, or
-      // when a Stop gave the message back to the person. While that one can still have its turn, this one waits. Otherwise nobody else would answer it.
-      const newer = gate.allowed && run.issueId && run.retryOfRunId && run.contextSnapshot?.wakeCommentId ? await tx.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
+      // A carrier may be cut after the provider took the message. A committed turn or an explicit
+      // handback retires the fallback; a live carrier only parks it. A failed opening still needs it.
+      const newer = gate.allowed && run.issueId && run.retryOfRunId && run.contextSnapshot?.wakeReason === "transient_failure_retry"
+        && run.contextSnapshot.wakeCommentId ? await tx.select({
+        status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt, began: nativeTurnWorkSql("heartbeat_runs"),
         returned: sql<boolean>`coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}' ? ${String(run.contextSnapshot.wakeCommentId)}, false)` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
-        eq(heartbeatRuns.issueId, run.issueId), sql`${heartbeatRuns.id} <> ${run.id} and ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' ? ${String(run.contextSnapshot.wakeCommentId)}
-          and ${heartbeatRuns.createdAt} > (select fell.created_at from ${heartbeatRuns} fell join ${issues} chat on chat.id = fell.issue_id and chat.conversation_agent_id is not null where fell.id = ${run.retryOfRunId})`)) : [];
-      const settled = newer.some(start => start.status === "succeeded" || start.returned);
+        eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.issueId, run.issueId), ne(heartbeatRuns.id, run.id),
+        sql`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' ? ${String(run.contextSnapshot.wakeCommentId)}
+          and ${heartbeatRuns.createdAt} > (select fell.created_at from ${heartbeatRuns} fell join ${issues} chat
+            on chat.company_id = fell.company_id and chat.id = fell.issue_id and chat.conversation_agent_id = fell.agent_id
+            where fell.company_id = ${run.companyId} and fell.agent_id = ${run.agentId} and fell.issue_id = ${run.issueId} and fell.id = ${run.retryOfRunId})`)) : [];
+      const settled = newer.some(start => start.status === "succeeded" || start.began || start.returned);
       // Of two planned starts only the older one waits, so they never wait for each other.
       if (!settled && newer.some(start => ["queued", "running"].includes(start.status) || start.status === "scheduled_retry" && start.createdAt > run.createdAt)) {
         const scheduledRetryAt = new Date(now.getTime() + 30_000);

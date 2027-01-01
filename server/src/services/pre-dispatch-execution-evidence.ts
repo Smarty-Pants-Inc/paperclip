@@ -52,7 +52,8 @@ function noDispatchEvidence(alias: "heartbeat_runs" | "waiter" | "prior") {
         or ${heartbeatRunEvents.eventType} like 'item.%'))`;
 }
 
-function cancelledByResourceGate(alias: "heartbeat_runs" | "waiter") {
+/** A typed pre-provider resource wait, not a user cancellation or governance hold. */
+export function cancelledByResourceGate(alias: "heartbeat_runs" | "waiter") {
   const r = sql.identifier(alias);
   return sql`${typedResourceWaitSql(alias)} and ${r}.finished_at is not null
     and ${r}.result_json#>>'{cancellation,source}' = 'control_plane'

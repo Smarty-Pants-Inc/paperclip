@@ -3,20 +3,23 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
+import { unansweredHandedInputs } from "../conversation-owed-input.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 import { hasOwnerChatInstructionAuthority } from "../owner-chat-instruction-authority.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
 import { requestTaskRetry } from "../task-retry.js";
 
-const A = "Check April too.", B = "Count the crates.", C = "Check May as well.", HELD = 340_002;
+const HELD = 340_002;
 
 describeEmbeddedPostgres("a chat message whose start fell before its turn", () => {
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, ben: string, falls = 0;
+  let A: string, B: string, C: string;
+  let releaseWorkspace: Promise<void> | undefined, beforeSelection: (() => Promise<void>) | undefined;
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -24,7 +27,15 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     if (!boxSupported) return;
     // A server that is gone is known to be gone after this time, instead of 90 seconds.
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "10000");
-    t = await refusingSandboxTask(fixture, { codex: expect.getState().currentTestName!.includes("Codex") });
+    beforeSelection = undefined;
+    const name = expect.getState().currentTestName!;
+    t = await refusingSandboxTask(fixture, { codex: name.includes("Codex"),
+      beforeNativeRuntimeSelection: async () => { await beforeSelection?.(); },
+      beforeRunAttempt: name.includes("busy workspace") ? undefined : async () => { await releaseWorkspace; } });
+    // Recovery sweeps the shared database. A turn from another chat must not count as this person's input.
+    A = `Check April too. ${t.issueId}`;
+    B = `Count the crates. ${t.issueId}`;
+    C = `Check May as well. ${t.issueId}`;
     ben = randomUUID();
     await t.db.insert(authUsers).values({ id: ben, name: "Ben", email: `${ben}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: ben, principalType: "user", status: "active", membershipRole: "owner" });
@@ -96,21 +107,33 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     await t.db.execute(sql.raw(`drop trigger holds_write on ${write.split(" ").at(-1)}`));
   }
   const waiting = async () => (await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`)).length;
-  /** This person writes while the turn that `begin` brings is at work. The message waits, and that turn ends well. */
-  async function waitsBehind(begin: () => Promise<unknown>, who: string, body: string) {
-    const known = (await t.turns()).length, already = await waiting();
+  /** Hold the reply until the server, not just the stand-in, has seen the turn start. */
+  async function duringTurn(begin: () => Promise<unknown>, write: (runId: string) => Promise<void>) {
+    const known = (await t.turns()).length;
     await t.hold("answer");
     let ended: Promise<unknown> | undefined;
     try {
       ended = begin().then(() => t.drain());
       await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBeGreaterThan(known);
       const atWork = (await t.runs()).find(run => run.status === "running")!;
-      await say(who, body);
-      expect(await waiting(), JSON.stringify((await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).map(wake => [wake.reason, wake.status, wake.payload]))).toBe(already + 1);
+      await expect.poll(async () => (await t.db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+        .where(eq(heartbeatRunEvents.runId, atWork.id))).some(e => e.type === "turn.started"), { timeout: 60_000 }).toBe(true);
+      await write(atWork.id);
       await t.release("answer");
       await ended;
       expect((await t.runs()).find(run => run.id === atWork.id)?.status).toBe("succeeded");
+      return atWork.id;
     } finally { await t.release("answer"); await ended; }
+  }
+  async function waitsBehind(begin: () => Promise<unknown>, who: string, body: string) {
+    // Even a report can take live input. Choose Queue so this case exercises promotion, not steering.
+    await t.db.update(agents).set({ runtimeConfig: { heartbeat: { chatDelivery: "queue" } } }).where(eq(agents.id, t.agentId));
+    const already = await waiting();
+    await duringTurn(begin, async () => {
+      await say(who, body);
+      expect(await waiting()).toBe(already + 1);
+    });
+    expect((await t.steers()).some(step => step.text?.includes(body))).toBe(false);
   }
   /** The person presses Stop while the next start still sends its files. `givesBack`: the first half of the page's Stop, which returns the messages; the start then falls before the
    * second half, which cancels it. */
@@ -133,9 +156,15 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     await (later ? during("update on heartbeat_runs", "old.runtime_mode = 'legacy' and new.runtime_mode = 'native'", begin, kill) : during("insert on environment_leases", "true", begin, kill));
     let gone = false, passes!: Promise<void>;
     const look = async () => { while (!gone) { await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 }); await new Promise(done => setTimeout(done, 250)); } };
-    await during(...(later ? ["update on agent_wakeup_requests", "new.status = 'failed'"] : ["update on heartbeat_runs", "new.status = 'failed' and old.status = 'failed'"]) as [string, string],
-      () => { passes = look(); }, async () => { gone = true; await atOnce(); });
-    await passes;
+    // Admit the next message while the reaper is stopped, but let the reaper release the dead
+    // controller's workspace before the carrier tries to use it. Otherwise this tests workspace_busy.
+    let release!: () => void;
+    releaseWorkspace = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await during(...(later ? ["update on agent_wakeup_requests", "new.status = 'failed'"] : ["update on heartbeat_runs", "new.status = 'failed' and old.status = 'failed'"]) as [string, string],
+        () => { passes = look(); }, async () => { gone = true; await atOnce(); });
+      await passes;
+    } finally { gone = true; release(); releaseWorkspace = undefined; }
     const runs = await t.runs(), lost = runs.find(run => run.errorCode === "process_lost");
     expect(lost?.runtimeMode).toBe("legacy");
     return runs.find(run => run.retryOfRunId === lost!.id)?.status;
@@ -180,6 +209,26 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     expect(await asked()).toEqual([[...words, C]]);
   }, 240_000);
 
+  boxIt.each(["Codex via the page", "Codex via a comment"])("keeps every message after five failed checkouts: %s", async where => {
+    await say(t.owner, "Check March.");
+    expect((await last()).status).toBe("succeeded");
+    const send = where.endsWith("page") ? sayOnThePage : say;
+    const words = [A, B, `Third ${t.issueId}`, `Fourth ${t.issueId}`, `Fifth ${t.issueId}`, C];
+    await deadlocks(5);
+    try {
+      for (const body of words.slice(0, -1)) {
+        await send(t.owner, body);
+        expect(await last()).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+      }
+    } finally { await noDeadlocks(); }
+    await send(t.owner, C);
+    await settled();
+    await send(t.owner, "Thanks.");
+    await settled();
+    const input = (await t.model()).filter(step => step.event === "turn" || step.event === "steer");
+    expect(words.map(word => input.filter(step => step.text?.includes(word)).length)).toEqual([1, 1, 1, 1, 1, 1]);
+  }, 240_000);
+
   boxIt.each(["Codex, her own", "Pi, her own", "Codex, another person's"] as const)("goes along with the message that waited behind the start that fell: %s", async whose => {
     const other = whose.includes("another");
     await say(t.owner, "Check March.");
@@ -198,18 +247,24 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     await onceTogether(t.owner);
   }, 240_000);
 
-  // The run that ends before the waiting message isn't the one that fell, and it ends well.
-  boxIt.each(["a report, Pi", "a report, Codex", "another person's turn", "a report, and another person writes", "her own turn"] as const)("goes along with the message that waited behind a turn that ends well: %s", async what => {
+  async function beforeReport(what: string) {
     if (what.endsWith("Codex")) {
       await say(t.owner, "Check March.");
       expect((await last()).status).toBe("succeeded");
       await deadlocks(1);
-      await say(t.owner, A);
-      expect(await last()).toMatchObject({ status: "failed", errorCode: "setup_failed" });
-      await noDeadlocks();
-    } else { await begun(1); await fell(t.owner, A); }
-    // A message for an ordinary turn goes into it at once, unless the agent keeps them for its next run. Into a report's turn it never does.
-    if (what.endsWith("turn")) await t.db.update(agents).set({ runtimeConfig: { heartbeat: { chatDelivery: "queue" } } }).where(eq(agents.id, t.agentId));
+      try {
+        const id = await say(t.owner, A);
+        expect(await last()).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+        return id;
+      } finally { await noDeadlocks(); }
+    }
+    await begun(1);
+    return fell(t.owner, A);
+  }
+
+  // The run that ends before the waiting message isn't the one that fell, and it ends well.
+  boxIt.each(["a report, Pi", "a report, Codex", "another person's turn", "a report, and another person writes", "her own turn"] as const)("goes along with the message that waited behind a turn that ends well: %s", async what => {
+    await beforeReport(what);
     if (what === "her own turn") {
       // Her own turn has already taken A along. What waits behind it goes alone.
       await waitsBehind(() => say(t.owner, C), t.owner, B);
@@ -222,6 +277,72 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
       await say(t.owner, C);
     } else await waitsBehind(what.startsWith("another") ? () => say(ben, B) : reports, t.owner, C);
     await onceTogether(t.owner);
+  }, 240_000);
+
+  async function checkReplies(reportId: string, messages: string[], answeredBy: string[]) {
+    const replies = await t.db.select({ runId: issueComments.createdByRunId }).from(issueComments)
+      .where(sql`${issueComments.issueId} = ${t.issueId} and ${issueComments.authorType} = 'agent' and ${issueComments.deletedAt} is null`);
+    expect(replies.filter(r => r.runId === reportId)).toHaveLength(1);
+    const answers = messages.map(() => [] as string[]);
+    for (const { runId } of replies) {
+      if (!runId) continue;
+      const owed = await unansweredHandedInputs(t.db, t.companyId, t.issueId, messages, runId);
+      messages.forEach((id, i) => { if (!owed.includes(id)) answers[i]!.push(runId); });
+    }
+    expect(answers).toEqual(answeredBy.map(id => [id]));
+  }
+
+  const reportCases = ["Pi", "Codex", "Pi after Stop"] as const;
+  async function beforeJoin(what: string) {
+    if (!what.endsWith("Stop")) return [await beforeReport(what)];
+    await begun(0);
+    stopsTheNextStart();
+    await say(t.owner, A);
+    await last();
+    return [];
+  }
+
+  // The provider acknowledges the steer, but its already prepared report does not answer it.
+  // Check the saved replies by run: only the promoted message's reply covers May.
+  boxIt.each(reportCases)("answers once when the report takes a live steer: %s", async what => {
+    const april = await beforeJoin(what);
+    let may!: string;
+    const reportId = await duringTurn(reports, async id => {
+      may = await say(t.owner, C);
+      await expect.poll(async () => (await t.runs()).find(run => run.id === id)?.resultJson?.queuedSteeringAcknowledgements,
+        { timeout: 60_000 }).toMatchObject({ [may]: { status: "acknowledged" } });
+    });
+    await settled();
+    await say(t.owner, "Thanks.");
+    await settled();
+    expect((await t.steers()).filter(step => step.text?.includes(C))).toHaveLength(1);
+    expect((await t.steers()).some(step => step.text?.includes(A))).toBe(false);
+    expect(await asked()).toEqual(april.length ? [[A, C]] : [[C]]);
+    const promoted = (await t.runs()).find(run => run.contextSnapshot?.wakeCommentId === may);
+    expect(promoted?.status).toBe("succeeded");
+    await checkReplies(reportId, [...april, may], [...april, may].map(() => promoted!.id));
+  }, 240_000);
+
+  // May can also arrive before the report opens. Now its saved reply really does cover
+  // May, but not the earlier unheard April. Only April can come along with Thanks.
+  boxIt.each(reportCases)("answers once when the report opens with the message: %s", async what => {
+    const april = await beforeJoin(what);
+    let may!: string;
+    beforeSelection = async () => {
+      beforeSelection = undefined;
+      may = await say(t.owner, C);
+    };
+    await reports();
+    await settled();
+    const joined = (await t.runs()).find(run => run.contextSnapshot?.wakeReason === "chat_task_completed")!;
+    expect(joined.contextSnapshot?.firstTurnQueuedInput).toMatchObject({ commentIds: [may] });
+    expect(await asked()).toEqual([[C]]);
+    const thanks = await say(t.owner, "Thanks.");
+    await settled();
+    expect(await asked()).toEqual(april.length ? [[C], [A]] : [[C]]);
+    expect((await t.steers()).some(step => step.text?.includes(A) || step.text?.includes(C))).toBe(false);
+    const next = (await t.runs()).find(run => run.contextSnapshot?.wakeCommentId === thanks)!;
+    await checkReplies(joined.id, [...april, may], [...april.map(() => next.id), joined.id]);
   }, 240_000);
 
   // What the agent may do for the chat's own person is read from the request of the waiting message, never from the message that comes along.
@@ -266,6 +387,37 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     await say(t.owner, "Thanks.");
     await settled();
     expect(await asked()).toEqual(what === "is stopped" ? [[A]] : [[A], [C]]);
+  }, 240_000);
+
+  boxIt("keeps both messages when a busy workspace defers the carrier and its replacement falls", async () => {
+    await begun(0);
+    let may!: string;
+    await diesAtTheClaim(true, async () => {
+      falls = 1;
+      // The server has recorded the failure, but the ended writer's lease is not yet released.
+      // Keep its fence live until the carrier sees the occupied workspace.
+      const writer = (await t.runs()).find(run => run.errorCode === "process_lost")!;
+      const lease = (until: Date | null) => t.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: until }).where(eq(heartbeatRuns.id, writer.id));
+      await lease(new Date(Date.now() + 90_000));
+      try {
+        may = await say(t.owner, C);
+        await expect.poll(async () => (await t.runs()).find(run => run.contextSnapshot?.wakeCommentId === may &&
+          !["running", "queued"].includes(run.status))?.errorCode, { timeout: 60_000 }).toBe("workspace_busy");
+      } finally { await lease(writer.controllerLeaseExpiresAt); }
+    });
+    await settled();
+    const runs = await t.runs();
+    const busy = runs.find(run => run.errorCode === "workspace_busy")!;
+    expect(busy).toMatchObject({ status: "cancelled", contextSnapshot: { wakeCommentId: may },
+      resultJson: { cancellation: { initiator: { type: "system" } }, executionRecovery: { providerWorkStarted: false } } });
+    const retry = runs.find(run => run.retryOfRunId === busy.id);
+    expect(retry?.contextSnapshot?.wakeReason).toBe("workspace_busy_retry");
+    expect(retry?.error).toContain("runner_remote_provider_archive_extract_failed");
+    expect(await asked()).toEqual([[A]]);
+    await say(t.owner, "Thanks.");
+    await settled();
+    expect(await asked()).toEqual([[A], [C]]);
+    expect((await t.steers()).some(step => step.text?.includes(A) || step.text?.includes(C))).toBe(false);
   }, 240_000);
 
   // Her Stop gives both messages back to her: they are hers to send again.

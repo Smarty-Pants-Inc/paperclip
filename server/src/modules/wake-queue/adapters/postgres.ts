@@ -1203,8 +1203,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           const ids = [...new Set([...brought, ...(own.length ? own : [commentId])])];
           Object.assign(input.contextSnapshot, withQueuedCommentIdsInRunContext(input.contextSnapshot, ids), { carriedQuestionCommentIds: brought });
           // The request keeps all else that it says: what the agent may do in this run is read from it (owner-chat-instruction-authority.ts).
-          const [saved] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, input.wakeId));
-          await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(saved?.payload, ids, { preserveSource: true }) }).where(eq(agentWakeupRequests.id, input.wakeId));
+          const receipt = and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId));
+          const [saved] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(receipt);
+          await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(saved?.payload, ids, { preserveSource: true }) }).where(receipt);
         }
       }
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,

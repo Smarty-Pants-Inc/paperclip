@@ -6,12 +6,9 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isUserCommentContinuationReason } from "../explicit-native-continuation.js";
 import { requestTaskRetry } from "../task-retry.js";
-import { loadLatestAttemptRunIdsForIssues, taskAttemptCondition } from "../task-retry-eligibility.js";
+import { loadLatestAttemptRunIdsForIssues } from "../task-retry-eligibility.js";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
-import { neverHadTurn } from "../earlier-start-without-turn.fork.js";
-import { NATIVE_RESUME_CANDIDATE_WINDOW } from "../native-runtime/kept-restart-source.fork.js";
-import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
@@ -176,34 +173,21 @@ export async function agentWroteInRun(db: Pick<Db, "select">, companyId: string,
   return comment !== undefined;
 }
 
-/** Fork: the messages that fallen starts in a chat were given since this person's last turn, in that order, without those that another person's run may
- * have given to the model. The first of this person's own runs that isn't proven to have had no turn ends the search. Only the server's own next start for
- * a fallen one takes nothing else along, so behind it the search goes on. Null when this is no chat of the agent. */
-async function namedByFallenStarts(db: Pick<Db, "select">, { companyId, issueId, agentId, userId }: { companyId: string; issueId: string; agentId: string; userId: string }) {
-  const run = heartbeatRuns, [chat] = await db.select({ generation: issues.conversationSessionGeneration, ownerId: issues.conversationUserId }).from(issues).where(and(
-    eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.conversationAgentId, agentId), eq(issues.assigneeAgentId, agentId)));
+async function namedByFallenStarts(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; userId: string }) {
+  const [chat] = await db.select({ generation: issues.conversationSessionGeneration, ownerId: issues.conversationUserId }).from(issues).where(and(
+    eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.conversationAgentId, input.agentId),
+    eq(issues.assigneeAgentId, input.agentId)));
   if (!chat) return null;
-  const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js"), named: unknown[] = [], had: unknown[] = [];
-  // The task is locked, and what a run has saved can be megabytes: they are opened one by one. One that fell at its claim has no session number yet.
-  const recent = await db.select({ id: run.id, person: run.responsibleUserId, status: run.status, retryOf: run.retryOfRunId }).from(run).where(and(eq(run.companyId, companyId), eq(run.issueId, issueId),
-    eq(run.agentId, agentId), taskAttemptCondition())).orderBy(desc(run.createdAt), desc(run.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
-  for (const { id, person, status, retryOf } of recent) {
-    const [saved] = await db.select({ context: heartbeatRunJsonKeys(run.contextSnapshot, ["wakeReason", "conversationSessionGeneration", "wakeCommentIds", "wakeCommentId"]),
-      stop: heartbeatRunJsonKeys(run.resultJson, ["personStop", "personStopHeld", "startupCancellation", "cancelledByUserId", "cancellation"]) }).from(run).where(eq(run.id, id));
-    const context = saved?.context ?? {}, stop = saved?.stop ?? {}, ids = [...queuedCommentIdsFromRunContext(context), context.wakeCommentId];
-    if (person && (context.conversationSessionGeneration ?? chat.generation) === chat.generation && !Object.keys(stop).length && ["failed", "timed_out", "interrupted"].includes(status)
-      && (await preTurnFailure(db, { companyId, issueId, agentId, runId: id }) || await neverHadTurn(db as Db, (await db.select().from(run).where(eq(run.id, id)))[0]!, { issueId }))) named.unshift(...ids);
-    else if (person === userId && retryOf && context.wakeReason === "transient_failure_retry" && !Object.keys(stop).length) had.push(...ids);
-    else if (!person || person === userId && context.wakeReason !== "chat_task_completed" || stop.cancelledByUserId === userId || asRecord(stop.personStop).userId === userId) break;
-    else had.push(...ids);
-  }
-  return { named: named.filter(id => !had.includes(id)), ownerId: chat.ownerId };
+  const { unheardChatMessageIds } = await import("../native-runtime/unheard-chat-messages.fork.js");
+  return { named: await unheardChatMessageIds(db, { ...input, generation: chat.generation }), ownerId: chat.ownerId };
 }
 
 /** Fork: the same for a message in a chat that waited behind the start that fell. Only for the author of that message. */
 export async function broughtToWaitingMessage(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; userId: string; commentId: string }) {
   const { companyId, issueId, agentId, userId, commentId } = input;
-  const [own] = await db.select({ id: issueComments.id }).from(issueComments).innerJoin(issues, and(eq(issues.id, issueComments.issueId), isNotNull(issues.conversationAgentId))).where(and(
+  const [own] = await db.select({ id: issueComments.id }).from(issueComments).innerJoin(issues, and(
+    eq(issues.companyId, companyId), eq(issues.id, issueComments.issueId), eq(issues.conversationAgentId, agentId))).where(and(
+    isNull(issueComments.deletedAt), sql`btrim(${issueComments.body}) <> '/new'`,
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId)));
   const found = own ? await interruptedCommentsForFollowup(db, input) : null;
   if (!found || found.heldRunId) return [];
