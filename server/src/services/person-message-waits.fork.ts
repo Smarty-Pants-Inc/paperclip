@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatDeliveries, chatMessageLinks, documentAnnotationCommentReactions, emailMessages, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { activityLog, agents, agentWakeupRequests, boardEvents, chatDeliveries, chatMessageLinks, documentAnnotationCommentReactions, emailMessages, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { conflict, HttpError } from "../errors.js";
@@ -110,30 +110,98 @@ const wroteItself = sql`exists (select 1 from ${chatMessageLinks} link join ${ch
 const personsWords = ({ companyId, id }: Task) => and(or(personAuthorSql(companyId, id), personsEmail), sql`not ${wroteItself}`,
   isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt));
 
+/** No start, saved or begun, names this message or card. */
+const unnamed = ({ companyId, id }: Task, sent: SQL) => sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
+  and ${agentWakeupRequests.payload}->>'issueId' = ${id} and strpos(${agentWakeupRequests.payload}::text, ${sent}::text) > 0)`;
+/** A run was at work on the task when the comment was written. */
+const someoneWasAtWork = (task: Task) => sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${task.companyId} and ${runsOfTask(task)}
+  and ${heartbeatRuns.startedAt} <= ${issueComments.createdAt} and coalesce(${heartbeatRuns.finishedAt}, now()) >= ${issueComments.createdAt})`;
+
 /**
  * What a person sent a moment ago and no start names yet: a message or a card. A run that was at work then has taken the message in, or it waits behind that
- * run. It doesn't matter whether the task has an agent: a worker can still take it from its channel or from the company's queue, and no wake tells of that.
+ * run. On a task without an agent no start will ever name it: see waitsForNextAgent for what comes after that moment.
  */
 async function justSent(db: Db, task: Task): Promise<"answer" | "message" | null> {
   const { companyId, id: issueId } = task, card = issueThreadInteractions;
-  const unnamed = (id: SQL) => sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
-    and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and strpos(${agentWakeupRequests.payload}::text, ${id}::text) > 0)`;
   // The answer to a question is delivered by a record of its own. Another card's answer has none.
   const delivery = (status: SQL) => sql`exists (select 1 from ${issueQuestionResponseDeliveries} sent where sent.interaction_id = ${card.id} and ${status})`;
   const [answer] = await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
     or(delivery(sql`sent.status in ('pending', 'delivering')`),
-      and(sql`not ${delivery(sql`true`)}`, gt(card.resolvedAt, JUST_NOW), unnamed(sql`${card.id}`),
+      and(sql`not ${delivery(sql`true`)}`, gt(card.resolvedAt, JUST_NOW), unnamed(task, sql`${card.id}`),
         or(eq(card.continuationPolicy, "wake_assignee"), and(eq(card.continuationPolicy, "wake_assignee_on_accept"), eq(card.status, "accepted"))))))).limit(1);
   if (answer?.by) return "answer";
   const [message] = await db.select({ by: issueComments.authorType }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    gt(issueComments.createdAt, JUST_NOW), personsWords(task), unnamed(sql`${issueComments.id}`),
-    sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${runsOfTask(task)} and ${heartbeatRuns.startedAt} <= ${issueComments.createdAt}
-      and coalesce(${heartbeatRuns.finishedAt}, now()) >= ${issueComments.createdAt})`)).limit(1);
+    gt(issueComments.createdAt, JUST_NOW), personsWords(task), unnamed(task, sql`${issueComments.id}`), sql`not ${someoneWasAtWork(task)}`)).limit(1);
   return message?.by ? "message" : null;
 }
 
+const CLOSED = sql`('done', 'cancelled')`;
+const statusSince = (entry: SQL) => sql`coalesce(${entry}.details#>>'{changes,status,to}', ${entry}.details->>'status')`;
+const statusBefore = (entry: SQL) => sql`coalesce(${entry}.details#>>'{changes,status,from}', ${entry}.details#>>'{_previous,status}',
+  ${entry}.details->>'reopenedFrom', ${entry}.details->>'previousStatus')`;
+/** The task was closed at this entry of its log, or opened again. Only the change's own entry counts: a comment's repeats the change, and comes after it. */
+const closedIt = (entry: SQL) => sql`(${entry}.action in ('issue.completed', 'issue.cancelled')
+  or (${entry}.action = 'issue.updated' and ${statusSince(entry)} in ${CLOSED} and ${statusBefore(entry)} not in ${CLOSED}))`;
+const openedItAgain = (entry: SQL) => sql`(${entry}.action in ('issue.updated', 'issue.reopened', 'issue.reopened_for_resume')
+  and ${statusSince(entry)} not in ${CLOSED} and ${statusBefore(entry)} in ${CLOSED})`;
+
+/**
+ * What a person sent while the task had no agent. No start names it, and it can take hours until somebody takes the task up and reads it: the agent of its
+ * channel, or a worker that claims it, from the channel or from the company's queue. "next": the task still has no agent. "message": it has one now, whose
+ * start hasn't begun.
+ *
+ * Nothing waits for good. What an agent has had since doesn't count: a run's turn has begun, or a worker has claimed the task and kept it. (A worker whose
+ * claim ran out may have read nothing.) Nor does what was never meant for one: a note on a closed task that was opened again later, and an answer that the
+ * card says nobody waits for.
+ */
+async function waitsForNextAgent(db: Db, task: Task, asking: string | null, startWaits: boolean): Promise<"message" | "next" | null> {
+  const { companyId, id: issueId, assigneeAgentId } = task, card = issueThreadInteractions;
+  if (["done", "cancelled"].includes(task.status) || (assigneeAgentId && !startWaits)) return null;
+  if (!assigneeAgentId) {
+    // A person has the task, or the run that asks belongs to the worker that has claimed it and is at work on it.
+    const [free] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
+      isNull(issues.assigneeUserId), isNull(issues.hiddenAt), isNull(issues.conversationAgentId),
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${asking} and ${heartbeatRuns.agentId} = ${issues.claimHolderAgentId})`));
+    if (!free) return null;
+  }
+  const ofTask = (entry: SQL) => sql`${entry}.company_id = ${companyId} and ${entry}.entity_type = 'issue' and ${entry}.entity_id = ${issueId}`;
+  const takenUp = sql`greatest(
+    (select max(coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})) from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${runsOfTask(task)}
+      and (${heartbeatRuns.id} = ${asking} or ${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} = 'running' and ${turnHasBegun(sql`${heartbeatRuns}`)})
+        /* A person's Stop gives its messages back to the person (recordedUserStop). */
+        or (${heartbeatRuns.status} in ('cancelled', 'failed') and (${heartbeatRuns.resultJson} ? 'personStop'
+          or (${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'user' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' in ('operator', 'queued_message')))))),
+    (select max(claimed.created_at) from ${activityLog} claimed where ${ofTask(sql`claimed`)} and claimed.action = 'issue.claimed'
+      and not exists (select 1 from ${boardEvents} ran_out where ran_out.company_id = ${companyId} and ran_out.issue_id = ${issueId}
+        and ran_out.event_type in ('task.lease_expired_requeued', 'task.lease_poison_blocked')
+        and ran_out.payload->'claimEpoch' = to_jsonb((claimed.details->>'claimEpoch')::bigint + 1))))`;
+  const waits = (sentAt: typeof issueComments.createdAt | typeof card.resolvedAt) => sql`(${sentAt} > coalesce(${takenUp}, '-infinity'::timestamptz)
+    and not exists (select 1 from ${activityLog} opened where ${ofTask(sql`opened`)} and opened.created_at > ${sentAt} and ${openedItAgain(sql`opened`)}
+      and not exists (select 1 from ${activityLog} closed where ${ofTask(sql`closed`)} and closed.created_at > ${sentAt} and closed.created_at < opened.created_at and ${closedIt(sql`closed`)})))`;
+  // Once the task has an agent, a start of its own brings what is sent from then on. Only what no start names is left from before.
+  const left = (id: SQL) => assigneeAgentId ? unnamed(task, id) : undefined;
+
+  const [answer] = await db.select({ id: card.id }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
+    or(and(inArray(card.status, ["answered", "accepted", "rejected"]), sql`${card.continuationPolicy} in ('wake_assignee', 'requeue_on_resolve')`),
+      and(eq(card.status, "accepted"), eq(card.continuationPolicy, "wake_assignee_on_accept"))), waits(card.resolvedAt), left(sql`${card.id}`),
+    sql`not exists (select 1 from ${issueQuestionResponseDeliveries} sent join ${heartbeatRuns} reader on reader.id = sent.target_run_id
+      where sent.interaction_id = ${card.id} and sent.status = 'delivered' and reader.status in ('running', 'succeeded'))`)).limit(1);
+  const kind = assigneeAgentId ? "message" : "next";
+  if (answer) return kind;
+  const sent = await db.select({ id: issueComments.id, at: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), personsWords(task), waits(issueComments.createdAt), left(sql`${issueComments.id}`),
+    assigneeAgentId ? sql`not ${someoneWasAtWork(task)}` : undefined)).orderBy(asc(issueComments.createdAt));
+  if (!sent.length) return null;
+  // A run that was at work when she wrote can have taken her words into its turn, and the task has lost its agent since.
+  const since = await db.selectDistinct({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), runsOfTask(task),
+    eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.finishedAt} >= ${sent[0]!.at.toISOString()}::timestamptz`));
+  const unheard = new Set(sent.map(({ id }) => id));
+  for (const { agentId } of since) for (const id of await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [...unheard] })) unheard.delete(id);
+  return unheard.size ? kind : null;
+}
+
 /** What of a person has reached no run yet, though one still will: an answer to a card, or a message. What nobody brings any more doesn't count. */
-async function whatWaits(db: Db, task: Task, asking: string | null): Promise<"answer" | "message" | null> {
+async function whatWaits(db: Db, task: Task, asking: string | null): Promise<"answer" | "message" | "next" | null> {
   const { companyId, id: issueId } = task, all = await carriers(db, task, asking);
   for (const { answer, starting } of all) {
     if (typeof answer.interactionId !== "string" || !isUuidLike(answer.interactionId)) continue;
@@ -161,19 +229,21 @@ async function whatWaits(db: Db, task: Task, asking: string | null): Promise<"an
     if ((await db.select({ id: mark.id }).from(mark).where(and(eq(mark.companyId, companyId), eq(mark.commentId, commentId), eq(mark.actorType, "user"),
       eq(mark.actorId, actorId), eq(mark.reaction, "question"), isNull(mark.removedAt))).limit(1)).length) return "message";
   }
-  return justSent(db, task);
+  return await justSent(db, task) ?? waitsForNextAgent(db, task, asking, all.some(({ agentId }) => agentId === task.assigneeAgentId));
 }
 
 type Change = { status?: unknown; assigneeAgentId?: string | null; blockedByIssueIds?: string[]; /** The task is given back: it has no agent any more. */ givenBack?: boolean };
 /**
- * Whether a change ends the start that is to bring what waits. Nothing starts on a closed task. A task that is put aside, or gets a new blocker, throws
+ * Whether a change ends what is to bring her words. On a task without an agent that is the next agent ("next"), and only a closed task gets none.
+ * Otherwise it is a start. Nothing starts on a closed task. A task that is put aside, or gets a new blocker, throws
  * an answer's start away, and a next try as well. To do throws an answer's start away once the task has been worked on, unless the task goes to another
  * agent with it. After the task's own run it is different: the server opens a task that is done again for her words.
  */
-function endsHerStart(task: Task, { status, assigneeAgentId, blockedByIssueIds, givenBack }: Change, ownRun: boolean, waits: "answer" | "message") {
+function endsHerStart(task: Task, { status, assigneeAgentId, blockedByIssueIds, givenBack }: Change, ownRun: boolean, waits: "answer" | "message" | "next") {
   const next = status === task.status ? undefined : status;
   const handedOn = task.assigneeAgentId !== null && assigneeAgentId !== undefined && assigneeAgentId !== task.assigneeAgentId;
   if (next === "cancelled") return true;
+  if (waits === "next") return next === "done" && !ownRun;
   if (waits === "answer" && next === "todo" && !handedOn) return true;
   if (ownRun) return waits === "answer" && ["backlog", "blocked"].includes(String(next));
   // Handed on by another run, the task leaves the start behind.
@@ -198,6 +268,9 @@ export async function assertNoPersonMessageWaits(db: Db, task: Task, change: Cha
   throw conflict(ownRun
     ? "What a person sent to this task hasn't reached you yet, so this run can't end or put aside the task in this way. Nothing was changed. Report your " +
       "work and end your turn as usual: the next run on this task reads it."
+    : waits === "next" ? "What a person sent to this task hasn't reached any agent yet. The task has no agent, and the next one that takes it up reads it. Nothing was " +
+      "changed. Leave the task as it is, don't try again, and go on with the rest of your work as usual. Only if the task is yours to decide: take it up first, by a claim " +
+      "or a checkout, and read what was sent. Then you can close it. A person can still make the change."
     : "What a person sent to this task hasn't reached the task's agent yet, and this change would end what is to bring it. Nothing was changed. Leave the " +
       "task as it is: the agent's next run on it reads it. Don't try again, and go on with the rest of your work as usual. A person can still make the change.",
   { code: REFUSED });

@@ -49,6 +49,11 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
     await server.db.update(issueComments).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(issueComments.id, message.id as string));
     return message;
   }
+  /** The same on a task that a person has closed since. On an open one her message waits for the next agent, and that holds up the delete by the same rule. */
+  async function sayAndClose(taskId: string) {
+    await say(taskId);
+    await server.api("close task", "PATCH", `/issues/${taskId}`, { status: "done" });
+  }
   const ask = (taskId: string) => server.api<Json>("ask", "POST", `/issues/${taskId}/interactions`, {
     kind: "request_confirmation", idempotencyKey: randomUUID(), title: "Send it?", continuationPolicy: "none", payload: { version: 1, prompt: "Send the April figures?" },
   });
@@ -112,7 +117,7 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   }, 300_000);
 
   it.each([
-    ["messages", say], ["cards", ask], ["files", attach], ["documents", writeDocument], ["workProducts", addWorkProduct],
+    ["messages", sayAndClose], ["cards", ask], ["files", attach], ["documents", writeDocument], ["workProducts", addWorkProduct],
   ] as const)("RED on base: one record is enough to refuse (%s)", async (kind, leave) => {
     const taskId = await openTask(`Only ${kind}`);
     await leave(taskId);
