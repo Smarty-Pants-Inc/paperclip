@@ -24,7 +24,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { matrices } from './near-suites.mjs';
+import * as selector from './near-suites.mjs';
 import { offByList, unitTestFiles } from './unit-gate.mjs';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,7 +35,7 @@ const exec = promisify(execFile);
 const SELF = /^Count of own reds$/;
 // A cancelled job may never reach a runner. Do not discard it as an unrelated commit check.
 const isJob = job => !['success', 'failure'].includes(job.conclusion) || job.labels?.length || job.steps?.length;
-const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native)?$/;
+const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native(?: \(\d+\/\d+\))?)?$/;
 const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-configs.json', import.meta.url), 'utf8'))
   .configs.filter(entry => entry.journeys).map(entry => entry.config);
 const GATE = /^(?:suite \/ )?Full-suite plan$/;
@@ -102,13 +102,17 @@ function expectedLanes(blocks, log, pr, selected, plan) {
   if (selected) {
     const totals = [...log.matchAll(/^Machines: (\d+) for the server and the workspaces, (\d+) for the Runner\.\r?$/gm)];
     if (!pr || totals.length !== 1) throw new Error('Missing or ambiguous selected job plan');
-    const runnerChanged = (pr.changedPaths ?? pr.files).some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file));
-    const fixed = matrices({ server: 0, native: 0 }, runnerChanged);
+    const paths = pr.changedPaths ?? pr.files;
+    const runnerChanged = paths.some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file));
+    // Older selectors always include workspace B and ignore the third argument.
+    const packagesChanged = paths.some(file => selector.PACKAGES?.test(file));
+    const matrix = counts => selector.matrices(counts, runnerChanged, packagesChanged);
+    const fixed = matrix({ server: 0, native: 0 });
     const server = Number(totals[0][1]) - fixed.near_general.length;
     const native = Number(totals[0][2]) - fixed.near_runner.length;
-    if (server < 1 || server > 8 || native < 1 || native > 18) throw new Error('Invalid selected job totals');
-    const plan = matrices({ server, native }, runnerChanged);
-    near = { general_tests: plan.near_general, verify_paperclip_runner: plan.near_runner };
+    if (server < 1 || server > 12 || native < 1 || native > 18) throw new Error('Invalid selected job totals');
+    const selectedJobs = matrix({ server, native });
+    near = { general_tests: selectedJobs.near_general, verify_paperclip_runner: selectedJobs.near_runner };
   }
   return lanes.concat(ids.flatMap(id => {
     const block = blocks.find(text => text.startsWith(id + ':'));
@@ -556,12 +560,6 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr, event }) {
       // A known red only accounts for its own exit. A killed script may never reach the remaining configs.
       if (job.conclusion === 'success' || job.conclusion === 'failure') {
         for (const mark of strip(job.log ?? '').matchAll(ENDED)) finished.add(mark[1]);
-        if (!plan) for (const config of JOURNEY_CONFIGS) {
-          if (finished.has(config)) continue;
-          verdict.notRun.push(config);
-          // A reported failure to start is already red. Silence about a config gives no verdict.
-          if (!job.log?.includes(`##[error]${config} failed:`)) verdict.unread.push(`${job.name}: no end for ${config}`);
-        }
       }
     }
     if (job.log && job.conclusion !== 'skipped') for (const file of filesRun(job.log, dirs, skipped, complete, browserPassed)) ran.add(file);
@@ -603,6 +601,14 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr, event }) {
       const shown = fresh[0] ?? errors[0] ?? violation ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
       verdict.own.push({ title: `job ${job.name}${part.name ? `: ${part.name}` : ''}`, error: shown.slice(0, 300), job: job.name });
     }
+  }
+  // The configs are spread over the parts, so ask only when every part is read.
+  const parts = jobs.filter(job => JOURNEYS.test(job.name) && (job.conclusion === 'success' || job.conclusion === 'failure'));
+  if (full && !plan && parts.length) for (const config of JOURNEY_CONFIGS) {
+    if (finished.has(config)) continue;
+    verdict.notRun.push(config);
+    // A reported failure to start is already red. Silence about a config gives no verdict.
+    if (!parts.some(job => job.log?.includes(`##[error]${config} failed:`))) verdict.unread.push(`${parts.map(job => job.name).join(', ')}: no end for ${config}`);
   }
   verdict.titles = seen.size;
   // A Vitest FAIL heading can mean that the file failed to load before it ran even one case.

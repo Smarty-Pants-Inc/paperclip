@@ -419,10 +419,11 @@ const own = { name: native, conclusion: 'success', log: green };
 const shard = { name: 'suite / e2e shard (1/16)', conclusion: 'success', log: ended('specs') + ended('journeys') };
 const browser = numbered(16, n => ({ ...shard, name: `suite / e2e shard (${n})` }));
 browser[4].log += ended('serial-journeys');
-const machines = 'Machines: 5 for the server and the workspaces, 1 for the Runner.\n';
+const machines = 'Machines: 4 for the server and the workspaces, 1 for the Runner.\n';
+const workspaceB = fullLanes.find(j => j.name.includes('workspaces-b'));
 const sandbox = { name: 'Sandbox provider tests', conclusion: 'success' };
 const nearSupport = [
-  ...fullLanes.filter(j => !/^(Verify Paperclip Runner|General tests \(server|Sandbox provider tests)/.test(j.name)),
+  ...fullLanes.filter(j => j !== workspaceB && !/^(Verify Paperclip Runner|General tests \(server|Sandbox provider tests)/.test(j.name)),
   { name: 'Verify Paperclip Runner (vitest native server (1/1))', conclusion: 'success' },
 ];
 const selected = [...nearSupport, sandbox, ...browser];
@@ -495,10 +496,22 @@ test('changed files disabled by the trusted CI test rule or base lists do not ne
     assert.ok(file, `No disabled test under ${prefix}`);
     return file;
   });
-  const result = run([planned(list([files[0]])), own, lane(''), ...selected], {}, files);
+  const gate = planned(list([files[0]]));
+  gate.log = gate.log.replace('Machines: 4', 'Machines: 5');
+  const result = run([gate, own, lane(''), ...selected, workspaceB], {}, files);
   assert.equal(result.state, 'success');
   assert.equal(result.server.chosen, 0);
   assert.ok(result.server.omitted[0].includes(files[0]));
+});
+
+test('the journeys in two parts: every config ends in one of them', () => {
+  const part = (number, names, conclusion = 'success', log = '') => ({ name: `suite / ${native} (${number}/2)`, conclusion, log: log + names.map(name => ended(name)).join('') });
+  const first = part(1, [configs[1]]), second = part(2, [configs[3], configs[0], configs[2]]);
+  assert.equal(runFull([...browser, first, second]).state, 'success');
+  assert.equal(runFull([...browser, first]).state, 'pending');
+  assert.equal(runFull([...browser, first, part(2, [configs[3], configs[0]])]).state, 'pending');
+  assert.equal(runFull([...browser, first, { ...second, conclusion: 'skipped', log: '' }]).state, 'pending');
+  assert.equal(runFull([...browser, first, part(2, [configs[3], configs[2]], 'failure', red)]).state, 'success');
 });
 
 test('full shards prove both configs only after every required command finished', () => {
@@ -569,6 +582,15 @@ test('only a verified manual run may skip saving the builds outside a pull reque
   assert.throws(() => learn({ ...refresh, event: 'push' }), /Not a whole run/);
 });
 
+test('a selected run can use twelve server lanes without the optional workspace', () => {
+  const gate = planned(list([one]));
+  gate.log = gate.log.replace('Machines: 4', 'Machines: 15');
+  const lanes = fullLanes.filter(j => j.name.startsWith('General tests (server')).map(j => ({ ...j }));
+  lanes[0].log = ` ✓ ${one} (1 test)`;
+  assert.equal(run([gate, ...lanes, ...selected, own], {}, []).state, 'success');
+  assert.equal(run([gate, ...lanes.slice(0, -1), ...selected, own], {}, []).state, 'pending');
+});
+
 test('a selected run cannot lose Build, a server lane, a Runner lane or a browser shard', () => {
   const jobs = [planned(list([one])), lane(` ✓ ${one} (1 test)`), ...selected, own];
   for (const name of ['Build', jobs[1].name, nearSupport.at(-1).name, browser.at(-1).name]) {
@@ -580,12 +602,13 @@ test('a selected run cannot lose Build, a server lane, a Runner lane or a browse
 
 test('a deleted package input selects its Runner lanes but needs no test result itself', () => {
   const gate = planned(list([one]));
-  gate.log = gate.log.replace('1 for the Runner', '6 for the Runner');
+  gate.log = gate.log.replace('Machines: 4', 'Machines: 5').replace('1 for the Runner', '6 for the Runner');
   const pkg = fullLanes.filter(j => j.name.startsWith('Verify Paperclip Runner') && !j.name.includes('native server'));
-  const jobs = [gate, lane(` ✓ ${one} (1 test)`), ...selected, ...pkg, own];
+  const jobs = [gate, lane(` ✓ ${one} (1 test)`), ...selected, workspaceB, ...pkg, own];
   const env = { REMOVED: JSON.stringify(['packages/shared/src/old.integration.test.ts']) };
   assert.equal(run(jobs, env, []).state, 'success');
   assert.equal(run(jobs.filter(j => j !== pkg[0]), env, []).state, 'pending');
+  assert.equal(run(jobs.filter(j => j !== workspaceB), env, []).state, 'pending');
 });
 
 test('open on the line requires every error, an unchanged file and the entire evidence window', () => {
