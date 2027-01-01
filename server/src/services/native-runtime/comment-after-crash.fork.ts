@@ -134,6 +134,11 @@ export async function asksAboutComment(tx: Db, run: Pick<Run, "id" | "companyId"
   const [ended] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
     eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.nextAttemptAt)));
   if (!ended) return false;
+  // A record about something else, or about this run's own files, stays open. The ordinary way keeps it, and asks a person too.
+  const [other] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+    eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    sql`(${issueRecoveryActions.evidence}->>'runId' is distinct from ${run.id} or ${issueRecoveryActions.evidence} ? 'systemRecovery')`)).limit(1);
+  if (other) return false;
   await issueRecoveryActionService(tx).upsertSourceScoped({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: agentId,
     cause: NATIVE_PROVIDER_CRASH_HOLD_CAUSE, fingerprint: `comment-after-crash:${run.id}`, evidence: { runId: run.id, originalFailureCode: run.errorCode },
     nextAction: ASKS_TEXT, wakePolicy: null, supersedeOnIdentityChange: true });

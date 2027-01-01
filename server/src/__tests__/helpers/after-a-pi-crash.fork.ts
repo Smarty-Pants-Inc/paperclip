@@ -57,8 +57,8 @@ type Stage = {
    * of this start stays where it is, beside the last good turn's. */
   cutOffNextOpening: () => Promise<StateFiles>;
   holdNextOpening: () => Promise<{ opening: () => Promise<boolean>; crash: () => Promise<void> }>;
-  /** Cuts off the state file that this run's Runner left in the live place, where the next start looks for it. Returns whether it is still there so. */
-  damageStateOf?: (runId: string) => Promise<() => Promise<boolean>>;
+  /** Cuts off the state file that this run's Runner left in the live place, where the next start looks for it, or writes it anew. Returns whether it is still there so. */
+  damageStateOf?: (runId: string, into?: (text: string) => string) => Promise<() => Promise<boolean>>;
   healed: () => Promise<void>;
   /** From now on Pi answers every request for a saved conversation with a refusal. */
   refuseOpenings?: () => Promise<void>;
@@ -133,12 +133,12 @@ export function crashStage(place: Place) {
               return { fallen: all.includes(fallen), good: all.includes(good) };
             } };
         },
-        damageStateOf: async runId => {
+        damageStateOf: async (runId, into = text => text.slice(0, 200)) => {
           const box = [...own.boxes.values()][0]!.outside("/box");
           const states = async () => (await readdir(box, { recursive: true })).filter(name => name.endsWith("runner-state.json")).map(name => join(box, name));
           const named = (await states()).filter(path => path.endsWith("/runner/runner-state.json") && (JSON.parse(readFileSync(path, "utf8")) as { runId?: string }).runId === runId);
           expect(named, "the fallen start's own state lies in the live place").toHaveLength(1);
-          const damaged = readFileSync(named[0]!, "utf8").slice(0, 200);
+          const damaged = into(readFileSync(named[0]!, "utf8"));
           writeFileSync(named[0]!, damaged);
           return async () => (await states()).some(path => readFileSync(path, "utf8") === damaged);
         },

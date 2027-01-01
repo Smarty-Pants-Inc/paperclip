@@ -11862,7 +11862,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
-  let movedAllocation = false, stoppedFollowerOwner = false;
+  let movedAllocation = false, stoppedFollowerOwner = false, damaged = false;
   if (target.runnerTask) {
     // The admitted task owner binds this read to the surviving physical task;
     // its suspended identity still belongs to the previous business turn.
@@ -11890,7 +11890,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     const runner = target.runner, stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs = KEPT_SANDBOX_FIRST_READ_LIMIT_MS;
     const { companyId, issueId, agentId, runId: currentRunId } = input.execution.binding, goodRunId = prior.runId;
     state = await readRemoteRunnerState({ runner, stateDirectory, limitMs }).catch(async (error: unknown) => {
-      if (error instanceof SyntaxError && await runMayBeginAnew(input.db, input.execution.binding)) return {};
+      if (error instanceof SyntaxError && await runMayBeginAnew(input.db, input.execution.binding)) { damaged = true; return {}; }
       // Fork: a start whose server was killed had put this Runner's state aside and never got a Runner of its own. Its
       // archive bears this Runner's name; everything below still holds for what is read from there.
       const since = typeof goodRunId === "string"
@@ -11906,9 +11906,9 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
         `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`, "runner-state.json")).catch(() => { throw error; });
       return readRemoteRunnerState({ runner, stateDirectory, limitMs });
     });
-    // Fork: nobody can tell whose state this is, for example because the file is damaged. It is no receipt of anybody's end. For a comment that comes back
-    // after a crash the run goes on to where that file has to be put aside. That refuses it, and the comment gets a new conversation.
-    if (typeof state.runId !== "string" && await runMayBeginAnew(input.db, input.execution.binding)) return;
+    // Fork: the file is damaged, so it is no receipt of anybody's end. For a comment that comes back after a crash the run goes on to where that file
+    // has to be put aside. That refuses it, and the comment gets a new conversation.
+    if (damaged) return;
     // Fork: a start that a person's Stop ended can have written its own state there since.
     if (state.runId !== prior.runId) state = await stateBeforeStoppedStart({ runner: target.runner, stateDirectory, prior: prior as unknown as DurableRecoveryIdentity,
       live: state, current: { db: input.db, execution: input.execution } }) ?? state;

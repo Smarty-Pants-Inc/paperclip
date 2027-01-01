@@ -2,13 +2,15 @@
 // comment, and after half an hour a card asked a person. Now it goes the ordinary way once more, in the saved conversation, and the task
 // stays in review the whole time. Real routes, queue, heartbeat, PostgreSQL, executor and Runner; see the helper for what is a stand-in.
 // CASE_RUNS: how often each case with two persons is played. They could end differently from run to run.
+import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { activityLog } from "@paperclipai/db";
+import { activityLog, issueRecoveryActions } from "@paperclipai/db";
 import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { commentComesBack } from "../../lib/queued-comment-context.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { asksAboutComment } from "./comment-after-crash.fork.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 
 const LIMIT = 900_000, minutes = (count: number) => new Date(Date.now() + count * 60_000);
@@ -190,6 +192,39 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     expect(await s.savedConversation(), "the old conversation's save stands").toEqual(good);
     expect(await askedPersons(s), story).toEqual([]);
     await stayedInReview(s);
+  }, LIMIT);
+
+  // That is no damage: the file can be read. The server goes on by its ordinary rule, as it did before there was any way back, and the task leaves review for that time.
+  boxIt("a state file that can be read but names nobody is not taken for a damaged one", async () => {
+    const s = await review(true);
+    const comment = await s.crashes(() => s.says(WORDS));
+    const stillThere = await s.stage.damageStateOf!((await s.fallen()).id, text => { const { runId: _, ...rest } = JSON.parse(text) as Record<string, unknown>; return JSON.stringify(rest); });
+    await s.goesOn(40);
+    const runs = await s.nextRuns(), story = await s.story();
+    expect(runs.map(run => [run.status, run.errorCode, run.contextSnapshot?.wakeReason]), story).toEqual([["failed", "native_continuation_requires_reconciliation", "issue_commented"], ["succeeded", null, "issue_recovery_action_restored"]]);
+    expect([await s.heard(comment, WORDS), (await askedPersons(s)).length, await s.statuses()], story).toEqual([1, 0, ["blocked", "todo", "in_progress", "in_review"]]);
+    expect(await stillThere(), "the file was not deleted").toBe(true);
+  }, LIMIT);
+
+  // One record is open on a task at a time. When such a run is released, the card about its comment takes the place of that run's own record, and of no other.
+  boxIt("when that new conversation falls too, its card does not take the place of a record about something else", async () => {
+    const { s } = await refusedAtTheFile("latestRequest");
+    await s.stage.box!.holdNextStart();
+    await s.untilRun(2, "is there");
+    await expect.poll(async () => { s.drains(); return (await s.newOpens()).map(one => one.event); }, { timeout: 120_000 }).toEqual(["resume", "start"]);
+    s.stage.box!.crashPi();
+    await s.goesOn(5);
+    const fell = (await s.nextRuns())[1]!, open = async () => (await s.holds()).filter(hold => hold.status === "active"), [card, ...more] = await open();
+    expect([fell.status, card?.evidence.runId, more.length], await s.story()).toEqual(["failed", fell.id, 0]);
+    // As the release asks it, with something else open on the task, and with the record of this run's own files.
+    for (const evidence of [{ runId: randomUUID() }, { runId: fell.id, systemRecovery: { state: "running" } }]) {
+      await s.db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed", fingerprint: "something-else", evidence }).where(eq(issueRecoveryActions.id, card!.id));
+      expect(await asksAboutComment(s.db, fell, s.issueId), "left to the ordinary way, which keeps that record").toBe(false);
+      expect((await open()).map(hold => [hold.id, hold.cause]), "it is still open").toEqual([[card!.id, "workspace_validation_failed"]]);
+    }
+    await s.db.update(issueRecoveryActions).set({ evidence: { runId: fell.id } }).where(eq(issueRecoveryActions.id, card!.id));
+    expect(await asksAboutComment(s.db, fell, s.issueId), "its own record gives way to the card").toBe(true);
+    expect((await open()).map(hold => [hold.cause, hold.ownerType, hold.evidence.runId])).toEqual([[CRASHED, "board", fell.id]]);
   }, LIMIT);
 
   boxIt("on a server where nothing else goes on, that new conversation begins by itself as soon as the comment is saved again", async () => {
