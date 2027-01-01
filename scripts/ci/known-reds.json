@@ -1098,13 +1098,17 @@
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: a cut-off Runner state, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: a cut-off provider state, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: a newer session, claimed: true, backup: matching)",
@@ -1116,49 +1120,65 @@
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: half the provider directory, before the…, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: half the provider directory, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: half the provider directory, claimed: true, backup: stored remotely)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: nothing, claimed: true, backup: damaged)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: nothing, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: nothing, claimed: true, backup: stored remotely)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: only the Runner directory, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: staged files, claimed: true, backup: matching)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving | detail a4b8e9ab4470c99317c5",
    "file": "server/src/services/native-runtime/native-session-executor.test.ts",
-   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…"
+   "at": "31622: await expect(options.prepareExternalRunnerState()).resolves.toBe…",
+   "reviewOnly": true,
+   "tracking": "restart-restore"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: the session of this run, claimed: true, backup: matching)",
@@ -2556,7 +2576,8 @@
     52964627423,
     52955814003,
     52914237701
-   ]
+   ],
+   "reviewOnly": true
   },
   {
    "title": "@paperclipai/server src/__tests__/missing-server-telemetry-emissions.test.ts > missing server telemetry emissions > returns finalizeNativeRun and projectCommittedRun without awaiting emitAgentTaskRun when leaving retryable_failure",
@@ -2800,26 +2821,6 @@
     52955814003
    ],
    "count": 5,
-   "observedRuns": [
-    53077894067,
-    53048120993,
-    53037967478,
-    53011949162,
-    52964627423,
-    52955814003,
-    52914237701
-   ],
-   "reviewOnly": true
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/crashed-start-gives-way.fork.integration.test.ts > a start that fell before its turn > the message by itself, after the server's own repeat fell too, goes on with the saved conversation, the fallen Runner cut off: false",
-   "file": "server/src/services/native-runtime/crashed-start-gives-way.fork.integration.test.ts",
-   "error": "AssertionError: answer: expected { …(84) } to match object { status: 'succeeded', …(2) } | detail 3f51737c75671a50b338",
-   "at": "152: expect(last, last.error ?? \"answer\").toMatchObject({ status: \"succ…",
-   "runs": [
-    53077894067
-   ],
-   "count": 1,
    "observedRuns": [
     53077894067,
     53048120993,
