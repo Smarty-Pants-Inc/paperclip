@@ -54,6 +54,7 @@ export function projectCreatedItems(
         description:
           typeof details.description === "string" ? details.description : null,
         repositories,
+        originRunId: event.runId,
         timestamp: new Date(event.createdAt).toISOString(),
       },
     ];

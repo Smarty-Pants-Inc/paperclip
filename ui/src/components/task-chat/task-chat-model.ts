@@ -16,6 +16,7 @@ import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
+import type { CreationCard } from "./task-creation-order";
 export type { TaskChatRecordActivityItem };
 import type { TaskChatRoutineEditItem } from "./routine-edit-items";
 export type { TaskChatRoutineEditItem };
@@ -684,8 +685,7 @@ export type TaskChatTurnChildItem =
   | TaskChatUsageItem
   | TaskChatActivityPhaseItem
   | TaskChatPlanDocumentItem
-  | Extract<TaskChatItem, { kind: "task_handoff" }>
-  | TaskChatTaskCreatedItem
+  | CreationCard
   | TaskChatProtocolItem;
 
 /**
@@ -771,6 +771,8 @@ export interface TaskChatProjectCreatedItem {
   name: string;
   description?: string | null;
   repositories: { id: string; name: string; url: string }[];
+  originRunId?: string | null;
+  atMs?: number;
   timestamp: string;
 }
 

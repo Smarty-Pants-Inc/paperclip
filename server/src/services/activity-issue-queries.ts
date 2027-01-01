@@ -121,6 +121,10 @@ export async function queryActivityInputFactsForIssues(
   return result;
 }
 
+/**
+ * The newest entries of each task, and on top of them what the task created: a chat draws a card for each, and the card
+ * must not go because more was said since. Of those, records come last: one task can write hundreds.
+ */
 export function buildRankedActivityForIssuesSubquery(
   companyId: string,
   uniqueIssueIds: readonly string[],
@@ -128,64 +132,53 @@ export function buildRankedActivityForIssuesSubquery(
 ) {
   const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
   return sql`(
-    select combined_ranked.target_issue_id, combined_ranked.activity_id
-    from (
-      select combined.target_issue_id, combined.activity_id,
-        row_number() over (
-          partition by combined.target_issue_id
-          order by combined.created_at desc, combined.activity_id desc
-        ) as rn
-      from (
-        select ti.issue_id as target_issue_id, al.id as activity_id, al.created_at
-        from unnest(${sql.param([...uniqueIssueIds])}::text[]) as ti(issue_id)
-        cross join lateral (
-          select id, created_at
-          from ${activityLog}
-          where company_id = ${companyId}::uuid
-            and entity_type = 'issue'
-            and entity_id = ti.issue_id
-          order by created_at desc, id desc
-          limit ${limitLiteral}
-        ) al
-        union all
-        select ti.issue_id as target_issue_id, al.id as activity_id, al.created_at
-        from unnest(${sql.param([...uniqueIssueIds])}::text[]) as ti(issue_id)
-        cross join lateral (
-          select id, created_at
-          from ${activityLog}
-          where company_id = ${companyId}::uuid
-            and (details ->> 'sourceIssueId') = ti.issue_id
-            and (details ->> 'sourceIssueId') is not null
-            and entity_type in ('project', 'company_skill', 'record', 'routine')
-            and (
-              (entity_type = 'project' and action = 'project.created')
-              or (entity_type = 'company_skill' and action = 'company.skill_created')
-              or (
-                entity_type = 'record'
-                and action in (
-                  'record.created',
-                  'record.upserted',
-                  'record.updated',
-                  'record.document_updated',
-                  'record.attachment_uploaded',
-                  'record.relations_linked',
-                  'record.relations_unlinked'
-                )
-              )
-              or (
-                entity_type = 'routine'
-                and action in (
-                  'routine.revision_created',
-                  'routine.revision_restored'
-                )
-              )
+    select ti.issue_id as target_issue_id, al.id as activity_id
+    from unnest(${sql.param([...uniqueIssueIds])}::text[]) as ti(issue_id)
+    cross join lateral (
+      select id
+      from ${activityLog}
+      where company_id = ${companyId}::uuid
+        and entity_type = 'issue'
+        and entity_id = ti.issue_id
+      order by created_at desc, id desc
+      limit ${limitLiteral}
+    ) al
+    union all
+    select ti.issue_id as target_issue_id, al.id as activity_id
+    from unnest(${sql.param([...uniqueIssueIds])}::text[]) as ti(issue_id)
+    cross join lateral (
+      select id
+      from ${activityLog}
+      where company_id = ${companyId}::uuid
+        and (details ->> 'sourceIssueId') = ti.issue_id
+        and (details ->> 'sourceIssueId') is not null
+        and entity_type in ('project', 'company_skill', 'record', 'routine')
+        and (
+          (entity_type = 'project' and action = 'project.created')
+          or (entity_type = 'company_skill' and action = 'company.skill_created')
+          or (
+            entity_type = 'record'
+            and action in (
+              'record.created',
+              'record.upserted',
+              'record.updated',
+              'record.document_updated',
+              'record.attachment_uploaded',
+              'record.relations_linked',
+              'record.relations_unlinked'
             )
-          order by created_at desc, id desc
-          limit ${limitLiteral}
-        ) al
-      ) combined
-    ) combined_ranked
-    where combined_ranked.rn <= ${limitLiteral}
+          )
+          or (
+            entity_type = 'routine'
+            and action in (
+              'routine.revision_created',
+              'routine.revision_restored'
+            )
+          )
+        )
+      order by entity_type = 'record', created_at desc, id desc
+      limit ${limitLiteral}
+    ) al
   ) as ranked`;
 }
 

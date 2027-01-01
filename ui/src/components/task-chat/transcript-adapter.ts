@@ -6,6 +6,7 @@
  * only showing a response after the turn settles.
  */
 import { foldApprovedAutoReviews } from "./fold-auto-reviews";
+import { isCreationCard } from "./task-creation-order";
 import { isUnrecoveredFilesNotice } from "./adjacent-errors";
 import { formatAnswerDuration } from "./answer-clock";
 import { isFatalProviderError, isStatusNotice, isStatusNoticePayload, statusNoticeCategory } from "./status-notice-presentation";
@@ -1882,8 +1883,7 @@ export function paperclipRunnerTimelineItems(
         ? item.lines.some(line => line.trim()) || !activityIds.has(item.id)
         : activityIds.has(item.id)) ||
       item.kind === "plan_document" ||
-      item.kind === "task_handoff" ||
-      item.kind === "task_created" ||
+      isCreationCard(item) ||
       (item.kind === "protocol" && item.surface === "runtime_request"),
   ));
 }
@@ -2542,7 +2542,7 @@ export function buildTurnTimelineRows(
     ) {
       current = null;
       rows.push(item);
-    } else if (item.kind === "plan_document" || item.kind === "task_handoff" || item.kind === "task_created") {
+    } else if (item.kind === "plan_document" || isCreationCard(item)) {
       current = null;
       rows.push(item);
     } else if (item.kind === "marker" && item.variant === "context_compacted") {
