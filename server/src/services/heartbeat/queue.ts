@@ -200,6 +200,7 @@ import {
   heartbeatRuns,
   instanceSettings as instanceSettingsTable,
   issueComments,
+  issueQuestionResponseDeliveries,
   issueRecoveryActions,
   issueRelations,
   issues,
@@ -8378,7 +8379,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }, issueActivityPublications);
           } else if (issue.status === "done" && enrichedContextSnapshot.interactionStatus === "answered" && typeof enrichedContextSnapshot.interactionId === "string") {
             // Fork: the task was finished in the moment between the person's answer and this wake.
-            await reopenForAnswerInTransaction(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, interactionId: enrichedContextSnapshot.interactionId }, issueActivityPublications);
+            const interactionId = enrichedContextSnapshot.interactionId;
+            // A one-line answer has just its wake. It cannot stand in for a delivery another worker owns.
+            const owned = opts.idempotencyKey === `interaction:${interactionId}:answered`
+              ? async (db: Db) => !(await db.select({ id: issueQuestionResponseDeliveries.id }).from(issueQuestionResponseDeliveries)
+                  .where(and(eq(issueQuestionResponseDeliveries.companyId, issue.companyId), eq(issueQuestionResponseDeliveries.interactionId, interactionId))).limit(1)).length
+              : !executionWaitRequestId && opts.idempotencyKey === `question-response:${interactionId}` && opts.stillAdmissible;
+            if (!owned || !await reopenForAnswerInTransaction(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, interactionId },
+              issueActivityPublications, owned)) return { kind: "skipped" as const, reason: "question_answer_reopen_refused" };
           }
 
           const owedBySource = personRetryQuestionSource

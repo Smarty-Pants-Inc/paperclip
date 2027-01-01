@@ -4,7 +4,7 @@ import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { ENDED_ANSWER_STATES, HELD_ANSWER_STATES, SENDABLE_ANSWER_STATES } from "./answer-delivery-states.fork.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -750,23 +750,27 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
  * Ours: these answers stay here (outside-chat-answers.fork.ts), and a turn whose words go to an outside chat would have taken them along: their person has written
  * after a Stop had held them, or their own start had failed. Each has a turn of its own instead: its delivery begins anew, as if the person had just answered.
  * After a failed start that happens without a word of the person, so an answer that their Stop holds keeps its hold, and each new beginning counts as a failed
- * attempt. One that has used its attempts up is saved as after a Stop: its page says so, and the person's next message here brings it.
+ * attempt. After a day or once its attempts run out, the answer is saved as after a Stop: its page says so, and the person's next message here brings it.
  */
 async function giveOwnTurn(tx: Store, scope: Scope, interactionIds: string[], after: "their message" | "a failed start") {
   if (!interactionIds.length) return;
   const failedStart = after === "a failed start";
+  // Match Stop's lock order. A person's Send already holds the task lock.
+  const [task] = failedStart ? await tx.select({ agentId: issues.assigneeAgentId }).from(issues)
+    .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update") : [];
+  const canRestart = sql`${delivery.errorCount} < ${MAX_DELIVERY_ATTEMPTS - 1} and exists (
+    select 1 from ${issueThreadInteractions} where ${cardScope} and ${issueThreadInteractions.resolvedAt} >= statement_timestamp() - interval '24 hours')`;
   const rows = await tx.update(delivery).set({ status: "pending", deliveryMode: null, heldAt: null, targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
-    acknowledgedAt: null, ...(failedStart ? { errorCount: sql`${delivery.errorCount} + 1` } : {}), attemptCount: nextGeneration, updatedAt: new Date() })
+    acknowledgedAt: null, errorCount: failedStart ? sql`${delivery.errorCount} + 1` : 0, attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(scope), inArray(delivery.interactionId, interactionIds), failedStart
-      ? and(eq(delivery.status, "fallback_queued"), isNull(delivery.heldAt), lt(delivery.errorCount, MAX_DELIVERY_ATTEMPTS - 1)) : eq(delivery.status, "held"))).returning();
+      ? and(eq(delivery.status, "fallback_queued"), isNull(delivery.heldAt), canRestart) : eq(delivery.status, "held"))).returning();
   for (const row of rows) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: "The answer's delivery began anew" })
     .where(and(projection(row), inArray(agentWakeupRequests.status, [...DURABLE_WAKE_REQUEST_STATUSES])));
   if (rows.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
   if (!failedStart) return;
-  const [task] = await tx.select({ agentId: issues.assigneeAgentId }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
   for (const row of await tx.update(delivery).set({ status: "held", heldAt: new Date(), targetRunId: null, targetTurnId: null, authorizingReceiptId: null, acknowledgedAt: null,
     attemptCount: nextGeneration, updatedAt: new Date() }).where(and(scoped(scope), inArray(delivery.interactionId, interactionIds), eq(delivery.status, "fallback_queued"), isNull(delivery.heldAt),
-    isNotNull(delivery.answeringUserId))).returning()) await project(tx, row, task?.agentId ?? null);
+    isNotNull(delivery.answeringUserId), sql`not (${canRestart})`)).returning()) await project(tx, row, task?.agentId ?? null);
 }
 
 async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string,
@@ -1686,19 +1690,19 @@ export function questionResponseDeliveryService(
     }
 
     // Ours: the agent has finished its task while its question was open, or while this answer was on its way.
+    // The task can also close on the way to wake admission. Check this same generation under either reopen lock.
+    const ownsDelivery = async (tx: Db) => (await tx.select({ id: delivery.id }).from(delivery).where(and(
+      eq(delivery.id, claimed.id), eq(delivery.companyId, claimed.companyId), eq(delivery.interactionId, interaction.id),
+      eq(delivery.status, "delivering"), eq(delivery.attemptCount, claimed.attemptCount))).for("update")).length > 0;
     let issue = savedIssue;
     if (savedIssue?.status === "done") try {
-      issue = await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id },
-        // Another worker can have taken this delivery over meanwhile. Then the task is that one's to open.
-        async tx => (await tx.select({ id: delivery.id }).from(delivery).where(and(eq(delivery.id, claimed.id), eq(delivery.companyId, claimed.companyId),
-          eq(delivery.status, "delivering"), eq(delivery.attemptCount, claimed.attemptCount))).for("update")).length > 0) ?? savedIssue;
+      issue = await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id }, ownsDelivery) ?? savedIssue;
     } catch (error) {
       // The task can't be opened again, for example because nobody can give its agent work any more. As for a wake that fails: this answer is tried
       // again a few times and is then over, and the answers behind it in the same sweep go on.
-      // The reason goes to the server's log only: the code is stored, and shown in the task's activity.
       const errorCode = "question_response_reopen_failed";
       const exhausted = await releaseForRetry(claimed, errorCode);
-      logger.warn({ err: error, deliveryId: claimed.id, interactionId, errorCount: claimed.errorCount + 1, exhausted }, "question response could not open its finished task again");
+      logger.warn({ errorCode, errorClass: error instanceof Error ? error.constructor.name : "Unknown" }, "question response could not open its finished task again");
       return exhausted ? recordTerminal({ delivery: claimed, interaction, status: "failed", mode: null, targetRunId: null, adapter, errorCode }) : null;
     }
     if (
@@ -1988,6 +1992,7 @@ export function questionResponseDeliveryService(
                   mutation: "interaction",
                 },
                 idempotencyKey: wakeIdempotencyKey,
+                stillAdmissible: ownsDelivery,
                 allowRunCoalescing: !externalChatBoundary,
                 requestedByActorType: actor.actorType,
                 requestedByActorId: actor.actorId,

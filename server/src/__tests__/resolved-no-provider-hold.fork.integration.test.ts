@@ -75,7 +75,7 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
   });
 
   type SeedOptions = { providerWork?: "accepted" | "event" | "result"; mode?: "plain" | "person" | "reblock";
-    old?: boolean; fresh?: boolean; unsaved?: boolean; duringSave?: () => Promise<void> };
+    old?: boolean; fresh?: boolean; unsaved?: boolean; setupStart?: Date; duringSave?: () => Promise<void> };
   type Conversation = Awaited<ReturnType<ReturnType<typeof piConversationFixture>>>;
 
   async function taskWithoutRunner(options: SeedOptions) {
@@ -107,7 +107,7 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
       ? { ...writer, userId: writer.owner, prior: writer.first, sessionId: writer.first.nativeSessionId, finishedAt: new Date() }
       : await taskWithoutRunner(options);
     const runId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
-    const startedAt = writer ? finishedAt : new Date(finishedAt.getTime() - 60_000);
+    const startedAt = options.setupStart ?? (writer ? finishedAt : new Date(finishedAt.getTime() - 60_000));
     const assignment = !writer;
     const senderId = randomUUID();
     await db.insert(agents).values({ id: senderId, companyId, name: "Reader", role: "engineer", status: "idle",
@@ -232,11 +232,11 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
   }
 
   type Fixture = Awaited<ReturnType<typeof seed>>;
-  async function message(f: Fixture, actor: "agent" | "user") {
+  async function message(f: Fixture, actor: "agent" | "user", body = actor === "user" ? "Check the violet ledger." : "Check the orange ledger.") {
     const { db } = f;
     const author = actor === "agent" ? { authorAgentId: f.senderId } : { authorUserId: f.userId };
     const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
-      authorType: actor, ...author, body: actor === "user" ? "Check the violet ledger." : "Check the orange ledger.", createdAt: new Date() }).returning();
+      authorType: actor, ...author, body, createdAt: new Date() }).returning();
     const id = comment!.id;
     await heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId: f.issueId, commentId: id, mutation: "comment" },
@@ -316,13 +316,14 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
     }
   }, 60_000);
 
-  async function duringSetup(f: Fixture, actor: "user" | "agent") {
-    const id = await message(f, actor);
-    const at = new Date(f.source.finishedAt!.getTime() - 30_000);
+  async function duringSetup(f: Fixture, actor: "user" | "agent", beforeEndMs = 30_000, body?: string) {
+    const id = await message(f, actor, body);
+    const at = new Date(f.source.finishedAt!.getTime() - beforeEndMs);
     // Restore the historical order, with both the comment and its saved wake inside setup.
-    await db.update(issueComments).set({ createdAt: at, updatedAt: at }).where(eq(issueComments.id, id));
-    await db.update(agentWakeupRequests).set({ requestedAt: at }).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-      sql`${agentWakeupRequests.payload}->>'commentId' = ${id}`));
+    await f.db.update(issueComments).set({ createdAt: at, updatedAt: at }).where(and(
+      eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), eq(issueComments.id, id)));
+    await f.db.update(agentWakeupRequests).set({ requestedAt: at }).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`, sql`${agentWakeupRequests.payload}->>'commentId' = ${id}`));
     return { id, source: f.source };
   }
 
@@ -556,8 +557,7 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
       return { board, api: request.agent(board).set("Origin", origin).set("Authorization", "Bearer " + token) };
     }
 
-    it.each(["during save", "after resolution", "then Block"] as const)("card answer %s after failed setup", async when => {
-      const t = await published();
+    async function askAboutLedger(t: Conversation) {
       const issue = { companyId: t.companyId, id: t.issueId };
       const cards = issueThreadInteractionService(t.db);
       const card = await cards.create(issue, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
@@ -570,6 +570,48 @@ describe("a resolved no-replay hold behind a run that never reached the agent (f
           otherText: "Check the violet ledger." }] }, { userId: t.owner });
         await questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat }).deliver(card.id);
       };
+      return { card, answer };
+    }
+
+    it.each(["one person", "two people"])("comment then card answer across a failed setup: %s", async who => {
+      const t = await published(), { card, answer } = await askAboutLedger(t);
+      const userId = who === "one person" ? t.owner : randomUUID();
+      if (userId !== t.owner) {
+        await t.db.insert(authUsers).values({ id: userId, name: "Member", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+        await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+      }
+      const f = await seed({ mode: "plain", setupStart: t.first.finishedAt! }, t);
+      expect(f.source.finishedAt!.getTime() - f.source.startedAt!.getTime()).toBeGreaterThan(1);
+      const { id } = await duringSetup({ ...f, userId }, "user", 1, "Check the orange ledger.");
+      await answer();
+      await sweep(t.db);
+      expect(await successors(f)).toHaveLength(1);
+      resetProcessRunAdmissionForTests();
+      try {
+        await t.drain();
+      } finally {
+        closeProcessRunAdmission();
+      }
+      await sweep(t.db);
+      const runs = await successors(f).orderBy(asc(heartbeatRuns.createdAt));
+      expect(runs.map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+      expect(runs.map(run => run.responsibleUserId)).toEqual([userId, t.owner]);
+      expect(runs[0]!.contextSnapshot?.wakeCommentIds).toEqual([id]);
+      expect(runs[1]!.contextSnapshot?.interactionId).toBe(card.id);
+      // History can show both texts. Check which request the real Runner was given to work on.
+      const openings = (await t.inputs()).map(line => JSON.parse(JSON.parse(line).map((item: { text: string }) => item.text).join("")));
+      expect(openings).toHaveLength(3);
+      expect(openings[1].task.prompt).toContain("Check the orange ledger.");
+      expect(openings[1].interactionResponses).toEqual([]);
+      expect(openings[2].completion.criterionIds).toContain("human_response");
+      expect(JSON.parse(openings[2].events).humanResponses).toMatchObject([
+        { id: card.id, result: { answers: [{ questionId: "ledger", otherText: "Check the violet ledger." }] } },
+      ]);
+    }, 120_000);
+
+    it.each(["during save", "after resolution", "then Block"] as const)("card answer %s after failed setup", async when => {
+      const t = await published();
+      const { card, answer } = await askAboutLedger(t);
       const during = when === "during save";
       const f = await seed({ mode: "plain", duringSave: during ? answer : undefined }, t);
       if (!during) await answer();

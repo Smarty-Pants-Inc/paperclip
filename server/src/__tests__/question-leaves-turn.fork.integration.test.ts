@@ -9,6 +9,7 @@ import { enqueueChatRunLifecycleMilestones } from "../services/chat-run-publicat
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
 import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { approveOnIssue } from "../services/headless-events-schedules-interactions.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -123,7 +124,7 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     await heardOnce(f);
   }, 180_000);
 
-  it("the task is finished in the moment between the person's answer and its wake: the answer starts one turn all the same", async () => {
+  it.each(["current", "superseded", "one-line"])("the task is finished between answer and wake: only the owner can open it (%s)", async claim => {
     const f = await t.chat(false), closing = Promise.withResolvers<void>();
     let wentOn = false;
     t.play(async turn => {
@@ -136,10 +137,47 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     try {
       await asked(f, () => wentOn);
       const [task] = await t.db().select().from(issues).where(eq(issues.id, f.issueId)), { id } = await card(f);
-      await issueThreadInteractionService(t.db()).answerQuestions(task!, id, { answers: [{ questionId: "q1", optionIds: ["blue"] }] }, { userId: f.userId });
       // The delivery has read the task as open; its wake comes only once the turn has ended and the task is done.
-      const wakeup: ReturnType<typeof t.heartbeat>["wakeup"] = async (...args) => { closing.resolve(); await f.ended(); expect(await f.status(), await f.dump()).toBe("done"); return t.heartbeat().wakeup(...args); };
-      await questionResponseDeliveryService(t.db(), { heartbeat: { ...t.heartbeat(), wakeup } }).deliver(id);
+      const wakeup: ReturnType<typeof t.heartbeat>["wakeup"] = async (...args) => {
+        closing.resolve();
+        await f.ended();
+        expect(await f.status(), await f.dump()).toBe("done");
+        return t.heartbeat().wakeup(...args);
+      };
+      if (claim === "one-line") {
+        await approveOnIssue(t.db(), f.issueId, {
+          companyId: f.companyId, companyName: "Garden", companyPrefix: "GRD", agentIdentityPolicy: "open_local_profiles",
+          principalType: "user", userId: f.userId, agentId: null, agentName: null, agentRole: null, actorProfile: null,
+          scopes: null, isInstanceAdmin: false, responsibleUserId: f.userId,
+        }, { interactionId: id, answer: "Blue" }, {
+          onWakeAssignee: async ({ assigneeAgentId, issueId, interactionId, interactionKind, interactionStatus, sourceCommentId }) => {
+            const input = { issueId, interactionId, interactionKind, interactionStatus };
+            await wakeup(assigneeAgentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+              payload: { ...input, sourceCommentId, mutation: "interaction" }, idempotencyKey: `interaction:${interactionId}:${interactionStatus}`,
+              requestedByActorType: "user", requestedByActorId: f.userId, contextSnapshot: { ...input, taskId: issueId, wakeReason: "issue_commented" } });
+          },
+        });
+        expect(await t.db().select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id))).toHaveLength(0);
+      } else {
+        await issueThreadInteractionService(t.db()).answerQuestions(task!, id, { answers: [{ questionId: "q1", optionIds: ["blue"] }] }, { userId: f.userId });
+        const deliver = (admit: typeof wakeup, now?: () => Date) =>
+          questionResponseDeliveryService(t.db(), { heartbeat: { ...t.heartbeat(), wakeup: admit }, now }).deliver(id);
+        if (claim === "superseded") {
+          // Both workers see the task open. Close it after takeover and let the stale worker try first.
+          let afterStale;
+          await deliver(async (...stale) => {
+            await deliver(async (...owner) => {
+              await wakeup(...stale);
+              const wakes = await t.db().select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+                eq(agentWakeupRequests.idempotencyKey, `question-response:${id}`)));
+              afterStale = { status: await f.status(), wakes: wakes.length };
+              return t.heartbeat().wakeup(...owner);
+            }, () => new Date(Date.now() + 60_000));
+            return null;
+          });
+          expect(afterStale, await f.dump()).toEqual({ status: "done", wakes: 0 });
+        } else await deliver(wakeup);
+      }
     } finally { closing.resolve(); }
     await until("the answer to be brought", async () => (await given(f)).length > 0, f);
     await f.ended();
@@ -291,6 +329,61 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     const response = await sendAnswer(f, id, how);
     expect({ refused: response.status, answered: (await card(f)).resolvedAt, status: await f.status(), left: await toBeDelivered(f) }, `${JSON.stringify(response.body)} ${await f.dump()}`)
       .toEqual({ refused: 409, answered: null, status: "done", left: false });
+  }, 180_000);
+
+  it.each(PLACES.flatMap(([place, chat]) => (["done", "waiting"] as const).map(end => [place, end, chat] as const)))(
+    "in %s a queued message ends %s: the answer promised its own turn gets it", async (_place, end, chat) => {
+      const f = await t.chat(chat), answered = Promise.withResolvers<void>();
+      let id = "";
+      t.play(async turn => {
+        if (turn.number === 1) {
+          id = (await turn.card("questions", QUESTION)).id;
+          await answered.promise;
+          await turn.final("Asked.");
+        } else if (turn.number === 2) {
+          await turn.final("Watered.");
+          if (end === "waiting") await turn.waitFor(id, "Waiting for the colour.");
+          else await turn.finish("Watered.");
+        } else await later(turn, chat);
+      });
+      await f.send(ORDER);
+      try {
+        await asked(f, () => !!id);
+        await f.send("Please water the beds.", { mode: "queue", runId: t.turns()[0]!.runId, revision: randomUUID(), state: "pending" });
+        await f.answer(id);
+      } finally { answered.resolve(); }
+      await until("the queued message to start", async () => t.turns().length >= 2, f);
+      await f.ended();
+      const message = t.turns()[1]!.opening;
+      expect(message).toContain("Please water the beds.");
+      expect(message).toContain("leave what depends on it to that turn");
+      expect(await given(f), await f.dump()).toHaveLength(1);
+      expect((await given(f))[0]).toBe(t.turns()[2]);
+      await heardOnce(f);
+    }, 180_000);
+
+  it("the asking turn fails after the answer: a later comment cannot take the promised turn", async () => {
+    const f = await t.chat(false), answered = Promise.withResolvers<void>();
+    let id = "";
+    t.play(async turn => {
+      if (turn.number !== 1) return later(turn, false);
+      id = (await turn.card("questions", QUESTION)).id;
+      await answered.promise;
+      throw new Error("The provider went away after asking.");
+    });
+    await f.send(ORDER);
+    try {
+      await asked(f, () => !!id);
+      await f.answer(id);
+    } finally { answered.resolve(); }
+    await f.ended();
+    expect((await bad(f))[0]?.status).toBe("failed");
+    const response = await t.person("session").post(`/api/issues/${f.issueId}/comments`).send({ body: LATER });
+    expect(response.status).toBe(201);
+    await until("the comment to be read", async () => t.turns().some(turn => turn.opening.includes(LATER)), f);
+    await f.ended();
+    expect((await given(f)).length, await f.dump()).toBe(1);
+    expect(await f.waiting()).toBe(0);
   }, 180_000);
 
   it.each(["with its last words only", "with a report that waits for the answer", "with a report that says done"] as const)(
@@ -656,10 +749,13 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
       await t.db().transaction(tx => returnQueuedStopInput(tx, { id: t.turns()[1]!.runId, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId }, { userId: f.userId, pressedAt: new Date().toISOString() }));
     } finally { go.resolve(); }
     await until("the Stop to hold the answer", async () => (await held()).status === "held", f);
+    await t.db().update(issueQuestionResponseDeliveries).set({ errorCount: 4 }).where(eq(issueQuestionResponseDeliveries.interactionId, id));
     await f.ended();
     await open(f);
     await WRITERS[writer].write(f, at);
     await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
+    const [renewed] = await t.db().select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id));
+    expect(renewed?.errorCount).toBe(0);
     await deliverSaved();
     await eachItsOwn(f, id, seen);
   }, 180_000);
@@ -725,15 +821,18 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     expect((await wordsOutside(f, id)).filter(words => /beds|Blue/.test(words)), await f.dump()).toEqual(["Two beds."]);
   }, 180_000);
 
-  it("the answer's delivery has failed as often as it may: a message in the outside chat doesn't begin it anew, the answer is saved, and its person's next message here brings it", async () => {
+  it.each(["out of attempts", "more than a day old"])("the failed delivery is %s: the answer is saved until its person's next message", async reason => {
     const { f, id, at, delivery } = await startFell((f, id) => tellThemApart(f, id, OUTSIDE));
-    await t.db().update(issueQuestionResponseDeliveries).set({ errorCount: 4 }).where(eq(issueQuestionResponseDeliveries.interactionId, id));
+    const errors = reason === "out of attempts" ? 4 : 0;
+    if (errors) await t.db().update(issueQuestionResponseDeliveries).set({ errorCount: errors }).where(eq(issueQuestionResponseDeliveries.interactionId, id));
+    else await t.db().update(issueThreadInteractions).set({ resolvedAt: sql`now() - interval '25 hours'` }).where(eq(issueThreadInteractions.id, id));
     await writeOutside(f, at);
     await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
     await f.ended();
     await deliverSaved();
     await f.ended();
-    expect({ delivery: await delivery(), given: (await given(f)).length }, await f.dump()).toEqual({ delivery: { status: "held", held: true, errors: 4 }, given: 0 });
+    expect({ delivery: await delivery(), given: (await given(f)).length }, await f.dump()).toEqual({ delivery: { status: "held", held: true, errors }, given: 0 });
+    expect(await f.waiting()).toBe(1);
     await open(f);
     await f.send("Please go on.");
     await until("the answer to be brought", async () => (await f.replies()).some(reply => reply.includes("Blue it is.")), f);
