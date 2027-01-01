@@ -706,6 +706,7 @@ other value stops the start of the server. Only the server's own environment set
 | `_MAX_SAVES` | so many deltas on one base, 1 to 100, default 10 |
 | `_MAX_HOURS` | how old a base may be, 1 to 47, default 24. A replaced whole save can be cleared from the store 48 hours after it was replaced, so a base is never that old |
 | `_COMPARE` | `on` (the default) or `off`: whether a server with `beside` compares the pairs it makes |
+| `_COMPARE_MB_PER_SECOND` | so many megabytes a second the comparisons of a server may write to its disk on average, 1 to 1000, default 10 |
 
 Turn it on only when every server, controller and cleanup worker runs a build that reads
 such saves. After the first one, don't go back to a build that doesn't.
@@ -778,6 +779,10 @@ checks the list and every file's bytes on both sides. Then it makes the last che
 start: each repository has the Git objects that the sandbox counted. It changes neither save.
 
 - One pair at a time on each server. No save, no end of a turn and no cleanup waits for it.
+- **It writes about four times the folder to the server's disk:** the base and the whole save,
+  each encrypted and decrypted. A folder of 304 MB wrote 1,220 MB. So after each pair the next
+  one waits until `_COMPARE_MB_PER_SECOND` covers that. With the default, a folder of 1.3 GB is
+  compared about every nine minutes, and a small one at once.
 - At most five pairs wait. Of one more, any of the six is left out, by lot.
 - It needs room in the server's temporary folder for the three objects and the larger one
   of the whole save and the base once more, and leaves 5% of the disk free, 256 MiB at least.
