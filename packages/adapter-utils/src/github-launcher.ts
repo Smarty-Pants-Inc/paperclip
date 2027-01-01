@@ -10,7 +10,9 @@ export function githubLauncherSource(options: { brokerFile?: boolean; interprete
   // A controller restart stops a task's broker while its provider keeps running,
   // then publishes a replacement to broker.json. Only that file can change, so
   // only broker-file launchers wait for it; an inherited URL never recovers.
-  const brokerRecoveryMs = options.brokerFile ? 60_000 : 0;
+  // Fork: when all servers change their version at once, the replacement came after 72 s. So the wait is 110 s: an
+  // agent's own tool can end a command after two minutes, and this launcher's own words have to come before that.
+  const brokerRecoveryMs = options.brokerFile ? 110_000 : 0;
   const anonymousLauncher = options.anonymous === true;
   return String.raw`#!${options.interpreterPath ?? "/usr/bin/env node"}
 const fs = require('node:fs');
@@ -230,8 +232,11 @@ ${repositorySelectionSource}
       // reading the broker location again so a replacement is used once published.
       // Authentication denials (401/403) still end the request at once.
       const recoveryDeadline = Date.now() + ${brokerRecoveryMs};
-      let transportFailures = 0, conflicts = 0, result;
+      // Fork: a server that is there and can't give the credentials gets a shorter wait: no newer one will come for that.
+      const answeredDeadline = Math.min(recoveryDeadline, Date.now() + 60000);
+      let transportFailures = 0, conflicts = 0, result, deadline;
       for (;;) {
+        deadline = recoveryDeadline;
         try {
           const url = (env.PAPERCLIP_GITHUB_BROKER_URL || env.PAPERCLIP_API_URL).replace(/\/+$/, '').replace(/\/api$/, '') + '/runtime-tools/github/credentials';
           response = await fetch(url, {
@@ -243,7 +248,11 @@ ${repositorySelectionSource}
           });
           // A sandbox gateway that outlived its controller answers 503 until
           // the replacement broker is published, so it waits like a refusal.
-          if (response.status === 503 && Date.now() < recoveryDeadline) {
+          // Fork: so does a 502 that says 'fetch failed': the gateway reached nobody
+          // behind it. Any other 502 is an answer and still ends the request at once.
+          const said = response.status === 503 || response.status === 502 ? await response.clone().text().catch(() => '') : '';
+          if (response.status === 503 && said.includes('GitHub credentials unavailable')) deadline = answeredDeadline;
+          if ((response.status === 503 || (response.status === 502 && said.includes('fetch failed'))) && Date.now() < deadline) {
             await response.arrayBuffer().catch(() => {});
             throw new Error('broker unavailable');
           }
@@ -257,10 +266,10 @@ ${repositorySelectionSource}
           break;
         } catch (error) {
           transportFailures += 1;
-          if (transportFailures >= 3 && Date.now() >= recoveryDeadline) throw error;
+          if (transportFailures >= 3 && Date.now() >= deadline) throw error;
           if (transportFailures === 3) {
             process.stderr.write('Paperclip: GitHub credential service is not reachable; waiting up to ' +
-              Math.ceil((recoveryDeadline - Date.now()) / 1000) + ' seconds for it to return.\n');
+              Math.ceil((deadline - Date.now()) / 1000) + ' seconds for it to return.\n');
           }
           await new Promise(resolve => setTimeout(resolve, Math.min(500 * transportFailures, 2000)));
           // A removed broker file means the task's access ended; nothing will return.
