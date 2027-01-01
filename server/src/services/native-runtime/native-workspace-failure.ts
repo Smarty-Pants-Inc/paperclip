@@ -18,7 +18,8 @@ export type WorkspaceSaveRestCause =
   | "sandbox_disk_full"
   | "git_operation_in_progress"
   | "git_object_missing"
-  | "unsupported_git_setting";
+  | "unsupported_git_setting"
+  | "unreadable_file";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
   "remote_workspace_archive_git_operation_in_progress";
@@ -70,6 +71,7 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
   if (isWorkspaceGitObjectMissing(text)) return "git_object_missing";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
+  if (text === "remote_workspace_archive_unreadable_file") return "unreadable_file";
   return null;
 }
 
