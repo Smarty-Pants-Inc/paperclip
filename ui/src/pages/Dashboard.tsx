@@ -21,6 +21,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { useShortMenus } from "../hooks/useShortMenus";
 import { MetricCard } from "../components/MetricCard";
 import { DashboardWorkNow } from "../components/DashboardWorkNow";
 import { EmptyState } from "../components/EmptyState";
@@ -172,6 +173,7 @@ export function Dashboard() {
 }
 
 function DashboardContent() {
+  const { short } = useShortMenus();
   const designSandbox = useDesignSandbox();
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();
@@ -675,7 +677,7 @@ function DashboardContent() {
               icon={ShieldCheck}
               value={data.pendingApprovals + data.budgets.pendingApprovals}
               label="Pending Approvals"
-              to="/approvals"
+              to={short ? "/decisions" : "/approvals"}
               description={
                 <span>
                   {data.budgets.pendingApprovals > 0

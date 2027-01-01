@@ -15,6 +15,7 @@ import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
+import { isShortSettingsAreaPath } from "../lib/settings-short";
 import { appsRouteHasMobileNav, appsRouteHasRail, hasAppsDeveloperTabs } from "../pages/apps/apps-rail";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
@@ -40,7 +41,9 @@ import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { standsAloneAgentPage } from "../pages/agent-detail/stands-alone";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
+import { useShortMenus } from "../hooks/useShortMenus";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
@@ -185,11 +188,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const navigationType = useNavigationType();
   const { enabled: classicStreamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, userId: workspacePreferenceUserId } = useCoordinatorWorkspaceEnabled();
+  const { short: shortNavigation } = useShortMenus();
   useBrowserTimeZoneSync(selectedCompanyId, workspacePreferenceUserId);
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
-  const isCompanySettingsRoute = shellRoute.builtInContextualSurface === "settings";
   const companyPathSegments = shellRoute.companySegments;
+  // In the short Settings, Connections, Activity and costs and Skills stand beside the settings list.
+  const inShortSettingsArea = useShortMenus().short && isShortSettingsAreaPath(companyPathSegments);
+  const isCompanySettingsRoute = shellRoute.builtInContextualSurface === "settings" || inShortSettingsArea;
   const isTaskDetailRoute = shellRoute.isTaskDetail;
   useLayoutEffect(() => {
     if (coordinatorWorkspaceEnabled) setPanelVisible(false);
@@ -322,21 +328,25 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       />
     )
   ) : null;
-  const secondarySidebar = showChatList ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  // With the menus short, an agent's one page and a single run stand alone, without the list of the agent's pages.
+  const { short: shortMenus } = useShortMenus();
+  const agentPagesList = shellRoute.builtInContextualSurface === "agent" && Boolean(agentId)
+    && !(shortMenus && standsAloneAgentPage(companyPathSegments));
+  const secondarySidebar = showChatList ? <AgentConversationsSidebar /> : agentPagesList && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualSidebar agentRef={agentId} />
     </Suspense>
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
-    <div className="border-b border-border px-4 pb-3">
+    <div className="border-b border-border px-4 pb-3 empty:hidden">
       <Suspense fallback={null}>
         <CompanySettingsNav />
       </Suspense>
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
-  ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  ) : agentPagesList && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualMobileNav agentRef={agentId} />
     </Suspense>
@@ -370,14 +380,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     || shellRoute.builtInContextualSurface === "agent"
     || isAppsRoute
     || isToolsRoute
-  );
+  ) && !inShortSettingsArea;
   const replacesPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && !keepsPrimarySidebar;
   const showsAdjacentSecondarySidebar = hasSecondarySidebar && (!streamlinedUiEnabled || keepsPrimarySidebar);
   const contextualSurface: ContextualSidebarSurface | null = !streamlinedUiEnabled || !hasSecondarySidebar
     ? null
     : routeSidebarSlot && !shellRoute.builtInContextualSurface
       ? `plugin:${routeSidebarSlot.id}`
-      : shellRoute.builtInContextualSurface;
+      : inShortSettingsArea ? "settings" : shellRoute.builtInContextualSurface;
   useEffect(() => {
     setMobileDrawerPane(defaultMobileDrawerPane);
   }, [contextualSurface, defaultMobileDrawerPane]);
@@ -464,7 +474,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         dedupeKey: `archived-company-bounce:${matchedCompany.id}`,
       });
       setSelectedCompanyId(bounce.id, { source: "route_sync" });
-      navigate(`/${bounce.issuePrefix}/dashboard`, { replace: true });
+      navigate(`/${bounce.issuePrefix}${shortNavigation ? "" : "/dashboard"}`, { replace: true });
       return;
     }
 
@@ -489,6 +499,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     selectionSource,
     selectedCompanyId,
     setSelectedCompanyId,
+    shortNavigation,
   ]);
 
   const togglePanel = togglePanelVisible;

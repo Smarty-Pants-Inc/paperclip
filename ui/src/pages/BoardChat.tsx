@@ -23,6 +23,7 @@ import { resolveActiveBoardIssueId, resolveBoardChatPrimaryState, type StreamedB
 import { cn, formatDateTime } from "../lib/utils";
 import type { FeedbackVoteValue } from "@paperclipai/shared";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 /**
  * Board Concierge Chat — a chat interface powered by the board-member skill.
@@ -81,6 +82,7 @@ export function BoardChat() {
   const { selectedCompanyId, selectedCompany, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const { short: shortMenus } = useShortMenus();
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Conference Room" }]);
@@ -822,7 +824,7 @@ export function BoardChat() {
                       dateTitle={formatDateTime(comment.createdAt)}
                       anchorHref={`#comment-${comment.id}`}
                       feedback={
-                        boardIssueId
+                        boardIssueId && !shortMenus
                           ? {
                               activeVote: voteByComment.get(comment.id) ?? null,
                               sharingPreference: "prompt",
