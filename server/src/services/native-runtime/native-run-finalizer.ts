@@ -146,7 +146,7 @@ import {
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
-import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
+import { hasPiStopForTurn, readSteeredChatReplies } from "./native-steered-chat-replies.js";
 import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
 import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -1276,6 +1276,7 @@ async function recoverCommittedNativeChatResponseInScope(
           completionContractSha256: heartbeatRuns.completionContractSha256,
           runnerInstanceId: heartbeatRuns.runnerInstanceId,
           runtimeMode: heartbeatRuns.runtimeMode,
+          providerKind: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,kind}'`,
           status: heartbeatRuns.status,
           errorCode: heartbeatRuns.errorCode,
           nativePhase: heartbeatRuns.nativePhase,
@@ -1541,6 +1542,7 @@ async function recoverCommittedNativeChatResponseInScope(
             companyId: run.companyId, issueId: issue.id, agentId: run.agentId, userId: issue.conversationUserId,
             boundaryId: issue.conversationBoundaryCommentId, runId: run.id, sessionId: run.nativeSessionId,
             turnId: accepted.turnId, contextSnapshot: run.contextSnapshot, resultJson: run.resultJson,
+            piPersonStop: run.providerKind === "pi_rpc" && hasPiStopForTurn(run.resultJson, accepted.turnId),
             terminalSourceEventId: resolved.decision.sourceEventId, finals: rows, proposedItemIds, responseInput,
           });
           if (replies) {
@@ -1569,6 +1571,8 @@ async function recoverCommittedNativeChatResponseInScope(
                     presentationSource: resolved.decision.chosenSource },
                 }, replyActivity);
               }
+              // The Stop item owns the presentation decision below but answers no input.
+              if (!reply.questionCommentIds.length) continue;
               // The source event lets a reader find this reply's native completion exactly.
               continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
             }

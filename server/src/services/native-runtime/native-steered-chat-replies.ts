@@ -10,6 +10,19 @@ const isCommentId = (id: unknown): id is string => typeof id === "string" && UUI
 
 type NativeItemRow = Pick<typeof heartbeatRunEvents.$inferSelect, "seq" | "sourceEventId" | "protocolSchemaVersion" | "payload">;
 
+/** Live presentation and committed recovery must validate the same Stop, under the run lock. */
+export function hasPiStopForTurn(result: Record<string, unknown> | null, turnId: string) {
+  const stop = parseObject(result?.personStop);
+  const interrupt = parseObject(stop.interrupt);
+  const present = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+  return result?.startupCancellation == null && result?.[RUN_CONTENT_DELETED_MARKER] == null &&
+    present(stop.requestedAt) &&
+    // The single-process route has only the press mark; the emitted marker
+    // proves the interrupt landed. Where an attempt is recorded, bind its turn too.
+    (stop.interrupt == null || (interrupt.turnId === turnId &&
+      (interrupt.state === "acknowledged" || (interrupt.state === "pending" && present(interrupt.dispatchedAt)))));
+}
+
 export function acknowledgedSteering(resultJson: unknown) {
   return Object.entries(parseObject(parseObject(resultJson).queuedSteeringAcknowledgements)).flatMap(([id, value]) => {
     const ack = parseObject(value);
@@ -32,6 +45,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
   contextSnapshot: unknown;
   resultJson: unknown;
   terminalSourceEventId: string;
+  piPersonStop?: boolean;
   finals: NativeItemRow[];
   proposedItemIds: ReadonlySet<string>;
   responseInput: Parameters<typeof resolveHeartbeatRunResponse>[0];
@@ -74,7 +88,8 @@ export async function readSteeredChatReplies(tx: Db, input: {
     const ack = acks.find(({ id }) => event?.id === `${input.turnId}:input:${id}`);
     if (ack && ack.seq <= row.seq) applied.set(ack.id, row.seq);
   }
-  if (!applied.size) return null;
+  // A Stop can cut the next message off before it enters, after the opening was answered.
+  if (!applied.size && !input.piPersonStop) return null;
   const [firstTurn] = await tx.select({ id: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}'` })
     .from(heartbeatRunEvents).where(and(eventScope, eq(heartbeatRunEvents.eventType, "turn.started")))
     .orderBy(asc(heartbeatRunEvents.seq)).limit(1);
@@ -105,12 +120,19 @@ export async function readSteeredChatReplies(tx: Db, input: {
     const final = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: event.prp, proposedItemIds: input.proposedItemIds,
       nativeSource: { runId: input.runId, sourceEventId: row.sourceEventId, protocolSchemaVersion: row.protocolSchemaVersion } });
     if (!final?.replyKey || !final.sourceEventId) continue;
-    if (final.bounded || final.stopMarker || seen.has(final.replyKey)) return null;
+    if (final.bounded || seen.has(final.replyKey)) return null;
     seen.add(final.replyKey);
     const resolved = resolveHeartbeatRunResponse({ ...input.responseInput, existingComment: null, finalAgentMessage: final });
     if (!resolved.text || resolved.decision.chosenSource !== "final_agent_message" ||
       resolved.decision.sourceEventId !== final.sourceEventId) continue;
     const answers = event.payload.answers;
+    // Pi ends a stopped turn with its marker or the open block plus the marker.
+    // Only finished blocks have an answers array (even when empty). Save the
+    // terminal item last, as the presentation decision, never as an answer.
+    if (final.stopMarker || (answers === undefined && final.text.endsWith("\n\nStopped."))) {
+      if (!input.piPersonStop || final.sourceEventId !== input.terminalSourceEventId || !replies.length) return null;
+      return [...replies, { key: final.replyKey, sourceEventId: final.sourceEventId, text: resolved.text, questionCommentIds: [] }];
+    }
     if (!Array.isArray(answers)) return null;
     let questionCommentIds: string[];
     if (answers.length) {

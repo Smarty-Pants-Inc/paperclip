@@ -302,6 +302,7 @@ function RunnerTurnContent({
   nativeStopMarkerId,
   unsavedNativeFinalIds,
   savedStopMarkerId,
+  stoppedWithReplies,
   finalCommentAnchorId,
   savedResponseAnchorIds,
   savedResponses,
@@ -350,6 +351,7 @@ function RunnerTurnContent({
   /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
   unsavedNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
+  stoppedWithReplies?: boolean;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
   /** Saved earlier answers in this segment whose standalone permalink was removed. */
@@ -529,7 +531,9 @@ function RunnerTurnContent({
   // would make the thread shorter under the text they are reading. The fold waits until they are back at
   // the end (the scroller is following again). A turn first drawn after it ended, or read by a reader at the
   // end, folds at once, as before.
-  const foldWanted = finalAnswered || failedWorkDisclosure;
+  // Even a segment without its own final can contain progress for a joint
+  // answer. Keep that work inspectable, not beside the saved replies.
+  const foldWanted = finalAnswered || failedWorkDisclosure || (terminal && stoppedWithReplies && !carriesTaskCards);
   const readerAway = useTaskChatReaderAway();
   const foldState = useRef({ drawnRunning: false, folded: false });
   if (!terminal) foldState.current.drawnRunning = true;

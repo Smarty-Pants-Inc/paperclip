@@ -600,6 +600,11 @@ function savedReplyEndMs(runId: string, status: string, comment: TaskChatThreadP
   return endMs > 0 ? endMs : undefined;
 }
 
+function stoppedEndingId(result: Record<string, unknown>) {
+  const compact = result.stoppedFinalReceipt as { commentId?: string } | undefined;
+  return compact?.commentId ?? presentationDecisionCommentId(result);
+}
+
 const NO_STOP_RECEIPTS: ReadonlyMap<string, string[]> = new Map();
 
 /** When the person pressed Stop on this run (server time); NaN while unknown. A stopped turn ends here. */
@@ -2041,15 +2046,27 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const requestedMissingComments = useRef("");
   useEffect(() => {
     if (!issueId) return;
+    let stoppedBatch = false;
     const missing = observedRuns.flatMap(run => {
+      if (isTerminalRunStatus(run.status)) {
+        // Recovery can commit on another server after the Stop click's comment
+        // read began. The run receipt proves a fresh read will see the batch.
+        if (!conversationMode || !shownLiveRunIds.current.has(run.id)) return [];
+        const result = linkedRunMetaById.get(run.id)?.resultJson;
+        if (!result?.personStop || !result.continuousReplies) return [];
+        const ending = stoppedEndingId(result);
+        if (!ending || commentsById.has(ending)) return [];
+        stoppedBatch = true;
+        return [ending];
+      }
       const commentId = observedRequestComments.get(run.id);
-      return commentId && !commentsById.has(commentId) && !isTerminalRunStatus(run.status) ? [commentId] : [];
+      return commentId && !commentsById.has(commentId) ? [commentId] : [];
     });
     const key = `${issueId}:${[...new Set(missing)].sort().join(",")}`;
     if (requestedMissingComments.current === key) return;
     requestedMissingComments.current = key;
-    if (missing.length) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }, { cancelRefetch: false });
-  }, [issueId, observedRuns, observedRequestComments, commentsById, queryClient]);
+    if (missing.length) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }, { cancelRefetch: stoppedBatch });
+  }, [issueId, observedRuns, observedRequestComments, commentsById, queryClient, linkedRunMetaById, conversationMode]);
   const [stoppedRunIds, setStoppedRunIds] = useState(() => new Set<string>());
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null);
   useEffect(() => {
@@ -3257,7 +3274,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // comments and ACKs arrived may choose a different slot on another device.
   const { continuousReplyPlacements, replyPlacementByCommentId } = useMemo(() => {
     const replyPlacementByCommentId = new Map<string, { segmentIndex: number; atMs: number }>();
-    const placements = new Map<string, { bySegment: Map<number, string[]> }>();
+    const placements = new Map<string, { bySegment: Map<number, string[]>; stoppedEndingId?: string }>();
     const authoredByKey = new Map<string, Extract<TranscriptEntry, { kind: "assistant" }>>();
     const authoredSlotsByRun = new Map<string, Map<string, number>>();
     for (const [runId, entries] of transcriptByRun) {
@@ -3310,7 +3327,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // A saved answer needs no transcript wait: the server already supplies
       // its owner. Timeout, Stop and recovery therefore cannot change it.
       // A saved receipt may enrich already-authored text, never relocate it.
-      const segmentIndex = (itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined) ?? questionSlot ?? 0;
+      // A stopped turn's marker (or cut block) has no answered question.
+      // Before its transcript arrives, keep it after the last joined input.
+      const ending = placements.get(runId)?.stoppedEndingId === commentId;
+      const segmentIndex = ending ? slots.length :
+        (itemId ? authoredSlotsByRun.get(runId)?.get(itemId) : undefined) ?? questionSlot ?? 0;
       const nativeAnswer = itemId ? authoredByKey.get(`native-final:${runId}:${itemId}`) : undefined;
       const authoredMs = nativeAnswer ? toMs(nativeAnswer.firstSeenAt ?? nativeAnswer.ts) : 0;
       const atMs = authoredMs || (segmentIndex === 0 ? openingMs : (slots[segmentIndex - 1]?.atMs ?? toMs(comment?.createdAt)));
@@ -3330,6 +3351,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const reply = value as { questionCommentIds?: unknown; commentId?: unknown };
         if (!Array.isArray(reply.questionCommentIds) || typeof reply.commentId !== "string" ||
           (commentsById.has(reply.commentId) && replyRunId(commentsById.get(reply.commentId)) !== run.runId)) continue;
+        if (run.resultJson?.personStop && itemId.startsWith(`native-final:${run.runId}:`)) {
+          const ending = stoppedEndingId(run.resultJson);
+          if (ending && ending !== reply.commentId) placementForRun(run.runId).stoppedEndingId = ending;
+        }
         placeReply(reply.commentId, run.runId, itemId,
           reply.questionCommentIds.filter((id): id is string => typeof id === "string"));
       }
@@ -4984,6 +5009,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
+          stoppedWithReplies: conversationMode && Boolean(continuousReplyPlacements.get(source.id)?.stoppedEndingId),
           // A comment of unknown ownership (deleted, with no recorded source) may carry any final: keep them all hidden.
           unsavedNativeFinalIds: answerMatches.unknownCarrier ? [] :
             segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),

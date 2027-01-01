@@ -58,7 +58,7 @@ import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-ta
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
-import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
+import { acknowledgedSteering, hasPiStopForTurn } from "../native-runtime/native-steered-chat-replies.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -691,15 +691,8 @@ export async function recordRunPresentationDecision(db: Db, input: RunPresentati
 
 function hasConfirmedPiPersonStop(run: Pick<Run, "runtimeMode" | "status" | "runnerProfileJson" | "resultJson">, turnId: string) {
   const provider = parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider);
-  const stop = parseObject(run.resultJson?.personStop);
-  const interrupt = parseObject(stop.interrupt);
   return run.runtimeMode === "native" && run.status === "succeeded" && provider.kind === "pi_rpc" &&
-    run.resultJson?.startupCancellation == null && run.resultJson?.[RUN_CONTENT_DELETED_MARKER] == null &&
-    readNonEmptyString(stop.requestedAt) !== null &&
-    // The single-process route has only the press mark; the emitted marker
-    // proves the interrupt landed. Where an attempt is recorded, bind its turn too.
-    (stop.interrupt == null || (interrupt.turnId === turnId &&
-      (interrupt.state === "acknowledged" || (interrupt.state === "pending" && readNonEmptyString(interrupt.dispatchedAt) !== null))));
+    hasPiStopForTurn(run.resultJson, turnId);
 }
 
 function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision, commentId: string | null): RunPresentationDecision {
@@ -1352,7 +1345,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           presentationDecision.sourceEventId === candidate.sourceEventId &&
           hasConfirmedPiPersonStop(livenessRun, candidate.turnId) ? candidate : null;
         let presentationDecisionRecorded = false;
-        if (issueId && !skipRunIssueComment && !stopMarker && livenessRun.runtimeMode === "native" &&
+        if (issueId && !skipRunIssueComment && livenessRun.runtimeMode === "native" &&
             livenessRun.status === "succeeded" && isConversation(issueContext) && !externalChatPresentationContext &&
             acknowledgedSteering(livenessRun.resultJson).length) {
           const scope = { companyId: livenessRun.companyId, issueId, runId: livenessRun.id };

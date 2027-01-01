@@ -16,6 +16,21 @@ A saved hold with unconfirmed termination produces an error rather than a
 success claim. The cancellation dialog requires a valid preview and excludes
 terminal tasks. Resume/restore retain the optional wake-agents checkbox.
 
+## Stopping a native Pi chat
+
+When another message joins a reply, Stop keeps the answers the agent already
+finished, in order, above the stopped footer. An interrupted paragraph stays
+visible. Neither that paragraph nor the Stop marker counts as an answer.
+Activity stays available under its disclosure. Reloading reads the same saved
+answers; a later turn does not get the answered messages as new work.
+
+With the Runner built, run the desktop and phone flow against the local
+provider fixture:
+
+```sh
+pnpm exec playwright test --config tests/e2e/playwright-stopped-replies.config.ts
+```
+
 ## Resume and execution recovery
 
 Resume releases a hold. Work the pause interrupted is re-dispatched once
