@@ -346,7 +346,7 @@ export async function restartedServer(name: string) {
     await close();
     throw error;
   }
-  return { db, store, start, kill, stop: () => end("SIGTERM"), isReady: () => server?.ready === true, task, close,
+  return { db, store, start, kill, stop: () => end("SIGTERM"), isReady: () => server?.ready === true, task, close, api,
     /** The provider ends no turn from here on, until `false`. */
     holdTurns: (hold: boolean) => hold ? writeFile(join(root, "hold"), "") : rm(join(root, "hold"), { force: true }),
     /** Each turn adds a file of this size to the conversation's save. */
