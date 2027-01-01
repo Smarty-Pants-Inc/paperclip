@@ -743,7 +743,8 @@ it("captures the current task broker file once per invocation and never falls ba
 // running. The replacement broker is published to broker.json a few seconds later.
 // An HTTP/2 gateway can outlive its controller and answer 503 instead of refusing.
 // The replacement file can also be read while it is only partly written.
-it.each(["closed port", "bridge unavailable", "partly written broker file"])(
+// Fork: a sandbox's own gateway can answer 502 'fetch failed' while nobody is behind it.
+it.each(["closed port", "bridge unavailable", "nobody behind the gateway", "partly written broker file"])(
   "waits for a replacement task broker instead of running without credentials (%s)", async (outage) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-outage-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -751,13 +752,14 @@ it.each(["closed port", "bridge unavailable", "partly written broker file"])(
   await mkdir(bin); await mkdir(real);
   await writeFile(path.join(bin, "gh"), githubLauncherSource({ brokerFile: true }), { mode: 0o700 });
   await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  const nobody = outage === "nobody behind the gateway";
   const stopped = createServer((_req, res) => {
-    res.writeHead(503, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: "bridge_unavailable" }));
+    res.writeHead(nobody ? 502 : 503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: nobody ? "fetch failed" : "bridge_unavailable" }));
   });
   await new Promise<void>(resolve => stopped.listen(0, "127.0.0.1", resolve));
   const stoppedUrl = `http://127.0.0.1:${(stopped.address() as { port: number }).port}`;
-  if (outage === "bridge unavailable") cleanups.push(() => new Promise<void>(resolve => stopped.close(() => resolve())));
+  if (outage === "bridge unavailable" || nobody) cleanups.push(() => new Promise<void>(resolve => stopped.close(() => resolve())));
   else await new Promise<void>(resolve => stopped.close(() => resolve()));
   const replacement = createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
@@ -804,7 +806,31 @@ it.each(["removed", "emptied"])("stops waiting for an unreachable task broker on
   expect(Date.now() - started).toBeLessThan(10_000);
 }, 20_000);
 
-it.each([401, 403])("does not wait when the task broker denies the capability (%s)", async (status) => {
+// Fork: the server is there and says that it can't give the credentials. No newer server comes for that, so the wait is shorter.
+it("waits less for a server that answers that it has no credentials", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-answered-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real");
+  await mkdir(bin); await mkdir(real);
+  const source = githubLauncherSource({ brokerFile: true }), quick = source.replace("Date.now() + 60000", "Date.now() + 3000");
+  expect(quick).not.toBe(source);
+  await writeFile(path.join(bin, "gh"), quick, { mode: 0o700 });
+  await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
+  const server = createServer((_req, res) => { res.writeHead(503); res.end(JSON.stringify({ error: "GitHub credentials unavailable" })); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  await writeFile(path.join(bin, "broker.json"), JSON.stringify({ url, token: "answered-run" }));
+  const started = Date.now();
+  const result = await exec(path.join(bin, "gh"), [], { env: { ...process.env, PATH: `${bin}:${real}:${process.env.PATH}` } });
+  expect(result.stdout).toBe("anonymous");
+  expect(result.stderr).toContain("broker_response_unavailable (HTTP 503: GitHub credentials unavailable)");
+  expect(Date.now() - started).toBeGreaterThan(2_500);
+  expect(Date.now() - started).toBeLessThan(15_000);
+}, 20_000);
+
+// Fork: 502 is the bridge's own answer with another reason, so nothing would change by waiting.
+it.each([401, 403, 502])("does not wait when the task broker denies the capability or answers an error of its own (%s)", async (status) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-task-github-denied-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const bin = path.join(root, "managed"), real = path.join(root, "real");
@@ -812,7 +838,11 @@ it.each([401, 403])("does not wait when the task broker denies the capability (%
   await writeFile(path.join(bin, "gh"), githubLauncherSource({ brokerFile: true }), { mode: 0o700 });
   await writeFile(path.join(real, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.GH_TOKEN || "anonymous");\n', { mode: 0o700 });
   let requests = 0;
-  const server = createServer((_req, res) => { requests++; res.writeHead(status); res.end(); });
+  const server = createServer((_req, res) => {
+    requests++;
+    res.writeHead(status);
+    res.end(status === 502 ? JSON.stringify({ error: "the request could not be read" }) : undefined);
+  });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -820,7 +850,7 @@ it.each([401, 403])("does not wait when the task broker denies the capability (%
   const started = Date.now();
   const result = await exec(path.join(bin, "gh"), [], { env: { ...process.env, PATH: `${bin}:${real}:${process.env.PATH}` } });
   expect(result.stdout).toBe("anonymous");
-  expect(result.stderr).toContain("capability_rejected");
+  expect(result.stderr).toContain(status === 502 ? "broker_response_unavailable (HTTP 502" : "capability_rejected");
   expect(requests).toBe(1);
   expect(Date.now() - started).toBeLessThan(3000);
 });
