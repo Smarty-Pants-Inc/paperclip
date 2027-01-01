@@ -60,6 +60,7 @@ import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace,
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
+import { traceRequester } from "./agent-trace-setting.fork.js";
 import { isLostSave, isUnreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
@@ -502,9 +503,7 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
-import {
-  providerTraceStore,
-} from "./provider-trace-store.js";
+import { providerTraceStore } from "./provider-trace-store.js";
 import { getServerAdapter, runningProcesses } from "../adapters/index.js";
 
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
@@ -2890,31 +2889,7 @@ export function heartbeatService(
       delete context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
       delete context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
       if (providerTraceRequested) {
-        if (context.providerTraceRequestSource === "agent_debug_setting") {
-          try {
-            await logActivity(db, {
-              companyId: run.companyId,
-              actorType: "system",
-              actorId: "system",
-              agentId: run.agentId,
-              runId: run.id,
-              action: "provider_trace.capture_requested",
-              entityType: "heartbeat_run",
-              entityId: run.id,
-              details: {
-                mode: "raw",
-                source: "agent_debug_setting",
-                retentionHours: 24,
-                maxBytes: 64 * 1024 * 1024,
-              },
-            });
-          } catch (error) {
-            logger.warn(
-              { error, runId: run.id },
-              "provider trace capture audit could not be recorded",
-            );
-          }
-        }
+        const requestedBy = readNonEmptyString(context.providerTraceRequestedBy);
         try {
           providerTraceCapture = await traceStore.prepare({
             assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
@@ -2923,14 +2898,13 @@ export function heartbeatService(
             provider:
               readNonEmptyString(parseObject(agent.adapterConfig).provider) ??
               agent.adapterType,
-            requestedBy:
-              readNonEmptyString(context.providerTraceRequestedBy) ??
-              "local-admin",
+            requestedBy: requestedBy ?? "local-admin",
+            activity: { agentId: run.agentId, fromSetting: !traceRequester(context) },
           });
         } catch (error) {
           logger.warn(
             { error, runId: run.id },
-            "provider trace sidecar could not be prepared",
+            "provider trace could not be opened; continuing the run without capture",
           );
         }
       }

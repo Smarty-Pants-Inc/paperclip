@@ -1,5 +1,6 @@
+import { adoptCommentTraces, personTraceRequest } from "../lib/comment-trace.fork.js";
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
@@ -114,7 +115,7 @@ export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: st
 
 /** Give the run's opening back as one normal deferred request (the run consumed its own wake). */
 async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentIds: string[]; userId: string;
-  now: Date; extra?: Record<string, unknown> }) {
+  runContext: unknown; now: Date; extra?: Record<string, unknown> }) {
   const { issueId, commentIds } = input, commentId = commentIds.at(-1)!;
   const [wake] = await tx.insert(agentWakeupRequests).values({
     companyId: input.companyId, agentId: input.agentId, source: "on_demand", triggerDetail: "manual",
@@ -122,7 +123,7 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      commentId, wakeCommentId: commentId, wakeCommentIds: commentIds,
+      commentId, wakeCommentId: commentId, wakeCommentIds: commentIds, ...await personTraceRequest(tx, input.companyId, input.runContext, commentIds),
     } },
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
@@ -150,13 +151,20 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
 }
 
 /** Put these messages on a request that still waits, beside the ones it has, in the order the person sent them. Null when it waits no longer. */
-async function addToWaitingWake(tx: Tx, input: { companyId: string; issueId: string; wakeId: string; commentIds: string[]; now: Date }) {
+async function addToWaitingWake(tx: Tx, input: { companyId: string; issueId: string; wakeId: string; commentIds: string[]; runContext?: unknown; now: Date }) {
   const [into] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.wakeId), eq(agentWakeupRequests.companyId, input.companyId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"))).for("update");
   if (!into) return null;
   const ids = await inSavedOrder(tx, input.companyId, input.issueId, [...queuedCommentIdsFromWakePayload(into.payload), ...input.commentIds]);
-  await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(record(into.payload), ids), updatedAt: input.now })
+  const payload = withQueuedCommentIdsInWakePayload(record(into.payload), ids);
+  if (input.runContext) {
+    const trace = await personTraceRequest(tx, input.companyId, input.runContext, ids);
+    if (trace.providerTraceRequestedBy) {
+      payload[DEFERRED_WAKE_CONTEXT_KEY] = adoptCommentTraces(record(payload[DEFERRED_WAKE_CONTEXT_KEY]), [trace], ids);
+    }
+  }
+  await tx.update(agentWakeupRequests).set({ payload, updatedAt: input.now })
     .where(and(eq(agentWakeupRequests.id, into.id), eq(agentWakeupRequests.companyId, input.companyId)));
   return into.id;
 }
@@ -279,16 +287,18 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       let wakeId: string | null = null;
       const mergeInto = scope.mergeIntoWakeId ?? cardWake.get(String(hold.cardId)) ?? null;
       if (mergeInto) {
-        const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
+        const [message] = await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         // In the order the person sent them: the run's record of held input is a JSON object, whose keys are not in that order.
-        if (message) wakeId = await addToWaitingWake(tx, { companyId: scope.companyId, issueId: issueId!, wakeId: mergeInto, commentIds: [commentId], now });
+        if (message) wakeId = await addToWaitingWake(tx, { companyId: scope.companyId, issueId: issueId!, wakeId: mergeInto, commentIds: [commentId],
+          runContext: message.authorUserId && message.authorUserId === record(hold.opening).userId ? run.contextSnapshot : null, now });
       }
       if (!wakeId && record(hold.opening).userId) {
-        const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
-          eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
+        const [message] = await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId }).from(issueComments).where(and(
+          eq(issueComments.id, commentId), eq(issueComments.issueId, issueId!), eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         if (message) wakeId = await releaseOpening(tx, { companyId: scope.companyId, agentId: run.agentId, runId: run.id, issueId: issueId!,
-          commentIds: [commentId], userId: String(record(hold.opening).userId), now, extra });
+          commentIds: [commentId], userId: String(record(hold.opening).userId),
+          runContext: message.authorUserId === record(hold.opening).userId ? run.contextSnapshot : null, now, extra });
       } else if (!wakeId && typeof hold.queueId === "string") {
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }
@@ -594,13 +604,13 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     }
     if (returned.length) {
       const { issueId, userId } = opening!, together = wakes.get(userId);
-      const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: returned, now })
-        : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now });
+      const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: returned, runContext: run.contextSnapshot, now })
+        : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, runContext: run.contextSnapshot, now });
       for (const commentId of returned) released[commentId] = { wakeId, at: now.toISOString() };
       done.push(...returned);
     }
     if (answered.length) {
-      const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId: opening!.issueId, commentIds: answered, userId: opening!.userId, now });
+      const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId: opening!.issueId, commentIds: answered, userId: opening!.userId, runContext: run.contextSnapshot, now });
       for (const commentId of answered) released[commentId] = { wakeId, at: now.toISOString() };
       done.push(...answered);
     }

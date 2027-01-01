@@ -1,3 +1,4 @@
+import { personTraceRequest } from "../lib/comment-trace.fork.js";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, budgetPolicies, issueComments, issues, type Db } from "@paperclipai/db";
 import { isAntigravityAgent } from "./antigravity-swarm-refusal.js";
@@ -157,6 +158,8 @@ export async function saveUndeliveredUserComments(db: Db, input: {
   executionWait?: Record<string, unknown>;
   reopenAgentClosedDone?: boolean;
   explicitResumeCommentIds?: readonly string[];
+  /** The context of the run that gives these comments back. A trace that a person asked for on it stays with them. */
+  runContext?: unknown;
 }): Promise<string | null> {
   if (input.commentIds.length === 0) return null;
   let publication: ActivityPublication | undefined;
@@ -212,7 +215,8 @@ export async function saveUndeliveredUserComments(db: Db, input: {
         ...resumeIntent,
         ...(input.executionWait ? { executionWait: input.executionWait } : {}),
         [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
-          source: "issue.comment", wakeCommentIds: remaining, wakeCommentId: latest, ...resumeIntent, ...swarmMarker } }, remaining),
+          source: "issue.comment", wakeCommentIds: remaining, wakeCommentId: latest, ...resumeIntent, ...swarmMarker,
+          ...await personTraceRequest(tx, input.companyId, input.runContext, remaining) } }, remaining),
     }).returning({ id: agentWakeupRequests.id });
     if (saved && issue.status === "done" && input.reopenAgentClosedDone) {
       const { issueService } = await import("./issues.js");

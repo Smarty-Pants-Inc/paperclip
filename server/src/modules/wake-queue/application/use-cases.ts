@@ -1119,11 +1119,17 @@ export function createAdmitWakeBehindIssueExecution(deps: {
               : {}),
           });
 
+    // Carry the authenticated request to the run that will actually capture the trace.
+    const deferredContext = manualUserWakeActorId &&
+      input.contextSnapshot.providerTraceRequestedBy === manualUserWakeActorId &&
+      parseObject(input.contextSnapshot.debug).providerTrace === "raw"
+      ? { ...input.contextSnapshot, providerTraceRequestSource: "deferred_user" }
+      : input.contextSnapshot;
     if (existingDeferred && !existingDeferred.payload?.interactionId && !existingDeferred.deferredContext.interactionId) {
       const mergedDeferredContext = withMergedWakeReasons(
         deps.helpers.mergeCoalescedContextSnapshot(
           existingDeferred.deferredContext,
-          input.contextSnapshot,
+          deferredContext,
           {
             preserveExistingInteractionContinuation: true,
           },
@@ -1171,7 +1177,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     const deferredPayload = {
       ...(input.payload ?? {}),
       issueId: input.issueId,
-      [DEFERRED_WAKE_CONTEXT_KEY]: input.contextSnapshot,
+      [DEFERRED_WAKE_CONTEXT_KEY]: deferredContext,
     };
     await deps.writer.insertNewDeferredWake({
       companyId: input.companyId,

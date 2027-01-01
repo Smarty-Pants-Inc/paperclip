@@ -1,3 +1,4 @@
+import { personTraceRequest } from "../lib/comment-trace.fork.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
@@ -635,7 +636,7 @@ async function retainAllowedMessages(tx: Executor, run: Run, issueId: string, al
       const actorType = actorAgentId ? "agent" : comment.authorUserId ? "user" : "system";
       const actorId = actorAgentId ?? comment.authorUserId;
       const context = { issueId, taskId: issueId, wakeReason: "issue_commented", source: "interaction.permission_recheck",
-        wakeCommentId: commentId, wakeCommentIds: [commentId] };
+        wakeCommentId: commentId, wakeCommentIds: [commentId], ...await personTraceRequest(tx, run.companyId, run.contextSnapshot, [commentId]) };
       const payload = withPluginInteractionOrigin(undefined, () =>
         withInteractionDeliveryOrigin({ issueId, commentId, _paperclipWakeContext: context }, actorType, actorId));
       const wakeId = randomUUID();

@@ -11,6 +11,8 @@ import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { failedTurnStaysUnsaved } from "../native-runtime/ended-turn-unsaved.fork.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
+import { recheckCommentTrace } from "../../lib/comment-trace.fork.js";
+import { agentTraceRequest, contextWithAgentTraceSetting } from "../agent-trace-setting.fork.js";
 import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
@@ -970,6 +972,19 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   "issue_recovery_action_restored",
 ]);
 
+
+// Read the setting in the claim UPDATE for automatic successors or if filtering
+// removed the personal request. Ordinary starts need no additional lookup.
+function traceContextAtClaim(run: HeartbeatRun, commentContext?: Record<string, unknown>) {
+  const lostRequest = commentContext && run.contextSnapshot?.providerTraceRequestedBy && !commentContext.providerTraceRequestedBy;
+  const successor = run.invocationSource === "automation" && run.triggerDetail === "system" &&
+    (run.scheduledRetryReason || (run.retryOfRunId && run.contextSnapshot?.retryReason));
+  if (run.startedAt || (!lostRequest && !successor)) return commentContext;
+
+  const base = commentContext ? sql`${JSON.stringify(commentContext)}::jsonb` : heartbeatRuns.contextSnapshot;
+  return contextWithAgentTraceSetting(base, run.agentId, { id: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId },
+    sql`${heartbeatRuns.startedAt} is not null`);
+}
 
 export function shouldRequireIssueCommentForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
@@ -2987,6 +3002,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
+                    contextSnapshot: traceContextAtClaim(lockedRun),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -3069,6 +3085,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // For a configuration supersession, leave the wake to the dispatch fence.
               const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
               const bindIssueExecution = Boolean(issueId && issueClaim.ownsIssue);
+              const claimContext = await recheckCommentTrace(tx, run.companyId,
+                withQueuedCommentIdsInRunContext(lockedRun.contextSnapshot, liveIds));
               await Promise.all([
                 notifyChatRunMilestones(tx, { companyId: run.companyId, issueId }),
                 bindIssueExecution ? notifyStatusCardIssueChange(tx, run.companyId) : Promise.resolve(),
@@ -3096,9 +3114,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
-                    contextSnapshot: withQueuedCommentIdsInRunContext(
-                      lockedRun.contextSnapshot,
-                      liveIds,
+                    contextSnapshot: traceContextAtClaim(
+                      lockedRun,
+                      claimContext,
                     ),
                     updatedAt: claimedAt,
                   })
@@ -3187,6 +3205,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             const claimValues = {
               status: "running",
+              contextSnapshot: traceContextAtClaim(run),
               runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${ordinaryProfilePatchJson}::jsonb`,
               ...legacyControllerClaim(run.runtimeMode),
               responsibleUserId,
@@ -5567,17 +5586,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const agentDebug = parseObject(parseObject(agent.runtimeConfig).debug);
     const runDebug = parseObject(enrichedContextSnapshot.debug);
-    if (
-      agentDebug.providerTrace === "raw" &&
-      runDebug.providerTrace !== "raw"
-    ) {
-      enrichedContextSnapshot.debug = {
-        ...runDebug,
-        providerTrace: "raw",
-      };
-      enrichedContextSnapshot.providerTraceRequestedBy = `agent:${agent.id}:debug-setting`;
-      enrichedContextSnapshot.providerTraceRequestSource =
-        "agent_debug_setting";
+    if (agentDebug.providerTrace === "raw" && runDebug.providerTrace !== "raw") {
+      enrichedContextSnapshot.debug = { ...runDebug, providerTrace: "raw" };
+      Object.assign(enrichedContextSnapshot, agentTraceRequest(agent.id));
     }
 
     // Automatic signals are replaceable; user input and interaction delivery

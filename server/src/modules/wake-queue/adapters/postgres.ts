@@ -124,6 +124,7 @@ import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
 import { overruledAgentDirectionWake } from "../../../services/agent-direction.fork.js";
+import { contextWithAgentTraceSetting } from "../../../services/agent-trace-setting.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -344,7 +345,8 @@ type IssueRunSeed = Omit<typeof heartbeatRuns.$inferInsert, "resultJson"> & {
 
 /** Both fresh admission and release hold the task lock. Answer custody is independent
  * of the comment batch: even an exact interrupt can take all of this person's answers. */
-async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerContinuation) {
+async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerContinuation,
+  deferredAgent?: { id: string; companyId: string }) {
   const { companyId, agentId, contextSnapshot } = seed;
   const issueId = readNonEmptyString(contextSnapshot?.issueId);
   if (issueId && continuation?.retryId) {
@@ -377,7 +379,11 @@ async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerC
       };
     }
   }
-  const [run] = await tx.insert(heartbeatRuns).values(effectiveSeed).returning();
+  const [run] = await tx.insert(heartbeatRuns).values(deferredAgent ? {
+    ...effectiveSeed,
+    contextSnapshot: contextWithAgentTraceSetting(sql`${JSON.stringify(effectiveSeed.contextSnapshot)}::jsonb`,
+      deferredAgent.id, deferredAgent),
+  } : effectiveSeed).returning();
   if (issueId && run.retryOfRunId && !continuation) {
     await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, run.retryOfRunId);
   }
@@ -1060,7 +1066,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         responsibleUserId: input.responsibleUserId,
         sessionIdBefore: input.sessionBefore,
         continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
-      }, input.answerContinuation);
+      }, input.answerContinuation, input.deferredAgent);
 
       // `claimDeferredWakeForPromotion` already moved this row off
       // `deferred_issue_execution` inside this same transaction, so no

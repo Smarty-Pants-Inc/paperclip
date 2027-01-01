@@ -219,6 +219,7 @@ import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { authorizeAgentInboxRead, isAgentsResponsibleUser, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { userTraceRequest } from "../lib/comment-trace.fork.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -7815,10 +7816,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           ? { resumeIntent: true }
           : {}),
         ...(req.body.debug?.providerTrace === "raw"
-          ? {
-              debug: { providerTrace: "raw" },
-              providerTraceRequestedBy: req.actor.userId ?? "local-admin",
-            }
+          ? userTraceRequest(req.actor.userId ?? "local-admin", wakePayload)
           : {}),
       },
     });
@@ -7841,23 +7839,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       entityId: run.id,
       details: { agentId: id },
     });
-    if (req.body.debug?.providerTrace === "raw") {
-      await logActivity(db, {
-        companyId: agent.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: run.id,
-        action: "provider_trace.capture_requested",
-        entityType: "heartbeat_run",
-        entityId: run.id,
-        details: {
-          mode: "raw",
-          retentionHours: 24,
-          maxBytes: 64 * 1024 * 1024,
-        },
-      });
-    }
 
     // Permission to wake a peer is not permission to read its saved session or dispatch context.
     res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
@@ -8019,9 +8000,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       contextSnapshot.forceFreshSession = true;
     }
     if (providerTraceRequested) {
-      contextSnapshot.debug = { providerTrace: "raw" };
-      contextSnapshot.providerTraceRequestedBy =
-        req.actor.userId ?? "local-admin";
+      Object.assign(contextSnapshot, userTraceRequest(req.actor.userId ?? "local-admin", body.payload));
       if (body.reason === "rerun_with_provider_trace") {
         contextSnapshot.resumeIntent = true;
       }
@@ -8069,23 +8048,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       entityId: run.id,
       details: { agentId: id },
     });
-    if (providerTraceRequested) {
-      await logActivity(db, {
-        companyId: agent.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: run.id,
-        action: "provider_trace.capture_requested",
-        entityType: "heartbeat_run",
-        entityId: run.id,
-        details: {
-          mode: "raw",
-          retentionHours: 24,
-          maxBytes: 64 * 1024 * 1024,
-        },
-      });
-    }
 
     res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   });

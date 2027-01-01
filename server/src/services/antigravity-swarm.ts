@@ -458,7 +458,7 @@ async function queueCommentsTheSwarmDoesNotSend(db: Db, input: {
   const owed = others.filter(id => !waiting.has(id));
   if (owed.length === 0) return;
   await saveUndeliveredUserComments(db, { companyId: input.companyId, issueId: input.issueId, agentId: input.agent.id,
-    commentIds: owed, allowedStatuses: ["backlog", "todo", "in_progress", "in_review", "blocked"] });
+    commentIds: owed, allowedStatuses: ["backlog", "todo", "in_progress", "in_review", "blocked"], runContext: input.context });
 }
 
 /** The user comment ids this run's wake carries (its stored context and the wake's own), in order. */

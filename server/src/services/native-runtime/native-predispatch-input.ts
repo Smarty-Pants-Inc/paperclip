@@ -1,3 +1,4 @@
+import { personTraceRequest } from "../../lib/comment-trace.fork.js";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
@@ -505,7 +506,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       const batch = remaining.filter(comment => !stopper || comment.author === author);
       const input = batch.map(comment => comment.id);
       const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
-        wakeReason: "issue_commented", forceFreshSession: false,
+        wakeReason: "issue_commented", forceFreshSession: false, ...await personTraceRequest(tx, scope.companyId, contextSnapshot, input),
         ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
       }, input);
       await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,

@@ -1,3 +1,4 @@
+import { mergeCommentTraces } from "../../lib/comment-trace.fork.js";
 import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
@@ -2101,6 +2102,7 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
@@ -2132,6 +2134,7 @@ export function mergeCoalescedContextSnapshot(
     merged.refreshTools = true;
   }
   const mergedCommentIds = mergeWakeCommentIds(existing, incoming);
+  mergeCommentTraces(merged, incoming, existing, mergedCommentIds);
   if (mergedCommentIds.length > 0) {
     const latestCommentId = mergedCommentIds[mergedCommentIds.length - 1];
     merged[WAKE_COMMENT_IDS_KEY] = mergedCommentIds;
