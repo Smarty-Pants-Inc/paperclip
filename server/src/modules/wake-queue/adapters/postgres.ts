@@ -66,7 +66,7 @@ import { carryPermissionToNextRun } from "../../../services/unstarted-run-permis
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { automaticReviewWakeSql, isAutomaticReviewWake } from "../../../services/chat-channels/github/waiting-review.js";
-import { pendingHeldReview } from "../../../services/held-github-review.js";
+import { pendingHeldReview, separateReviewComments } from "../../../services/held-github-review.js";
 import { isRefusedBeforeItStarted, isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -503,6 +503,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
           && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
         const candidate = toDeferredWakeCandidate(row);
+        // Native Stop splits these during recovery. A process can instead exit
+        // successfully after a refusal, leaving promotion to the normal drain.
+        if (run.status === "succeeded" && row.idempotencyKey?.startsWith("chat-inbound:") &&
+            candidate.queuedCommentIds.length > 1 && await isAutomaticReviewWake(tx, companyId, row.id)) {
+          await separateReviewComments(tx, { companyId, issueId, agentId: row.agentId }, { id: row.id, siblings: [row.id] }, new Date());
+          continue;
+        }
         // A review closes its task, not the independent input that waited for it.
         if (task?.status === "done" && run.status === "succeeded" && run.wakeupRequestId && run.agentId === row.agentId &&
             (candidate.deferredContextSeed.approvalId || candidate.deferredContextSeed.completedChildIssueId ||
@@ -1739,7 +1746,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId },
+      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId, reviewComment },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1751,9 +1758,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-            // An automatic review can be retired independently of everything behind it.
-            sql`not (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
-              and ${automaticReviewWakeSql(sql`${agentWakeupRequests.companyId}`, sql`${agentWakeupRequests.id}`)})`,
+            // Only a board comment with its own receipt can accompany a
+            // parked successor. It must not overwrite an approval or child report.
+            sql`(coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+              and ${automaticReviewWakeSql(sql`${agentWakeupRequests.companyId}`, sql`${agentWakeupRequests.id}`)})
+              = ${reviewComment === true}`,
             // Fork: don't merge later input into the chosen review during release.
             sql`(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,savedInputFreshContinuation}' is null
               or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,

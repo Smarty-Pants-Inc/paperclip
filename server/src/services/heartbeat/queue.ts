@@ -8014,8 +8014,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Local comments leave their own recoverable receipt even when they join.
             const automaticReview = holder.wakeupRequestId && readWakeChatConversationId(holder.contextSnapshot) &&
               await isAutomaticReviewWake(tx as unknown as Db, issue.companyId, holder.wakeupRequestId);
-            const separate = automaticReview && (holder.status !== "queued" || receiptRequest || !wakeCommentId ||
-              !["issue_commented", "issue_comment_mentioned", "issue_reopened_via_comment"].includes(reason ?? ""));
+            // A board comment behind a running review has an independent receipt
+            // even when it joins the next review. Native Stop returns it under the task lock.
+            const reviewComment = Boolean(automaticReview && holder.status === "running" && replyUser &&
+              !receiptRequest && reason === "issue_commented");
+            const separate = automaticReview && !reviewComment && (holder.status !== "queued" || receiptRequest ||
+              !wakeCommentId || !["issue_commented", "issue_comment_mentioned", "issue_reopened_via_comment"].includes(reason ?? ""));
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -8045,6 +8049,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
               answersAnotherPerson,
+              reviewComment,
               // A run holding one person's input, or leaving messages for their own turns after a crash:
               // keep the same author boundary here as when fresh-issue-run takes the waiting messages.
               onePersonAuthorId: replyUser && (keepsAuthorsApart || keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true

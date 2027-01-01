@@ -977,6 +977,7 @@ export type AdmitWakeBehindIssueExecutionInput = {
   onePersonAuthorId?: string | null;
   /** The task answers an outside chat and its active run still waits for another person: this wake must not join it. */
   answersAnotherPerson?: boolean;
+  reviewComment?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1114,6 +1115,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
             ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
+            ...(input.reviewComment ? { reviewComment: true } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {
