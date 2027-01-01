@@ -238,6 +238,21 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     await inReviewBothHeard(s, first, person === "a second" ? s.second : s.first);
   }, LIMIT);
 
+  boxIt("an agent's comment that came back behind its own person's is heard once, also when it is put into that person's running turn", async () => {
+    const s = await review();
+    await inReviewBothHeard(s, "the person", s.first, async () => {
+      await s.stage.box!.hold("answer");
+      await expect.poll(async () => {
+        if (!(await s.nextRuns()).length) { await s.pass(); await s.later(0.5); }
+        return (await s.newTurns()).length;
+      }, { timeout: 240_000 }).toBe(1);
+      await s.offersWhatWaits();
+      expect(await s.putIntoATurn(WORDS), "the agent's words are in the running turn").toBe(1);
+      await s.stage.box!.release("answer");
+    });
+    expect((await s.nextRuns()).length, "and need no run of their own").toBe(1);
+  }, LIMIT);
+
   boxIt.each(again)("two writers whose comments the run carried are each heard once, in a run for each (%i)", async () => {
     const s = await review();
     let theirs = { id: "" };

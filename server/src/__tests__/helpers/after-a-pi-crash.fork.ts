@@ -419,8 +419,10 @@ export async function crashScene(stage: Stage) {
       // A later turn of the same conversation gets no such words, only what is new in it. It counts when it was started for this comment.
       turn.text.includes("paperclip.native-continuation.v1") && JSON.stringify(began[place]?.contextSnapshot?.wakeCommentIds) === JSON.stringify([comment.id])
         && new RegExp(`"id\\\\*":\\\\*"${comment.id}`).test(turn.text) ? 1 : 0), 0)
-    + (await stage.steers()).slice(knownSteers).filter(steer => steer.text.includes(words)).length;
+    + await putIntoATurn(words);
   };
+  /** How often these words were put into a turn that was running. */
+  const putIntoATurn = async (words: string) => (await stage.steers()).slice(knownSteers).filter(steer => steer.text.includes(words)).length;
 
   /** Each conversation of the task has one save that counts. */
   const currentSaves = () => db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.status, "current"))).orderBy(asc(nativeHarnessBackups.createdAt));
@@ -482,7 +484,7 @@ export async function crashScene(stage: Stage) {
   const questions = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId)).orderBy(asc(issueThreadInteractions.createdAt)));
 
   return { stage, db, companyId, issueId, agentId, heartbeat, first: people, second, as, board, ok, says, colleagueSays, sets, wakes, runs, task, holds, cards, quiet, pass, steps, later, goesOn,
-    begins, crashes, fell, newTurns, nextRuns, heard, savedConversation, currentSaves, lastGoodSaveStands, pastOf, statuses, actsOnlyFor, answersFor, neverGoesOnFromTheFallen, marked, questions, answers, waitsAgain, wakesTheAgent, drains,
+    begins, crashes, fell, newTurns, nextRuns, heard, putIntoATurn, savedConversation, currentSaves, lastGoodSaveStands, pastOf, statuses, actsOnlyFor, answersFor, neverGoesOnFromTheFallen, marked, questions, answers, waitsAgain, wakesTheAgent, drains,
     /** The run's record as it is once the model has taken its turn. */
     aTurnHadBegun: async (runId: string) => { await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 9_000_000, eventType: "turn.started", stream: "system", level: "info", message: "The turn has begun.", payload: {} }); },
     /** The task's own pointer to its conversation and to the last run in it. */
@@ -591,7 +593,7 @@ export async function inReviewSecondPersonAfterwards(s: Scene) {
   await stayedInReview(s);
 }
 /** One run carries an agent's comment, written in a run for the first person, and a person's, and falls. */
-export async function inReviewBothHeard(s: Scene, first: "the agent" | "the person", person: Person) {
+export async function inReviewBothHeard(s: Scene, first: "the agent" | "the person", person: Person, whileATurnWorks?: () => Promise<unknown>) {
   let agents = { id: "" }, persons = { id: "" };
   await s.crashes(async () => {
     s.holdsStarts();
@@ -603,10 +605,13 @@ export async function inReviewBothHeard(s: Scene, first: "the agent" | "the pers
   });
   const fallen = await s.fallen();
   expect([fallen.contextSnapshot?.wakeCommentIds, fallen.responsibleUserId], "the fallen run carried both, for that person").toEqual([first === "the agent" ? [agents.id, persons.id] : [persons.id, agents.id], person.id]);
+  await whileATurnWorks?.();
   await s.goesOn(30);
   const runs = await s.nextRuns(), story = await s.story();
-  // The agent's turn takes that person's message in as it begins: one start, and at the limit an hour it is the person's.
-  expect(runs.map(run => run.status), story).toEqual(first === "the agent" ? ["succeeded"] : ["succeeded", "succeeded"]);
+  // The agent's turn takes that person's message in as it begins: one start, and at the limit an hour it is the person's. After the person's turn
+  // the agent's comment has a run of its own, unless the server has put it into that turn while it worked, as it may with the same person's.
+  const own = first === "the agent" ? 1 : 2 - await s.putIntoATurn(WORDS);
+  expect(runs.map(run => run.status), story).toEqual(Array.from({ length: own }, () => "succeeded"));
   expect([await s.heard(agents, WORDS), await s.heard(persons, OTHER_WORDS)], story).toEqual([1, 1]);
   for (const run of runs) {
     expect(run.responsibleUserId, story).toBe(person.id);
