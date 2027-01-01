@@ -632,7 +632,7 @@ export async function buildExecutionContinuation(input: {
       .map(form => ({ whole: form === "bootstrap" ? bootstrap : delivered, history: run.opening && !run.cut ? readOpeningHistory(run.profile, form) : null }));
     const told = (id: string, revision: string) => forms.every(({ whole, history }) => whole[id] === revision
       || (!!history && (history.of === "snapshot" || !!ownDelta?.has(id)) && history.owed[id] !== revision
-        && !(history.cut[id] === revision && newestOfAPerson.has(id))));
+        && !(history.cut[id] === revision && newestOfAPerson.has(id) && history.settled?.[id] !== revision)));
     for (const prior of Array.isArray(run.envelope.messages) ? run.envelope.messages.map(object) : []) {
       if (typeof prior.id !== "string" || typeof prior.updatedAt !== "string") continue;
       if ((ownDelta && !replacedThread && !ownDelta.has(prior.id)) || told(prior.id, prior.updatedAt)) proven.set(prior.id, prior.updatedAt);

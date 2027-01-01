@@ -491,10 +491,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       ? continuationMessageRevisions((renderedContinuation as ExecutionContinuationEnvelope).messages ?? []) : {};
     // Fork: the messages each form was rendered from, and what it did with those it did not carry whole.
     const source = normalizePaperclipWakePayload(wakePayload)?.executionContinuation;
-    const historyOf = (of: OpeningHistory["of"], shown: ExecutionContinuationEnvelope["messages"] | undefined, noted: number, leftOutFollow = false) => {
+    const historyOf = (of: OpeningHistory["of"], shown: ExecutionContinuationEnvelope["messages"] | undefined, noted: number,
+      delta: { shortTurn?: boolean; settledIds?: readonly string[] } = {}) => {
       const messages = of === "snapshot" ? source?.messages : source?.resumeDelta?.messages;
       return source && Array.isArray(messages) && Array.isArray(shown)
-        ? openingHistory({ of, source: messages, shown, noted, leftOutFollow, continuation: source, fitsShortTurn, newestInShortTurn }) : null;
+        ? openingHistory({ of, source: messages, shown, noted, ...delta, continuation: source, fitsShortTurn, newestInShortTurn }) : null;
     };
     const boundedHistory = (of: OpeningHistory["of"], bounded: ExecutionContinuationEnvelope | null) =>
       historyOf(of, bounded?.messages, bounded?.coverage?.omitted?.messages ?? 0);
@@ -503,9 +504,10 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     let delivered: Record<string, string> = {};
     if (typeof resumePrompt === "string" && resumePrompt) {
       try {
-        const events = JSON.parse(resumePrompt) as { messages?: unknown; messagesWaiting?: number };
+        const events = JSON.parse(resumePrompt) as { messages?: unknown; messagesWaiting?: number; notComingWhole?: { messageIds: string[] } };
         delivered = Array.isArray(events.messages) ? continuationMessageRevisions(events.messages) : {};
-        history = historyOf("delta", events.messages as ExecutionContinuationEnvelope["messages"] | undefined, events.messagesWaiting ?? 0, true);
+        history = historyOf("delta", events.messages as ExecutionContinuationEnvelope["messages"] | undefined, events.messagesWaiting ?? 0,
+          { shortTurn: true, settledIds: events.notComingWhole?.messageIds });
       } catch {
         delivered = {};
       }
