@@ -1,6 +1,6 @@
-import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, not, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { alias, unionAll } from "drizzle-orm/pg-core";
-import { activityLog, companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { RemoteWorkspaceSnapshotRetentionConfig } from "../storage/config.js";
@@ -14,6 +14,8 @@ import { WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
+/** How long an unfinished upload that needs a base is kept before the operator is told, when its run saved nothing newer. */
+export const REMOTE_WORKSPACE_UNFINISHED_UPLOAD_MS = 90 * 86400_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS = 10 * 60_000;
@@ -84,9 +86,33 @@ const ACTIVE_SNAPSHOT_STATUSES = ["pending", "uploaded", "committed", "supersede
 const pinSource = alias(executionWorkspaceSnapshots, "retention_pin_source");
 const snapshot = executionWorkspaceSnapshots;
 
-function literalPinRow(row: Snapshot, sourceIssueId: string | null | undefined): PinRow {
+/**
+ * An unfinished save that names a base is a later build's. This build can't finish it, and its upload can hold the only copy
+ * of a file: a newer save of the same run may have been made while its sandbox lacked that file, or be lost itself. So only
+ * the operator's report lets it go. Without an upload there is nothing to keep once the run has ended. An upload is on record
+ * before its first byte is sent.
+ */
+const unfinishedUpload = (save: string) => `(${save}.base_snapshot_id is not null and ${save}.status in ('pending', 'uploaded')
+  and (${save}.object_key is not null or coalesce(${save}.metadata->'uploads', '[]'::jsonb) <> '[]'::jsonb
+    or exists (select 1 from heartbeat_runs run where run.id = ${save}.source_run_id and run.company_id = ${save}.company_id
+      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))))`;
+export const keptUnfinishedUpload = () => sql.raw(unfinishedUpload("execution_workspace_snapshots"));
+
+/** The operator was told that the upload goes. Written with the report, in one transaction. */
+const UPLOAD_REPORT = "unfinishedUploadReport";
+const unreportedUpload = sql.raw(`(${unfinishedUpload("execution_workspace_snapshots")}
+  and not coalesce(execution_workspace_snapshots.metadata ? '${UPLOAD_REPORT}', false))`);
+
+/** The failed operation of such a save holds the save and its base only until the save may go. */
+const operationOfEndedUpload = sql.raw(`exists (select 1 from execution_workspace_snapshots ended
+  where ended.company_id = workspace_operations.company_id and ended.execution_workspace_id = workspace_operations.execution_workspace_id
+    and ended.source_operation_id = workspace_operations.id and ended.base_snapshot_id is not null
+    and (ended.status = 'deleted' or ended.status in ('pending', 'uploaded', 'delete_requested')
+      and coalesce(ended.metadata ? '${UPLOAD_REPORT}', false)))`);
+
+function literalPinRow(row: Snapshot, sourceIssueId: string | null | undefined, exceptOperationId = abandonedUploadOperationId(row)): PinRow {
   return { companyId: sql`${row.companyId}::uuid`, id: sql`${row.id}::uuid`, workspaceId: sql`${row.executionWorkspaceId}::uuid`,
-    sourceOperationId: sql`${row.sourceOperationId}::uuid`, abandonedOperationId: sql`${abandonedUploadOperationId(row)}::text`,
+    sourceOperationId: sql`${row.sourceOperationId}::uuid`, abandonedOperationId: sql`${exceptOperationId}::text`,
     sourceIssueId: sourceIssueId ? sql`${sourceIssueId}::uuid` : sql`null::uuid`,
     importedChild: sql`${JSON.stringify([{ workspaceId: row.executionWorkspaceId, snapshotId: row.id }])}::jsonb` };
 }
@@ -113,7 +139,8 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
   or(inArray(workspaceOperations.status, ["running", "pending"]),
     sql`(${workspaceOperations.status} = 'failed' and ${workspaceOperations.metadata} ? 'lastFailure'
       and ${workspaceOperations.metadata}->'retiredSave' is null
-      and ${workspaceOperations.id}::text is distinct from ${row.abandonedOperationId})`,
+      and ${workspaceOperations.id}::text is distinct from ${row.abandonedOperationId}
+      and not ${operationOfEndedUpload})`,
     sql`(${workspaceOperations.metadata}->'saveWork'->>'schema' = 'paperclip.remote-workspace-save-work.v1'
       and (${workspaceOperations.metadata}#>'{saveWork,unknown}' is distinct from 'false'::jsonb
         or case when jsonb_typeof(${workspaceOperations.metadata}#>'{saveWork,activeIds}') = 'array'
@@ -122,9 +149,12 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
     or ${workspaceOperations.metadata}->>'snapshotId' = ${row.id}::text
     or ${workspaceOperations.metadata}->>'parentSnapshotId' = ${row.id}::text)`);
 
+// A parent is only needed until its child is committed. A base is needed until the save that names it is deleted.
+const namesBase = (row: PinRow) => and(sql`${pinSource.baseSnapshotId} = ${row.id}`, ne(pinSource.status, "deleted"));
+
 const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`,
-  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`, sql`${pinSource.parentSnapshotId} = ${row.id}`,
-  inArray(pinSource.status, ["pending", "uploaded"]));
+  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`,
+  or(and(sql`${pinSource.parentSnapshotId} = ${row.id}`, inArray(pinSource.status, ["pending", "uploaded"])), namesBase(row)));
 
 const runReference = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`,
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' = ${row.workspaceId}::text`,
@@ -139,11 +169,19 @@ const recoveryPin = (row: PinRow) => and(sql`${issueRecoveryActions.companyId} =
     or ${issueRecoveryActions.evidence}->>'workspaceId' = ${row.workspaceId}::text
     or ${issueRecoveryActions.evidence}->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)`);
 
-async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
+/** A save that can't be read without this one. While there is one, the database refuses to delete this save. */
+async function neededAsBase(db: ReadDb, row: Snapshot): Promise<Pin | null> {
+  const ref = literalPinRow(row, null);
+  const [save] = await db.select({ id: pinSource.id }).from(pinSource).where(and(sql`${pinSource.companyId} = ${ref.companyId}`,
+    sql`${pinSource.executionWorkspaceId} = ${ref.workspaceId}`, namesBase(ref))).limit(1);
+  return save ? { kind: "child", snapshotId: save.id } : null;
+}
+
+async function pinned(db: ReadDb, row: Snapshot, exceptOperationId?: string): Promise<Pin | null> {
   const [workspace] = await db.select({ sourceIssueId: executionWorkspaces.sourceIssueId, metadata: executionWorkspaces.metadata })
     .from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, row.companyId), eq(executionWorkspaces.id, row.executionWorkspaceId)));
   if ((workspace?.metadata?.remoteWorkspace as { snapshotId?: unknown } | undefined)?.snapshotId === row.id) return { kind: "workspace" };
-  const ref = literalPinRow(row, workspace?.sourceIssueId);
+  const ref = literalPinRow(row, workspace?.sourceIssueId, exceptOperationId);
   const [importedBy] = await db.select({ id: pinSource.id }).from(pinSource).where(importPin(ref)).limit(1);
   if (importedBy) return { kind: "import", snapshotId: importedBy.id };
   const [operation] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(operationPin(ref)).limit(1);
@@ -152,6 +190,18 @@ async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
   if (child) return { kind: "child", snapshotId: child.id };
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runPin(ref)).limit(1);
   if (run) return { kind: "run", runId: run.id };
+  if (row.baseSnapshotId && row.sourceRunId && unpublished(row)) {
+    // No run names an unfinished upload. A Retry points only at the run before it, and a recovery can name its run and no
+    // save, on a task that is not the workspace's own. So both are looked for from the save's own run on.
+    const later = sql`(with recursive later(id) as (select ${row.sourceRunId}::uuid union select next.id from heartbeat_runs next
+      join later on next.retry_of_run_id = later.id where next.company_id = ${row.companyId}::uuid) select id from later)`;
+    const [open] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, row.companyId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]), sql`${issueRecoveryActions.evidence}->>'runId' in (select id::text from ${later} named)`)).limit(1);
+    if (open) return { kind: "recovery", actionId: open.id };
+    const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.companyId),
+      ne(heartbeatRuns.id, row.sourceRunId), sql`${heartbeatRuns.id} in ${later}`, inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]))).limit(1);
+    if (retry) return { kind: "run", runId: retry.id };
+  }
   const saved = await db.select({ id: heartbeatRuns.id,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
       ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
@@ -296,14 +346,37 @@ async function restoreCommitted(tx: Tx, row: Snapshot) {
     .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
 }
 
+/** Tells the operator that an unfinished upload goes, and starts its grace. If the report can't be saved, the upload stays. */
+async function reportUnfinishedUpload(tx: Tx, row: Snapshot, at: Date) {
+  const { persistActivity, publishActivity } = await import("./activity-log.js");
+  const [run] = row.sourceRunId ? await tx.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.sourceRunId))) : [];
+  const uploads = row.metadata?.uploads as Array<{ byteSize?: unknown }> | undefined;
+  const deleteAfter = new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
+  const details = { snapshotId: row.id, baseSnapshotId: row.baseSnapshotId, workspaceId: row.executionWorkspaceId, issueId: run?.issueId ?? null,
+    sourceRunId: row.sourceRunId, byteSize: row.byteSize ?? uploads?.at(-1)?.byteSize ?? null, begunAt: row.createdAt.toISOString(), deleteAfter: deleteAfter.toISOString() };
+  const { activity, publication } = await persistActivity(tx as unknown as Db, { companyId: row.companyId, actorType: "system",
+    actorId: "workspace-snapshot-retention", action: "workspace.unfinished_upload_expiring", entityType: "execution_workspace_snapshot", entityId: row.id, details });
+  const { [RETENTION_PIN]: _pin, ...metadata } = row.metadata ?? {};
+  await tx.update(snapshot).set({ deleteAfter, lastError: null, metadata: { ...metadata,
+    [UPLOAD_REPORT]: { activityId: activity!.id, reportedAt: at.toISOString() } } })
+    .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+  afterTransactionCommit(() => {
+    publishActivity(publication);
+    logger.warn({ code: "workspace_unfinished_upload_expiring", companyId: row.companyId, ...details },
+      "an unfinished workspace upload is kept for seven more days; see doc/workspace-storage.md for how to get its files back");
+  });
+}
+
 /** From when on this save may be deleted. The claim and the retry after an error must agree: a retry time that is
  * written on a save before this moment would become its deadline, days too early. */
 function deletionDeadline(row: Snapshot, at: Date) {
   if (row.deleteAfter) return row.deleteAfter;
   if (row.status === "delete_requested") return at;
   const unfinished = row.status === "pending" || row.status === "uploaded";
+  const reportedAt = unfinished ? date((row.metadata?.[UPLOAD_REPORT] as { reportedAt?: unknown } | undefined)?.reportedAt) : null;
   return (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
-    ?? new Date((unfinished ? row.createdAt : at).getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
+    ?? new Date((unfinished ? reportedAt ?? row.createdAt : at).getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
 }
 
 /** Producers wake this owner; pinned history carries no speculative retry. */
@@ -312,9 +385,15 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
 }) {
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
   const { mode = "off", excludedCompanyIds = [] } = options;
-  const allowed = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
+  const included = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
+  // The operator has to be told before an unfinished upload that needs a base goes for its age.
+  const allowed = and(included, not(unreportedUpload));
+  // The database counts microseconds and the worker's clock milliseconds.
+  const begunAt = sql`date_trunc('milliseconds', ${snapshot.createdAt})`;
+  const unreportedSince = (at: Date) => and(included, unreportedUpload,
+    sql`${begunAt} <= ${new Date(at.getTime() - REMOTE_WORKSPACE_UNFINISHED_UPLOAD_MS).toISOString()}::timestamptz`);
   const dryRun = mode === "dry-run";
-  let previewStartedAt: Date | null = null;
+  let scanStartedAt: Date | null = null;
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
@@ -355,8 +434,9 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     try {
     const at = now();
     for (const [key, proof] of restored) if (proof.until <= at.getTime()) restored.delete(key);
-    if (dryRun && after === null) previewStartedAt = at;
-    const wouldClaim: { companyId: string; snapshotId: string }[] = [];
+    // A pass over some workspaces only says nothing about the reports that are due elsewhere.
+    if (!isScoped && after === null) scanStartedAt = at;
+    const wouldClaim: { companyId: string; snapshotId: string }[] = [], wouldReport: typeof wouldClaim = [];
     const afterFilter = trackGlobalCursor && after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
     const pinColumns = {
       id: executionWorkspaceSnapshots.id,
@@ -413,6 +493,8 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         )),
         db.select({ id: unscheduledCandidates.id, companyId: unscheduledCandidates.companyId }).from(unscheduledCandidates)
           .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
+        // Its own failed operation holds it until the report, so a recorded pin doesn't keep it from being reported.
+        db.select({ id: snapshot.id, companyId: snapshot.companyId }).from(snapshot).where(and(unreportedSince(at), workspaceScopeFilter, afterFilter)),
       ),
     );
     const rows = await db.with(...(includeOrphanedCommitted ? [orphanedCommitted] : []), unscheduledCandidates, candidates)
@@ -440,14 +522,16 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       if (trackGlobalCursor) after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
-      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), candidateScope);
+      const own = and(byId, eq(snapshot.companyId, candidate.companyId)), scope = and(own, workspaceScopeFilter, or(allowed, unreportedSince(at)));
       try {
         const claimed = await transact(async tx => {
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
-          const pin = await pinned(tx, row);
-          if (!dryRun && !(pin && row.status === "committed")
+          // A base that a save still names is not up for deletion, so nothing has to replace it.
+          const [unreported] = row.baseSnapshotId ? await tx.select({ id: snapshot.id }).from(snapshot).where(and(own, unreportedUpload)) : [];
+          const needed = await neededAsBase(tx, row), pin = needed ?? await pinned(tx, row, unreported ? row.sourceOperationId : undefined);
+          if (!dryRun && !needed && !(pin && row.status === "committed")
             && !await canRelease(tx, options.storage, row, restored, signal)) {
             await restoreCommitted(tx, row);
             return null;
@@ -462,6 +546,11 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
               await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: null, metadata,
                 ...(row.status === "delete_requested" && !unpublished(row) ? { status: "superseded" as const } : {}) }).where(scope);
             }
+            return null;
+          }
+          if (unreported) {
+            if (dryRun) wouldReport.push({ companyId: row.companyId, snapshotId: row.id });
+            else { await reportUnfinishedUpload(tx, row, at); result.scheduled++; }
             return null;
           }
           const deadline = deletionDeadline(row, at);
@@ -499,12 +588,13 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           for (const key of keys) {
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
+          const needed = await neededAsBase(tx, current);
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, restored, signal)) {
+          if (!needed && !await canRelease(tx, options.storage, current, restored, signal)) {
             await restoreCommitted(tx, current);
             return false;
           }
-          const pin = await pinned(tx, current);
+          const pin = needed ?? await pinned(tx, current);
           if (pin) {
             const published = !unpublished(current);
             await tx.update(snapshot).set({ deleteAfter: null, ...(published ? { status: "superseded" as const } : {}),
@@ -543,7 +633,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         });
       }
     }
-    if (wouldClaim.length) logger.info({ mode, wouldClaim }, "remote workspace snapshot retention preview");
+    if (wouldClaim.length || wouldReport.length) logger.info({ mode, wouldClaim, ...(wouldReport.length ? { wouldReport } : {}) }, "remote workspace snapshot retention preview");
     if (trackGlobalCursor) {
       if (!result.truncated) {
         after = null;
@@ -614,11 +704,15 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       db.select({ at: executionWorkspaceSnapshots.deleteAfter })
         .from(executionWorkspaceSnapshots)
         .where(and(allowed, eq(executionWorkspaceSnapshots.status, status), isNotNull(executionWorkspaceSnapshots.deleteAfter),
-          previewStartedAt ? gt(snapshot.deleteAfter, previewStartedAt) : undefined))
+          dryRun && scanStartedAt ? gt(snapshot.deleteAfter, scanStartedAt) : undefined))
         .orderBy(asc(executionWorkspaceSnapshots.deleteAfter))
         .limit(1);
+    // When an unfinished upload has to be reported, or the report tried again. One that is overdue and held wakes nobody.
+    const reportAt = sql<Date | null>`greatest(${begunAt} + ${REMOTE_WORKSPACE_UNFINISHED_UPLOAD_MS / 1000} * interval '1 second', ${snapshot.deleteAfter})`;
     const earliestDeadlines = db.$with("earliest_deadlines").as(
-      unionAll(perStatusQuery(firstStatus), perStatusQuery(secondStatus), ...restStatuses.map(perStatusQuery)),
+      unionAll(perStatusQuery(firstStatus), perStatusQuery(secondStatus), ...restStatuses.map(perStatusQuery),
+        db.select({ at: reportAt.as("at") }).from(snapshot).where(and(included, unreportedUpload,
+          scanStartedAt ? sql`${reportAt} > ${scanStartedAt.toISOString()}::timestamptz` : undefined)).orderBy(sql`1`).limit(1)),
     );
     const [row] = await db.with(earliestDeadlines)
       .select({ at: sql<Date | null>`min(${earliestDeadlines.at})` })

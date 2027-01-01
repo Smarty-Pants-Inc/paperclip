@@ -4320,6 +4320,13 @@
       "when": 1798675200035,
       "tag": "0665_smart_rights",
       "breakpoints": true
+    },
+    {
+      "idx": 709,
+      "version": "7",
+      "when": 1798675200079,
+      "tag": "0709_workspace_snapshot_base",
+      "breakpoints": true
     }
   ]
 }

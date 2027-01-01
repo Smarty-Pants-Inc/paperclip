@@ -124,7 +124,7 @@ export type ExecutionPhase =
   | "connectors.slack.catalog.lock" | "connectors.slack.catalog.entries" | "connectors.slack.catalog.write" | "connectors.slack.catalog.profile"
   | "storage.snapshot.prior_attempts" | "storage.snapshot.encrypt" | "storage.snapshot.digest" | "storage.snapshot.put"
   | "storage.snapshot.verify" | "storage.snapshot.download" | "storage.snapshot.decrypt" | "storage.snapshot.verify_plaintext"
-  | "storage.snapshot.publish" | "workspace.snapshot.sandbox_restore"
+  | "storage.snapshot.publish" | "storage.snapshot.rebuild" | "workspace.snapshot.sandbox_restore"
   | "workspace.snapshot.sandbox_upload" | "workspace.snapshot.sandbox_extract"
   | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
