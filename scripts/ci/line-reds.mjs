@@ -101,7 +101,7 @@ const isJob = (job) => job.conclusion === 'skipped' || Boolean(job.labels?.lengt
 /** Every red of a full run, and the test files that ran in it. */
 async function readRun(id, known, dirs) {
   const jobs = (await pages(`${api}/actions/runs/${id}/jobs`, 'jobs')).filter((job) => isJob(job) && !COUNT_JOB.test(job.name));
-  const run = { reds: new Map(), names: new Set(), ran: new Set(), unread: [], jobs: jobs.length };
+  const run = { reds: new Map(), names: new Set(), ran: new Set(), unread: [], noCase: [], jobs: jobs.length };
   let added = 0;
   const add = (name, red) => {
     added += 1;
@@ -119,7 +119,9 @@ async function readRun(id, known, dirs) {
     for (const file of filesRun(log, dirs)) run.ran.add(file);
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
     const before = added;
-    for (const failure of readFailures(log, dirs)) {
+    const failures = readFailures(log, dirs);
+    if (!failures.length) run.noCase.push(job.name);
+    for (const failure of failures) {
       const name = nameOf(failure);
       for (const shown of failure.errors) add(name, { title: failure.title, file: failure.file, ...shown, job: job.name, link: job.html_url });
     }
@@ -208,8 +210,8 @@ async function compare() {
   // By the title alone: a case that was red before in another file, or with another error, is no clear case either.
   const titleOf = (name) => name.split(' > ').slice(1).join(' > ') || name;
   const titles = new Set([...then.names].map(titleOf));
-  // "Not red before" needs proof: its file ran, and no lane was lost, cut off or red without naming a case.
-  const readWhole = !then.unread.length && ![...then.names].some((name) => name.startsWith('job '));
+  // A landing is named only on two whole runs. "Not red before" needs more proof: its file ran, and no lane was red without naming a case.
+  const readWhole = !now.unread.length && !then.unread.length && !then.noCase.length && ![...then.names].some((name) => name.startsWith('job '));
   state.reds = [...now.reds.values()].filter((red) => !red.key || !then.reds.has(red.key))
     .map((red) => ({ ...red, redBefore: titles.has(titleOf(red.name)), ruledOut: readWhole && then.ran.has(red.file) && !then.names.has(red.file), repeat: canRepeat(red) }));
   const files = [...new Set(state.reds.filter((red) => red.repeat).map((red) => red.file))].sort();
@@ -309,7 +311,7 @@ function findLanding(red, commits, seen, landed) {
   const first = at.findIndex(({ kind }) => kind !== 'green');
   const clear = first > 0 && at.every(({ kind, times }, index) => kind === (index < first ? 'green' : 'red') && times >= 2);
   if (red.redBefore) return { row, why: 'a case of this title was red in the older full run, too' };
-  if (!red.ruledOut) return { row, why: 'the older full run was not read whole, so this title can have been red there' };
+  if (!red.ruledOut) return { row, why: 'one of the two full runs was not read whole, or this file did not run in the older one, so the title can have been red before' };
   return clear ? { row, landing: landed.find((landing) => landing.sha === commits[first]) } : { row, why: 'no clear change from green to red' };
 }
 
