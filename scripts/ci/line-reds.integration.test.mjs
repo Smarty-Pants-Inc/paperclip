@@ -150,6 +150,8 @@ const OPEN = {
   // The file is there from the second landing on. The first two commits get no machine.
   'its file moved': { edit: (index, write, git) => { if (index === 0) write('here', 'a case\n'.repeat(20)); if (index === 2) git('mv', 'pkg/src/here.test.ts', 'pkg/src/there.test.ts'); }, now: [named('works', 'there')], commits: [[named('works', 'there')], [named('works', 'there')]] },
   'its file was split after it broke': { now: [named('works', 'split.part-2')], commits: [[named('works', 'split.part-2')]] },
+  'an older red lane with an empty log': { ...CLEAR, change: () => ({ 'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)'), job(11, 'server (1/2)')] }, 'actions/jobs/11/logs': '' }) },
+  'an older red lane that ends in its install': { ...CLEAR, change: () => ({ 'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)'), job(11, 'server (1/2)')] }, 'actions/jobs/11/logs': stamp('##[group]Run pnpm install\nResolving packages') }) },
   'an older lane without a log': { ...CLEAR, change: () => ({ 'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)'), job(11, 'server (1/2)')] } }) },
   'an older lane whose log was cut off': { ...CLEAR, change: () => ({ 'actions/jobs/10/logs': lane([OLD]).replace(/^.*Test Files.*\n/m, '') }) },
   'an older job that was red before its tests': { ...CLEAR, change: () => ({ 'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)'), job(11, 'server (1/2)')] }, 'actions/jobs/11/logs': stamp('##[group]Run pnpm install\n##[error]no space left') }) },
@@ -217,9 +219,9 @@ test('a case is told once on a pull request, whichever full run finds it', () =>
 });
 
 test('a lane that was lost in either full run makes the step red', () => {
-  for (const lost of ['1', '2']) {
+  for (const [lost, end] of [['1', 'cancelled'], ['2', 'cancelled'], ['1', 'failure'], ['2', 'failure']]) {
     const { root, shas } = line();
-    const lanes = (id) => ({ jobs: [job(Number(`${id}0`), 'server (1/2)'), ...(id === lost ? [job(99, 'server (2/2)', 'cancelled')] : [])] });
+    const lanes = (id) => ({ jobs: [job(Number(`${id}0`), 'server (1/2)'), ...(id === lost ? [job(99, 'server (2/2)', end)] : [])] });
     const hub = github({
       [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
       'actions/runs/2': run(2, shas[3], 1),
@@ -234,7 +236,7 @@ test('a lane that was lost in either full run makes the step red', () => {
     assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
     const told = step(root, hub, 'tell', '--watch', '9');
     assert.equal(told.status, 1);
-    assert.match(told.stdout, /server \(2\/2\): cancelled/);
+    assert.match(told.stdout, /server \(2\/2\): (?:cancelled|red, but its log shows no result)/);
   }
 });
 

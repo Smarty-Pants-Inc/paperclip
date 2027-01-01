@@ -102,7 +102,9 @@ const isJob = (job) => job.conclusion === 'skipped' || Boolean(job.labels?.lengt
 async function readRun(id, known, dirs) {
   const jobs = (await pages(`${api}/actions/runs/${id}/jobs`, 'jobs')).filter((job) => isJob(job) && !COUNT_JOB.test(job.name));
   const run = { reds: new Map(), names: new Set(), ran: new Set(), unread: [], jobs: jobs.length };
+  let added = 0;
   const add = (name, red) => {
+    added += 1;
     const key = keyOf(name, red);
     run.reds.set(key ?? `no error ${name}`, { ...red, name, key });
     run.names.add(name);
@@ -116,6 +118,7 @@ async function readRun(id, known, dirs) {
     if ((plainLog.match(/^\S+ +RUN +v\d/gm) ?? []).length > (plainLog.match(/^\S+ +(?:Test Files +.*\(\d+\)|No test files found)/gm) ?? []).length) run.unread.push(`${job.name}: not read to its end`);
     for (const file of filesRun(log, dirs)) run.ran.add(file);
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
+    const before = added;
     for (const failure of readFailures(log, dirs)) {
       const name = nameOf(failure);
       for (const shown of failure.errors) add(name, { title: failure.title, file: failure.file, ...shown, job: job.name, link: job.html_url });
@@ -128,6 +131,8 @@ async function readRun(id, known, dirs) {
       const name = `job ${job.name.replace(/ \(\d+\/\d+\)/, '')}: ${part.name}`;
       add(name, { title: '', file: '', error: error.slice(0, 300), at: '', job: job.name, link: job.html_url });
     }
+    // Red, and nothing in its log says why: what this lane would have shown is unknown.
+    if (added === before && job.conclusion === 'failure') run.unread.push(`${job.name}: red, but its log shows no result`);
   });
   return run;
 }
