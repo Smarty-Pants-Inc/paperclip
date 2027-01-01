@@ -523,13 +523,24 @@ export async function workspaceArchive(input: {
       return { sha256: digest.digest("hex"), size, mode: Number(before.mode & 0o777n) };
     } finally { await handle.close(); }
   };
+  /** Returns the sha256 of the bytes that it copied, or null if there is no such file. */
   const copyGitFile = async (source: string, destination: string) => {
     const entry = await fs.lstat(source).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
-    if (!entry) return;
+    if (!entry) return null;
     if (!entry.isFile() || entry.isSymbolicLink()) fail("unsafe_git_link");
     await fs.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
     const output = await fs.open(destination, "w", 0o600);
-    try { await readStableFile(source, bytes => output.writeFile(bytes)); } finally { await output.close(); }
+    try { return (await readStableFile(source, bytes => output.writeFile(bytes))).sha256; } finally { await output.close(); }
+  };
+  /** Up to 16 at a time. After the first failure nothing new begins, and it is thrown once everything has ended. */
+  const inParallel = async <T>(items: T[], work: (item: T) => Promise<void>) => {
+    let next = 0, failed = false, failure: unknown;
+    await Promise.all(Array.from({ length: Math.min(16, items.length) }, async () => {
+      while (!failed && next < items.length) {
+        try { await work(items[next++]!); } catch (error) { if (!failed) { failed = true; failure = error; } }
+      }
+    }));
+    if (failed) throw failure;
   };
   const assertGitSourceFence = async (repo: string) => {
     if (!input.gitSourceRoots) return null;
@@ -796,7 +807,7 @@ export async function workspaceArchive(input: {
   };
   const gitObjectFiles = async (repo: string) => {
     const objects = await gitStatePath(repo, "objects");
-    const files: Array<{ path: string; identity: string[] }> = [];
+    const files: Array<{ path: string; identity: string[]; times: string }> = [];
     const visit = async (relative: string) => {
       const directory = path.join(objects, relative), entry = await fs.lstat(directory);
       if (!entry.isDirectory() || entry.isSymbolicLink() || await fs.realpath(directory) !== directory) fail("unsafe_git_link");
@@ -814,7 +825,7 @@ export async function workspaceArchive(input: {
           || /^pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(pack|idx|promisor|rev|bitmap|keep)$/u.test(next);
         if (object) {
           if (!stat.isFile()) fail("unsafe_git_link");
-          files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String) });
+          files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode].map(String), times: `${stat.mtimeNs} ${stat.ctimeNs}` });
         } else if (!stat.isFile()) {
           // The same program leaves an empty folder of this name. Nothing is lost without it.
           if (name === ".claude-sandbox-noreplace" && stat.isDirectory() && !(await fs.readdir(path.join(objects, next))).length) continue;
@@ -1000,7 +1011,8 @@ export async function workspaceArchive(input: {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
       const before = await walk(root, true, true);
       const repositories = repositoryOrder = [...new Set(directories)];
-      const gitSignatures = new Map<string, string>(), checkedBefore = new Set<string>();
+      const gitSignatures = new Map<string, Awaited<ReturnType<typeof signature>>>(), checkedBefore = new Set<string>();
+      const copiedObjects = new Map<string, Map<string, string | null>>();
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
         const operation = await assertGitOperationComplete(repo);
@@ -1018,11 +1030,23 @@ export async function workspaceArchive(input: {
           git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])),
         ]);
         const partial = config.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
-        const [indexHash, objectFiles] = await Promise.all([
+        const [indexHash, stored] = await Promise.all([
           hashFile(index).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error)),
-          shallow || partial ? gitObjectFiles(repo).then(r => r.files) : Promise.resolve(null),
+          shallow || partial ? gitObjectFiles(repo) : Promise.resolve(null),
         ]);
-        return JSON.stringify([statusOut, refsOut, headOut, indexHash, config, shallow, sparse, objectFiles, operation, fence]);
+        const objectFiles = stored?.files.map(file => [file.path, file.identity]) ?? null;
+        return { state: JSON.stringify([statusOut, refsOut, headOut, indexHash, config, shallow, sparse, objectFiles, operation, fence]),
+          objects: stored?.objects ?? "", times: new Map(stored?.files.map(file => [file.path, file.times])) };
+      };
+      // Git gives a pack or an object a new time without changing it: to compare a sparse index with a file outside the chosen
+      // folders, even `git status` makes all folder lists again, and those that are there count as used. The signature runs that
+      // command itself. So a new time alone refuses nothing, but the file must still hold the bytes that were copied from it.
+      const assertSourceUnchanged = async (repo: string, relative: string, at: "git_copy" | "git_recheck") => {
+        const before = gitSignatures.get(relative)!, now = await signature(repo), copied = copiedObjects.get(relative);
+        if (now.state !== before.state) failChanged(at, "signature", relative);
+        await inParallel([...now.times].filter(([name, times]) => before.times.get(name) !== times), async ([name]) => {
+          if ((await readStableFile(path.join(now.objects, name))).sha256 !== copied?.get(name)) failChanged(at, "signature", relative);
+        });
       };
       for (let index = 0; index < repositories.length; index++) {
         const relative = repositories[index]!, repo = path.join(root, relative), normalized = path.join(scratch, `repo-${index}.git`);
@@ -1041,18 +1065,11 @@ export async function workspaceArchive(input: {
           const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
           if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
           await git(root, ["init", "--bare", "--template=", `--object-format=${format}`, normalized]);
-          const { objects, files } = await gitObjectFiles(repo);
-          let nextFile = 0, copyFailed = false, copyFailure: unknown;
-          const workerCount = Math.min(16, files.length);
-          const workers = Array.from({ length: workerCount }, async () => {
-            while (!copyFailed && nextFile < files.length) {
-              const file = files[nextFile++]!;
-              try { await copyGitFile(path.join(objects, file.path), path.join(normalized, "objects", file.path)); }
-              catch (error) { if (!copyFailed) { copyFailed = true; copyFailure = error; } }
-            }
+          const { objects, files } = await gitObjectFiles(repo), copied = new Map<string, string | null>();
+          copiedObjects.set(relative, copied);
+          await inParallel(files, async file => {
+            copied.set(file.path, await copyGitFile(path.join(objects, file.path), path.join(normalized, "objects", file.path)));
           });
-          await Promise.allSettled(workers);
-          if (copyFailed) throw copyFailure;
         } else {
           // Dissociation brings borrowed objects into the private repository.
           const mirror = (...promised: string[]) => git(root, [...promised, "-c", "protocol.file.allow=always", "clone", "--mirror", "--no-hardlinks", "--dissociate", "--template=", "--", repo, normalized]);
@@ -1121,7 +1138,7 @@ export async function workspaceArchive(input: {
           // listed. A list that got lost comes back that way. In a repository that was fetched only in part, Git also makes one
           // that leaves out what was never fetched, reports it as missing and then finds it. That is no loss.
           if (await hasSparseIndex(restoredRepo)) { await verifyGitObjects(restoredRepo, false); checkedBefore.add(relative); }
-          if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
+          await assertSourceUnchanged(repo, relative, "git_copy");
         }
       }
       reading = undefined;
@@ -1275,9 +1292,7 @@ export async function workspaceArchive(input: {
           failChanged("tree_compare", "entry", relative ?? ".");
         }
       }
-      for (const relative of singlePass ? [] : repositories) {
-        if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) failChanged("git_recheck", "signature", relative);
-      }
+      for (const relative of singlePass ? [] : repositories) await assertSourceUnchanged(path.join(root, relative), relative, "git_recheck");
       const content = await hashFile(input.archivePath), manifestDigest = manifestHash(manifest);
       await gitChecks; check();
       if (!singlePass) assertCheckedCopies(tree, fileEntries);
