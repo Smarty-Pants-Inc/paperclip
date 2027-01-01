@@ -1,6 +1,6 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
-import { completionContracts, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+import { activityLog, agents, completionContracts, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
   nativeRunResults, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { issueTreeControlService } from "../issue-tree-control.js";
@@ -25,6 +25,7 @@ export type PreservedNativeResultFinalization = {
   contractId: string; contractSha256: string; statusVersion: number;
   identityContextId: string | null; responsibleUserId: string | null;
   priorDecisionId: string | null; statusRestoration: "owned" | "unproven";
+  monitorRestoreStatus?: "in_progress" | "in_review";
   fingerprint: string;
 };
 
@@ -40,7 +41,7 @@ export function preservedResultHasStop(result: Record<string, unknown> | null) {
 
 export async function readPreservedNativeResultFinalization(db: Db, binding: {
   companyId: string; issueId: string; runId: string; agentId: string;
-}, lockProof = false): Promise<PreservedNativeResultFinalization | null> {
+}, lockProof = false, monitor = false): Promise<PreservedNativeResultFinalization | null> {
   const query = db.select({
     issue: { status: issues.status, statusVersion: issues.statusVersion, decisionId: issues.lastStatusDecisionId,
       assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
@@ -97,7 +98,9 @@ export async function readPreservedNativeResultFinalization(db: Db, binding: {
       sql`${issueRecoveryActions.evidence}->>'runId' = ${binding.runId}`))
     .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.agentId, binding.agentId),
-      eq(heartbeatRuns.runtimeMode, "native"), ne(nativeRunFinalizations.phase, "terminal_failure")))
+      eq(heartbeatRuns.runtimeMode, "native"), ne(nativeRunFinalizations.phase, "terminal_failure"),
+      monitor ? sql`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}' is null
+        and ${heartbeatRuns.resultJson}#>'{pauseTurnStop,requestedAt}' is null` : undefined))
     .orderBy(sql`${issueRecoveryActions.createdAt} desc`).limit(1);
   const [row] = await (lockProof ? query.for("share", { noWait: true }) : query);
   if (!row || !["failed", "succeeded"].includes(row.run.status) || preservedResultHasStop(row.run.resultJson)
@@ -106,7 +109,7 @@ export async function readPreservedNativeResultFinalization(db: Db, binding: {
     || row.run.runnerProfileJson.nativeWorkspaceFinalizationOwner || !row.hasRecoveryHistory
     || row.run.contractSha256 !== row.contract.sha256 || row.result.disposition !== "yielded"
     || row.result.terminalDisposition !== "yielded" || row.result.terminalState !== "succeeded"
-    || row.result.continuation !== "response_wake") return null;
+    || row.result.continuation !== (monitor ? "monitor" : "response_wake")) return null;
   const recovery = readSystemRecovery(row.evidence), workspace = readWorkspaceRecovery(row.evidence);
   if (recovery?.state !== "complete" || recovery.sourceRunId !== binding.runId || !recovery.preservationOperationIds.length
     || workspace?.status !== "recovered" || workspace.runId !== binding.runId) return null;
@@ -123,7 +126,27 @@ export async function readPreservedNativeResultFinalization(db: Db, binding: {
     && block.data.identityContextId === row.run.identityContextId && block.data.responsibleUserId === row.run.responsibleUserId
     && block.data.statusVersion === Number(row.issue.statusVersion)
     && block.data.priorDecisionId === row.issue.decisionId ? "owned" : "unproven";
+  // A monitor needs the exact status the finalizer changed, not just permission to leave Blocked.
+  let monitorRestoreStatus: PreservedNativeResultFinalization["monitorRestoreStatus"];
+  if (monitor) {
+    if (statusRestoration !== "owned") return null;
+    const transitions = await db.select({ prior: sql<string>`${activityLog.details}->>'fromStatus'` }).from(activityLog).where(and(
+      eq(activityLog.companyId, binding.companyId), eq(activityLog.runId, binding.runId), eq(activityLog.entityId, binding.issueId),
+      eq(activityLog.entityType, "issue"), eq(activityLog.action, "issue.updated"), eq(activityLog.actorType, "system"),
+      eq(activityLog.actorId, "native-run-finalizer"), sql`${activityLog.details}->>'source' = 'native_finalization'`,
+      sql`${activityLog.details}->>'toStatus' = 'blocked'`,
+      sql`${activityLog.details}->>'reasonCode' in ('native_workspace_sync_out_retry_exhausted', 'native_workspace_sync_out_unrecoverable')`,
+      sql`${activityLog.details}->>'fromStatus' <> 'blocked'`)).limit(2);
+    const prior = transitions[0]?.prior;
+    if (transitions.length !== 1 || (prior !== "in_progress" && prior !== "in_review")) return null;
+    const owner = db.select({ status: agents.status }).from(agents)
+      .where(and(eq(agents.companyId, binding.companyId), eq(agents.id, binding.agentId)));
+    const [agent] = await (lockProof ? owner.for("share", { noWait: true }) : owner);
+    if (!agent || agent.status === "paused") return null;
+    monitorRestoreStatus = prior;
+  }
   const source: Omit<PreservedNativeResultFinalization, "fingerprint"> = {
+    ...(monitorRestoreStatus && { monitorRestoreStatus }),
     companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, agentId: binding.agentId,
     actionId: row.actionId, generationId: recovery.generationId,
     resultId: row.result.id, resultSha256: row.result.sha256, contractId: row.contract.id,
