@@ -5,14 +5,14 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
-import { afterEach, beforeEach, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
 import { enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
@@ -22,9 +22,11 @@ import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js"
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -32,7 +34,7 @@ import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js"
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
@@ -41,14 +43,27 @@ const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, usualWait = { ...keptPredecessorStop };
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, usualWait = { ...keptPredecessorStop }, copyWait = { ...onlyCopyWait };
+  // While the newest answer is only in a sandbox, a start waits for it for minutes. Here for seconds.
+  Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+  afterAll(() => { Object.assign(onlyCopyWait, copyWait); });
   let t: Task;
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
   afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; Object.assign(keptPredecessorStop, usualWait); await t?.close(); });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  // In five parts: the files with ".part-2" to ".part-5" in their names play the other cases. All of them in one process fill
+  // the stand-in store, and the sessions that earlier cases left open slow the later ones down until they run out of time.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 5);
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    // The cases share a company, a server process and its model. Work that an earlier case left waiting must not start in this one:
+    // it would take a sandbox of its own, and this case counts them.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    await t.db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(and(eq(issues.companyId, t.companyId), ne(issues.id, t.issueId), isNull(issues.conversationAgentId)));
+    resetBacklogContinuationPacingForTests(t.db);
+  });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
