@@ -1,4 +1,5 @@
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
+import { rewakeHeldUntil, rewakeHoldUntilSql } from "../../lib/rewake-hold.js";
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { and, asc, eq, gt, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, companies, issueComments, issues, type Db } from "@paperclipai/db";
@@ -133,6 +134,7 @@ export function registerDeferredReceiptWork(
           claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
           operatorRetry: sql<boolean>`${operatorRetry}`,
           chatRetryAt: sql<string | null>`${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`}`,
+          rewakeHoldUntil: rewakeHoldUntilSql,
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
           executionWait: sql<unknown>`${agentWakeupRequests.payload}->'executionWait'`,
@@ -192,7 +194,9 @@ export function registerDeferredReceiptWork(
           // Something named this start: it is tried at once, whatever came of the last tries.
           if (forced) vain.delete(memoryKey(row));
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
-          const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
+          const heldUntil = kind === "deferred" && row.rewakeHoldUntil ? Date.parse(row.rewakeHoldUntil) : NaN;
+          const deadline = Number.isFinite(heldUntil) && heldUntil > now ? heldUntil
+            : kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
             : kind === "deferred" && !gateCleared && row.delayed && !row.interruptedLegacy
               && !(!row.queuedCommentInterrupt && expeditedSinceLastUpdate(row.executionWait, row.updatedAt))
@@ -209,6 +213,7 @@ export function registerDeferredReceiptWork(
         let state: string | null = null;
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
+            reason: agentWakeupRequests.reason, requestedByActorType: agentWakeupRequests.requestedByActorType,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
             interruptedLegacy: kind === "deferred"
               ? sql<boolean>`${agentWakeupRequests.status} = 'deferred_issue_execution'
@@ -233,7 +238,8 @@ export function registerDeferredReceiptWork(
                 && (current.payload?.queuedCommentInterrupt
                   || (current.payload?.executionWait && !expeditedSinceLastUpdate(current.payload.executionWait, current.updatedAt)))
                 ? current.updatedAt.getTime() + 30_000 : null;
-          const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
+          const heldUntil = kind === "deferred" && current.status === "deferred_issue_execution" ? rewakeHeldUntil(current) : null;
+          const due = Math.max(delayedDue ?? 0, chatRetryAt ?? 0, heldUntil ?? 0) || null;
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
           const mayStillWork = ([id, version, , pid, group]: LastRun) => version !== null
             && (owner.worksOn?.(id) || pid !== null && processExists(pid) || group !== null && processExists(-group));
