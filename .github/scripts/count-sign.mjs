@@ -5,6 +5,7 @@ import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { repeatPrefix, resolveRepeats } from './count-repeat.mjs';
 
 const exec = promisify(execFile);
 const { REPO, RUN, ATTEMPT, HEAD_SHA, TIP, LINE, SOURCE, ENDED } = process.env;
@@ -80,7 +81,7 @@ function hasTrailingError(log) {
   return false;
 }
 
-export function count({ jobs, files, conclusion, run, pull }, { counter, known, dirs }) {
+export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs }) {
   const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
   const ownTests = paths.filter(counter.holdsTests);
   const pr = run && pull && planContext(run, pull, paths);
@@ -98,6 +99,14 @@ export function count({ jobs, files, conclusion, run, pull }, { counter, known, 
     return { ...job, name, logError };
   });
   const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
+  const notes = [];
+  if (repeats) {
+    if (!pr || !Array.isArray(verdict.open) || !Array.isArray(verdict.verifiedSkippedJobIds)) {
+      verdict.unread.push('The reader could not verify the repeat context.');
+    } else {
+      notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits, { counter, known, dirs, ownTests }));
+    }
+  }
   // An API record proves that a job was skipped, not that skipping it was
   // allowed. Only the trusted reader can confirm that from this run's plan.
   const verifiedSkips = new Set(verdict.verifiedSkippedJobIds ?? []);
@@ -143,7 +152,27 @@ export function count({ jobs, files, conclusion, run, pull }, { counter, known, 
   const description = restoreFailures.size ? 'Native runtime changed. Review the failed session restores by hand in the job summary.'
     : state === 'success' ? 'No new failures. All required results are present.'
     : `${fresh} new or changed failures, ${missing} missing or unverified results. Read the job summary.`;
-  return { state, description, verdict, report: counter.report(verdict, description) };
+  return { state, description, verdict, report: [counter.report(verdict, description), ...notes].join('\n') };
+}
+
+// Job names alone cannot authenticate a repeat. Require the local reusable
+// workflow at the tested merge and unchanged callers all the way to the base.
+async function verifyRepeats(run, workers) {
+  if (!workers.length) return;
+  const path = '.github/workflows/count-repeat.yml';
+  const merge = process.env.MERGE;
+  const uses = run.referenced_workflows.filter(w => w.path === `${run.repository.full_name}/${path}@${merge}` && w.sha === merge);
+  if (uses.length !== 1) throw Error('No unique tested repeat workflow');
+  const blob = async (file, revision) => JSON.parse(await api(`contents/.github/workflows/${file}.yml?ref=${revision}`)).sha;
+  await Promise.all(['count-start', 'fix-line-ci', 'count-repeat'].map(async file => {
+    const [before, after] = await Promise.all([blob(file, TIP), blob(file, merge)]);
+    if (!before || before !== after) throw Error('The pull request changes the repeat workflow');
+  }));
+  for (const job of workers) {
+    if (!finished(job) || !job.steps.some(step => step.name === 'Complete job' && step.conclusion === 'success') ||
+        !/^[\dT:.-]+Z Cleaning up orphan processes\r?$/m.test(job.log ?? '')) job.logError = 'Incomplete repeat';
+  }
+  return { jobs: workers, commits: { merge, base: TIP } };
 }
 
 async function main() {
@@ -170,7 +199,9 @@ async function main() {
       if (finished(job)) job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
     }));
   }
-  return count({ jobs, files, conclusion: ENDED, run, pull }, source);
+  const repeats = await verifyRepeats(run, jobs.filter(job => job.name.startsWith(repeatPrefix)));
+  const original = jobs.filter(job => !job.name.startsWith(repeatPrefix));
+  return count({ jobs: original, files, conclusion: ENDED, run, pull, repeats }, source);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

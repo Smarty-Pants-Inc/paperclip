@@ -18,8 +18,15 @@ SILENCE = 30 * 60
 request = json.loads(os.environ["REQUEST"])
 side = os.environ["SIDE"]
 files = list(dict.fromkeys(request["files"]))
-root = Path.cwd() / "source"
-root.mkdir()
+# A repeat uses an exact, already checked-out tree. In particular, never
+# overlay the new test on the base. Both sides share one wall-clock budget.
+repeat = side == "repeat"
+if repeat:
+    root = Path.cwd()
+    DEADLINE = START + 19 * 60
+else:
+    root = Path.cwd() / "source"
+    root.mkdir()
 child_env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "PNPM_HOME") if k in os.environ}
 child_env.update(CI="true", NO_COLOR="1", MAX_WORKERS="2", PAPERCLIP_CI_NATIVE_RUNNER_LANE="1",
                  DO_NOT_TRACK="1", E2E_TELEMETRY_DISABLED="1")
@@ -31,6 +38,8 @@ notes = []
 def record(line):
     text = re.sub(r"\x1b\[[0-9;]*m", "", line.decode(errors="replace")).rstrip("\r")
     tail.append(text[:2048])
+    if repeat and len(text) > 2048:
+        print("COUNT clipped", flush=True)
     print("| " + text[:2048], flush=True)
 
 
@@ -90,14 +99,18 @@ def checkout():
     require("git", "init", "-q")
     require("git", "remote", "add", "origin", url)
     require("git", "fetch", "-q", "--no-tags", "--depth=1", "origin", *dict.fromkeys([head, commit]))
+    validate(head)
+    require("git", "checkout", "--detach", "-q", commit)
+    if side == "base":
+        require("git", "restore", "--source", head, "--", *files)
+
+
+def validate(head):
     # Validate every entry against the head tree before running any install hook.
     tree = subprocess.check_output(["git", "ls-tree", "-z", head, "--", *files], cwd=root, env=child_env)
     regular = {entry.split(b"\t", 1)[1].decode() for entry in tree.split(b"\0") if entry.startswith(b"100")}
     if set(files) != regular:
         raise RuntimeError("Not regular files on the head: " + ", ".join(sorted(set(files) - regular)))
-    require("git", "checkout", "--detach", "-q", commit)
-    if side == "base":
-        require("git", "restore", "--source", head, "--", *files)
 
 
 def install():
@@ -118,7 +131,15 @@ def install():
 def test():
     if os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
         raise RuntimeError("Send a new dispatch instead of rerunning")
-    checkout()
+    if repeat:
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, env=child_env).decode().strip()
+        if sha != request["sha"] or not 1 <= len(files) <= 40:
+            raise RuntimeError("Wrong repeat checkout or file count")
+        validate(sha)
+        print("COUNT checkout " + sha, flush=True)
+        child_env.update(GITHUB_ACTIONS="true", RUNNER_TEMP=os.environ["RUNNER_TEMP"], PAPERCLIP_VITEST_RETRY="0")
+    else:
+        checkout()
     install()
     require("node", "scripts/ensure-plugin-build-deps.mjs")
     if any(f.startswith(("server/", "packages/paperclip-runner/")) for f in files):
@@ -127,12 +148,15 @@ def test():
 
     with tempfile.TemporaryDirectory() as tmp:
         for index, path in enumerate(files):
+            if repeat:
+                print("COUNT file " + path, flush=True)
             package = (root / path).parent
             while package != root and not (package / "package.json").is_file():
                 package = package.parent
             report = Path(tmp) / f"{index}.json"
             # Positional CLI filters also match siblings such as .test.tsx.
             code = run("node", str(root / "scripts/ci/run-selected-vitest.mjs"), "--maxWorkers=2",
+                       *(["--retry=0"] if repeat else []),
                        "--reporter=verbose", "--reporter=json", f"--outputFile.json={report}",
                        str(root / path), cwd=package)
             try:
@@ -140,6 +164,15 @@ def test():
                 tests = [t for suite in suites if Path(suite["name"]) == root / path for t in suite["assertionResults"]]
             except (OSError, ValueError, KeyError):
                 tests = []
+            if repeat:
+                # Passing a sibling or skipping the original case proves nothing.
+                for case in tests:
+                    title = " > ".join([*case["ancestorTitles"], case["title"]])
+                    print("COUNT case " + json.dumps([title, case["status"]]), flush=True)
+                expected = int(any(t["status"] == "failed" for t in tests))
+                complete = tests and code == expected and len(suites) == 1
+                print("COUNT end " + str(len(tests) if complete else -1), flush=True)
+                continue
             failed = [t["fullName"] for t in tests if t["status"] == "failed"]
             if failed:
                 failures.extend(f"{path}: {name}" for name in failed)
@@ -147,6 +180,10 @@ def test():
                 failures.append(f"{path}: Vitest failed or no tests ran")
     return "Failed" if failures else "Passed"
 
+
+if repeat:
+    test()
+    raise SystemExit(0)
 
 try:
     status = test()
