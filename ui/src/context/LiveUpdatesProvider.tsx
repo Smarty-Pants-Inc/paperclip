@@ -2863,6 +2863,13 @@ function invalidateActivityQueries(
         // Continuous replies update run receipts without ending the run.
         // Hidden tabs have no foreground poll to hand the live answer over.
         if (action === "issue.comment_added" && actorType === "agent") {
+          // A history read sent before the reply was saved may still be under way, and the next one would share its
+          // request: read once more after it. Reads of runs by id are always sent anew.
+          for (const queryKey of [queryKeys.issues.runs(ref), recentIssueRunWindowQueryKey(ref)]) {
+            for (const history of queryClient.getQueryCache().findAll({ queryKey, exact: true })) {
+              readAgainAfterInFlightRead(queryClient, history);
+            }
+          }
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.

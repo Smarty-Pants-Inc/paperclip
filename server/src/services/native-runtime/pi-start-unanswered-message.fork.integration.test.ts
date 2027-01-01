@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt as nativeTest, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation-hq.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -20,6 +21,9 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+
+const parts = 5;
+const realProcessIt = inParts(nativeTest, parts);
 
 // Pi gives no answer while it opens the saved conversation, and the start fails. It has already moved the last good
 // Runner state aside in the computer and left its own there. What a person asks for next goes on in that conversation. On this line it
@@ -229,7 +233,7 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
 describeEmbeddedPostgres("the second start in a row that Pi does not answer", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? nativeTest : nativeTest.skip, parts);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
@@ -249,8 +253,9 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
   }
 
   /** Two starts get no answer. The second is the server's own, with or without a message that waits for it, or a message's once the
-   * server's was called off. `whileItHangs` happens before it falls. */
-  async function twoFalls(ask: "message" | "server" | "called off", { chat = false, whileItHangs }: { chat?: boolean; whileItHangs?: (runId: string) => Promise<unknown> } = {}) {
+   * server's was called off. `whileItHangs` happens before it falls, and `firstLook` after that, before the server's own passes. */
+  async function twoFalls(ask: "message" | "server" | "called off", { chat = false, whileItHangs, firstLook }: { chat?: boolean;
+    whileItHangs?: (runId: string) => Promise<unknown>; firstLook?: () => Promise<unknown> } = {}) {
     t.provider.reopenRecordedFolder = true;
     if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
     await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
@@ -272,6 +277,8 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
     }, { timeout: 180_000, interval: 1_000 }).toBe(true);
     expect((await t.opens()).map(open => open.event), (await t.runs())[2]!.error ?? "the second start").toEqual(["start", "resume", "resume"]);
     await whileItHangs?.((await t.runs())[2]!.id);
+    await t.drain();
+    await firstLook?.();
     await t.drain();
     const opens = async () => (await t.opens()).map(open => open.event), third = { status: (await t.runs())[2]!.status, opens: await opens() };
     // Nobody presses anything. These passes are what the server has left to do.
@@ -295,6 +302,19 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
 
   boxIt("the server's own start falls too, and nobody wrote since: her first message is answered by itself", async () => {
     const end = await twoFalls("server");
+    expect(end, end.why).toMatchObject({ runs: ["succeeded", "failed", "failed", "succeeded"], opens: ["start", "resume", "resume", "resume"], heard: [1, 0], board: 0 });
+  }, 400_000);
+
+  // Two looks at the waiting message run side by side, one for each fallen start. Only the later start's says that the conversation is kept.
+  boxIt("the server's own start falls too, and the look of the start before it finds her message first: the saved conversation goes on all the same", async () => {
+    const agentIs = (status: string) => t.db.update(agents).set({ status }).where(eq(agents.id, t.agentId));
+    const end = await twoFalls("server", { whileItHangs: () => agentIs("paused"), firstLook: async () => {
+      // Its files are saved first. Nothing is left then that would make the message an explicit continuation.
+      for (let round = 0; round < 2; round++) { await pass({ own: false }); await t.drain(); }
+      expect(await t.runs(), "a paused agent begins nothing").toHaveLength(3);
+      await agentIs("idle");
+      await t.heartbeat.resumeRemoteStopComments((await t.runs())[1]!);
+    } });
     expect(end, end.why).toMatchObject({ runs: ["succeeded", "failed", "failed", "succeeded"], opens: ["start", "resume", "resume", "resume"], heard: [1, 0], board: 0 });
   }, 400_000);
 

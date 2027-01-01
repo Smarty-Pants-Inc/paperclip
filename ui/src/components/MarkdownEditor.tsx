@@ -1674,7 +1674,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       additionalLexicalNodes={[MentionAwareLinkNode, mentionAwareLinkNodeReplacement]}
       plugins={plugins}
     />
-  ), [ariaLabel, bordered, contentClassName, handleRichEditorParseError, placeholder,
+  ), [ariaLabel, bordered, contentClassName, handleRichEditorParseError, overlayContainer, placeholder,
     plainText, plugins, readOnly, richEditorError, setEditorContent, setEditorRef, toEditorForm, toStoredForm]);
 
   if (richEditorError) {

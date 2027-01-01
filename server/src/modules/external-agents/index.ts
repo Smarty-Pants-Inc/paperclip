@@ -10,8 +10,27 @@ export {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
   resolveExternalOverlapCheck,
+  AgentTurnStarted,
+  withRunningTurnsHeld,
   type ExternalAdmissionTransaction,
 } from "./admission.js";
+
+export {
+  assertMayCloseOwnComputerQuestion,
+  configuredOwnComputer,
+  countRepeatedRefusal,
+  FROM_OUTSIDE,
+  isFromOutside,
+  isMuseWireProvider,
+  isOwnComputerAgent,
+  isOwnComputerBinding,
+  ownComputerPerson,
+  ownComputerPersonColumn,
+  ownerStartsTask,
+  refuseOwnComputerStart,
+  refuseOwnComputerWake,
+  type OwnComputerPlacement,
+} from "./own-computer.js";
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
 

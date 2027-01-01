@@ -5916,6 +5916,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  /**
+   * Fork. The signal lives as long as its registration. A listener written inside the handover would keep all of that
+   * handover, the release of the run before it included, and so chain every finished run of a warm session together.
+   */
+  #failWithRegistration(registration: ControlPlaneRegistration | null): void {
+    void registration?.failure?.catch((error: unknown) => {
+      this.#failTransport(error instanceof Error ? error : new Error(String(error)));
+    });
+  }
+
   async #registerControlPlane(
     core: DurablePrpControlPlane,
     identity?: DurableRecoveryIdentity,
@@ -6464,13 +6474,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       });
       const runRegistrationActivate = () => measureAttachStep("runner.attach.registration_activate", async () => {
         await registration?.activate?.();
-        if (registration?.failure) {
-          void registration.failure.catch((error: unknown) => {
-            this.#failTransport(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          });
-        }
+        this.#failWithRegistration(registration);
         await this.#awaitRegistrationReady(registration?.ready, assertHandoverOpen);
       });
       if (needsPhysicalProof && registration?.connection?.mode === "listen") {

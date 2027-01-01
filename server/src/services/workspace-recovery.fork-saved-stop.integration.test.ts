@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+import { agents, authUsers, companyMemberships, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
   nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { waitForReal } from "../__tests__/helpers/deferred-execution-receipt-harness.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import { getStorageService } from "../storage/index.js";
 import { acceptedRemoteExport, action, connectionString, db, run, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -19,6 +23,8 @@ import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { prepareHistoricalSandboxStopVerification, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { recoveryService } from "./recovery/service.js";
+import { adoptSystemRecovery } from "./system-recovery.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 import { requestTaskRetry } from "./task-retry.js";
@@ -178,6 +184,100 @@ describe("a saved remote workspace waiting only for its stop", () => {
     expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
     // No writer was in the way and no card is left. The result itself isn't applied: a newer start overtakes it (newerResultAttempt).
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  }, 40_000);
+
+  /** As before the rescue takes the hold over: it is the board's, and the task's next start waits. */
+  async function notTakenOver(f: Awaited<ReturnType<typeof scene>>) {
+    await db.update(issueRecoveryActions).set({ cause: "native_workspace_sync_out_unrecoverable", ownerType: "board", evidence: { runId: f.runId } })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    await db.update(nativeRunFinalizations).set({ failureCode: "native_workspace_sync_out_unrecoverable" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: (await run(f.runId)).agentId,
+      status: "queued", nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId } }).returning();
+    return waiting!;
+  }
+  /** The stop is confirmed, and the rescue makes its second copy. */
+  async function rescued(f: Awaited<ReturnType<typeof scene>>) {
+    vi.setSystemTime(f.now + 17_000);
+    await f.confirm();
+    await f.pass();
+    expect(await f.state()).toMatchObject({ state: "complete" });
+    expect(await f.saves()).toHaveLength(2);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  }
+
+  it("keeps a hold for the rescue that hasn't taken it over yet when another pass comes first", async () => {
+    const f = await scene(false), waiting = await notTakenOver(f);
+    await recoveryService(db, { enqueueWakeup: vi.fn() as never }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(await action(f.actionId)).toMatchObject({ status: "active" });
+    await adoptSystemRecovery(db, f);
+    await f.start();
+    await rescued(f);
+    expect((await run(waiting.id)).startedAt).toBeNull();
+  }, 40_000);
+
+  // None of these says that the files may be lost. The change itself stands.
+  it.each(["moves the task back to To do", "saves a plan", "asks the agent in a comment to go on", "hands it to another agent", "takes it over"])("does not lose the way out of the rescue when a person %s before its second copy", async what => {
+    const f = await scene(false), blocked = what.startsWith("moves"), other = randomUUID(), person = randomUUID();
+    await db.insert(authUsers).values({ id: person, name: "Member", email: `${person}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: person, status: "active", membershipRole: "member" });
+    // Nobody begins a turn here: the sandbox is a stand-in.
+    await db.insert(agents).values({ id: other, companyId: f.companyId, name: "Other", role: "engineer", status: "paused", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, f.companyId));
+    await db.update(issues).set({ status: blocked ? "blocked" : "in_progress" }).where(eq(issues.id, f.issueId));
+    await f.start();
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", savedStop: { proof: "needs_recapture" } });
+    const app = express().use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "local-board", companyIds: [f.companyId], isInstanceAdmin: true } as never;
+      next();
+    }).use("/api", issueRoutes(db, getStorageService())).use(errorHandler);
+    const answer = blocked ? await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "todo" })
+      : what.startsWith("saves") ? await request(app).put(`/api/issues/${f.issueId}/documents/plan`).send({ title: "Plan", format: "markdown", body: "First the rest." })
+      : what.startsWith("hands") ? await request(app).patch(`/api/issues/${f.issueId}`).send({ assigneeAgentId: other, status: "todo" })
+      : what.startsWith("takes") ? await request(app).patch(`/api/issues/${f.issueId}`).send({ assigneeAgentId: null, assigneeUserId: person, status: "todo" })
+      : await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Please go on.", resume: true });
+    expect([200, 201], JSON.stringify(answer.body)).toContain(answer.status);
+    // Once the rescue is over nobody would close the hold for a person. Another agent's start waits for the files like any other.
+    if (what.startsWith("takes")) {
+      expect(await action(f.actionId)).toMatchObject({ status: "cancelled" });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      return;
+    }
+    expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "system" });
+    if (blocked || what.startsWith("hands")) expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "todo" });
+    await rescued(f);
+  }, 40_000);
+
+  it("leaves a hold to the rescue that took it over while another pass was deciding about it", async () => {
+    const f = await scene(false), waiting = await notTakenOver(f);
+    const holder = createDb(connectionString);
+    let release!: () => void, held!: () => void;
+    const locked = new Promise<void>(resolve => { held = resolve; });
+    const holding = holder.transaction(async tx => {
+      await tx.execute(sql`lock table issue_approvals in access exclusive mode`);
+      held();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    try {
+      await locked;
+      const deciding = recoveryService(db, { enqueueWakeup: vi.fn() as never }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+      // It has read the hold, and waits while it asks what else the task has.
+      await waitForReal(async () => expect(await db.execute(sql`select 1 from pg_locks where relation = 'issue_approvals'::regclass and not granted`)).toHaveLength(1), { timeout: 10_000 });
+      await adoptSystemRecovery(db, f);
+      release();
+      await holding;
+      await deciding;
+    } finally {
+      release();
+      await holding;
+      await holder.$client.end();
+    }
+    expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "system" });
+    // The rescue goes on to its end: a second copy after the confirmed stop, and only then the start.
+    await f.start();
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", savedStop: { proof: "needs_recapture" } });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+    await rescued(f);
+    expect((await run(waiting.id)).startedAt).toBeNull();
   }, 40_000);
 
   it("keeps the stop-only obligation but gives the task back to the board after five minutes", async () => {
