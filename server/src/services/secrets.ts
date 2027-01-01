@@ -1195,6 +1195,8 @@ export type RemoveSecretOptions = {
   /** Runs after the secret is marked deleted and before its row is removed. */
   beforeDelete?: (secret: typeof companySecrets.$inferSelect) => Promise<void>;
   expectedVersion?: number;
+  /** Asked with the secret locked, when no new binding to it can commit: true leaves the secret as it is, because something else names it by now. */
+  stillUsed?: (tx: DbTransaction) => Promise<boolean>;
   protectConnectionSignIn?: boolean;
 };
 
@@ -4785,6 +4787,7 @@ function createSecretService(db: Db | DbTransaction) {
         .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
       if (!secret || (options.expectedVersion !== undefined &&
         (secret.deletedAt != null || secret.latestVersion !== options.expectedVersion))) return null;
+      if (await options.stillUsed?.(tx)) return null;
 
       const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
       if (bindings.length) {

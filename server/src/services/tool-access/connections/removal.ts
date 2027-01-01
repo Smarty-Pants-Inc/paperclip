@@ -77,11 +77,15 @@ export async function companySecretHeldBeyondConnection(
     .limit(1);
   if (secret?.scope !== "company") return false;
   if (!secret.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)) return true;
-  return (await findSecretConsumers(db, {
+  return usedElsewhere(connection, secretId)(db);
+}
+
+/** Whether something outside the connection names the secret, asked again just before a removal deletes it. */
+const usedElsewhere = (connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">, secretId: string) =>
+  async (db: Parameters<typeof findSecretConsumers>[0]) => (await findSecretConsumers(db, {
     companyId: connection.companyId, connectionId: connection.id, secretIds: [secretId],
     removingConnection: true, liveOnly: false,
   })).has(secretId);
-}
 
 /**
  * Whether anything but the one ref a reconnect replaces names a company
@@ -373,7 +377,7 @@ async function removeConnection(
       removingConnection: true,
       canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId])).owned.includes(secretId),
       removeSecret: async (secretId, expectedVersion) => {
-        if (await secrets.remove(secretId, { expectedVersion })) secretsRevoked += 1;
+        if (await secrets.remove(secretId, { expectedVersion, stillUsed: usedElsewhere(connection, secretId) })) secretsRevoked += 1;
       },
     });
     const signInRemoval = await antigravitySignIn.prepare(connection, grantRows, { removingConnection: true });
@@ -803,8 +807,13 @@ async function removeConnection(
       candidateSecretIds,
     );
     for (const secretId of owned) {
-      const removed = await secrets.remove(secretId);
+      const removed = await secrets.remove(secretId, { stillUsed: usedElsewhere(connection, secretId) });
       if (removed) secretsRevoked += 1;
+      // Somebody took it up since it was classified: it's his now.
+      else if (await usedElsewhere(connection, secretId)(db)) {
+        retained.push(secretId);
+        heldElsewhere.add(secretId);
+      }
     }
     await keepRetainedSignInTokensRestricted(connection, [...grantRows, archived.connection, ...grantRowsAtArchive], retained, heldElsewhere);
 

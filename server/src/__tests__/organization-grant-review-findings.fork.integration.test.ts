@@ -446,9 +446,12 @@ function readingAcross(db: Db, gap: Gap): Db {
         };
       }
       if (property === "transaction") {
-        return async (run: unknown, config?: unknown) => {
+        // The gateway reads the connection for an agent call in a transaction that only reads.
+        return async (run: unknown, config?: { accessMode?: string }) => {
           if (gap.reader === "edit") await overtake();
-          return target.transaction(run, config);
+          const result = await target.transaction(run, config);
+          if (config?.accessMode === "read only") gap.copied = true;
+          return result;
         };
       }
       const value = target[property];
@@ -5565,6 +5568,44 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         }
       } finally {
         await provider.close();
+      }
+    }, 240_000);
+  });
+
+  // Remove looks who uses the app's keys and then deletes them. Somebody else can
+  // save one of them for another app at the same address in between. Is he told that it's saved, it stays.
+  describe("69: a key that another app takes up while its own app is removed", () => {
+    it.each(["the key it has", "a key that an edit replaced"] as const)("(%s) wherever in Remove that lands, an accepted edit keeps the key, and the other app's check sends it", async (which) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const accepted: number[] = [];
+        let moments = 0;
+        for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+          const connection = await connectionWithOwnKey(company.id, remote.url, "shared");
+          const taken = connection.secretId;
+          if (which === "a key that an edit replaced") {
+            const made = await createSecretThroughRoute(db, company.id, synthetic());
+            expect((await patchConnection(db, connection.id, namingInBothLists(made.id))).status).toBe(200);
+          }
+          const other = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url } });
+          let answer = 0;
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => { answer = (await patchConnection(db, other.id, namingInBothLists(taken))).status; } };
+          const removed = await request(toolAccessApp(readingAcross(db, gap))).delete(`/api/tool-connections/${connection.id}`);
+          expect({ moment: reads, removed: removed.status }).toEqual({ moment: reads, removed: 200 });
+          landed = gap.between === null;
+          if (!landed) break;
+          moments += 1;
+          expect(answer, `moment ${reads}`).toBeLessThan(500);
+          if (answer !== 200) continue;
+          accepted.push(reads);
+          await expectSecretKept(company.id, taken, connection.key);
+          await expectHealthSendsWith(other.id, remote, { authorization: connection.key });
+        }
+        expect(moments).toBeGreaterThan(5);
+        expect(accepted.length).toBeGreaterThan(5);
+      } finally {
+        await remote.close();
       }
     }, 240_000);
   });
