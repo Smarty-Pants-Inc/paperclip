@@ -731,7 +731,7 @@ describe("private work across concurrent requests and restarts", () => {
 
   async function backgroundWrites(failure: string) {
     const name = "example.background";
-    await installReporter(api, home, name, company, closed, owner.id, other, failure);
+    await installReporter(api, home, name, company, open, owner.id, other, failure);
     const path = `/plugins/${name}`;
     ok(await api("POST", `${path}/config`, { companyId: company, configJson: {} }));
     const jobs = ok(await api("GET", `${path}/jobs`)) as unknown as { id: string; jobKey: string }[];

@@ -30,6 +30,8 @@ interface PluginManagedRoutineServiceOptions {
   pluginKey: string;
   manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1 | null;
   pluginWorkerManager?: PluginWorkerManager;
+  /** Whether the plugin may read a project. One that it may not read is a missing reference for its routines. */
+  readsProject: (projectId: string, companyId: string) => Promise<boolean>;
 }
 
 interface RoutineOverrides {
@@ -292,7 +294,9 @@ export function pluginManagedRoutineService(
       .from(projects)
       .where(and(eq(projects.companyId, companyId), eq(projects.id, binding.resourceId)))
       .then((rows) => rows[0] ?? null);
-    return row ? { projectId: row.id, missingRef: null } : { projectId: null, missingRef: ref };
+    return row && await options.readsProject(row.id, companyId)
+      ? { projectId: row.id, missingRef: null }
+      : { projectId: null, missingRef: ref };
   }
 
   async function resolveRefs(
@@ -406,6 +410,12 @@ export function pluginManagedRoutineService(
     const declaration = declarationFor(routineKey);
     const current = await get(routineKey, companyId);
     if (current.routine) {
+      const { projectId } = current.routine;
+      if (projectId && !(await options.readsProject(projectId, companyId))) {
+        // It stands in a project that the plugin may not read, so it stays exactly as its people left it.
+        const { missingRef } = await resolveProjectId(companyId, declaration);
+        return missingRef ? resolution(companyId, declaration, current.routine, "missing_refs", [missingRef]) : current;
+      }
       await upsertBinding(companyId, declaration, current.routine.id);
       await ensureDefaultTriggers(current.routine.id, declaration);
       return current;
