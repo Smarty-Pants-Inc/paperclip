@@ -24,10 +24,13 @@ export function lifecycleUnavailableRetryDelayMs(passes: number) {
 }
 type ChangeOptions = { version?: number; owner?: string; reason?: string; responsibleUserId?: string | null };
 
-// Prepared drafts wait for the wizard; they have no background verification obligation.
+// Every agent being verified has status "paused". Only a saved hold (a setup draft's included) or a pause
+// reason says that somebody stopped it, and then no check starts: each one can open a paid sandbox.
+const verificationAllowed = sql`(${agents.lifecycleHolds} = '[]'::jsonb and ${agents.pauseReason} is null)`;
+
 export const pendingLifecycleWork = and(
   inArray(agents.lifecycleState, ["preparing", "verifying", "pausing", "resuming", "terminating", "cleaning_up"]),
-  sql`not (${agents.lifecycleState} = 'verifying' and ${agents.lifecycleHolds} @> '["setup"]'::jsonb)`,
+  sql`(${agents.lifecycleState} <> 'verifying' or ${verificationAllowed})`,
   sql`not (${agents.lifecycleState} in ('verifying', 'resuming')
     and coalesce(${agents.lifecycleOperation}->>'retryRequired', 'false') = 'true'
     and coalesce(${agents.lifecycleOperation}->>'verificationPauseNoticePending', 'false') <> 'true')`,
@@ -37,6 +40,7 @@ export const pendingLifecycleWork = and(
 /** A bounded startup pass rechecks this saved wait once, without a timer. */
 export const lifecycleSignalWait = and(
   eq(agents.lifecycleState, "verifying"),
+  verificationAllowed,
   sql`coalesce(${agents.lifecycleOperation}->>'waitingForSignal', 'false') = 'true'`,
   sql`coalesce(${agents.lifecycleOperation}->>'retryRequired', 'false') <> 'true'`,
 );
@@ -89,7 +93,7 @@ export async function requestAgentLifecycleRecheckInTransaction(
     lifecycleOperation: owned
       ? sql`${agents.lifecycleOperation} || '{"recheckRequested":true}'::jsonb`
       : input.configurationRepaired
-        ? sql`${agents.lifecycleOperation} - 'waitingForSignal' - 'recheckRequested' - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'failureCode' - 'failureReason' - 'environmentCheck'`
+        ? sql`${agents.lifecycleOperation} - 'waitingForSignal' - 'recheckRequested' - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'unavailablePasses' - 'failureCode' - 'failureReason' - 'environmentCheck'`
         : sql`${agents.lifecycleOperation} - 'waitingForSignal' - 'recheckRequested' - 'retryAt'`,
     updatedAt: new Date(),
   }).where(and(eq(agents.id, agent.id), eq(agents.companyId, input.companyId), eq(agents.lifecycleVersion, agent.lifecycleVersion)));
@@ -118,7 +122,11 @@ export async function wakeStoppingAgentLifecycleInTransaction(
 async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: LifecycleRow,
   command: LifecycleCommand, options: ChangeOptions = {}, policyHolds?: string[], restartPause?: boolean) {
   if (options.version !== undefined && options.version !== agent.lifecycleVersion) return null;
-  if (command === "resume" && agent.lifecycleHolds.includes("setup")) throw new AgentLifecycleConflict("Finish agent setup before resuming");
+  // A pause saved while the agent was still being verified stops its check, so Resume has to lift it. A pause that only
+  // its reason records is read as that hold: Resume keeps a budget or company pause, whichever way it is saved.
+  const heldCheck = command === "resume" && agent.lifecycleState === "verifying" && (agent.lifecycleHolds.length > 0 || agent.pauseReason !== null);
+  const savedHolds = heldCheck && !agent.lifecycleHolds.length ? [agent.pauseReason!] : agent.lifecycleHolds;
+  if (command === "resume" && savedHolds.includes("setup")) throw new AgentLifecycleConflict("Finish agent setup before resuming");
   if (command === "complete" && (!options.owner || !agent.lifecycleOperation?.leaseUntil || agent.lifecycleOperation?.leaseOwner !== options.owner ||
     Date.parse(agent.lifecycleOperation?.leaseUntil ?? "") <= Date.now() ||
     !agent.lifecycleOperation.hostComplete || agent.lifecycleRequiredPluginIds === null ||
@@ -130,7 +138,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
       const [restarted] = await tx.update(agents).set({ lifecycleError: null, lifecycleVersion: agent.lifecycleVersion + 1,
         lifecycleOperation: { ...agent.lifecycleOperation, id: randomUUID(), responsibleUserId: options.responsibleUserId,
           hostComplete: false, completedPluginIds: [], attempts: 0, leaseOwner: undefined, leaseUntil: undefined, leaseHolder: undefined,
-          retryAt: undefined, retryRequired: undefined, verificationPauseNoticePending: undefined, verificationFailures: undefined, waitingForSignal: undefined, recheckRequested: undefined,
+          retryAt: undefined, retryRequired: undefined, verificationPauseNoticePending: undefined, verificationFailures: undefined, unavailablePasses: undefined, waitingForSignal: undefined, recheckRequested: undefined,
           failureCode: undefined, failureReason: undefined, environmentCheck: undefined },
         updatedAt: new Date(),
       }).where(eq(agents.id, agent.id)).returning();
@@ -145,11 +153,11 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     }
     await effects.notifyWork(tx);
     const [updated] = await tx.update(agents).set({ lifecycleError: null,
-      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'failureCode' - 'failureReason' - 'environmentCheck' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
+      lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'unavailablePasses' - 'failureCode' - 'failureReason' - 'environmentCheck' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
     return updated;
   }
-  if (command === "resume" && !["ready", "paused", "pausing", "resuming"].includes(agent.lifecycleState)) transition(agent.lifecycleState, command);
-  let holds = policyHolds ?? agent.lifecycleHolds;
+  if (command === "resume" && !heldCheck && !["ready", "paused", "pausing", "resuming"].includes(agent.lifecycleState)) transition(agent.lifecycleState, command);
+  let holds = policyHolds ?? savedHolds;
   const reason = options.reason ?? "manual";
   if (command === "reconcile" && policyHolds === undefined) {
     if (["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return agent;
@@ -169,7 +177,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   let next = command === "reconcile"
     ? blockingHolds.length && !["pausing", "paused"].includes(agent.lifecycleState) ? "pausing" as const
       : !holds.length && agent.lifecycleState === "paused" ? "resuming" as const : agent.lifecycleState
-    : command === "resume" && (holds.length || agent.lifecycleState === "pausing") ? agent.lifecycleState
+    : command === "resume" && (holds.length || heldCheck || agent.lifecycleState === "pausing") ? agent.lifecycleState
     : transition(agent.lifecycleState, command, agent.lifecycleOperation?.resumeState);
   // An ordinary company stop may already have kept queued work. A stronger hold
   // needs its own versioned stop, even between runHost and its completion write.
@@ -189,6 +197,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     && await effects.setupRequiresPreparation(tx, agent.companyId, agent.defaultEnvironmentId, agent)) next = "preparing";
   if (next === agent.lifecycleState && !supersedesPause) {
     if (JSON.stringify(holds) !== JSON.stringify(agent.lifecycleHolds) || agent.pauseReason !== (holds[0] ?? null)) {
+      if (heldCheck && !holds.length) await effects.notifyWork(tx);
       const [updated] = await tx.update(agents).set({ lifecycleHolds: holds, pauseReason: holds[0] ?? null }).where(eq(agents.id, agent.id)).returning();
       return updated;
     }
@@ -268,8 +277,13 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
     async claim(id, owner, now) {
       // leaseHolder names the claiming process, so restart recovery settles a dead holder's lease at once.
       const leaseHolder = effects.leaseHolder?.() ?? null;
+      // Older servers' Retry and repair cleared the error and the deadline but kept the outage count. Such a
+      // cleared check starts with a full budget.
+      const operation = sql`case when ${agents.lifecycleState} = 'verifying' and ${agents.lifecycleError} is null
+        and ${agents.lifecycleOperation}->>'retryAt' is null then ${agents.lifecycleOperation} - 'unavailablePasses'
+        else ${agents.lifecycleOperation} end`;
       const [agent] = await db.update(agents).set({
-        lifecycleOperation: sql`(coalesce(${agents.lifecycleOperation}, '{"id":"", "hostComplete":false, "completedPluginIds":[], "attempts":0}'::jsonb) - 'recheckRequested')
+        lifecycleOperation: sql`(coalesce(${operation}, '{"id":"", "hostComplete":false, "completedPluginIds":[], "attempts":0}'::jsonb) - 'recheckRequested')
           || jsonb_build_object('leaseOwner', ${owner}::text, 'leaseUntil', ${(new Date(now.getTime() + 120_000)).toISOString()}::text,
             'attempts', coalesce((${agents.lifecycleOperation}->>'attempts')::integer, 0) + 1)
           || ${JSON.stringify(leaseHolder ? { leaseHolder } : {})}::jsonb`,
@@ -323,8 +337,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       }
       const previousPasses = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
       const pendingPasses = options?.pendingReason ? (typeof previousPasses === "number" ? previousPasses : 0) + 1 : undefined;
-      const previousUnavailable = (agent.lifecycleOperation as { unavailablePasses?: unknown } | null)?.unavailablePasses;
-      const unavailablePasses = error && options?.environmentUnavailable ? (typeof previousUnavailable === "number" ? previousUnavailable : 0) + 1 : undefined;
+      const unavailablePasses = options?.unavailablePasses;
       const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && ["verifying", "resuming"].includes(agent.lifecycleState)
         ? {
             retryRequired: true,
@@ -337,15 +350,15 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       if (error && options?.environmentCheck) retry.environmentCheck = options.environmentCheck;
       if (error && options?.failureReason) retry.failureReason = options.failureReason;
       if (options?.pendingReason && pendingPasses) Object.assign(retry, { pendingReason: options.pendingReason, pendingPasses });
-      if (unavailablePasses) Object.assign(retry, { unavailablePasses });
+      if (unavailablePasses) retry.unavailablePasses = unavailablePasses;
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {
         retry.verificationFailures = options.verificationFailures;
       }
       const rows = await db.update(agents).set({
         lifecycleError: sql`case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true' then null else ${error}::text end`,
         lifecycleOperation: sql`((case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true'
-            then ${agents.lifecycleOperation} - 'verificationFailures' else ${agents.lifecycleOperation} end)
-          - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'waitingForSignal' - 'recheckRequested' - 'failureCode' - 'failureReason' - 'unavailablePasses' - 'environmentCheck')
+            then ${agents.lifecycleOperation} - 'verificationFailures' - 'unavailablePasses' else ${agents.lifecycleOperation} end)
+          - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'waitingForSignal' - 'recheckRequested' - 'failureCode' - 'failureReason' - 'environmentCheck')
           || case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true'
             then '{}'::jsonb else ${JSON.stringify(retry)}::jsonb end`,
         updatedAt: now,
@@ -357,7 +370,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       const rows = await db.update(agents).set({
         lifecycleError: sql`case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true' then null else ${agents.lifecycleError} end`,
         lifecycleOperation: sql`case when coalesce(${agents.lifecycleOperation}->>'recheckRequested', 'false') = 'true'
-          then ${agents.lifecycleOperation} - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'failureCode' - 'failureReason' - 'environmentCheck' - 'retryAt' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'
+          then ${agents.lifecycleOperation} - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'unavailablePasses' - 'failureCode' - 'failureReason' - 'environmentCheck' - 'retryAt' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'
           else ${agents.lifecycleOperation} - 'verificationPauseNoticePending' - 'retryAt' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' end`,
         updatedAt: new Date(),
       }).where(and(

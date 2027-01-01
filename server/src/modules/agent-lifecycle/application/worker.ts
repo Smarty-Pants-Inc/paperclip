@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { LifecycleDriver, LifecycleStore, LifecycleFailure } from "./ports.js";
 import { isLifecycleWorkPending } from "../domain/policy.js";
-import { lifecycleEnvironmentCheck, lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
+import { lifecycleCheckCouldNotFinish, lifecycleEnvironmentCheck, lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry, MAX_UNAVAILABLE_PASSES } from "./failure.js";
 
 /** Database leases protect each attempt across server processes. */
 /** Agents whose lifecycle work runs at once in this process, however it was started. */
@@ -72,7 +72,14 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         }
         if (!operation.hostComplete) {
           if (!await runStep("renew", () => store.renew(agent, owner, new Date()))) continue;
-          const host = await runStep("host", () => driver.runHost(agent));
+          const host = await runStep("host", () => {
+            // Older servers tried on without a limit: a check that has used up its tries stops before it opens another sandbox.
+            if (agent.lifecycleState === "verifying" && (operation.unavailablePasses ?? 0) >= MAX_UNAVAILABLE_PASSES) {
+              throw Object.assign(new Error("The test environment stayed unavailable"),
+                { code: "test_environment_unavailable", environmentCheck: operation.environmentCheck });
+            }
+            return driver.runHost(agent);
+          });
           if (host === "waiting") {
             if (agent.lifecycleState !== "verifying") throw new Error("Only host verification may await an external event");
             if (!await runStep("defer", () => store.defer(agent, owner, null, new Date(), { waitForSignal: true }))) continue;
@@ -116,21 +123,22 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         const verificationFailures = failureContext.stage === "host" && agent.lifecycleState === "verifying"
           && failureCode === "harness_test_failed"
           ? (agent.lifecycleOperation?.verificationFailures ?? 0) + 1 : undefined;
-        failureContext = { ...failureContext, verificationFailures };
+        const unavailablePasses = lifecycleCheckCouldNotFinish(failureContext, error)
+          ? (agent.lifecycleOperation?.unavailablePasses ?? 0) + 1 : undefined;
+        failureContext = { ...failureContext, verificationFailures, unavailablePasses };
         const message = lifecycleFailureMessage(failureContext, error);
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         const verificationPauseNoticePending = retryRequired && Boolean(driver.onVerificationPaused);
         const failureReason = lifecycleFailureReason(error);
-        const environmentUnavailable = failureCode === "test_environment_unavailable";
         const environmentCheck = lifecycleEnvironmentCheck(error);
         // A deferral with options keeps its failure code (and the refusing environment check), with or
         // without retryRequired, so the reason survives automatic retries.
-        if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
+        if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || unavailablePasses !== undefined
           ? store.defer(agent, owner, message, new Date(), {
               retryRequired,
-              ...(failureCode ? { failureCode } : {}),
+              ...(failureCode || unavailablePasses !== undefined ? { failureCode: failureCode ?? "unclassified" } : {}),
               ...(failureReason ? { failureReason } : {}),
-              ...(environmentUnavailable ? { environmentUnavailable } : {}),
+              ...(unavailablePasses !== undefined ? { unavailablePasses } : {}),
               ...(environmentCheck ? { environmentCheck } : {}),
               ...(verificationPauseNoticePending ? { verificationPauseNoticePending: true } : {}),
               ...(verificationFailures !== undefined ? { verificationFailures } : {}),

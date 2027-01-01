@@ -20,6 +20,7 @@ import {
   createToken,
   containsRedactedMarker,
   configPatchFromSnapshot,
+  setupCheckStopped,
 } from "../lib/agent-records.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
@@ -94,6 +95,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
           lifecycleHolds: agents.lifecycleHolds,
           lifecycleVersion: agents.lifecycleVersion,
           lifecycleError: agents.lifecycleError,
+          lifecycleOperation: setupCheckStopped,
           reportsTo: agents.reportsTo,
           capabilities: includeTerminated
             ? agents.capabilities

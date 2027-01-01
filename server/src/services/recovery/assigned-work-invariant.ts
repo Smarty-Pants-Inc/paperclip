@@ -92,6 +92,7 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   confirm_owner_stop: "board_confirmation",
   confirm_run_stopped: "board_confirmation",
   unblock: "assignee_declared_block",
+  agent_setup: "agent_paused",
 };
 
 export const CONTINUATION_REFUSAL_EXHAUSTED_CAUSE = "automatic_continuation_refused";

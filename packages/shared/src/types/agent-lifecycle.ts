@@ -25,6 +25,8 @@ export interface AgentLifecycleOperation {
   verificationPauseNoticePending?: boolean;
   /** Failed generic host verification tests for this saved configuration. */
   verificationFailures?: number;
+  /** Checks in a row that could not finish, mostly because the test environment was unavailable. */
+  unavailablePasses?: number;
   /** Pre-redacted, single-line native setup diagnostic, at most 300 code points; not public action copy. */
   failureReason?: string;
   /** The last failure's code, kept on every deferral that has one. */

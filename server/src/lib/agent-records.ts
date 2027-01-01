@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { agentSetupNotice } from "./agent-setup-notice.js";
 import { and, eq, getTableColumns, gte, inArray, lt, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
@@ -360,6 +361,9 @@ export function deduplicateAgentName(
   return `${candidateName} ${Date.now()}`;
 }
 
+/** All that a read for others needs of the lifecycle operation: whether the setup check has stopped. */
+export const setupCheckStopped = sql<typeof agents.$inferSelect.lifecycleOperation>`case when ${agents.lifecycleOperation}->>'retryRequired' = 'true' then '{"retryRequired":true}'::jsonb end`;
+
 export function agentRecordQueries(db: Db) {
   function currentUtcMonthWindow(now = new Date()) {
     const year = now.getUTCFullYear();
@@ -380,8 +384,10 @@ export function agentRecordQueries(db: Db) {
   function normalizeAgentBaseRow(row: typeof agents.$inferSelect) {
     // The harness verification digest is server-only reuse state, never an API field.
     const { lifecycleOperation, lifecycleRequiredPluginIds, harnessVerifiedDigest, harnessVerifiedAt, ...publicRow } = row;
+    const setupNotice = agentSetupNotice(row);
     return withUrlKey({
       ...publicRow,
+      ...(setupNotice ? { setupNotice } : {}),
       permissions: normalizeAgentPermissions(row.permissions, { role: row.role }),
     });
   }
@@ -476,7 +482,9 @@ export function agentRecordQueries(db: Db) {
   function withLifecycleRetryStatus<T extends object>(row: typeof agents.$inferSelect, detail: T) {
     const operation = row.lifecycleOperation;
     if (row.lifecycleState !== "verifying" || row.pauseReason || !row.lifecycleError || !operation?.retryAt
-      || !("unavailablePasses" in operation) || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
+      // Other unfinished checks count as well, but only the environment's has a time to show.
+      || (operation.failureCode !== undefined && operation.failureCode !== "test_environment_unavailable")
+      || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
       return detail;
     }
     // A claim keeps the old retryAt. Expose its presentation state, not the lease or private operation.
@@ -527,7 +535,7 @@ export function agentRecordQueries(db: Db) {
           ...restrictedAgentColumns,
           adapterConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
           runtimeConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
-          lifecycleOperation: sql<null>`null`,
+          lifecycleOperation: setupCheckStopped,
           lifecycleRequiredPluginIds: sql<string[]>`'[]'::jsonb`,
           harnessVerifiedDigest: sql<null>`null`,
           harnessVerifiedAt: sql<null>`null`,

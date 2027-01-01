@@ -84,11 +84,23 @@ const configurationFailures = new Set([
   "harness_model_unavailable", "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
 ]);
 
+/** Failed checks with waits of 1, 2, 4, 8 and 10 minutes between them, then a person decides. Each check can open a paid sandbox. */
+export const MAX_UNAVAILABLE_PASSES = 6;
+// These end by themselves, or with this server's own update.
+const selfEndingFailures = new Set(["runner_revision_mismatch", "harness_rate_limited", "harness_provider_overloaded"]);
+
+/** True for a check that could not finish and says nothing certain about the configuration. */
+export function lifecycleCheckCouldNotFinish(context: LifecycleFailure, error: unknown): boolean {
+  const code = lifecycleFailureCode(error);
+  return context.phase === "verifying" && context.stage === "host" && code !== "harness_test_failed"
+    && !(code && selfEndingFailures.has(code)) && !lifecycleVerificationNeedsRetry(context, error);
+}
+
 export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error: unknown): boolean {
   const code = lifecycleFailureCode(error) ?? "";
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
     && (readAiConnectionConfigurationFailure(error) !== null || context.phase === "verifying"
-      && (configurationFailures.has(code) || lifecycleEnvironmentCheck(error) === "environment_target_unsupported"
+      && ((context.unavailablePasses ?? 0) >= MAX_UNAVAILABLE_PASSES || configurationFailures.has(code) || lifecycleEnvironmentCheck(error) === "environment_target_unsupported"
         || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
 }
 
@@ -121,7 +133,10 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
     : ["save_plugins", "complete_host", "complete_plugin", "transition"].includes(context.stage)
       ? `${phase}: saving progress` : phase;
   const code = lifecycleFailureCode(error);
-  const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
+  const reason = (context.unavailablePasses ?? 0) >= MAX_UNAVAILABLE_PASSES
+    ? `Paperclip tried ${MAX_UNAVAILABLE_PASSES} times. ${code === "test_environment_unavailable" ? "The test environment is still unavailable. Check the agent's environment in Configuration."
+      : code === "harness_probe_timed_out" ? "The execution test timed out each time." : "The execution test could not be completed."}`
+    : code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
     : code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
     : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   const check = lifecycleEnvironmentCheck(error);

@@ -90,6 +90,12 @@ export interface AgentChainOfCommandEntry {
   title: string | null;
 }
 
+/** `checking`: the agent starts by itself. `stopped`: a person has to repair it or choose Retry now. */
+export interface AgentSetupNotice {
+  state: "checking" | "stopped";
+  message: string;
+}
+
 export interface Agent {
   id: string;
   companyId: string;
@@ -109,6 +115,8 @@ export interface Agent {
   lifecycleEnvironmentRetryAt?: string;
   /** Agent detail: the scheduled environment retry is due or has an active worker lease. */
   lifecycleEnvironmentRetryStatus?: "due" | "checking";
+  /** Present only while `status` is "paused" although nobody paused the agent: it is being set up, or its check has stopped. */
+  setupNotice?: AgentSetupNotice;
   reportsTo: string | null;
   capabilities: string | null;
   adapterType: AgentAdapterType;

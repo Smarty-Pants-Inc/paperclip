@@ -1074,6 +1074,7 @@ export type {
   BackupRetentionPolicy,
   Agent,
   AgentAccessState,
+  AgentSetupNotice,
   AgentChainOfCommandEntry,
   AgentDetail,
   ClearAgentErrorResponse,

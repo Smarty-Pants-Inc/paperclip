@@ -7,8 +7,11 @@ import {
 } from "@paperclipai/db";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
+type InterruptionAgentRow = { id: string; status: string; pauseReason: string | null; adapterType: string;
+  lifecycleState: string; lifecycleHolds: string[]; lifecycleOperation: { retryRequired: boolean } };
+
 export type ActiveInterruptionContextAndGates = {
-  agentRows: Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>;
+  agentRows: InterruptionAgentRow[];
   projectRows: Array<{ id: string; pausedAt: Date | null; pauseReason: string | null }>;
   pausedIssueIds: string[];
   /** Whether the company has any active pause hold; when false no ancestor hold can apply. */
@@ -39,18 +42,21 @@ export async function loadActiveInterruptionContextAndGates(
     };
   }
   const agentsSubquery = params.agentIds.length
-    ? sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>>`coalesce((
+    ? sql<InterruptionAgentRow[]>`coalesce((
         select jsonb_agg(jsonb_build_object(
           'id', "agents"."id",
           'status', "agents"."status",
           'pauseReason', "agents"."pause_reason",
-          'adapterType', "agents"."adapter_type"
+          'adapterType', "agents"."adapter_type",
+          'lifecycleState', "agents"."lifecycle_state",
+          'lifecycleHolds', "agents"."lifecycle_holds",
+          'lifecycleOperation', jsonb_build_object('retryRequired', coalesce("agents"."lifecycle_operation"->>'retryRequired' = 'true', false))
         ))
         from "agents"
         where "agents"."company_id" = "companies"."id"
           and "agents"."id" = any(${sql.param([...params.agentIds])}::uuid[])
       ), '[]'::jsonb)`
-    : sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>>`'[]'::jsonb`;
+    : sql<InterruptionAgentRow[]>`'[]'::jsonb`;
 
   const projectsSubquery = params.projectIds.length
     ? sql<Array<{ id: string; pausedAt: string | null; pauseReason: string | null }>>`coalesce((
