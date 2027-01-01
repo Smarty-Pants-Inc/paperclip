@@ -449,7 +449,7 @@ export function createHeartbeatScheduling(
     const wake = prior ?? await enqueueWakeup(input.claimed.assigneeAgentId!, {
       onDeferredIssueWake: reason => { saved = reason === "steered_task_wait"; },
       issueStateGuard: { statuses: [input.claimed.status], assigneeAgentId: input.claimed.assigneeAgentId!,
-        monitorNextCheckAt: input.scheduledAtIso,
+        monitorNextCheckAt: input.scheduledAtIso, monitorBookingId: monitorBookingId(input.claimed),
         monitorWakeRequestedAt: input.claimed.monitorWakeRequestedAt!.toISOString(),
         onExecutionDeferred: input.onExecutionDeferred },
       source: "automation",
@@ -657,10 +657,15 @@ export function createHeartbeatScheduling(
     };
   }
 
+  function monitorBookingId(claimed: IssueMonitorDispatchRow) {
+    return readNonEmptyString(parseObject(claimed.executionState?.monitor).bookingId);
+  }
+
   function issueMonitorClaimCondition(claimed: IssueMonitorDispatchRow) {
     return and(eq(issues.id, claimed.id), eq(issues.companyId, claimed.companyId),
       eq(issues.assigneeAgentId, claimed.assigneeAgentId!), isNull(issues.assigneeUserId),
       eq(issues.status, claimed.status), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
+      sql`${issues.executionState}#>>'{monitor,bookingId}' is not distinct from ${monitorBookingId(claimed)}::text`,
       eq(issues.monitorWakeRequestedAt, claimed.monitorWakeRequestedAt!));
   }
 
@@ -743,6 +748,9 @@ export function createHeartbeatScheduling(
       eq(agentWakeupRequests.idempotencyKey, key), sql`${agentWakeupRequests.payload}->>'issueId' = ${claimed.id}`,
       sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'steered_task_wait'`,
       sql`${agentWakeupRequests.payload}#>>'{executionWait,monitorNextCheckAt}' = ${at}`,
+      // A reclaimed booking retains its ID. A new one never matches an older
+      // receipt, including one saved before IDs were recorded.
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,monitorBookingId}' is not distinct from ${monitorBookingId(claimed)}::text`,
       or(eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.runId} is not null`),
     )).limit(1);
     return saved;
@@ -919,7 +927,8 @@ export function createHeartbeatScheduling(
         const wake = await enqueueWakeup(targetAgentId, {
           onDeferredIssueWake: reason => { saved = reason === "steered_task_wait"; },
           issueStateGuard: { statuses: [claimed.status], assigneeAgentId: claimed.assigneeAgentId,
-            monitorNextCheckAt: scheduledAtIso, monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
+            monitorNextCheckAt: scheduledAtIso, monitorBookingId: monitorBookingId(claimed),
+            monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
             onExecutionDeferred: (cause, recoveryActionId) => {
               executionDeferredCause = cause;
               executionDeferredRecoveryActionId = recoveryActionId ?? null;

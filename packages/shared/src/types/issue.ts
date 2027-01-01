@@ -825,6 +825,8 @@ export interface IssueExecutionPolicy {
 }
 
 export interface IssueExecutionMonitorState {
+  /** Server identity of one scheduled check. Older schedules have none. */
+  bookingId?: string;
   github?: {
     booking: string; agentId: string; responsibleUserId: string | null;
     bookedAt: number; nextPollAt: number; seen: string[];

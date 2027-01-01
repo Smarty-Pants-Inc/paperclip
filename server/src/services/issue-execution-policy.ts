@@ -172,6 +172,7 @@ function derivePersistedMonitorState(input: {
   if (nextCheckAt) {
     return {
       status: "scheduled",
+      ...(fromState?.bookingId ? { bookingId: fromState.bookingId } : {}),
       ...(fromState?.github ? { github: fromState.github } : {}),
       nextCheckAt,
       lastTriggeredAt,
@@ -215,9 +216,15 @@ function derivePersistedMonitorState(input: {
 function buildScheduledMonitorState(
   previous: IssueExecutionMonitorState | null,
   monitor: IssueExecutionMonitorPolicy,
+  explicitlyBooked: boolean,
 ): IssueExecutionMonitorState {
+  // Check now can consume a future check before its time. A person can then
+  // book that exact time again, even with the same notes. Only an explicit
+  // booking starts a new identity; an unrelated edit must not defeat recovery.
+  const bookingId = explicitlyBooked || previous?.status !== "scheduled" ? randomUUID() : previous.bookingId;
   return {
     status: "scheduled",
+    ...(bookingId ? { bookingId } : {}),
     nextCheckAt: monitor.nextCheckAt,
     lastTriggeredAt: previous?.lastTriggeredAt ?? null,
     attemptCount: previous?.attemptCount ?? 0,
@@ -1199,7 +1206,7 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
         patch.monitorWakeRequestedAt = null;
         patch.monitorNotes = input.policy.monitor.notes ?? null;
         patch.monitorScheduledBy = input.policy.monitor.scheduledBy;
-        targetMonitorState = buildScheduledMonitorState(currentMonitorState, input.policy.monitor);
+        targetMonitorState = buildScheduledMonitorState(currentMonitorState, input.policy.monitor, !!input.monitorExplicitlyUpdated);
         if (!input.monitorExplicitlyUpdated && currentMonitorState?.github) {
           targetMonitorState.github = currentMonitorState.github;
         }
@@ -1259,7 +1266,7 @@ export function buildInitialIssueMonitorFields(input: {
     throw unprocessable(MONITOR_BOUNDS_EXHAUSTED_MESSAGE, { clearReason: exhaustedReason });
   }
 
-  const monitorState = buildScheduledMonitorState(null, input.policy.monitor);
+  const monitorState = buildScheduledMonitorState(null, input.policy.monitor, true);
   return {
     monitorNextCheckAt: new Date(input.policy.monitor.nextCheckAt),
     monitorWakeRequestedAt: null,

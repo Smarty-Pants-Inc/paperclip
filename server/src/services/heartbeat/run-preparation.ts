@@ -870,6 +870,7 @@ export interface WakeupOptions {
     assigneeAgentId: string | null;
     statusVersion?: number;
     monitorNextCheckAt?: string;
+    monitorBookingId?: string | null;
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;

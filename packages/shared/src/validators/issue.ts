@@ -585,6 +585,7 @@ export const issueExecutionPolicySchema = z.object({
 });
 
 export const issueExecutionMonitorStateSchema = z.object({
+  bookingId: z.string().uuid().optional(),
   github: z.object({
     booking: z.string().uuid(), agentId: z.string().uuid(), responsibleUserId: z.string().nullable(),
     bookedAt: z.number(), nextPollAt: z.number(), seen: z.array(z.string()).max(10),

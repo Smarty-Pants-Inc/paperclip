@@ -536,6 +536,60 @@ const support = await getEmbeddedPostgresTestSupport();
     return at;
   }
 
+  it.each(["different notes", "same notes", "replace after failed clear", "reclaim after failed clear"])(
+    "Check now and a second booking at the same instant: %s", async mode => {
+      const f = await finishedTaskTurn();
+      const { companyId, taskId, agentId } = f;
+      const api = board(companyId), path = `/api/issues/${taskId}`;
+      const at = new Date(Date.now() + 600_000);
+      const current = async () => (await db.select().from(issues).where(eq(issues.id, taskId)))[0]!;
+      const book = async (notes: string) => {
+        await api.patch(path).send({ executionPolicy: { monitor: { nextCheckAt: at.toISOString(), notes } } }).expect(200);
+        expect(await current()).toMatchObject({ monitorNextCheckAt: at, monitorNotes: notes });
+      };
+      const deliver = async () => {
+        await sweep(companyId);
+        vi.unstubAllEnvs();
+        const controller = heartbeatService(db);
+        await controller.resumeQueuedRunsForAgent(companyId, agentId);
+        await controller.drainActiveRunExecutions();
+      };
+      const starts = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))
+        .orderBy(heartbeatRuns.createdAt)).filter(run => run.contextSnapshot?.wakeReason === "issue_monitor_due")
+        .map(run => [run.contextSnapshot?.monitorNotes, run.status, !!run.startedAt && run.stdoutExcerpt?.includes("checked")]);
+      const first = "Check March", second = mode === "different notes" ? "Check April" : first;
+      await book(first);
+      if (mode.endsWith("failed clear")) {
+        await db.execute(sql`create function refuse_clear() returns trigger language plpgsql as $$
+          begin if new.monitor_next_check_at is null then raise exception 'test interrupted clear'; end if; return new; end $$`);
+        await db.execute(sql`create trigger refuse_clear before update of monitor_next_check_at on issues
+          for each row execute function refuse_clear()`);
+        try { await api.post(path + "/monitor/check-now").send({}).expect(500); }
+        finally {
+          await db.execute(sql`drop trigger refuse_clear on issues`);
+          await db.execute(sql`drop function refuse_clear()`);
+        }
+        expect((await current()).monitorNextCheckAt).toEqual(at);
+      } else {
+        await api.post(path + "/monitor/check-now").send({}).expect(200);
+        expect((await current()).monitorNextCheckAt).toBeNull();
+      }
+      expect((await f.receipts()).map(w => w.status)).toEqual(["deferred_issue_execution"]);
+      const reclaim = mode === "reclaim after failed clear";
+      if (reclaim) await api.patch(path).send({ title: "A new title only" }).expect(200);
+      else await book(second);
+      await deliver();
+      expect(await starts()).toEqual([[first, "succeeded", true]]);
+      expect((await current()).monitorNextCheckAt).toEqual(at);
+      queueOnApi();
+      await heartbeatService(db).tickIssueMonitors(new Date(at.getTime() + 500));
+      await deliver();
+      expect((await current()).monitorNextCheckAt).toBeNull();
+      const expected = reclaim ? [first] : [first, second];
+      expect(await starts()).toEqual(expected.map(notes => [notes, "succeeded", true]));
+      expect((await f.receipts()).filter(w => w.idempotencyKey === `issue-monitor:${taskId}:${at.toISOString()}`)).toHaveLength(expected.length);
+    }, 90_000);
+
   it.each(["blocked", "wrong key", "failed clear", "already promoted", "scheduler lost"])(
     "a saved task monitor starts once with its own booking proof: %s", async fault => {
       const f = await finishedTaskTurn();

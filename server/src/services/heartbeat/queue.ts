@@ -6169,12 +6169,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
             return skippedWake("workspace_wait_no_longer_needed");
           }
-          // A holder may have appeared since the scheduler claimed the check.
-          // Recheck both bindings under the issue lock, including finalization.
-          const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
+          // A holder or a replacement booking may have appeared since the
+          // scheduler claimed the check. Recheck under the issue lock.
+          const monitorClaimBlocked = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: issues.id }).from(issues).where(and(
               eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
-              or(activeNativeMonitorRun(), monitorHeldByAnotherTask()),
+              or(activeNativeMonitorRun(), monitorHeldByAnotherTask(),
+                issueStateGuard.monitorBookingId !== undefined
+                  ? sql`${issues.executionState}#>>'{monitor,bookingId}' is distinct from ${issueStateGuard.monitorBookingId}::text`
+                  : undefined),
             )).limit(1).then(rows => rows[0] ?? null);
           // Under the issue lock, so overlapping sweeps cannot both continue
           // the same run. A skipped, failed or cancelled wake is no successor.
@@ -6196,7 +6199,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               issue.assigneeAgentId !== issueStateGuard.assigneeAgentId ||
               (issueStateGuard.statusVersion !== undefined && issue.statusVersion !== issueStateGuard.statusVersion) ||
               (issueStateGuard.monitorNextCheckAt !== undefined && (
-                activeMonitorRun !== null || issue.assigneeUserId !== null ||
+                monitorClaimBlocked !== null || issue.assigneeUserId !== null ||
                 issue.monitorNextCheckAt?.toISOString() !== issueStateGuard.monitorNextCheckAt ||
                 issue.monitorWakeRequestedAt?.toISOString() !== issueStateGuard.monitorWakeRequestedAt
               )))
@@ -6447,7 +6450,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // Only the scheduler's claim, already checked under the task lock, can
                 // identify a saved booking. Never derive it from the wake's context.
                 ...(continuationWait?.reason === "steered_task_wait" && issueStateGuard?.monitorNextCheckAt
-                  ? { monitorNextCheckAt: issueStateGuard.monitorNextCheckAt } : {}),
+                  ? { monitorNextCheckAt: issueStateGuard.monitorNextCheckAt, monitorBookingId: issueStateGuard.monitorBookingId } : {}),
               },
               nextAction: executionBlocker.nextAction,
               coalesce: coalesceExecutionWait,
