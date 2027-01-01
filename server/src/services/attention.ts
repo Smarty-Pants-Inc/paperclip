@@ -38,6 +38,7 @@ import {
   issueThreadInteractions,
   issues,
   joinRequests,
+  signInNotices,
   principalPermissionGrants,
   projectAccessMembers,
   projects,
@@ -114,6 +115,7 @@ import {
   DEFAULT_DECISION_SHELF_DAYS,
   type DecisionRetentionState,
 } from "./decision-retention.js";
+import { signInNoticeItems } from "./sign-in-notices.js";
 import {
   materializeAndReadQueueAndTriage,
   resolveTiedBlockedRootWinners,
@@ -221,6 +223,7 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "failed_run",
   "budget_alert",
   "agent_error_alert",
+  "sign_in_notice",
 ];
 
 const DETAIL_EXCERPT_LENGTH = 160;
@@ -254,6 +257,7 @@ const SUMMARY_RELEVANT_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
   decisionRetention,
   decisionTriage,
   joinRequests,
+  signInNotices,
   budgetIncidents,
   agents,
   executionWorkspaces,
@@ -1751,6 +1755,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const includeAllSources = true;
       const includeJoins = !options.excludeSources?.includes("join_request");
 
+      const signInNoticesPromise = signInNoticeItems(readDb, companyId, prefix, options.userId);
       const {
         pre: {
           recoveryRows,
@@ -2511,6 +2516,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
+      for (const notice of await signInNoticesPromise) {
+        add(notice, { issueId: null, addresseeUserId: options.userId }, { content: { id: notice.subject.id }, since: notice.createdAt });
+      }
+
       const providerTasks = new Set(collected.flatMap(item => item.providerLimit && item.relatedIssue ? [item.relatedIssue.id] : []));
       const deduped = new Map<string, AttentionItem>();
       for (const item of collected) {
@@ -3265,6 +3274,7 @@ const WITHDRAW_UNSUPPORTED_TEXT: Partial<Record<AttentionSourceKind, string>> = 
   review: "Approve the review or request changes, or archive the card for yourself.",
   blocker_attention: "Unblock the task on its page, or archive the card for yourself.",
   join_request: "Approve or reject the join request, or archive the card for yourself.",
+  sign_in_notice: "A sign-in is not a request. Archive the notice for yourself.",
 };
 
 function attentionItemIssueId(item: AttentionItem): string | null {

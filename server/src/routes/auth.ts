@@ -9,6 +9,7 @@ import {
   updateCurrentUserProfileSchema,
 } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { rememberOlderSession } from "../auth/sign-in-places.js";
 import { unauthorized } from "../errors.js";
 import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
@@ -67,12 +68,14 @@ export function authRoutes(db: Db) {
         return undefined;
       })
       : Promise.resolve(undefined);
+    const { sessionId, userId } = req.actor;
     const [user, boardBootstrap, onboardingConfig] = await Promise.all([
       loadCurrentUserProfile(db, req.actor.userId),
       bootstrap,
       getDefaultCloudTrialInferenceController()
         .resolveOnboardingConfig(db)
         .catch(() => null),
+      req.actor.source === "session" && sessionId ? rememberOlderSession(db, req, res, { id: sessionId, userId }) : undefined,
     ]);
     const cloudTrialInferenceEnabled =
       onboardingConfig !== null ? onboardingConfig.trialInferenceEnabled : undefined;

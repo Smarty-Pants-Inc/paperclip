@@ -21,6 +21,7 @@ export const ATTENTION_SOURCE_KINDS = [
   "failed_run",
   "budget_alert",
   "agent_error_alert",
+  "sign_in_notice",
 ] as const;
 
 export type AttentionSourceKind = (typeof ATTENTION_SOURCE_KINDS)[number];
@@ -34,7 +35,8 @@ export type AttentionSubjectKind =
   | "recovery_action"
   | "run"
   | "budget_incident"
-  | "agent";
+  | "agent"
+  | "sign_in_notice";
 
 export type AttentionSeverity = "critical" | "high" | "medium" | "low";
 
@@ -527,6 +529,7 @@ const ATTENTION_PROBLEM_SOURCE_KINDS: ReadonlySet<AttentionSourceKind> = new Set
   "budget_alert",
   "blocker_attention",
   "recovery_action",
+  "sign_in_notice",
 ]);
 
 export function attentionCardKind(item: Pick<AttentionItem, "sourceKind" | "subject">): AttentionCardKind {
@@ -557,7 +560,8 @@ export type AttentionCardType =
   | "failed_run"
   | "budget_stop"
   | "blocked_task"
-  | "recovery";
+  | "recovery"
+  | "sign_in_notice";
 
 /**
  * What an interaction confirmation is about, read from its payload so the feed
@@ -589,6 +593,7 @@ export function attentionCardType(item: Pick<AttentionItem, "sourceKind" | "subj
     case "agent_error_alert": return "failed_run";
     case "budget_alert": return "budget_stop";
     case "recovery_action": return "recovery";
+    case "sign_in_notice": return "sign_in_notice";
     default: return "confirm";
   }
 }

@@ -66,6 +66,7 @@ const CARD_TYPE_LABELS: Record<AttentionCardType, string> = {
   budget_stop: "Resolve a budget stop",
   blocked_task: "Unblock a task",
   recovery: "Recover a run",
+  sign_in_notice: "Check a sign-in",
 };
 
 const APPROVAL_LABELS: Record<string, string> = {

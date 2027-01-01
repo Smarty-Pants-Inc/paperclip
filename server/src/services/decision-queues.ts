@@ -278,6 +278,9 @@ async function sourceIssueId(
         .then((rows) => rows[0] ?? null);
       return { exists: Boolean(row), issueId: null, agentId: row?.id ?? null };
     }
+    // Each viewer's own notice: it can't be shared, queued, kept or archived for others.
+    case "sign_in_notice":
+      return { exists: false, issueId: null };
     case "join_request": {
       const row = await db.select({ id: joinRequests.id })
         .from(joinRequests)
