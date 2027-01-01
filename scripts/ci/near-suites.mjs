@@ -148,7 +148,7 @@ export function laneCount(suites, minutes, most, each = 20) {
 }
 
 /** What the packages of general-workspaces-b are made of, and the files outside them that their tests read. */
-export const PACKAGES = /^(?:packages\/(?!db\/|paperclip-runner\/)|skills\/|\.agents\/|doc\/connections\/|scripts\/(?:mcp-fixtures|app-definition-overrides)\/|\.gitignore$)/;
+export const PACKAGES = /^(?:packages\/(?!db\/|paperclip-runner\/)|skills\/|\.agents\/|doc\/connections\/|scripts\/(?:(?:mcp-fixtures|app-definition-overrides)\/|ingest-app-definitions\.mjs$)|ui\/public\/brands\/apps\/|\.gitignore$)/;
 
 /** The same jobs as in the whole suite, only fewer of them. The tests of a package run when the package changed. */
 export function matrices({ native, server }, runnerChanged, packagesChanged) {
