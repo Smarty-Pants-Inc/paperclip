@@ -7,7 +7,8 @@ import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { stoppedTurnTiming } from "@paperclipai/paperclip-runner";
 import { agents, authUsers, companyMemberships, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues,
   issueThreadInteractions, nativeRunFinalizations, nativeRunnerCheckpoints, runEventsDb, runIdentityContexts, toolApplications, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -461,6 +462,11 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   }, 200_000);
 
   boxIt("does nothing for a call that waits when a person stops the run", async () => {
+    // The held turn may never report its end after Stop. Let the real
+    // driver expire that wait before fixture cleanup runs out of time.
+    const limit = stoppedTurnTiming.limitMs;
+    onTestFinished(() => { stoppedTurnTiming.limitMs = limit; });
+    stoppedTurnTiming.limitMs = 3_000;
     const run = await openSteer();
     const call = asks(run, "April");
     await expect.poll(async () => (await t.db.execute(sql`select 1 from run_identity_contexts where status = 'pending' and run_id = ${run.id}`)).length).toBe(1);
