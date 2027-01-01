@@ -61,6 +61,7 @@ export class KeptWords {
   /** Two tabs may have the document open. Each forgets only its own edits, and those it has put back itself. */
   private readonly tab = Math.random().toString(36).slice(2);
   private readonly inPage = new Set<number>();
+  private readonly over = new AbortController();
   private opened: Promise<IDBDatabase> | null = null;
   private last: Promise<unknown> = Promise.resolve();
   /** Edits that wait for one turn. They are written together, so a slow disk is never more than two turns behind the keyboard. */
@@ -71,6 +72,7 @@ export class KeptWords {
   constructor(person: string, smart: string) {
     this.owner = `${person}:${smart}`;
     void navigator.storage?.persisted?.().then(yes => { this.lasting$.value = yes; }, () => {});
+    this.meetOthers();
     void this.inTurn(async rows => {
       const before = Date.now() - KEEP_MS;
       const old = (await done(rows.index("at").getAll(IDBKeyRange.upperBound(before)))) as Row[];
@@ -79,6 +81,25 @@ export class KeptWords {
         if (draft.every(row => row.at <= before)) for (const row of draft) rows.delete(row.id!);
       }
     }, undefined);
+  }
+
+  /**
+   * The same person may have the document open in another tab too, and close that one before its edits are saved. So each
+   * page holds a lock, which the browser lets go however the page ends, and those that are still open then look for what it left.
+   */
+  private meetOthers() {
+    const { signal } = this.over, lockOf = (tab: string) => `${DATABASE}:${tab}`, met = new Set<string>();
+    navigator.locks?.request(lockOf(this.tab), { signal }, () => new Promise<void>(end => {
+      const room = new BroadcastChannel(`${DATABASE}:${this.owner}`);
+      room.onmessage = ({ data: { tab, isNew } }: MessageEvent<{ tab: string; isNew: boolean }>) => {
+        if (isNew) room.postMessage({ tab: this.tab, isNew: false });
+        if (met.has(tab)) return;
+        met.add(tab);
+        navigator.locks.request(lockOf(tab), { signal }, () => {}).then(() => this.look(), () => {}); // refused once this page is over
+      };
+      room.postMessage({ tab: this.tab, isNew: true });
+      signal.addEventListener("abort", () => { room.close(); end(); });
+    })).catch(() => {}); // over before it began
   }
 
   /** Opened anew after a failure, or after the browser has closed it. */
@@ -138,7 +159,7 @@ export class KeptWords {
     return rows && rows.filter(row => row.tab !== this.tab);
   }
 
-  /** Only looks whether something was left behind last time, for somebody who can't send it just now. */
+  /** Only looks whether something was left behind. If so it waits, until its author may write and it is put back. */
   async look() {
     const rows = await this.left();
     if (rows?.length) this.until$.value = endOf(rows);
@@ -173,6 +194,7 @@ export class KeptWords {
 
   async close() {
     await this.last;
+    this.over.abort();
     (await this.opened?.catch(() => null))?.close();
   }
 }

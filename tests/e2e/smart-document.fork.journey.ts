@@ -647,6 +647,42 @@ test("words that the browser can read only on a second try, while the document i
   await expect.poll(() => waiting(again)).toBe(0);
 });
 
+test("words typed in one tab go in from another that stays open, when the first is closed before they are saved", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  const context = ben.context(), state = ben.getByTestId("smart-save");
+  await openSmart(ada, smart);
+  await openSmart(ben, smart);
+
+  // The save is on its way when he closes the other tab.
+  const other = await openTab(context);
+  await openSmart(other, smart);
+  other.hold("push");
+  await toEndOf(other, lines(other).last());
+  await other.keyboard.type("One.");
+  await stored(other);
+  await other.close();
+  for (const tab of [ben, ada]) await expect.poll(() => written(tab)).toEqual(["One."]);
+  await saved(ben);
+  await expect.poll(() => waiting(ben)).toBe(0);
+
+  // Both tabs are without a connection, and he closes only the document.
+  const second = await openTab(context);
+  await openSmart(second, smart);
+  await ben.cut(true);
+  await typeOffline(second, " Two.");
+  await expect.poll(() => written(second)).toEqual(["One. Two."]);
+  await stored(second);
+  await second.getByRole("button", { name: "Close the document" }).click();
+  await expect(second.locator(".smarts")).toHaveCount(0);
+  await expect.poll(() => written(ben)).toEqual(["One. Two."]);
+  await expect(state).toHaveAttribute("data-state", "offline");
+  await expect(ben.locator(".smarts .toast")).toContainText("Only in this browser");
+  await ben.cut(false);
+  await expect.poll(() => written(ada), { timeout: 20_000 }).toEqual(["One. Two."]);
+  await saved(ben);
+  await expect.poll(() => waiting(ben)).toBe(0);
+});
+
 test("a large text on a slow line is saved, and the connection isn't given up meanwhile", async ({ world, smart, open }) => {
   const count = (tab: Tab, kind: string) => tab.sent.filter(one => one === kind).length;
   const ada = await open(world.ada), ben = await open(world.ben);
