@@ -59,6 +59,7 @@ export const errorShape = (text) => text.replace(/\/tmp\/[^\s'"`]+/g, tempPath)
   .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '<id>')
   .replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\b/g, '<time>')
   .replace(/\bvt-\d+:resume:/g, 'vt-<pid>:resume:')
+  .replace(/\b(trying again at )\d{1,2}:\d\d [AP]M\b/gi, '$1<time>')
   .replace(/(\/(?:sessions|bundles)\/)[0-9a-f]{32,}\b/g, '$1<digest>')
   .replace(/^(AssertionError: )[0-9a-f]{6}( succeeded - session=)/, '$1<id>$2')
   .replace(/\s+/g, ' ').trim();
@@ -100,6 +101,9 @@ export function readFailures(log, dirs = {}) {
     for (let next = index + 1; next < lines.length && (browser || next < index + 70); next += 1) {
       const line = lines[next];
       if (heading.test(line)) { if (errors.length || browser) break; continue; }
+      // After a failure with no code frame, the job summary can repeat a
+      // different test's diff. It is not part of the last error.
+      if (!browser && errors.length && /^\s*(?:⎯{3,}|##\[error\])/.test(line)) break;
       if (browser && /^\s+\d+ (?:failed|flaky|passed|skipped|did not run|interrupted)\b|^##\[/.test(line)) break;
       const starts = browser ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line)) : !errors.length && next < index + 30 && ERROR_LINE.test(line);
       if (starts) {

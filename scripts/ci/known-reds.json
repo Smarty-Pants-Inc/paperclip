@@ -1262,7 +1262,7 @@
   },
   {
    "title": "@paperclipai/ui src/components/ProviderFailureNotice.test.tsx > renders a calm info notice instead of a danger banner while a transient provider failure is retrying automatically",
-   "error": "AssertionError: expected '<div class=\"\"><div role=\"status\" aria…' to contain 'Paperclip will retry automatically.' | diff 8123a8d4a3b84e55a405",
+   "error": "AssertionError: expected '<div class=\"\"><div role=\"status\" aria…' to contain 'Paperclip will retry automatically.' | diff b692ea4be3bebb770244",
    "file": "ui/src/components/ProviderFailureNotice.test.tsx",
    "at": "expect(scheduledHtml).toContain(\"Paperclip will retry automatically.…"
   },
@@ -2240,7 +2240,7 @@
   },
   {
    "title": "src/drivers/opencode/mcp-bridge.test.ts > repeated identical tool input rejections > corrects the second identical rejection with the expected properties and stops the third",
-   "error": "AssertionError: expected 'Invalid tool input: missing required …' to contain 'Expected properties: required idempot…' | diff b7914f6191ae0812c161",
+   "error": "AssertionError: expected 'Invalid tool input: missing required …' to contain 'Expected properties: required idempot…' | diff acd3d2a3bfc2dd3c12df",
    "file": "packages/paperclip-runner/src/drivers/opencode/mcp-bridge.test.ts",
    "at": ""
   },
@@ -2913,33 +2913,14 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/steer-late-receipt.fork.integration.test.ts > a message that a press of Steer has sent > goes on waiting when its press would settle it only after the end of the run",
    "file": "server/src/services/native-runtime/steer-late-receipt.fork.integration.test.ts",
-   "error": "AssertionError: expected 'running' to be 'succeeded' // Object.is equality | diff 9fd6c7c729e6e6f862e2",
+   "error": "AssertionError: expected 'running' to be 'succeeded' // Object.is equality | diff b76347fcd76baa813ac2",
    "at": "",
    "runs": [
-    53077894067
-   ],
-   "count": 1,
-   "observedRuns": [
     53077894067,
-    53048120993,
-    53037967478,
-    53011949162,
-    52964627423,
-    52955814003,
-    52914237701
-   ],
-   "reviewOnly": true
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/steer-late-receipt.fork.integration.test.ts > a message that a press of Steer has sent > goes on waiting when its press would settle it only after the end of the run",
-   "file": "server/src/services/native-runtime/steer-late-receipt.fork.integration.test.ts",
-   "error": "AssertionError: expected 'running' to be 'succeeded' // Object.is equality | diff 656861a5aabb470e5b6c",
-   "at": "",
-   "runs": [
     53037967478,
     52964627423
    ],
-   "count": 2,
+   "count": 3,
    "observedRuns": [
     53077894067,
     53048120993,
