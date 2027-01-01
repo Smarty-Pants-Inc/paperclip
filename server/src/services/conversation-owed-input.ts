@@ -207,6 +207,13 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
+const CLOSED_QUESTION = sql`card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null)`;
+/** Read again after waiting for the card's row: the person may have closed the question in that very moment, and then it holds nothing any more. */
+export async function ownQuestionClosed(db: Pick<Db, "execute">, companyId: string, runId: string) {
+  return (await db.execute(sql`select 1 from issue_thread_interactions card where card.company_id = ${companyId}::uuid and card.source_run_id = ${runId}::uuid
+    and ${CLOSED_QUESTION} limit 1`)).length > 0;
+}
+
 /** A first-turn steer may leave its own opening unanswered. Name every opening message still owed, by the same per-message
  * evidence as Retry, and never revive a different session, a Stop, or an ordinary task. */
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
@@ -215,7 +222,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     broke: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')`,
     /* The turn's own question, which the person has closed while it still worked: it holds nothing any more. */
     asked: sql<boolean>`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
-      and card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null))`,
+      and ${CLOSED_QUESTION})`,
     joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)`,
     context: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
@@ -248,7 +255,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   // question since. While it waits, it holds them all.
   const { carriedQuestionCommentIds: carried } = context;
   const comesBack = row.joined || (!row.broke && (row.asked || (Array.isArray(carried) && carried.length > 0)));
-  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds, comesBack } : null;
+  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds, comesBack, broke: row.broke } : null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[], answeredBy?: string) {

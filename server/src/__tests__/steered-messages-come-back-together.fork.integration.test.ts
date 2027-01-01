@@ -140,12 +140,12 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
           await mergeResult({ presentationDecision: { chosenSource: "final_agent_message", commentAction: "create", commentId, sourceEventId },
             continuousReplies: { final: { commentId, questionCommentIds: answers, sourceEventId } } });
         },
-        async ends(status: "succeeded" | "failed" = "succeeded") {
+        async ends(status: "succeeded" | "failed" = "succeeded", times = 2) {
           // The run's end has said what stands in the chat for it, before anybody looks at what waits.
           await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_build_object('presentationDecision', jsonb_build_object('chosenSource', 'none', 'commentAction', 'none')) || coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)` }).where(sourceRun);
           await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(sourceRun);
           await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
-          for (let n = 0; n < 2; n++) await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+          for (let n = 0; n < times; n++) await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
         },
       };
     }
@@ -255,6 +255,32 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     const next = await c.next(), heard = [...next.runs.flatMap(run => [...run.messages, ...run.carried]), ...next.waiting.flat()];
     expect([...new Set(heard)].sort(), JSON.stringify(next)).toEqual(["one", "two"]);
     if (then === "answered") expect(next.runs[0]!.card, "the answer goes first").toBe(card);
+  }, 60_000);
+
+  it("are kept when they opened a turn together and its question is put away in the very moment that turn ends", async () => {
+    const c = await chat(), t = await c.turn(await c.comment("one"));
+    await t.steer("two");
+    await t.ends();
+    const both = await c.turn(null, (await c.next()).runs[0]!.id), card = await both.card();
+    // The dismissal is written and not committed yet, and the turn's end waits for the card.
+    await db.execute(sql.raw(`create or replace function hold_dismissal() returns trigger language plpgsql as $$
+      begin if new.id = '${card}' and new.dismissed_at is not null then perform pg_advisory_xact_lock(41811); end if; return new; end $$;
+      create or replace trigger hold_dismissal after update on issue_thread_interactions for each row execute function hold_dismissal()`));
+    const waits = (query: string) => expect.poll(async () => (await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+      and query ilike ${query}`)).length, { timeout: 20_000 }).toBeGreaterThan(0);
+    let away!: Promise<unknown>, ended!: Promise<unknown>;
+    await db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(41811)`);
+      away = Promise.resolve(c.putAway(card));
+      await waits("update%issue_thread_interactions%");
+      ended = both.ends("succeeded", 1);
+      await waits("select card.id::text as id, card.status%");
+    });
+    await Promise.all([away, ended]);
+    await db.execute(sql`drop trigger hold_dismissal on issue_thread_interactions`);
+    await c.look(); await c.look();
+    const next = await c.next();
+    expect([...next.runs.map(run => run.messages), ...next.waiting]).toEqual([["one", "two"]]);
   }, 60_000);
 
   it.each(["put away", "answered"])("are kept when they opened a turn together and its question is %s", async then => {

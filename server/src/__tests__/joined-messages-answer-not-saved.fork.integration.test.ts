@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
@@ -13,7 +13,7 @@ import { ensureSteeredWakeRelease } from "../services/pending-steered-wake-relea
 import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { recoveryService } from "../services/recovery/service.js";
-import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
+import { releaseUncoveredSteeredWakes, restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A person writes on while the agent works: PEAS and LEEKS join the turn that BEANS opened, ROSES waits. Between the turn's end and the saving of his answer
@@ -30,8 +30,8 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
   }, 120_000);
   afterAll(async () => { resetControllerInstanceLeaseForTests(); vi.unstubAllEnvs(); for (const pool of [db, other]) await pool?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
-  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean | "all"; noWaiter?: boolean; openingUnanswered?: boolean } = {}) {
-    const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - (options.openingUnanswered ? 760_000 : 300_000), names = new Map<string, string>();
+  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean | "all"; noWaiter?: boolean; openingUnanswered?: boolean; justNow?: boolean } = {}) {
+    const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - (options.openingUnanswered && !options.justNow ? 760_000 : 300_000), names = new Map<string, string>();
     const at = (seconds: number) => new Date(began + seconds * 1_000);
     await db.insert(companies).values({ id: companyId, name: "Garden", issuePrefix: companyId.slice(0, 8) });
     const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "Gardener", status: "running", adapterType: "process" }).returning();
@@ -339,6 +339,31 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       action: "issue.queued_comment_edited", details: { commentId: names.get("beans")! } });
     await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
     await turn.ownEnd(); await turn.pass();
+    expect(await turn.done()).toEqual(expected);
+  }, 60_000);
+
+  // BEANS and PEAS opened the turn together, nothing joined it, and it asked about PEAS. The person puts the question away.
+  it.each([
+    ["while it works; one answer for both", "before the end", "saves", ["roses"]],
+    ["before that answer is saved; one answer for both", "before the save", "saves", ["roses"]],
+    ["while it works, and the server dies before it saves", "before the end", "dies", ["beans", "peas", "roses"]],
+  ])("two that opened a turn together, and its question is put away %s", async (_name, when, end, expected) => {
+    const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true }), { runId, companyId, agentId, issueId, names } = turn, pair = ["beans", "peas"].map(name => names.get(name)!);
+    await db.delete(issueComments).where(eq(issueComments.id, names.get("leeks")!));
+    await db.update(heartbeatRuns).set({ resultJson: {}, contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentId: pair[1], wakeCommentIds: pair })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: runId, createdByAgentId: agentId, sourceCommentId: pair[1], idempotencyKey: "bed",
+      kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "bed", prompt: "Which bed?", selectionMode: "single", options: [{ id: "north", label: "North" }] }] } }).returning();
+    const putAway = () => db.transaction(async tx => {
+      await tx.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, card!.id));
+      await restoreHeldOnClosedCards(tx as unknown as typeof db, { companyId, cardId: card!.id });
+    });
+    if (when === "before the end") await putAway();
+    await turn.otherServerPasses(); await turn.pass();
+    if (when === "before the save") { await putAway(); await turn.otherServerPasses(); await turn.pass(); }
+    expect(await turn.result(), "not saved yet is not unanswered").not.toHaveProperty("steeredWakeReleases");
+    if (end === "dies") { await turn.serverDies(); await turn.otherServerPasses(); await turn.pass(); }
+    else { await turn.saves(["beans", "peas"]); await turn.ownEnd(); await turn.pass(); }
     expect(await turn.done()).toEqual(expected);
   }, 60_000);
 
