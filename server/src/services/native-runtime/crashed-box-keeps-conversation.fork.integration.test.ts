@@ -147,11 +147,13 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
       expect.soft(told.filter(body => body.startsWith("The agent’s computer") && body.includes(person)), seen).toHaveLength(1);
     }, 420_000);
 
-  boxIt("never destroys the sandbox with the turn that was cut, also when its settings change after the next good turn", async () => {
-    const { box } = await crash(), [id] = [...t.boxes.keys()];
+  boxIt.each(["started again", "goes on from the same boot"])("never destroys the sandbox with the turn that was cut, also when its settings change after the next good turn: it %s", async how => {
+    const { box } = await crash(), [id] = [...t.boxes.keys()], sameBoot = how !== "started again";
+    if (sameBoot) Object.assign(t.provider, { lastReboot: () => undefined, upSince: () => new Date(0) });
     await t.say(WORDS);
     const { last, seen } = await next(240_000);
     expect(last.status, seen).toBe("succeeded");
+    expect(last.runnerProfileJson?.lastSavedTurn, seen).toMatchObject({ sandbox: sameBoot ? "reaped" : "restarted" });
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
       .filter(row => row.status === "current").map(row => row.runId), { timeout: 20_000 }).toEqual([last.id]);
     expect(putAside(box)).toHaveLength(1);
