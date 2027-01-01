@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { startServer, WITHOUT_PERIODIC_RECOVERY, type Json, type Server } from "./helpers/moved-task-server.js";
 import { client, inviteToken } from "./helpers/real-server.fork.js";
@@ -65,7 +65,8 @@ describe.skipIf(!support.supported)("whose delete erases, on a server with sign-
   const task = (who: string) => made(who, `/companies/${companyId}/issues`, { title: `Task ${randomUUID()}`, status: "backlog" });
   /** Read from the database: a deleted task's rows are on no page. */
   async function wordsInActivity(taskId: string) {
-    return (await server.db.select({ details: activityLog.details }).from(activityLog).where(eq(activityLog.entityId, taskId)))
+    return (await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, taskId))))
       .filter((row) => JSON.stringify(row.details ?? {}).includes(MESSAGE)).length;
   }
 

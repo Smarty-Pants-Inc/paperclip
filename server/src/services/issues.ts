@@ -150,6 +150,7 @@ import {
   or,
   sql,
   type SQL,
+  TransactionRollbackError,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import { answerCustody } from "./question-response-delivery.js";
@@ -262,6 +263,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
+import { assertRunsAreOver } from "./stop-task-runs.fork.js";
 import { assertAgentDeletesNoTaskRecord } from "./task-record-delete.fork.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -15219,7 +15221,8 @@ export function issueService(db: Db) {
       return cleared;
     },
 
-    remove: (id: string, actorAgentId?: string | null, options?: { byPerson?: boolean }) =>
+    /** `rehearse` does everything and takes it back: it throws what the delete would throw, and otherwise answers null. */
+    remove: (id: string, actorAgentId?: string | null, options?: { byPerson?: boolean; rehearse?: boolean }) =>
       db.transaction(async (tx) => {
         const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId,
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
@@ -15234,6 +15237,8 @@ export function issueService(db: Db) {
           .select({ documentId: issueDocuments.documentId })
           .from(issueDocuments)
           .where(eq(issueDocuments.issueId, id));
+
+        if (task && options?.byPerson && !options.rehearse) await assertRunsAreOver(tx, { id, companyId: task.companyId });
 
         let removedIssue;
         try {
@@ -15305,9 +15310,13 @@ export function issueService(db: Db) {
           );
         }
 
+        if (options?.rehearse) tx.rollback();
         if (!removedIssue) return null;
         const [enriched] = await withIssueLabels(tx, [removedIssue]);
         return enriched;
+      }).catch((error: unknown) => {
+        if (options?.rehearse && error instanceof TransactionRollbackError) return null;
+        throw error;
       }),
 
     checkout: async (

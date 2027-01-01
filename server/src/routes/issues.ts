@@ -486,6 +486,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import { forgetDeletedText } from "../services/deleted-text-in-activity.fork.js";
 import { isPersonsOwnClick } from "../services/persons-own-click.fork.js";
+import { stopTaskRuns } from "../services/stop-task-runs.fork.js";
 import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
   authorizationDeniedDetails,
@@ -20189,7 +20190,19 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
     const byPerson = await isPersonsOwnClick(db, req.actor, existing.companyId);
-    const atWork = byPerson ? await resolveActiveIssueRun(existing) : null;
+    if (byPerson) {
+      // First see that the delete goes through, so that a refused one leaves the agents at work. Then stop them, as a
+      // person's own Stop does, and wait until their runs are over.
+      await svc.remove(id, null, { byPerson, rehearse: true });
+      await stopTaskRuns(db, existing, async (runId) => {
+        const run = await heartbeat.cancelRun(runId, "A person deleted its task", {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null },
+        });
+        if (run?.status !== "cancelled") return;
+        await logActivity(db, { companyId: run.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
+          action: "heartbeat.cancelled", entityType: "heartbeat_run", entityId: run.id, details: { agentId: run.agentId, source: "issue_delete" } });
+      });
+    }
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, { byPerson });
     if (!issue) {
@@ -20197,11 +20210,6 @@ export function issueRoutes(
       return;
     }
     if (byPerson) await forgetDeletedText(db, { companyId: existing.companyId, issueId: existing.id });
-    // Without its task an agent would go on until its own end. It's stopped only now: a refused delete leaves it at work.
-    if (atWork) {
-      await heartbeat.cancelRun(atWork.id, "Its task was deleted", operatorInterruptCancelOptions({ issueId: existing.id, actor: getActorInfo(req) }))
-        .catch((err: unknown) => logger.error({ err, issueId: id, runId: atWork.id }, "failed to stop the agent at work on a deleted task"));
-    }
 
     for (const attachment of attachments) {
       try {
@@ -22841,7 +22849,7 @@ export function issueRoutes(
         },
       });
 
-      if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
+      if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId: removed.id });
       res.json(removed);
       return;
     }
@@ -22915,7 +22923,7 @@ export function issueRoutes(
       return;
     }
 
-    if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
+    if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId: deleted.id });
     await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,
@@ -25026,7 +25034,7 @@ export function issueRoutes(
         agentApiKeyId: actor.agentApiKeyId,
         action: "issue.attachment_added",
         entityType: "issue",
-        entityId: issueId,
+        entityId: issue.id,
         details: {
           attachmentId: attachment.id,
           originalFilename: attachment.originalFilename,
@@ -25045,7 +25053,7 @@ export function issueRoutes(
           agentApiKeyId: actor.agentApiKeyId,
           action: "issue.work_product_created",
           entityType: "issue",
-          entityId: issueId,
+          entityId: issue.id,
           details: {
             workProductId: attachment.artifactWorkProductId,
             type: "artifact",
