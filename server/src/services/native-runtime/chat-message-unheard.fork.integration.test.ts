@@ -13,10 +13,12 @@ import { hasOwnerChatInstructionAuthority } from "../owner-chat-instruction-auth
 import { settleStartupStop } from "../person-stop-before-turn.js";
 import { requestTaskRetry } from "../task-retry.js";
 
-const A = "Check April too.", B = "Count the crates.", C = "Check May as well.", HELD = 340_002;
+const HELD = 340_002;
 
 describeEmbeddedPostgres("a chat message whose start fell before its turn", () => {
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, ben: string, falls = 0;
+  let A: string, B: string, C: string;
+  let releaseWorkspace: Promise<void> | undefined;
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -24,7 +26,12 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     if (!boxSupported) return;
     // A server that is gone is known to be gone after this time, instead of 90 seconds.
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "10000");
-    t = await refusingSandboxTask(fixture, { codex: expect.getState().currentTestName!.includes("Codex") });
+    t = await refusingSandboxTask(fixture, { codex: expect.getState().currentTestName!.includes("Codex"),
+      beforeRunAttempt: async () => { await releaseWorkspace; } });
+    // Recovery sweeps the shared database. A turn from another chat must not count as this person's input.
+    A = `Check April too. ${t.issueId}`;
+    B = `Count the crates. ${t.issueId}`;
+    C = `Check May as well. ${t.issueId}`;
     ben = randomUUID();
     await t.db.insert(authUsers).values({ id: ben, name: "Ben", email: `${ben}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: ben, principalType: "user", status: "active", membershipRole: "owner" });
@@ -133,9 +140,15 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     await (later ? during("update on heartbeat_runs", "old.runtime_mode = 'legacy' and new.runtime_mode = 'native'", begin, kill) : during("insert on environment_leases", "true", begin, kill));
     let gone = false, passes!: Promise<void>;
     const look = async () => { while (!gone) { await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 }); await new Promise(done => setTimeout(done, 250)); } };
-    await during(...(later ? ["update on agent_wakeup_requests", "new.status = 'failed'"] : ["update on heartbeat_runs", "new.status = 'failed' and old.status = 'failed'"]) as [string, string],
-      () => { passes = look(); }, async () => { gone = true; await atOnce(); });
-    await passes;
+    // Admit the next message while the reaper is stopped, but let the reaper release the dead
+    // controller's workspace before the carrier tries to use it. Otherwise this tests workspace_busy.
+    let release!: () => void;
+    releaseWorkspace = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await during(...(later ? ["update on agent_wakeup_requests", "new.status = 'failed'"] : ["update on heartbeat_runs", "new.status = 'failed' and old.status = 'failed'"]) as [string, string],
+        () => { passes = look(); }, async () => { gone = true; await atOnce(); });
+      await passes;
+    } finally { gone = true; release(); releaseWorkspace = undefined; }
     const runs = await t.runs(), lost = runs.find(run => run.errorCode === "process_lost");
     expect(lost?.runtimeMode).toBe("legacy");
     return runs.find(run => run.retryOfRunId === lost!.id)?.status;

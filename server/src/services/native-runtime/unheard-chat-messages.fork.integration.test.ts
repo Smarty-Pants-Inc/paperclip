@@ -14,6 +14,8 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { prepareConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
 import { heartbeatService } from "../heartbeat.js";
+import { broughtToWaitingMessage } from "../heartbeat/restart-interrupted-turn.js";
+import { laterStartHasMessage } from "./unheard-chat-messages.fork.js";
 import { issueService } from "../issues.js";
 
 const A = "Check April too.", B = "Count the crates.", C = "Check May as well.";
@@ -98,6 +100,26 @@ describe.skipIf(!support.supported)("a chat message whose start fell before its 
     expect((await chat.starts(C)).asked).toEqual([A, C]);
   });
 
+  it("still reaches the next waiting and opening message after a full page of other starts", async () => {
+    const a = await chat.say(A);
+    await chat.ran({ ...setUp, says: [a], runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } });
+    for (let n = 0; n < 32; n++) await chat.reports();
+    const c = await chat.say(C);
+    expect.soft(await broughtToWaitingMessage(db, { companyId: chat.companyId, issueId: chat.issueId,
+      agentId: chat.agentId, userId: chat.owner, commentId: c })).toEqual([a]);
+    expect((await chat.opens(await chat.ran({ status: "running", says: [c] }))).asked).toEqual([A, C]);
+  });
+
+  it("does not use another company's chat to suppress a retry", async () => {
+    const other = await open(), a = await chat.say(A);
+    const fell = await chat.ran({ ...setUp, says: [a] });
+    await chat.ran({ status: "running", says: [a, await chat.say(C)], carries: [a] });
+    expect(await laterStartHasMessage(db, fell, chat.issueId)).toBe(true);
+    // Exercise a mismatched issue reference in disposable data, keeping both runs in the original company.
+    await db.update(issues).set({ companyId: other.companyId }).where(eq(issues.id, chat.issueId));
+    expect(await laterStartHasMessage(db, fell, chat.issueId)).toBe(false);
+  });
+
   it("comes in its order with others whose starts fell", async () => {
     await chat.ran({ ...setUp, says: [await chat.say(A)] });
     await chat.reports();
@@ -176,6 +198,19 @@ describe.skipIf(!support.supported)("a chat message whose start fell before its 
     await chat.ran({ status: "running", says: [a, c], carries: [a] });
     expect(await plan(fell.id)).toMatchObject({ outcome: "not_scheduled", errorCode: "issue_execution_lock_changed" });
   });
+  it("retires a planned retry if the carrier's turn began and was cut", async () => {
+    const a = await chat.say(A), fell = await chat.ran({ ...setUp, errorCode: "adapter_failed", says: [a] });
+    const planned = await plan(fell.id);
+    if (planned.outcome !== "scheduled") throw new Error("Expected a planned retry");
+    const carrier = await chat.ran({ status: "cancelled", says: [a, await chat.say(C)], carries: [a],
+      resultJson: { firstTurnDispatchCommitted: true } });
+    await db.insert(heartbeatRunEvents).values({ companyId: chat.companyId, agentId: chat.agentId,
+      runId: carrier.id, seq: 1, eventType: "turn.started" });
+    await heartbeatService(db).promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, planned.run.id));
+    expect(retry).toMatchObject({ status: "cancelled", errorCode: "issue_execution_lock_changed", startedAt: null });
+  });
+
   it.each([1, 2, 3, 4, 5])("is asked for once when the server's plan and the person's next start come at the same time (%i)", async () => {
     const a = await chat.say(A), fell = await chat.ran({ ...setUp, errorCode: "adapter_failed", says: [a] }), c = await chat.say(C);
     const later = await chat.ran({ status: "running", says: [c] });
