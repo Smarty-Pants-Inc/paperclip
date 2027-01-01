@@ -84,6 +84,8 @@
     "pauseReturnedReadmitted",
     "pauseStop",
     "pauseTurnStop",
+    "stallTurnStop",
+    "stallReturnedReadmitted",
     "operatorInterrupted",
     "interruptionSource",
     "interruptedByActorType",

@@ -38,6 +38,8 @@ export async function readInterruptedPreparationReply(tx: Db, issue: typeof issu
     )).for("share", { noWait: true });
     if (!run?.request || agentRunWritesRevoked(run) || nativeRunHasStopRequest(run.resultJson) ||
         run.resultJson?.personStop || run.resultJson?.pauseTurnStop || run.resultJson?.treeHoldTurnStop ||
+        // A stalled turn's last words are not the reply that was asked for.
+        run.resultJson?.stallTurnStop ||
         run.resultJson?.startupCancellation) return null;
     if (n === attempt) {
       if (run.status !== "running" && run.status !== "succeeded") return null;

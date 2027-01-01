@@ -150,6 +150,8 @@ import { serverRestartBudgetSpent } from "../execution-recovery-attempt.js";
 import type { CancelRunOptions } from "./run-control.js";
 import { requestRestartInterruptedTurnRetry } from "./restart-interrupted-turn.js";
 import { isYieldingRunStarts, RUN_START_YIELD_RECHECK_MS } from "../run-start-handover.js";
+import { finishLeftStalledStop } from "../stalled-turn.fork.js";
+import { STALLED_STOP_LEFT } from "../native-runtime/kept-restart-source.fork.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRetries = ReturnType<typeof createHeartbeatRetries>;
@@ -239,7 +241,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   acknowledgeRemoteStop: (runId: string, companyId: string) => Promise<void>;
   resumeRemoteStopComments: (run: HeartbeatRun) => Promise<void>;
   dispatchPendingNativeStatusWakeups: () => Promise<unknown>;
-  cancelRunInternal: (runId: string, reason?: string, options?: Pick<CancelRunOptions, "resultJson" | "expectedStatus" | "errorCode">) => Promise<unknown>;
+  cancelRunInternal: (runId: string, reason?: string, options?: CancelRunOptions) => Promise<unknown>;
   startNextQueuedRunForAgent: (agentId: string) => Promise<unknown>;
 }
 
@@ -1026,6 +1028,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     };
   }
 
+  const leftStopRecorded = async (run: { companyId: string; id: string }) => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "native.recovery.transition"),
+      sql`${heartbeatRunEvents.payload}->>'reason' = ${STALLED_STOP_LEFT}`)).limit(1)).length > 0;
+
   async function recoverNativeRunsAfterRestart(now = new Date(), runIds?: string[], options?: { skipDelegatedWork?: boolean; trigger?: "same_run_retry" }) {
     // A hard kill cannot release its accepted results the way a graceful drain
     // does. The shared ownership path settles each lease whose controller is
@@ -1153,6 +1159,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // would wait on that same row and defeat the non-blocking startup scan.
         if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") continue;
         if (disposition.kind === "blocked" && disposition.transitionUnchanged) continue;
+        // Fork: a stalled run whose server went in the middle of the watchdog's stop. Its claim gave up the dead lease, and it is
+        // ended below. That can take several looks, and its history says so once.
+        const stopLeft = disposition.kind === "blocked" && disposition.reason === STALLED_STOP_LEFT;
         // Claims are already committed and must still dispatch, so one failed
         // audit write cannot stop the rest of the batch.
         const auditFailed = (error: unknown) => {
@@ -1162,7 +1171,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           return null;
         };
         const run = await getRun(disposition.runId).catch(auditFailed);
-        if (run) {
+        if (run && !(stopLeft && await leftStopRecorded(run).catch(auditFailed))) {
           const isClaim =
             disposition.kind === "reattach_existing_runner" ||
             disposition.kind === "reattach_remote_runner" ||
@@ -1189,6 +1198,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                         ? "Native restart recovery found an already-finalized result"
                         : disposition.reason === "native_startup_cleanup_pending"
                           ? "Native startup timed out; cancellation and verified cleanup are queued"
+                          : stopLeft ? "The server that was stopping this stalled run is gone; the restart recovery ends the run"
                           : "Native restart recovery blocked ambiguous or conflicting ownership",
             payload: {
               restartKind: isClaim ? disposition.restartKind : restartKind, ...(options?.trigger ? { trigger: options.trigger } : {}),
@@ -1212,6 +1222,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             },
           }).catch(auditFailed);
         }
+        if (stopLeft && (!run || !await finishLeftStalledStop(db, cancelRunInternal, { companyId: run.companyId, runId: run.id })))
+          scheduleNativeSessionResumeDispatch(disposition.runId, new Date(Date.now() + 30_000), "restart");
       }
       if (crossProcessWorkEnabled() && recordedNativeWaits) {
         // A run this pass found nothing for has left recovery: this process no longer waits on it.

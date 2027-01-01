@@ -2683,6 +2683,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   async function findLatestCompletedFinalAgentMessage(
     runId: string,
     companyId: string,
+    stalledTurnId?: string,
   ) {
     const rows = await db
       .select({
@@ -2720,6 +2721,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         prpEvent,
         nativeSource: { runId, sourceEventId: row.sourceEventId, protocolSchemaVersion: row.protocolSchemaVersion },
         proposedItemIds,
+        stalledTurnId,
       });
       if (candidate) candidates.push(candidate);
     }

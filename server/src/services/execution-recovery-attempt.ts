@@ -66,6 +66,10 @@ export interface ExecutionRetryAccounting {
   runtimeUpdateWaits?: number;
   /** Fork: tool-call-cap continuations in this chain, kept across intervening resource waits. Omitted while zero. */
   toolCallLimitContinuations?: number;
+  /** Fork: runs that went on after a stalled turn in this chain (stalled-turn.fork.ts). Omitted while zero. */
+  stallContinuations?: number;
+  /** When the last of those turns was found stalled (ISO time). Saved with stallContinuations. */
+  lastStallAt?: string;
   /** Server-restart continuations in the current window. Omitted while zero. */
   serverRestarts?: number;
   /** Start of the current server-restart window (ISO time). Saved with serverRestarts. */
@@ -88,6 +92,8 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
   const agentDirectoryWaits = count(saved.agentDirectoryWaits) ?? 0;
   const runtimeUpdateWaits = count(saved.runtimeUpdateWaits) ?? 0;
   const toolCallLimitContinuations = count(saved.toolCallLimitContinuations) ?? 0;
+  const stallContinuations = count(saved.stallContinuations) ?? 0;
+  const lastStallAt = typeof saved.lastStallAt === "string" && Number.isFinite(Date.parse(saved.lastStallAt)) ? saved.lastStallAt : null;
   const serverRestarts = count(saved.serverRestarts) ?? 0;
   const windowStartedAt = typeof saved.serverRestartWindowStartedAt === "string"
     && Number.isFinite(Date.parse(saved.serverRestartWindowStartedAt)) ? saved.serverRestartWindowStartedAt : null;
@@ -97,6 +103,7 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
     ...(agentDirectoryWaits > 0 ? { agentDirectoryWaits } : {}),
     ...(runtimeUpdateWaits > 0 ? { runtimeUpdateWaits } : {}),
     ...(toolCallLimitContinuations > 0 ? { toolCallLimitContinuations } : {}),
+    ...(stallContinuations > 0 && lastStallAt ? { stallContinuations, lastStallAt } : {}),
     ...(serverRestarts > 0 && windowStartedAt ? { serverRestarts, serverRestartWindowStartedAt: windowStartedAt } : {}) };
 }
 
@@ -138,6 +145,7 @@ export function executionRetryAccounting(run: RetryRun): ExecutionRetryAccountin
     ...(agentDirectoryWaits > 0 ? { agentDirectoryWaits } : {}),
     ...(runtimeUpdateWaits > 0 ? { runtimeUpdateWaits } : {}),
     ...(toolCallLimitContinuations > 0 ? { toolCallLimitContinuations } : {}),
+    ...(saved?.stallContinuations ? { stallContinuations: saved.stallContinuations, lastStallAt: saved.lastStallAt } : {}),
     ...(saved?.serverRestarts ? { serverRestarts: saved.serverRestarts,
       serverRestartWindowStartedAt: saved.serverRestartWindowStartedAt } : {}),
   };

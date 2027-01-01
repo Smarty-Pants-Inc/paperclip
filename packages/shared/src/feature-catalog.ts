@@ -89,6 +89,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
+  enableStalledRunStop: {
+    title: "Stop stalled runs",
+    description: "Stop an agent's turn that has made no progress for its time limit, and keep its conversation. A tool call without any reported output for that long (120 minutes by default) counts as stalled, even if the tool still works. When off, such a run is only reported, and a task that is already held stays held.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableIsolatedWorkspacesByDefault: {
     title: "Isolated Workspaces By Default",
     description:

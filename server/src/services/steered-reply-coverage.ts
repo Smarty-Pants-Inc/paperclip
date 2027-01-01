@@ -73,6 +73,8 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
               and fe.payload->'prpEvent'->>'turnId' = en.payload->'prpEvent'->>'turnId'
               and fe.payload->'prpEvent'->'payload'->>'kind' = 'agentMessage' and fe.payload->'prpEvent'->'payload'->>'channel' = 'final'
               and coalesce(fe.payload->'prpEvent'->>'itemId', '') not like '%:stopped'
+              -- nor is what a turn had written when the watchdog interrupted it (the reply leaves the marker out)
+              and fe.payload->'prpEvent'->>'turnId' is distinct from rr.result_json#>>'{stallTurnStop,turnId}'
               and rr.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
               and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text
               and rr.result_json#>>'{presentationDecision,sourceEventId}' = fe.source_event_id

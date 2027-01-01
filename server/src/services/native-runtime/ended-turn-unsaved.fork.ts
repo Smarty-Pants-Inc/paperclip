@@ -6,6 +6,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import { logger } from "../../middleware/logger.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { personStoppedTurn } from "../person-stop-result.js";
+import { RUN_STALLED_CODE } from "./kept-restart-source.fork.js";
 
 /** Never a whole second in between: the server that still holds the conversation asks its sandbox once a second, and looks in step with that would meet its command each time. */
 const LOOK_AGAIN_MS = [300, 700, 1_100, 1_700, 2_300];
@@ -24,6 +25,9 @@ type Scope = { companyId: string; issueId: string; runId: string };
  * Fork: somebody ended this run in the middle of its turn, for example by closing the task: the server gave the turn up, it has no
  * result, and nobody works on the run any more. This server then stopped its sandbox itself, and has the provider's receipt for that
  * very sandbox. Whether the turn is in a save is asked elsewhere (last-saved-turn.fork.ts, stopped-turn-end.fork.ts).
+ *
+ * A turn that the watchdog stopped is none of these. Its hold says what becomes of the conversation, and that must not hang on which
+ * server came first: one that began after the stop writes the second code below for that run, too.
  */
 export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, { companyId, issueId, runId, providerLeaseId }: Scope & { providerLeaseId: string | null }): Promise<boolean> {
   if (!providerLeaseId) return false;
@@ -33,7 +37,8 @@ export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, {
       sql`${nativeRunFinalizations.resultId} is null and ${nativeRunFinalizations.leaseOwner} is null`,
       // The second way is a server's that began after the one that ended the turn had stopped: it takes the files over and settles the run.
       sql`(${nativeRunFinalizations.failureCode}, coalesce(${nativeRunFinalizations.recoveryState}, '')) in (('native_retry_cancelled', ''), ('native_continuation_requires_reconciliation', 'blocked'))`))
-    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "cancelled"))).limit(1);
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "cancelled"),
+      sql`${heartbeatRuns.errorCode} is distinct from ${RUN_STALLED_CODE}`)).limit(1);
   return ended !== undefined && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
 }
 
@@ -94,15 +99,22 @@ export async function personStoppedRun(db: Pick<Db, "select">, { companyId, runI
   } catch { return false; }
 }
 
-/** Whether this run was cancelled because its turn never ended after a person's Stop (native-session-executor.ts, confirmedStop). The Runner still
- * has that turn open, and a copy of its state can't be opened again. */
-export async function stoppedTurnNeverEnded(db: Pick<Db, "select">, { companyId, runId }: Pick<Scope, "companyId" | "runId">): Promise<boolean> {
+/** Whether this run was cancelled in the middle of its turn: the Runner still has that turn open, and a copy of its state can't be opened again. */
+async function cancelledInOpenTurn(db: Pick<Db, "select">, { companyId, runId }: Pick<Scope, "companyId" | "runId">, because: SQL): Promise<boolean> {
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-    eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->>'turnStoppedAt' is not null`,
+    eq(heartbeatRuns.status, "cancelled"), because,
     sql`(select turn.event_type from heartbeat_run_events turn where turn.company_id = ${companyId} and turn.run_id = ${runId} and turn.event_type in
       ('turn.started', 'turn.accepted', 'turn.completed', 'turn.failed', 'turn.interrupted', 'turn.cancelled') order by turn.seq desc limit 1) in ('turn.started', 'turn.accepted')`)).limit(1);
   return run !== undefined;
 }
+
+/** After a person's Stop, which the turn never ended on (native-session-executor.ts, confirmedStop). */
+export const stoppedTurnNeverEnded = (db: Pick<Db, "select">, run: Pick<Scope, "companyId" | "runId">) =>
+  cancelledInOpenTurn(db, run, sql`${heartbeatRuns.resultJson}->>'turnStoppedAt' is not null`);
+
+/** After the watchdog's own stop of a turn that made no progress (stalled-turn.fork.ts). */
+export const stalledTurnNeverEnded = (db: Pick<Db, "select">, run: Pick<Scope, "companyId" | "runId">) =>
+  cancelledInOpenTurn(db, run, eq(heartbeatRuns.errorCode, RUN_STALLED_CODE));
 
 /**
  * Whether nothing of a conversation's Runner lives in its sandbox: neither the Runner nor the agent nor a tool, each of which names the

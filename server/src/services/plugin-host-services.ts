@@ -47,6 +47,7 @@ import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { notFound } from "../errors.js";
 import { issueService } from "./issues.js";
+import { assertNoAgentChangeOpensStallHold } from "./stalled-turn.fork.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
@@ -2266,10 +2267,14 @@ export function buildHostServices(
             ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
           await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
         }
+        const callerAgentId = currentPluginInteractionOrigin()?.agentId;
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
           actorUserId,
+          // Fork: a call from an agent's run stays that agent's: it does not set a task going that a stall holds.
+          ...(callerAgentId ? { beforeLockedUpdate: (tx: Db, locked: typeof issuesTable.$inferSelect, change: object) =>
+            assertNoAgentChangeOpensStallHold(tx, callerAgentId, locked, change) } : {}),
         })) as Issue;
         await logPluginActivity({
           companyId,

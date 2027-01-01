@@ -11,7 +11,6 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -23,14 +22,14 @@ import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-ma
 import { sandboxSeenDestroyed } from "../reusable-sandbox-resume-replacement.js";
 import { savedFallenStart } from "./fallen-start.fork.js";
 import { historyStoreStaysAhead } from "./history-step-back.fork.js";
-import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { failedAtRunnerStageUpload, launchedForSql, NATIVE_RESUME_CANDIDATE_WINDOW, RUN_STALLED_CODE, wroteAllMessages } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { letGoOfUnsavedWarmSession, remoteRunnerStateDirectory, retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
 import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
-import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped, closeFoundNoRunner, lastTurnEvent, turnFailedInOtherSandbox, turnFailedUnsaved } from "./ended-turn-unsaved.fork.js";
+import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped, closeFoundNoRunner, lastTurnEvent, stalledTurnNeverEnded, turnFailedInOtherSandbox, turnFailedUnsaved } from "./ended-turn-unsaved.fork.js";
 import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
@@ -52,7 +51,7 @@ async function copiesOfThisServer(profile: Record<string, unknown>): Promise<str
  * The last turn that is saved, in the store or on this server, when the newest one is not. Null: the newest turn is saved, or
  * nothing is, or the runs of this session leave it open.
  */
-export async function lastSavedTurn(db: Db, session: Session & { currentRunId: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean; /** It failed: it is no answer. */ failed?: boolean }):
+export async function lastSavedTurn(db: Db, session: Session & { /** None: no run has started behind the newest turn yet. */ currentRunId?: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean; /** It failed: it is no answer. */ failed?: boolean }):
   Promise<{ savedRunId: string; missingRunIds: string[]; answers: number; from: "store" | "server" } | null> {
   const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -80,13 +79,25 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   // A session can have replaced its conversation since that save. The one that was given up on purpose stays given up.
   const conversation = (run: typeof newest) => record(record(run.profile).sessionCheckpoint).providerSessionId;
   if (typeof conversation(saved) !== "string" || conversation(saved) !== conversation(newest)) return null;
-  if (await historyStoreStaysAhead(db, and(eq(environmentLeases.companyId, session.companyId), inArray(environmentLeases.heartbeatRunId, [session.currentRunId, session.newestRunId])))) {
+  if (await historyStoreStaysAhead(db, and(eq(environmentLeases.companyId, session.companyId), inArray(environmentLeases.heartbeatRunId, [session.newestRunId, ...session.currentRunId ? [session.currentRunId] : []])))) {
     logger.info({ runId: session.currentRunId, lostRunId: newest.id, savedRunId: saved.id }, "a conversation can't go back to its last saved turn: its history store is ahead of it");
     return null;
   }
   // A start that failed before it had a turn is one of the runs, not one of the answers.
   return { savedRunId: saved.id, missingRunIds: missing.map(run => run.id), answers: missing.filter(run => run.resultId && !(session.failed && run === newest)).length,
     from: saved.save !== null ? "store" : "server" };
+}
+
+/**
+ * Whether nothing can be opened any more of a conversation whose turn made no progress and was cancelled. In a sandbox a turn that never ended
+ * stays open in every copy of its Runner's files. So the conversation goes on only from the save of an earlier turn, as a start finds it (crashedTurn).
+ */
+export async function stalledTurnLeftNothing(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "driverKind">): Promise<boolean> {
+  const { id: newestRunId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId } = run;
+  if (run.driverKind !== "pi_rpc" || !issueId || !sessionId || !await stalledTurnNeverEnded(db, { companyId, runId: newestRunId })) return false;
+  const [sandbox] = await db.select({ id: environmentLeases.id }).from(environmentLeases).innerJoin(environments, and(eq(environments.id, environmentLeases.environmentId), eq(environments.driver, "sandbox")))
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, newestRunId))).limit(1);
+  return sandbox !== undefined && !await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, newestRunId, cut: true });
 }
 
 /**
@@ -236,7 +247,7 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
  * never ended, it is in no save, and its Runner's files are cut off at any point, so nobody opens them. The run after it used to
  * ask for a new conversation, only because the turn before had not ended. This finds the last saved turn it can go on from
  * instead. Proof is the provider's own record of that restart, or the sandbox's own uptime, read against the moment when the turn itself began.
- * Only for the person the cut turn acted for, and never with a save that the server has already refused.
+ * Only for the person the cut turn acted for, after a stall for the one its hold names, and never with a save that the server has already refused.
  * No file may be missing on its disk.
  *
  * A start that went back and failed before its turn left the cut turn as the newest one. The next start decides again here, also
@@ -255,7 +266,9 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const kept = context.forceFreshSession !== true;
   if (!kept && !onlyAfterUnfinishedRun(context) || context.refusedBackupSourceRunId) return null;
   const earlier = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, driver: heartbeatRuns.driverKind,
-    actedFor: heartbeatRuns.responsibleUserId,
+    // The hold of a stalled turn keeps the conversation for the person it was started for, also when somebody else wrote into that turn. Their
+    // words are in the cut turn, not in the save.
+    actedFor: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = ${RUN_STALLED_CODE} then ${launchedForSql} else ${heartbeatRuns.responsibleUserId} end`,
     turn: sql<string | null>`(select turn.event_type from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id
       and turn.event_type in (${sql.join(TURN_EVENTS.map(type => sql`${type}`), sql`, `)})
       and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> ${ONLY_THE_CONNECTION} order by turn.seq desc limit 1)`,
@@ -367,15 +380,11 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
   }
 }
 
-/** The conversation can hold what was read with that person's access. The words count too, not only who sent them on. */
+/** The conversation can hold what was read with that person's access. */
 async function actsForTheSamePerson(db: Db, input: { companyId: string; runId: string; context: Record<string, unknown> }, actedFor: string | null): Promise<boolean> {
   const { companyId, runId, context } = input;
   const [run] = await db.select({ actsFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  if (!run || run.actsFor !== actedFor) return false;
-  const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])].filter((id): id is string => typeof id === "string" && id.length > 0);
-  if (!ids.length) return true;
-  const written = await db.select({ by: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)));
-  return written.every(({ by }) => by === null || by === actedFor);
+  return run !== undefined && run.actsFor === actedFor && await wroteAllMessages(db, companyId, context, actedFor);
 }
 
 /** The decision of `crashedTurn`, once the start has found nothing else that asks for a new conversation. */

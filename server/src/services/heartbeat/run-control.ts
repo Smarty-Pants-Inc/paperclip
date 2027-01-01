@@ -1,3 +1,5 @@
+import { RUN_STALLED_CODE, stalledStopOverBy } from "../native-runtime/kept-restart-source.fork.js";
+import { settleStalledHold, stalledRunPeerUntil, tellOfStalledTurn } from "../stalled-turn.fork.js";
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
@@ -831,7 +833,8 @@ export type CancelRunOptions = {
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
     /** Settle a durable Stop. Only a fresh executor that exited before dispatch
-     * can acknowledge it without waiting for another controller. */
+     * can acknowledge it without waiting for another controller. Fork: so can the
+     * restart recovery that has proven the run's only controller gone (stalled-turn.fork.ts). */
     nativeStopRecovery?: { exitedBeforeDispatch: boolean;
       /** Fork: the run's records show that no Runner was asked for, so no turn can have begun. */ askedForNoRunner?: boolean };
     /** Finish the Stop this caller already recorded on the run. Its fence keeps the run's
@@ -915,6 +918,7 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
         'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
       )`,
+      stalled: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? 'stallTurnStop', false)`, // Fork
     })
     .from(heartbeatRuns)
     .where(and(
@@ -1910,6 +1914,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // The time of the Stop is only in the whole record. It decides which messages came after it.
       const run = stoppedStart ? await getRun(stoppedStart) : await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
+      // Neither the stop bound nor a lease expiry sends a notification. On renewal, the
+      // next check reads the new deadline. Admission rechecks ownership under lock.
+      if (run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE) {
+        const peerUntil = await stalledRunPeerUntil(db, run.companyId, run.id);
+        const checkAt = peerUntil ?? stalledStopOverBy(run);
+        if (checkAt !== null && checkAt > Date.now()) {
+          scope.onDeferredDeadline?.(checkAt);
+          if (peerUntil !== null) continue;
+        }
+      }
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
           scope.onError?.(err);
@@ -1936,6 +1950,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         runId: run.id,
         companyId: run.companyId,
       });
+      // Fork: pin a stalled run's conversation on its hold before the release reads the task's holds.
+      if (source?.errorCode === RUN_STALLED_CODE) await settleStalledHold(db, { companyId: run.companyId, runId: run.id });
+      if (source?.stalled) await tellOfStalledTurn(db, { companyId: run.companyId, runId: run.id });
       if (isUuidLike(source?.issueId)) {
         await requeueNativePreDispatchInput(db, run);
         if (source.fallenCrashStart) await returnInputOfFallenCrashStart(db, run);

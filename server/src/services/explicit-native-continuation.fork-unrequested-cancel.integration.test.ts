@@ -39,7 +39,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   /** The run as a review run cut by its runner ended, then the real release that opened the board hold. */
   async function seedCommittedCancel(input: { stop?: Stop; environment?: Environment; marks?: Record<string, unknown>;
-    context?: Record<string, unknown>; chatOwner?: string } = {}) {
+    context?: Record<string, unknown>; chatOwner?: string; errorCode?: string } = {}) {
     const stop = input.stop ?? "nobody", environment = input.environment ?? "remote_stopped";
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sourceRunId = randomUUID();
     const contractId = randomUUID(), resultId = randomUUID();
@@ -64,7 +64,7 @@ const support = await getEmbeddedPostgresTestSupport();
         cancelledByActorType: "user", cancelledByUserId: person, executionCancellation: { state: "requested" },
       } : {} };
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, issueId, nativeIssueId: issueId,
-      runtimeMode: "native", status: "cancelled", startedAt, finishedAt, errorCode: "cancelled", error: ended.error,
+      runtimeMode: "native", status: "cancelled", startedAt, finishedAt, errorCode: input.errorCode ?? "cancelled", error: ended.error,
       invocationSource: "assignment", triggerDetail: "system", completionContractId: contractId, nativePhase: "committed",
       processPid: environment === "local_stopped" ? 999_999_999 : null, runnerInstanceId: randomUUID(),
       contextSnapshot: { issueId, source: "chat:github", ...input.context },
@@ -290,6 +290,60 @@ const support = await getEmbeddedPostgresTestSupport();
   ];
   it.each(requestedStops)("a requested stop stays held for a person's message: %s", async (_name, marks) => {
     const f = await seedCommittedCancel({ marks });
+    await deliver(f, "message");
+    await sweep(f);
+    expect(await successors(f)).toEqual([]);
+    expect(await hold(f)).not.toMatchObject({ status: "resolved" });
+    await expectHeldHistory(f);
+  });
+
+  // The watchdog's own stop of a stalled turn leaves a stop's records too: a cancellation of the control plane, its fence and
+  // the native cancellation. Nobody asked for it, so a person's message goes on. Another stop's mark beside them still counts.
+  const stalledStop = { cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Paperclip stopped this run.", recordedAt: at },
+    startupCancellation: { errorCode: "run_stalled", requestedAt: at, beforeNativeSelection: false },
+    executionCancellation: { state: "requested", requestedAt: at, request: { reason: "Paperclip stopped this run.", errorCode: "run_stalled" } },
+    nativeCancellation: { schema: "paperclip.native-cancellation.v1", dispatchState: "acknowledged", dispatched: true, recordedAt: at },
+    stallTurnStop: { turnId: "turn-1", requestedAt: at, cancelAttempts: [at], settlement: { at, settled: true } } };
+  it("a person's message goes on after the watchdog's own stop of a stalled turn", async () => {
+    const f = await seedCommittedCancel({ marks: stalledStop, errorCode: "run_stalled" });
+    await deliver(f, "message");
+    await sweep(f);
+    expect(await waits(f)).toEqual([]);
+    expect(await successors(f)).toHaveLength(1);
+    await expectHeldHistory(f);
+  });
+  it.each<[string, Record<string, unknown>]>([
+    ...requestedStops.filter(([, marks]) => !["startupCancellation", "nativeCancellation", "executionCancellation"].some(own => own in marks)),
+    ["a cancellation that the watchdog did not order", { startupCancellation: { requestedAt: at } }],
+    ["no record of the watchdog's stop", { stallTurnStop: undefined }],
+    ["a cancellation of unknown source", { cancellation: { ...stalledStop.cancellation, source: "unknown", expected: false } }],
+    ["a budget's Stop inside the watchdog's fence", { startupCancellation: { ...stalledStop.startupCancellation,
+      budgetEnforcement: { companyId: randomUUID(), scopeType: "agent", scopeId: randomUUID() } } }],
+    ["another caller's cancel request", { executionCancellation: { state: "requested", requestedAt: at, request: { reason: "Cancelled by control plane" } } }],
+    ["a cancel request that names no caller", { executionCancellation: { state: "requested", requestedAt: at } }],
+    ["a native cancel intent from before the watchdog's stop", { nativeCancellation: { ...stalledStop.nativeCancellation, recordedAt: new Date(Date.parse(at) - 1_000).toISOString() } }],
+  ])("a requested stop beside the watchdog's stays held for a person's message: %s", async (_name, marks) => {
+    const f = await seedCommittedCancel({ marks: { ...stalledStop, ...marks }, errorCode: "run_stalled" });
+    await deliver(f, "message");
+    await sweep(f);
+    expect(await successors(f)).toEqual([]);
+    expect(await hold(f)).not.toMatchObject({ status: "resolved" });
+    await expectHeldHistory(f);
+  });
+
+  // The watchdog first interrupts the turn. That mark says that an interrupt was sent, not that it ended the run. Only the
+  // cancellation that the finalizer writes for the interrupt says so, and it has the interrupt's own time.
+  const interrupted = (state: string, recordedAt: string) => ({ cancellation: { ...stalledStop.cancellation, recordedAt },
+    stallTurnStop: { turnId: "turn-1", requestedAt: at, interrupt: { state, at } } });
+  it("a person's message goes on after a turn that the watchdog's interrupt ended as cancelled", async () => {
+    const f = await seedCommittedCancel({ marks: interrupted("acknowledged", at) });
+    await deliver(f, "message");
+    await sweep(f);
+    expect(await waits(f)).toEqual([]);
+    expect(await successors(f)).toHaveLength(1);
+  });
+  it.each(["sent", "unconfirmed", "acknowledged"])("another cancellation of the control plane stays held although the watchdog's interrupt is %s", async state => {
+    const f = await seedCommittedCancel({ marks: interrupted(state, new Date(Date.parse(at) + 1_000).toISOString()) });
     await deliver(f, "message");
     await sweep(f);
     expect(await successors(f)).toEqual([]);

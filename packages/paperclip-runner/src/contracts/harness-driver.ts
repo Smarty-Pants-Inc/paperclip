@@ -817,6 +817,8 @@ export interface CancelledTurnSettlement {
 }
 
 export interface HarnessSession {
+  /** Consult the current controller before projecting a content-free command output notice into the run log. */
+  setCommandOutputPolicy?(record: (turnId: string) => Promise<boolean>): void;
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;

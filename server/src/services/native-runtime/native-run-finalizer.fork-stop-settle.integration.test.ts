@@ -25,11 +25,13 @@ import {
   CONTROL_PLANE_CONFORMANCE_TERMINAL,
 } from "../../vendor/paperclip-runner/testing.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { seedInterruptedTurn } from "../../__tests__/helpers/stalled-turn-replay.js";
 import { attentionService } from "../attention.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { admitPersonStop } from "./native-person-stop-delivery.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { NATIVE_RUN_FAILED_RETRY_CAUSE } from "./status-arbiter.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { issueService } from "../issues.js";
@@ -54,8 +56,8 @@ describe("Native finalization after Stop or a dependency change", () => {
     await temporary?.cleanup();
   });
 
-  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean;
-    board?: { answer: string; blocked: boolean } } = {}) {
+  async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean; failedRetryStalled?: boolean;
+    board?: { answer: string; blocked: boolean; interrupt?: "fallback" | "agent" } } = {}) {
     seq += 1;
     const issueId = randomUUID(), contractId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: `Finalize saved result ${seq}`, status: "in_progress",
@@ -97,8 +99,21 @@ describe("Native finalization after Stop or a dependency change", () => {
         expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual([blocker!.id]);
       }
     }
+    if (options.failedRetryStalled) {
+      // The run that the committer itself dispatched after a failed turn.
+      const wake = { companyId, agentId, source: "automation" as const, triggerDetail: "system" as const, reason: "issue_status_changed", requestedByActorType: "system" as const };
+      const [intent] = await db.insert(agentWakeupRequests).values({ ...wake, status: "completed", requestedByActorId: "native-status-committer",
+        payload: { issueId, retryCause: NATIVE_RUN_FAILED_RETRY_CAUSE } }).returning();
+      const [receipt] = await db.insert(agentWakeupRequests).values({ ...wake, runId, status: "claimed",
+        requestedByActorId: `native-status-wake-dispatch:${intent!.id}`, payload: { issueId } }).returning();
+      await db.update(heartbeatRuns).set({ wakeupRequestId: receipt!.id, startedAt: sql`now()`,
+        contextSnapshot: { issueId, nativeStatusWakeIntentId: intent!.id } }).where(eq(heartbeatRuns.id, runId));
+      await seedInterruptedTurn(db, { companyId, runId, agentId });
+    }
+    const fallback = options.board?.interrupt ? await seedInterruptedTurn(db, { companyId, runId, agentId }) : null;
     await port.completeRun({
-      result: options.board ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
+      result: options.board?.interrupt === "fallback" ? fallback!("phase6-v1", "objective")
+        : options.board ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         summary: options.board.answer, continuation: { kind: "response_wake", summary: "Wait for reply", idempotencyKey: `answer-${seq}` },
       } : options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false, criteria: [],
@@ -114,7 +129,7 @@ describe("Native finalization after Stop or a dependency change", () => {
       await expect(admitPersonStop(db, run!, { pressedAt: new Date().toISOString(), userId, requestId: null }))
         .resolves.toMatchObject({ kind: "finalization" });
     }
-    if (options.brokenResult) await setResultTerminal(runId, "unknown");
+    if (options.brokenResult || options.failedRetryStalled) await setResultTerminal(runId, options.brokenResult ? "unknown" : "failed");
     await db.insert(workspaceOperations).values({ companyId, heartbeatRunId: runId, issueId,
       phase: "workspace_finalize", status: "succeeded" });
     return { issueId, runId };
@@ -139,6 +154,44 @@ describe("Native finalization after Stop or a dependency change", () => {
   const issueRow = (issueId: string) => db.select().from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
   const runCount = (issueId: string) => db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId))).then(rows => rows[0]!.count);
+
+  it.each([
+    ["fallback", false, "live_continuation_registered"], ["fallback", true, "live_continuation_registered"],
+    ["agent", false, "board_response_waiting"], ["agent", true, "board_response_wait_superseded"],
+  ] as const)("reconciles a stalled Board turn: %s response wake, newer input: %s", async (interrupt, newer, reason) => {
+    const { runId, issueId } = await seedAcceptedRun({ board: { interrupt, blocked: false,
+      answer: "Is the report complete?" } });
+    if (newer) await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Check April too." });
+    await reconcileNativeFinalizations(db, [runId]);
+    const decisions = await db.select({ reason: statusDecisions.reasonCode, json: statusDecisions.decisionJson }).from(statusDecisions)
+      .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId), eq(statusDecisions.runId, runId)));
+    expect(decisions.map(decision => decision.reason)).toEqual([reason]);
+    // The request that the run answers was read again under the commit's locks, also when the stall's decision took the wait's place.
+    expect(decisions[0]!.json).toMatchObject({ boardResponseWaitOrigin: { runId } });
+    if (!newer) expect(decisions[0]!.json).toMatchObject({ boardResponseWait: { runId } });
+  });
+
+  it("a stalled retry of a failed turn holds its own task for the board", async () => {
+    const { runId, issueId } = await seedAcceptedRun({ failedRetryStalled: true });
+    await reconcileNativeFinalizations(db, [runId]);
+    expect(await issueRow(issueId)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+      action: expect.stringContaining("The run was already the automatic retry of a failed turn") } });
+  });
+
+  // The decision is made, and before it is committed somebody else takes the task or another run takes its execution.
+  it.each(["the task goes to another agent", "another run takes the task over"] as const)(
+    "a stalled retry of a failed turn doesn't hold the task when %s before the commit", async change => {
+      const { runId, issueId } = await seedAcceptedRun({ failedRetryStalled: true });
+      const other = randomUUID(), successor = randomUUID();
+      await db.insert(agents).values({ id: other, companyId, name: "Builder", adapterType: "codex_local", status: "active" });
+      await db.insert(heartbeatRuns).values({ id: successor, companyId, agentId, status: "queued", contextSnapshot: { issueId } });
+      const set = change === "the task goes to another agent" ? `assignee_agent_id = '${other}'` : `execution_run_id = '${successor}'`;
+      await db.execute(sql.raw(`create or replace function moves_on() returns trigger as $$ begin update issues set ${set} where id = '${issueId}'; return new; end $$ language plpgsql`));
+      await db.execute(sql.raw(`create trigger moves_on after update on native_run_finalizations for each row when (new.run_id = '${runId}' and new.phase = 'arbitrating') execute function moves_on()`));
+      try { await reconcileNativeFinalizations(db, [runId]); } finally { await db.execute(sql`drop trigger moves_on on native_run_finalizations`); }
+      expect((await issueRow(issueId)).status).toBe("in_progress");
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
+    });
 
   it.each([false, true])("delivers the Board answer exactly once after set_dependencies (blocked: %s)", async blocked => {
     const answer = "The report is ready. Would you like a copy?";

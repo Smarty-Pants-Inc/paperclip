@@ -272,6 +272,8 @@ export class NativeSessionCleanupQuarantinedError extends Error {
 }
 
 export interface NativeSession {
+  /** Consult the current controller before projecting a content-free command output notice into the run log. */
+  setCommandOutputPolicy?(record: (turnId: string) => Promise<boolean>): void;
   identity(): NativeRunIdentity;
   capabilities(): Promise<NativeSessionCapabilities>;
   downloadAttachment?: DownloadRunnerAttachment;

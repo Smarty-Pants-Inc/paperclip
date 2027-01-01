@@ -155,7 +155,8 @@ export function TaskChatSystemNotice({
           </Button>
         ) : null}
       </div> : actions}
-      {open ? (
+      {/* Fork: nothing is left to open while the task's own status says all of it. */}
+      {open && (persistent || (showBody && visibleBody) || sections.length > 0 || showTryAgain) ? (
         <div
           id={detailsId}
           data-testid="task-chat-system-notice-details"
