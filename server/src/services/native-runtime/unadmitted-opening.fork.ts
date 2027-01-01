@@ -1,8 +1,11 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations,
+import { alias } from "drizzle-orm/pg-core";
+import { agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations,
   nativeRunResults, toolInvocations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { inspectDurablePrpCheckpointHeader, NativeProviderProcessCrashedError, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { openingWriterStamp } from "./native-harness-backup-stamp.js";
@@ -52,6 +55,68 @@ async function noWork(db: Pick<Db, "select">, companyId: string, ids: string[]) 
       or exists (select 1 from ${nativeRunResults} where company_id = ${companyId} and run_id = ${heartbeatRuns.id})
       or exists (select 1 from ${toolInvocations} where company_id = ${companyId} and run_id = ${heartbeatRuns.id}))`)).limit(1);
   return !work;
+}
+
+// The retry must be the scheduler's delivery of the same request. A copied
+// context (or a second allocation that got as far as a lease) isn't enough.
+// Check every hop again at dispatch, including the renewed message receipt.
+export async function allocationRetryOrigin(db: Db, binding: Binding) {
+  const { companyId, issueId, agentId } = binding;
+  const r = heartbeatRuns, prior = alias(heartbeatRuns, "allocation"), w = agentWakeupRequests;
+  const ctx = r.contextSnapshot, before = prior.contextSnapshot;
+  const auth = sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'`;
+  let id = binding.runId;
+  // The existing transient lane has two attempts. Never search past its root.
+  for (let hop = 0; hop < 2; hop++) {
+    const [parent] = await db.select({ id: prior.id, attempt: prior.scheduledRetryAttempt,
+      status: prior.status, resultJson: prior.resultJson }).from(r)
+      .innerJoin(w, and(eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.runId, r.id), eq(w.id, r.wakeupRequestId),
+        eq(w.source, "automation"), eq(w.requestedByActorType, "system"), isNull(w.requestedByActorId),
+        sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload}->>'retryOfRunId' = ${r.retryOfRunId}::text
+          and ${w.payload}->>'retryReason' = ${r.scheduledRetryReason} and ${w.payload}->>'scheduledRetryAttempt' = ${r.scheduledRetryAttempt}::text`))
+      .innerJoin(prior, and(eq(prior.id, r.retryOfRunId), eq(prior.companyId, companyId), eq(prior.agentId, agentId),
+        eq(prior.issueId, issueId), eq(prior.responsibleUserId, r.responsibleUserId),
+        eq(prior.status, "failed"), eq(prior.runtimeMode, "legacy"), eq(prior.errorCode, "environment_provider_unavailable"),
+        isNull(prior.nativeSessionId), isNull(prior.runnerInstanceId), isNull(prior.nativeIssueId),
+        sql`${prior.finishedAt} <= ${r.createdAt} and ${prior.scheduledRetryAttempt} + 1 = ${r.scheduledRetryAttempt}
+          and ${prior.resultJson} @> '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false},"providerFailure":{"phase":"startup","retryability":"transient"}}'::jsonb
+          and not (${prior.resultJson} ?| array['personStop','personStopHeld','pauseTurnStop','treeHoldTurnStop','startupCancellation','cancellation'])
+          and not exists (select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${companyId}
+            and ${environmentLeases.heartbeatRunId} = ${prior.id})
+          and not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.companyId} = ${companyId}
+            and ${nativeRunFinalizations.runId} = ${prior.id})`))
+      .where(and(eq(r.companyId, companyId), eq(r.issueId, issueId), eq(r.agentId, agentId), eq(r.id, id),
+        eq(r.scheduledRetryReason, "transient_failure"), inArray(r.scheduledRetryAttempt, [1, 2]),
+        sql`${ctx}->>'issueId' = ${issueId} and ${before}->>'issueId' = ${issueId}
+          and ${ctx}->'requireSameSession' = 'true'::jsonb and ${before}->'requireSameSession' = 'true'::jsonb
+          and ${ctx}->'forceFreshSession' is distinct from 'true'::jsonb and ${before}->'forceFreshSession' is distinct from 'true'::jsonb
+          and ${ctx}->>'retryOfRunId' = ${prior.id}::text
+          and not exists (select 1 from heartbeat_runs other where other.company_id = ${companyId}
+            and (other.issue_id = ${issueId} or other.native_issue_id = ${issueId} or other.context_snapshot->>'issueId' = ${issueId})
+            and other.id not in (${prior.id}, ${r.id}) and other.created_at between ${prior.createdAt} and ${r.createdAt})`,
+        sql`case when ${before}->'explicitUserContinuation' is null then
+          ${ctx}->'explicitUserContinuation' is null and ${ctx}->>'recoveryActionId' = ${before}->>'recoveryActionId'
+          and ${ctx}->>'crashStatusVersion' = ${before}->>'crashStatusVersion'
+          and ${ctx}->'crashStatusDecisionId' is not distinct from ${before}->'crashStatusDecisionId'
+        else exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId}
+          and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${issueRecoveryActions.status} = 'resolved'
+          and ${issueRecoveryActions.cause} = 'explicit_user_continuation_retry' and ${issueRecoveryActions.outcome} = 'retry_authorized'
+          and ${auth}->>'runId' = ${r.id}::text and ${auth}->>'actorId' = ${r.responsibleUserId}
+          and ${auth}->>'previousRunId' = ${prior.id}::text and ${ctx}#>>'{explicitUserContinuation,previousRunId}' = ${prior.id}::text
+          and ${auth}->>'commentId' = ${ctx}#>>'{explicitUserContinuation,commentId}'
+          and ${auth}->>'commentId' = ${before}#>>'{explicitUserContinuation,commentId}'
+          and ${auth}#>>'{automaticRetry,sourceRunId}' = ${prior.id}::text
+          and exists (select 1 from issue_recovery_actions original where original.company_id = ${companyId}
+            and original.source_issue_id = ${issueId} and original.id::text = ${auth}#>>'{automaticRetry,sourceAuthorizationId}'
+            and original.evidence#>>'{explicitUserContinuation,runId}' = ${prior.id}::text))
+        end`));
+    if (!parent || agentRunWritesRevoked(parent) || nativeRunHasStopRequest(parent.resultJson) ||
+        !await noWork(db, companyId, [parent.id]) ||
+        !await (await import("./native-session-resume.js")).nativeRunHasNoProviderWork(db, binding, parent.id)) return null;
+    if (!parent.attempt) return parent.id;
+    id = parent.id;
+  }
+  return null;
 }
 
 /** A saved turn, a timeout opening it, then this refused attach. Never search past an intervening turn.

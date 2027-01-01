@@ -173,6 +173,17 @@ async function explicitOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash
 /** A wake can demand an exact resume, but only a committed delivery or explicit message can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
+  const direct = await deliveredCrash(db, binding);
+  if (direct) return direct;
+  // A transient failure to get a replacement has no Pi checkpoint. Keep the
+  // scheduler's immediate parent for accounting, not as the source of the save.
+  const original = await (await import("./unadmitted-opening.fork.js")).allocationRetryOrigin(db, binding);
+  if (!original) return null;
+  const kept = await deliveredCrash(db, { ...binding, runId: original });
+  return kept?.stoppedOpening ? { ...kept, runId: binding.runId } : null;
+}
+
+async function deliveredCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
   const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence })
     .from(heartbeatRuns).innerJoin(issueRecoveryActions, and(
       eq(issueRecoveryActions.companyId, heartbeatRuns.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),

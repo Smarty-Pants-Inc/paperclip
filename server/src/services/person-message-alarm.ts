@@ -3,7 +3,7 @@
 // only after the message is saved, and one that got lost there leaves nothing to find.
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, heartbeatRuns, issueQuestionResponseDeliveries, issues, issueTreeHolds, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, heartbeatRuns, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueTreeHolds, type Db } from "@paperclipai/db";
 import { PERSON_MESSAGE_ALARM_ORIGIN_KIND } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { redactSensitiveText } from "../redaction.js";
@@ -15,6 +15,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork, subscribeDeliveryWork } from "./de
 import type { IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { issueService } from "./issues.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { readPersonMessages, steeredInputSign, taskAndAbove, tasksPausedSince, type Said, type SteeredInputSign } from "./person-message-alarm-read.js";
 import { releaseUncoveredSteeredWakes } from "./steered-wake-release.js";
@@ -166,6 +167,18 @@ export function personMessageAlarm(db: Db, deps: PersonMessageAlarmDeps) {
     return hold?.by !== "system";
   }
 
+  // An old, unheard message isn't a new decision to retry an exact restore.
+  // The board owns this refusal. A later message still takes the ordinary path.
+  async function waitingForBoard(tx: Pick<Db, "select">, m: Said) {
+    if (m.kind !== "message") return false;
+    const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, m.companyId), eq(issueRecoveryActions.sourceIssueId, m.issueId),
+      eq(issueRecoveryActions.cause, NATIVE_CHECKPOINT_RESUME_REFUSED), eq(issueRecoveryActions.ownerType, "board"),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]), sql`${issueRecoveryActions.createdAt} >= ${m.at}::timestamptz`,
+    )).limit(1);
+    return Boolean(hold);
+  }
+
   /** Whether the writer of the message closed the task himself. A message on a finished task reopens it, so a close that still stands came later. */
   async function closedByWriter(m: Said) {
     if (m.chat || !m.writer || !["done", "cancelled"].includes(m.issueStatus)) return false;
@@ -229,7 +242,7 @@ export function personMessageAlarm(db: Db, deps: PersonMessageAlarmDeps) {
         allowedStatuses: ["backlog", "todo", "in_progress", "in_review", "blocked", "done"], idempotencyKey: `person-message:${m.id}`,
         executionWait: deferredWorkIntentWait("wake_lost", `${why.text} It's sent now.`),
         stillEligible: async tx => {
-          return await stillWaits(tx, m) && !await askedBefore(tx, m) && !(await whyItWaits(tx, m, doubted.get(m.key)?.sign)).alive;
+          return !await waitingForBoard(tx, m) && await stillWaits(tx, m) && !await askedBefore(tx, m) && !(await whyItWaits(tx, m, doubted.get(m.key)?.sign)).alive;
         } }) !== null;
     } else if (!why.alive && !m.question) {
       await deps.startForAnswer({ companyId, issueId, interactionId: m.id, ...(itemsOnly(m) ? { itemsAt: new Date(m.at).toISOString() } : {}) });
@@ -405,7 +418,7 @@ export function personMessageAlarm(db: Db, deps: PersonMessageAlarmDeps) {
       return m.heardAt && !m.stopped && m.live && at >= dayAgo ? { at: now.getTime() + AT_WORK_LOOK_MS, held: true } : "done";
     }
     if (at + PERSON_MESSAGE_ALARM_MS > now.getTime()) return { at: Math.min(at + PERSON_MESSAGE_ALARM_MS, soon) };
-    if (await paused(m)) return { at: null, held: true };
+    if (await paused(m) || await waitingForBoard(db, m)) return { at: null, held: true };
     if (await closedByWriter(m)) return "done";
     const since = await waitingSince(m), due = since + PERSON_MESSAGE_ALARM_MS;
     if (since < dayAgo) return "done";

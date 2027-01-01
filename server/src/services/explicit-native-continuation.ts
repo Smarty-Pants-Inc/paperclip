@@ -14,6 +14,7 @@ import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowle
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
@@ -511,7 +512,10 @@ export async function admitExplicitNativeContinuation(input: {
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
     const authorizedAt = pauseSaved && isRunCutByPause(run) ? new Date() : requestedAt;
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+    // A reminder may already have queued the old input when the restore
+    // failed. Its receipt isn't the board's decision to retry that refusal.
+    const heldRestore = liveHold?.ownerType === "board" && action.cause === NATIVE_CHECKPOINT_RESUME_REFUSED;
+    if (!queuedInterrupt && (!queuedRequest || heldRestore) && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
       // final recovery write. It can never predate a person's Stop.

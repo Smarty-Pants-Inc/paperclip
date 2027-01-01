@@ -7,6 +7,7 @@ import { expect } from "vitest";
 import { environmentLeases, heartbeatRuns, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { personMessageAlarm } from "../person-message-alarm.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
@@ -18,12 +19,17 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  const cases = ["task", "chat"].flatMap(where => ["alone", "message", "message before refusal"].map(next => ({ where, next })));
+  // The alarm scans the whole database, so run this before any other case leaves messages behind.
+  const cases = [{ where: "task", next: "work at allocation" }];
+  cases.push(...["task", "chat"].flatMap(where => ["alone", "message", "message before refusal"].map(next => ({ where, next }))));
   cases.push({ where: "task", next: "work recorded" }, { where: "task", next: "save withdrawn" });
+  cases.push({ where: "task", next: "allocation timeout" }, { where: "task", next: "allocation timeout with message" },
+    { where: "chat", next: "allocation timeout twice with message" }, { where: "task", next: "allocation timeout then work" });
   const invalid = ["foreign stamp", "newer stamp", "unknown retention"];
   cases.push(...invalid.map(next => ({ where: "task", next })));
   for (const where of ["task", "chat"]) {
-    for (const next of ["save lost before message", "save lost at allocation", "work at allocation"]) cases.push({ where, next });
+    for (const next of ["save lost before message", "save lost at allocation"]) cases.push({ where, next });
+    if (where === "chat") cases.push({ where, next: "work at allocation" });
   }
   boxIt.each(cases)("requires a stopped source and the last good turn: $where, $next", async ({ where, next }) => {
     const t = await refusingSandboxTask(fixture, next === "unknown retention" ? { providerKey: "other" } : {});
@@ -135,34 +141,71 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           if (method === "environmentAcquireLease" && !changed) await invalidate();
         };
       }
-      if (next === "message" || lateFailure) await say("And May.");
+      const timeout = next.startsWith("allocation timeout");
+      const failures = next === "allocation timeout twice with message" ? 2 : timeout ? 1 : 0;
+      if (timeout) {
+        let remaining = failures;
+        const before = t.provider.before!;
+        t.provider.before = async (method, id) => {
+          await before(method, id);
+          if (method === "environmentAcquireLease") {
+            if (--remaining === 0) t.provider.before = before;
+            throw Object.assign(new Error("sandbox unavailable"), { code: "ETIMEDOUT" });
+          }
+        };
+      }
+      if (next === "message" || lateFailure || next.endsWith("with message")) await say("And May.");
 
       await expect.poll(async () => {
         await files();
-        await Promise.all([recover(heartbeat.wakeup), other.recover()]);
+        if (timeout) await recover(heartbeat.wakeup);
+        else await Promise.all([recover(heartbeat.wakeup), other.recover()]);
         const runs = await t.drain();
         return runs[3]?.finishedAt != null || (await t.holds()).some(h => h.status === "active" && h.ownerType === "board");
       }, { timeout: 180_000, interval: 1_000 }).toBe(true);
       await Promise.all([recover(heartbeat.wakeup), other.recover()]);
+      for (let attempt = 1; attempt <= failures; attempt++) {
+        const rows = await t.runs(), empty = rows[2 + attempt]!;
+        expect(empty).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+        expect(rows[3 + attempt]).toMatchObject({ status: "scheduled_retry", retryOfRunId: empty.id,
+          scheduledRetryAttempt: attempt, contextSnapshot: { requireSameSession: true } });
+        expect(t.boxes.size).toBe(1);
+        if (next === "allocation timeout then work") await db.update(heartbeatRuns).set({
+          resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+        }).where(eq(heartbeatRuns.id, empty.id));
+        await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
+        await t.drain();
+      }
       const runs = await t.drain();
       if (lateFailure || next === "message") expect(runs[3]?.contextSnapshot?.requireSameSession).toBe(true);
-      if (lateFailure) {
-        expect(changed).toBe(true);
-        expect(runs.map(r => r.status), runs.at(-1)?.error ?? "no fresh turn").toEqual(["succeeded", "failed", "failed", "failed"]);
-        expect(runs[3]!.errorCode).toBe("native_checkpoint_resume_refused");
-        expect((await t.holds()).some(h => h.status === "active" && h.ownerType === "board" && h.cause === runs[3]!.errorCode)).toBe(true);
+      const prefix = ["succeeded", "failed", "failed", ...Array(failures).fill("failed")];
+      if (lateFailure || next === "allocation timeout then work") {
+        if (lateFailure) expect(changed).toBe(true);
+        expect(runs.map(r => r.status), runs.at(-1)?.error ?? "no fresh turn").toEqual([...prefix, "failed"]);
+        expect(runs.at(-1)!.errorCode).toBe("native_checkpoint_resume_refused");
+        if (!chat && next === "work at allocation") {
+          const { startForSavedAnswer } = await import("../../routes/issues.js");
+          const alarm = personMessageAlarm(db, { wakeup: heartbeat.wakeup,
+            startForAnswer: input => startForSavedAnswer(db, heartbeat, input) });
+          for (const seconds of [90, 360]) {
+            expect((await alarm.look(new Date(Date.now() + seconds * 1000))).held).toBeGreaterThan(0);
+            await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+            expect((await t.drain()).map(r => r.id)).toEqual(runs.map(r => r.id));
+          }
+        }
+        expect((await t.holds()).some(h => h.status === "active" && h.ownerType === "board" && h.cause === runs.at(-1)!.errorCode)).toBe(true);
         expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
         expect(await t.turns()).toHaveLength(1);
         expect(await t.heard("And May.")).toBe(0);
         expect(await t.heard("Check April too.")).toBe(0);
         return;
       }
-      expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual(["succeeded", "failed", "failed", "succeeded"]);
-      expect(runs[3]!.nativeSessionId).toBe(first!.nativeSessionId);
+      expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual([...prefix, "succeeded"]);
+      expect(runs.at(-1)!.nativeSessionId).toBe(first!.nativeSessionId);
       const [opened] = await t.opens();
       expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[opened!.thread, 0], [opened!.thread, 1]]);
       expect(await t.heard("Check April too.")).toBe(1);
-      expect(await t.heard("And May.")).toBe(next === "alone" ? 0 : 1);
+      expect(await t.heard("And May.")).toBe(next === "alone" || next === "allocation timeout" ? 0 : 1);
       expect(stoppedBeforeAllocation).toBe(true);
       expect(removed).toBe(false);
       expect(t.boxes.size).toBe(2);
