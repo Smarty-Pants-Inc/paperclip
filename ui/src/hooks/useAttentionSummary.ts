@@ -6,7 +6,6 @@ import type {
   AttentionSummary,
 } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
-import { readAttention } from "@/lib/attention-query";
 import { useAttentionDeadline } from "./useAttentionDeadline";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
@@ -46,8 +45,7 @@ export function attentionSummaryQueryOptions(
 ) {
   return {
     queryKey: coordinatorAttentionSummaryQueryKey(companyId ?? "", userId ?? null),
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      readAttention(signal, (options) => attentionApi.summary(companyId!, options)),
+    queryFn: ({ signal }: { signal: AbortSignal }) => attentionApi.summary(companyId!, { signal }),
     enabled: Boolean(companyId && userId && (options.enabled ?? true) && typeof attentionApi.summary === "function"),
     staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
@@ -170,7 +168,7 @@ export function useAttentionViewFeed(
           })
         : undefined;
       try {
-        const feed = await readAttention(signal, (options) => attentionApi.list(companyId!, { all: true, view }, options));
+        const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
         if (companyId && userId) {
           seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
           if (invalidatedWhileInFlight && summaryKey) {
