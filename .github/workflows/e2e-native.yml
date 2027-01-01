@@ -30,7 +30,8 @@ permissions:
 
 concurrency:
   # In a call github.workflow is the caller's name, so a call never waits for a push run of this workflow.
-  group: e2e-native-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  # As in fix-line-ci.yml: each landing on future-line has its own. One group for all cancelled the journeys of four in an hour.
+  group: e2e-native-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/future-line' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: false
 
 jobs:
