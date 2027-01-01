@@ -35,6 +35,7 @@ import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispat
 import { workspacePreferenceService } from "../workspace-preferences.js";
 import { heartbeatExternalProvider } from "./external-provider.js";
 import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
+import { arrivesAnotherWay, preparesOpeningAgain } from "../native-runtime/waited-opening.fork.js";
 import { runPaperclipScriptEnabled } from "../native-runtime/run-paperclip-script-switch.js";
 
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
@@ -225,6 +226,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
             ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
+            ...(preparesOpeningAgain(run.id, context) ? { leftOut: () =>
+              arrivesAnotherWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id }, continuationContext) } : {}),
           // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
           // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
           }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))

@@ -103,4 +103,9 @@ export function createRunDispatch(db: Db, deps: RunDispatchDeps = {}) {
   };
 }
 
+/** Fork: whether a queued run may start, read for a claimed run that has only waited, on the caller's own transaction. */
+export function readRunStartDecision(db: Db, input: { companyId: string; runId: string; now: Date }) {
+  return createPostgresRunDispatchAdapter(db).readRunStartDecision(input);
+}
+
 export type RunDispatch = ReturnType<typeof createRunDispatch>;

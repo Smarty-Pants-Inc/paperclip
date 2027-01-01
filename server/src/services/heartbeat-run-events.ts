@@ -100,7 +100,7 @@ type RunEventWakes = { recovery: boolean; reassessment: boolean; progress: boole
 
 export type HeartbeatRunEventRunUpdate = Partial<Pick<typeof heartbeatRuns.$inferInsert,
   "legacyProcessSettlement" | "processPid" | "processGroupId" | "processHostHash" | "processStartedAt" | "contextSnapshot" |
-  "logBytes" | "logSha256" | "logExcerptRef" | "stdoutExcerpt" | "stderrExcerpt">>;
+  "logBytes" | "logSha256" | "logExcerptRef" | "stdoutExcerpt" | "stderrExcerpt" | "resultJson">>;
 
 export interface AppendHeartbeatRunEventResult {
   row: typeof heartbeatRunEvents.$inferSelect;

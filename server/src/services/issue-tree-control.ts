@@ -159,7 +159,7 @@ function readInteractionWakeCommentId(record: unknown) {
   return readNonEmptyStringFromRecord(record, "wakeCommentId") ?? readNonEmptyStringFromRecord(record, "commentId");
 }
 
-function hasVerifiedInteractionSource(wakeReason: string, contextSnapshot: Record<string, unknown>) {
+export function hasVerifiedInteractionSource(wakeReason: string, contextSnapshot: Record<string, unknown>) {
   const source = readNonEmptyStringFromRecord(contextSnapshot, "source");
   if (!source) return false;
   return ISSUE_TREE_CONTROL_INTERACTION_WAKE_SOURCES[wakeReason]?.has(source) ?? false;

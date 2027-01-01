@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { RunLogNotSaved } from "./setup-failure-write.fork.js";
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
 import { eq, sql } from "drizzle-orm";
@@ -29,6 +31,8 @@ export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
  */
 const NATIVE_LOG_RETRY_MS = 1_000;
 const NATIVE_LOG_RETRIES = 6;
+/** Fork: how much of the lines that the log refused is held back for the run's events (saveUnsavedLines). */
+const MAX_UNSAVED_LINE_CHARS = 1024 * 1024;
 /** Fork: how much longer the end of a run may take to write events that its log still lacks. Past it, the log stays open. */
 const NATIVE_LOG_COMPLETION_MS = 30_000;
 
@@ -154,6 +158,43 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let progressWrite: Promise<void> | null = null;
   let recordingFailureReported = false;
   let deferredLogRecovery: Promise<void> | null = null;
+  // Fork: what no native event holds, so that no later attempt can write it again. Each entry leaves once the log has it.
+  type Line = Parameters<typeof appendRunEvent>[1];
+  const unsaved = new Set<{ lines: Line[]; ts: string; saved: Promise<boolean> }>();
+  let refusedChars = 0;
+  const holdUntilSaved = (ts: string, lines: Line[], write: Promise<unknown>) => {
+    const entry = { lines, ts, saved: write.then(() => true, () => false) };
+    unsaved.add(entry);
+    void entry.saved.then(saved => {
+      if (!saved) refusedChars += JSON.stringify(lines).length;
+      if (saved || refusedChars > MAX_UNSAVED_LINE_CHARS) unsaved.delete(entry);
+    });
+  };
+  // Keep each attempt's lines together. Repeating a rolled-back write cannot duplicate them.
+  const refused: { stream: Line["stream"]; chunk: Line["message"]; ts: string }[] = [];
+  let batch: string | undefined;
+  const saveUnsavedLines = async (canWriteResult = false, runEnds = false) => {
+    for (const entry of [...unsaved]) {
+      if (!await entry.saved) for (const line of entry.lines) {
+        const masked = identityRedactor.redact(line);
+        try {
+          await appendRunEvent(run, { ...masked, message: masked.message?.trimEnd() });
+        } catch (error) {
+          if (!canWriteResult) throw error;
+          batch ??= randomUUID();
+          refused.push({ stream: masked.stream, chunk: masked.message, ts: entry.ts });
+        }
+      }
+      unsaved.delete(entry);
+    }
+    if (refusedChars <= MAX_UNSAVED_LINE_CHARS) return;
+    if (!runEnds) throw new RunLogNotSaved("run_log_lines_not_saved");
+    // No later attempt can bring back the lines past the cap, and the finished work must not be lost with them. The run says so.
+    refusedChars = 0;
+    unsaved.add({ ts: new Date().toISOString(), saved: Promise.resolve(false), lines: [{ eventType: "lifecycle", stream: "system", level: "warn",
+      message: "Run log is incomplete: the store refused more lines than the run can keep", payload: { reason: "log_lines_dropped" } }] });
+    await saveUnsavedLines(canWriteResult);
+  };
   // Until begin() has opened the export, only a log without native events is known to be whole.
   let completeNativeLog = async () => handle?.store !== "s3_segments" || run.runtimeMode !== "native";
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
@@ -283,9 +324,12 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           sourceCursor,
           preservesSourceCoverage: source?.kind === "canonical_native" || !nativeLooking,
         };
-        committed = runLogStore.enqueue
-          ? (await runLogStore.enqueue(handle, event)).committed
-          : runLogStore.append(handle, event);
+        const admission = runLogStore.enqueue?.(handle, event);
+        const append = admission ? null : runLogStore.append(handle, event);
+        // A type of its own: a line is content, which a person can have deleted, and no step of the run's life.
+        if (!source) holdUntilSaved(ts, [{ eventType: "run_log.line", stream, level: "info", message: sanitizedChunk,
+          payload: { reason: "log_line_not_in_log", ts } }], append ?? admission!.then(({ committed }) => committed));
+        committed = append ?? (await admission!).committed;
       }
       const recorded = committed.then(async (appendedBytes) => {
         persistedLogBytes += appendedBytes;
@@ -531,18 +575,31 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
      * and digest are then null in the run's row, and the next read of the ended run writes the rest (readRecoverableRunLog).
      */
     completeNativeLog: () => completeNativeLog(),
+    // Finalize settles the writer's outstanding appends. The last attempt owes the same lines as a hand-back, but never waits for more.
+    saveFinalLines: () => saveUnsavedLines(true, true),
+    get refusedLogLines() { return batch ? { [batch]: refused } : undefined; },
+    /** Fork: save what this attempt has written, before another server may take the run. The log stays open for this attempt: if the
+     * run ends here after all, its failure closes the log as every other one. */
+    async saveBeforeHandBack(store: Pick<RunLogStore, "flush">, canWriteResult = false) {
+      if (handle) await store.flush?.(handle).catch(() => {
+        logger.warn({ runId }, "failed to save the run log before hand-back; saving refused lines on the run");
+      });
+      await saveUnsavedLines(canWriteResult);
+      await flushOutputProgress({ force: true }).catch(() => undefined);
+    },
     // A preparation retry opens a new writer, even on the same run. Drain this attempt before
     // releasing its authority. A refused hand-back can still enter failRun; don't close twice.
-    async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">) {
+    async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">, leaveOpen = false) {
       const writer = handle;
       if (!writer) return;
       try {
         await deferredLogRecovery;
       } finally {
         handle = null;
-        await store.finalize(writer, { computeDigest: false });
+        await store.finalize(writer, { computeDigest: false, ...(leaveOpen ? { leaveOpen } : {}) });
       }
-      await flushOutputProgress({ force: true });
+      await saveUnsavedLines(!leaveOpen);
+      await flushOutputProgress({ force: true }).catch(() => logger.warn({ runId }, "failed to record the last output position"));
     },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
     // Redact again on read: a secret registered after a chunk was appended

@@ -1,3 +1,4 @@
+import type { WaiterEnd } from "../native-runtime/native-controller-recovery.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
@@ -75,6 +76,7 @@ import {
   isConversationContinuationEligible,
 } from "../conversation-continuation.js";
 import { terminalizeLegacyExecution } from "../legacy-execution-recovery.js";
+import { writeWithLogLines } from "./setup-failure-write.fork.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -310,6 +312,7 @@ const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
 
 const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
+  "run_log.line",
   "adapter.invoke",
   "error",
 ];
@@ -612,6 +615,7 @@ function buildRunEventRuntimeProgress(input: {
   const normalizedEventType = input.eventType.toLowerCase();
   if (
     normalizedEventType === "lifecycle" ||
+    normalizedEventType === "run_log.line" ||
     normalizedEventType === "adapter.invoke"
   ) {
     return null;
@@ -763,7 +767,12 @@ function readNonEmptyString(value: unknown): string | null {
 
 /** The result a run ends with, whatever its end status: a Stop stored on the row at the moment of the write stays. */
 export function runEndResultSql(status: string, incoming: SQL, setupFailure = false) {
-  const projected = preservePersonStopResultSql(status, incoming);
+  // A later attempt can replace the result, including on the late native projection path.
+  // Merge against the row at the write, not the snapshot from before the hand-back.
+  const projected = sql`(select case when jsonb_typeof(${heartbeatRuns.resultJson}->'refusedLogLines') = 'object'
+    then jsonb_set(ending.value, '{refusedLogLines}', coalesce(ending.value->'refusedLogLines', '{}'::jsonb)
+      || (${heartbeatRuns.resultJson}->'refusedLogLines'))
+    else ending.value end from (select ${preservePersonStopResultSql(status, incoming)} as value) ending)`;
   // A cancelled or interrupted end settles the cancellation itself (cancellationResultJson).
   if (status === "cancelled" || status === "interrupted") return projected;
   const result = setupFailure ? sql`case when ${heartbeatRuns.runtimeMode} = 'native'
@@ -1293,7 +1302,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true },
+    options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true; waiterEnd?: WaiterEnd },
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
@@ -1321,6 +1330,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        */
       onlyWhileNativeLeaseLapsed?: true;
       rowFenceAttempts?: number;
+      /** Fork: the end of a run that only waited joins this write. */
+      waiterEnd?: WaiterEnd;
     },
   ) {
     const inputPatch = patch;
@@ -1414,19 +1425,22 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
       ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
-      if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
+      const end = options?.waiterEnd;
+      const waiter = end && await end.before(writer, status === "failed");
+      if (waiter === "not_owned") return null;
+      if (!waiter && options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
             eq(nativeRunFinalizations.companyId, previousStatus.companyId),
             eq(nativeRunFinalizations.issueId, previousStatus.nativeIssueId)))
           .for("update");
-      } else if (options?.onlyWhileNativeLeaseLapsed && previousStatus) {
+      } else if (!waiter && options?.onlyWhileNativeLeaseLapsed && previousStatus) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && legacyTerminalization
+      const written = await (previousStatus && legacyTerminalization
         ? terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
@@ -1489,14 +1503,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .catch((error: unknown) => {
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
-            });
+            }));
+      if (written && end && waiter) await end.after(writer, written, waiter);
+      return written;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back
     // the whole transaction, so a bounded fresh attempt is safe.
-    const updated = legacyTerminalization
-      ? await retryTransientLockContention(write, LEGACY_TERMINALIZATION_LOCK_ATTEMPTS)
-      : await write();
+    const updated = await writeWithLogLines(runId, !options?.setupFailure && !options?.waiterEnd && inputPatch?.resultJson?.refusedLogLines,
+      () => legacyTerminalization ? retryTransientLockContention(write, LEGACY_TERMINALIZATION_LOCK_ATTEMPTS) : write());
 
     if (updated) {
       if (!options?.deferLiveStatusBroadcast) {

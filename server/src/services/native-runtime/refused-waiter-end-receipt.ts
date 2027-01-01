@@ -1,12 +1,21 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
-import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-recovery-wait-codes.js";
+import { logger } from "../../middleware/logger.js";
+import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 
-/** Kept on the finalization's failure detail when a refused waiter ended at its bound (endRefusedOwnerWaitAtBound). */
+/** Set by settleWaiterEnd at the wait deadline or on the last preparation attempt, only before any turn. */
 export const REFUSED_WAITER_ENDED_AT_BOUND = "refusedWaiterEndedAtBound";
 
 type Run = typeof heartbeatRuns.$inferSelect;
+
+/** After the end is committed: a completion report held for this conversation's turn goes now, as after every other run's end
+ * (releaseIssueExecutionAndPromote, which a waiter's end does not call), not when its lease runs out. It starts no retry. */
+export async function releaseReportsHeldForWaiter(db: Db, run: Pick<Run, "id" | "companyId" | "nativeIssueId">) {
+  if (run.nativeIssueId) await (await import("../chat-completion-delivery.js"))
+    .releaseHeldChatCompletionReports(db, { companyId: run.companyId, conversationId: run.nativeIssueId })
+    .catch(err => logger.warn({ err, runId: run.id }, "held chat completion report release deferred to its lease"));
+}
 
 /**
  * Fork: whether a run that waited for the server holding its conversation ended before it began: no provider session or turn, no
@@ -42,16 +51,16 @@ export async function runNeverBeganAfterItsWait(tx: Pick<Db, "select">, run: Pic
 }
 
 /**
- * A refused waiter that ended at its bound before any provider turn, with no Stop on it. Its finalization stays
+ * A waiter that ended at its time or retry bound before any provider turn, with no Stop on it. Its finalization stays
  * terminal_failure (it has no result to commit), but it decided nothing for the task: what waited behind it, such as
  * a person's saved message, is the task's next turn, as behind an obsolete stall notification.
  */
-export async function hasRefusedWaiterEndReceipt(tx: Db, run: Pick<Run,
+export async function hasRefusedWaiterEndReceipt(tx: Pick<Db, "select">, run: Pick<Run,
   "companyId" | "id" | "nativeIssueId" | "errorCode" | "status" | "runtimeMode">, issueId: string | null) {
-  if (run.runtimeMode !== "native" || run.errorCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT || !issueId || run.nativeIssueId !== issueId) return false;
+  if (run.runtimeMode !== "native" || !run.errorCode || !issueId || run.nativeIssueId !== issueId) return false;
   // Recheck Stop under the task's lock: a person's Stop settles the run its own way.
   return (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, waitEndedBeforeItBegan())
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.nativeIssueId, issueId),
-      sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`, eq(nativeRunFinalizations.failureCode, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT),
+      sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`, eq(nativeRunFinalizations.failureCode, run.errorCode),
       sql`${nativeRunFinalizations.failureDetail}->>${REFUSED_WAITER_ENDED_AT_BOUND}::text = 'true'`))).length > 0;
 }

@@ -143,6 +143,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
+import { newerBlockHoldsReturnedMessage } from "./refused-waiter-handback.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
@@ -16033,6 +16034,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   cancelStoppedTurn?: (stoppedAt: Date) => Promise<unknown>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
+  handBackLog?: { save(): Promise<void>; retire(): Promise<void> };
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
   onSpanEvent?: Parameters<typeof createNativeRunTrace>[0]["onSpanEvent"];
   onEventBatch?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
@@ -16346,8 +16348,11 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   } catch (error) {
     executionFailure = error;
     if (error instanceof NativeControllerRecoveryWaitingError && !(error instanceof NativeRetiredRunnerStopPendingError)) {
+      await input.handBackLog?.save();
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
+      // A timeout throws above: only a successful hand-back gives up this writer.
+      await input.handBackLog?.retire();
     }
     if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && (startup.startStop?.signal.aborted ||
         startup.executionContext?.signal.reason instanceof Error && startup.executionContext.signal.reason.message === "native_session_cancelled")) {
@@ -20108,7 +20113,8 @@ async function executePaperclipNativeSessionAttempt(
                 // reserved, this is an ordinary turn, even during recovery.
                 if (run?.status === "running" && beforeCapTurn(run) &&
                     await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
-                if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
+                if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch")
+                  || (task && !run.resultJson?.firstTurnDispatchCommitted && await newerBlockHoldsReturnedMessage(tx, task, run)))) {
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
