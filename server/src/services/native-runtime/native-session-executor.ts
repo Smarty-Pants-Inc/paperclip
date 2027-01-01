@@ -29718,7 +29718,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // accepted, mark the checkpoint not resumable: the next run starts a fresh
   // provider session instead of failing once on the missing state. A retained
   // sandbox or SSH host keeps the live state, so it keeps the resume path.
-  // Fork: while a start of its own opens a saved Pi conversation, and after it failed to. A new conversation is saved as always.
+  // Fork: while a start opens a saved Pi conversation, and after it failed to. A new conversation is saved as always.
   let openingSaved = false;
   // Fork: only this acquisition's own checkpoint (keepsSavedIdleTurn) may keep the recovered predecessor's
   // verified idle save; a later run that direct-attaches to the warm runner received a turn and must save it.
@@ -29759,12 +29759,10 @@ async function createRunnerdBackendWithinSessionClaim(
         await runCtx.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
         return;
       }
-      // Fork: this start never opened the conversation. Its Runner's state doesn't fit the journal that the next start goes on from,
-      // and holds nothing newer. The save of the run before it stays the one to open.
-      // Behind a cut turn the preceding journal is the cut one, not the save we just restored.
-      if (keepsSavedIdleTurn && openingSaved && (opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding))
-        || await savedByRunBeforeOpening(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
-          nativeSessionId: nativeSessionKey(input.execution), scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex") }))) {
+      // Fork: this start went back behind a cut turn and never opened the conversation. Its Runner's state doesn't fit the journal that the
+      // next start goes on from, and holds nothing newer. The save that it had chosen stays the one to open. Any other start that falls or
+      // is stopped saves its own copy, as always: that one can hold the last turn when its save doesn't, or be whole when the save is damaged.
+      if (keepsSavedIdleTurn && openingSaved && opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding))) {
         await runCtx.onLog?.("stdout", "[paperclip-runner] Kept the saved conversation: this start did not open it.\n");
         return;
       }
