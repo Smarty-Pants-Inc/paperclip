@@ -24,6 +24,7 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-recovery-wait-codes.js";
+import { workspaceSaveProgressSql, workspaceSaveRuns, type WorkspaceSaveProgress } from "./native-runtime/workspace-save-progress.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
@@ -61,7 +62,7 @@ type Coordinator = Pick<
   | "failureDetail"
   | "controlDeadlineAt"
   | "nextAttemptAt"
-> & Pick<ExecutionProjection, "turnStart">;
+> & Pick<ExecutionProjection, "turnStart"> & { workspaceSave?: WorkspaceSaveProgress };
 const coordinatorColumns = {
   runId: nativeRunFinalizations.runId,
   issueId: nativeRunFinalizations.issueId,
@@ -82,6 +83,7 @@ const coordinatorColumns = {
       from heartbeat_run_events e where e.run_id = native_run_finalizations.run_id and e.company_id = native_run_finalizations.company_id
         and (e.event_type = 'native.runner_connection' or e.payload ? 'prpEvent')
       order by e.seq desc limit 1) end`,
+  workspaceSave: workspaceSaveProgressSql,
 };
 
 const executionProjectionRunsStatement = preparedStatement((db: Db) =>
@@ -763,6 +765,10 @@ export function projectExecution(
       deliveredRunId ? "Continued in another run"
         : recoveryAction.evidence.freshContinuationSettlement ? "Continuing automatically" : "Continuation queued",
     );
+  }
+  // Fork: the turn is over and its files are being saved. The failure a second try follows is no longer the run's state.
+  if (run.status === "running" && workspaceSaveRuns(coordinator?.workspaceSave)) {
+    return Object.assign(set("finishing", "Saving…"), { cause: null, saving: true });
   }
   if (
     (run.status === "running" &&

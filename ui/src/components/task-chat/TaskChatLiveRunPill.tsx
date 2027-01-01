@@ -73,9 +73,9 @@ export function TaskChatLiveRunPill({
   const clockInDock = active && !!runId && clockRunId === runId;
   const shimmer = useTaskChatShimmer("working");
   const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
-  // A specific server hold (maintenance, agent setup) names the wait instead of "Working".
+  // A specific server hold (maintenance, agent setup) names the wait instead of "Working". Fork: so does the save of an ended turn's files.
   const modelWait = status === "queued" ? modelWaitOf(execution) : null;
-  const holdLabel = modelWait ? compactModelWait(modelWait) : status === "queued" && execution?.cause ? execution.label : null;
+  const holdLabel = modelWait ? compactModelWait(modelWait) : (status === "queued" && execution?.cause) || execution?.saving ? execution.label : null;
   // Past the startup grace period with no named hold, the turn says it waits.
   const waitingToStart = useWaitingToStart(status === "queued" && !holdLabel && !agentQueue, startedAtMs);
   // One shared page-wide ticker drives the live elapsed readout, matching the
