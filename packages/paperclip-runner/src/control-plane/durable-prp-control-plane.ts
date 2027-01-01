@@ -82,6 +82,9 @@ const maxFrameBytes = 1024 * 1024;
 // after this much total silence, as the Paperclip-opened route already does;
 // runnerd answers every ping with a pong, however long its provider is quiet.
 const inboundLivenessIntervalMs = 20_000;
+// runnerd budgets up to 30 s for one connection/auth attempt (connection_attempt_deadline).
+// Give it two timely ping intervals (40 s) from upgrade, independent of inbound traffic.
+const inboundSignInTicks = 2;
 const inboundLivenessTimeoutMs = 90_000;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
@@ -3323,6 +3326,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
   #onJson: (value: unknown) => void = () => undefined;
   #onClose: (reason: TransportCloseReason) => void = () => undefined;
   #lastInboundAt = Date.now();
+  #proofVerified = false;
   #liveness: NodeJS.Timeout;
 
   constructor(socket: Duplex, liveness = { intervalMs: inboundLivenessIntervalMs, timeoutMs: inboundLivenessTimeoutMs }) {
@@ -3332,13 +3336,19 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     // handoff without a WebSocket close frame; retain no writable half-owner.
     socket.on("end", () => this.close());
     let lastTickAt = Date.now();
+    let signInTicks = 0;
     this.#liveness = setInterval(() => {
       const now = Date.now();
       // A blocked event loop delays this timer and the queued pongs alike.
       // That silence is not runner evidence; restart the window.
-      if (now - lastTickAt > liveness.intervalMs * 2) this.#lastInboundAt = now;
+      if (now - lastTickAt > liveness.intervalMs * 2) {
+        this.#lastInboundAt = now;
+        signInTicks = 0;
+      } else if (!this.#proofVerified) {
+        signInTicks++;
+      }
       lastTickAt = now;
-      if (now - this.#lastInboundAt >= liveness.timeoutMs) this.close();
+      if (signInTicks >= inboundSignInTicks || now - this.#lastInboundAt >= liveness.timeoutMs) this.close();
       else this.#sendControl(0x9, Buffer.alloc(0));
     }, liveness.intervalMs);
     this.#liveness.unref?.();
@@ -3362,6 +3372,10 @@ class RawWebSocketWireConnection implements PrpWireConnection {
 
   onClose(listener: (reason: TransportCloseReason) => void): void {
     this.#onClose = listener;
+  }
+
+  markProofVerified(): void {
+    this.#proofVerified = true;
   }
 
   acceptInitialData(data: Buffer<ArrayBufferLike>): void {
@@ -6170,6 +6184,8 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
+    // From here the Runner is waiting for our durable admission, not the other way around.
+    if (connection.wire instanceof RawWebSocketWireConnection) connection.wire.markProofVerified();
     const reconnect = this.#beforeMonitorReconnect?.();
     const monitor = reconnect && await reconnect;
     if (this.#beforeAuthenticatedConnection || reconnect) {
