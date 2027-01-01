@@ -106,6 +106,8 @@ const nodeTestFiles = shardCount !== null && shardCount > 1
 const vitestArgs = ["run", "--config", "tests/runner-e2e/vitest.config.ts", ...vitestShardArgs, ...passthrough];
 
 if (dryRun) {
+  // Resolve the same root-relative paths as the Node child below.
+  process.chdir(root);
   const { nodeTestArgs } = await import("../../scripts/ci/unit-gate.mjs");
   console.log(JSON.stringify({
     shardIndex,
