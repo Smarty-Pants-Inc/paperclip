@@ -370,6 +370,8 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     type Step = (w: World, own: express.Express, support: express.Express, first: string, second: string) => Promise<unknown>;
     const steps: Record<string, [Step, unknown[]]> = {
       "nothing": [async () => {}, [WROTE_AGAIN, answered]],
+      "P edits a browser message from Cloud and keeps just that message": [async (w, own, _support, first, second) => {
+        await edit(w, own, first, "Please answer my card now."); await discard(w, own, second); }, [answered]],
       "P edits one, adds a file and discards the other": [async (w, own, _support, first, second) => {
         await edit(w, own, first); await addFile(w, own, first); await discard(w, own, second); }, [answered]],
       "support edits the first": [(w, _own, support, first) => edit(w, support, first), [notHis, notHis]],

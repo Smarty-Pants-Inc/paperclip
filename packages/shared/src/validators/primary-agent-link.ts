@@ -4,6 +4,7 @@ import {
   PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS,
   PRIMARY_AGENT_LINK_PEER_REFUSALS,
 } from "../types/primary-agent-link.js";
+import { primaryAgentLinkActArgumentsSchema } from "./primary-agent-link-act.js";
 
 const peerServerSchema = z.string().trim().min(1).max(2048);
 /** An account id that somebody typed in, before it is stored or sent: never an email address or a name with a space or a dot. */
@@ -61,6 +62,12 @@ export const primaryAgentLinkAuditQuerySchema = z.object({
 }).strict();
 export type PrimaryAgentLinkAuditQuery = z.infer<typeof primaryAgentLinkAuditQuerySchema>;
 
+/**
+ * A rotation of the company's link signing keys: `begin` publishes a next key (and says hello to the company's halves
+ * with it named), `complete` makes it sign once it has been published 24 hours, `emergency` replaces every key at once.
+ */
+export const primaryAgentLinkKeyRotationSchema = z.object({ step: z.enum(["begin", "complete", "emergency"]) }).strict();
+
 /** Admin stop and restart take no fields. */
 export const primaryAgentLinkEmptyBodySchema = z.object({}).strict();
 
@@ -86,5 +93,12 @@ export const primaryAgentLinkExchangeEnvelopeSchema = z.object({
   refusal: z.enum(PRIMARY_AGENT_LINK_PEER_REFUSALS).optional(),
   claimId: z.string().uuid().optional(),
   claimToken: z.string().trim().min(1).max(256).optional(),
+  // An act: its id on both servers, its request's hash and attempt, and for a run the operation and its arguments
+  // (checked by the receiver against its own list). Any other field is refused, as for every kind.
+  actId: z.string().uuid().optional(),
+  requestSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  attempt: z.enum(["run", "status"]).optional(),
+  operation: z.string().min(1).max(64).optional(),
+  arguments: primaryAgentLinkActArgumentsSchema.optional(),
 }).strict();
 export type PrimaryAgentLinkExchangeEnvelopeInput = z.infer<typeof primaryAgentLinkExchangeEnvelopeSchema>;

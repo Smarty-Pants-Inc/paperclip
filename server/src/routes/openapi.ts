@@ -25,6 +25,7 @@ import {
   makePrimaryAgentLinkSchema,
   primaryAgentLinkEmptyBodySchema,
   primaryAgentLinkExchangeEnvelopeSchema,
+  primaryAgentLinkKeyRotationSchema,
   reissuePrimaryAgentLinkSchema,
 } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -85,6 +86,7 @@ import {
   submitAgentCommentarySchema,
   sendChatMessageSchema,
   sendPrimaryAgentLinkMessageSchema,
+  sendPrimaryAgentLinkActSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -1829,6 +1831,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart",
   "POST /api/companies/{companyId}/primary-agent-links/{linkId}/reissue",
   "PUT /api/companies/{companyId}/primary-agent/me/listing",
+  "POST /api/companies/{companyId}/primary-agent-links/key-rotation",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -1952,6 +1955,7 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
   if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
+  if (key === "POST /api/agents/me/primary-agent-links/{linkId}/acts" || key === "GET /api/agents/me/primary-agent-links/{linkId}/acts/{actId}") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -2637,6 +2641,14 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links/key-rotation", tags: ["primary-agent-links"],
+  summary: "Rotate this company's link signing keys",
+  description: `${primaryAgentLinkAdminNote} begin publishes a next key and says hello at once to every usable half of the company, signed with the active key. A confirmed half that an instance admin made names the next one in it, so the other half trusts it for acts before it signs; complete makes the next key sign once it has been published for 24 hours (409 workload_identity_rotation_not_ready before); emergency replaces every key at once, and the other halves then need an instance admin's re-issue before acts verify again. Messages are not affected.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(primaryAgentLinkKeyRotationSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/primary-agent-links/me", tags: ["primary-agent-links"],
   summary: "My primary agent links in this company",
   description: `${primaryAgentLinkPersonNote} Each link with the label given for the other company, its state, which stop applies, and whether the person can stop or restart it.`,
@@ -2679,7 +2691,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
   summary: "A call from the other server of a primary agent link",
-  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim, and the state can be stopped or paused; for message, whether it is new here. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 paused while links or the company's setting are off here, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello also 409 stopped or paused by this half's own state. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit. For message also 409 stopped or paused by this half's own state, stale_generation, message_id_conflict or link_limit, 429 link_rate_limited.",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim, and the state can be stopped or paused; for message, whether it is new here. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 paused while links or the company's setting are off here, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello also 409 stopped or paused by this half's own state. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit. For message also 409 stopped or paused by this half's own state, stale_generation, message_id_conflict or link_limit, 429 link_rate_limited. For act, 200 { result: settled, actId, operation, status, projection or refusal, replayed }: past the receipt's seven days with projectionExpired true and no projection; for a success whose kept projection does not fit the 16 KiB answer (a receipt from an earlier build), with projectionOmitted true and no projection.",
   request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
   responses: {
     200: r.ok(), 400: { ...r.badRequest, description: "envelope_invalid: the body could not be read" }, 401: r.unauthorized,
@@ -7064,6 +7076,28 @@ registry.registerPath({
   },
   responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: { ...r.payloadTooLarge, description: "message_too_long" }, 422: { ...r.unprocessable, description: "message_holds_secret" }, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/acts", tags: ["agents"],
+  summary: "Read or change the model of your person's mapped primary agent in another company",
+  description: "Runs one listed operation on the other company's server, as the same person's primary agent there, through that server's own routes and permission checks: it carries only what that primary agent may already do there. The complete receipt is at most 16 KiB of UTF-8 JSON, including on repeat. If a success does not fit, the sender keeps its status with result null and projectionOmitted true; otherwise the flag is absent. A new result too large for the exchange still gives 422 act_projection_too_large before a change commits. Operations: agent.model.read { agentId? } answers the agent's id, model, status, configuration revision and last update; agent.model.update { agentId?, model, expectedConfigurationRevision } changes the model only, on the same harness, provider and AI connection binding (a competing edit is refused by the revision check), and answers the model, the previous model, unchanged { provider, harness, binding }, the new revision and its time. Both operations target only the receiving link's mapped primary agent. Omit agentId or supply that exact id; another target settles as 403 act_target_not_mapped. An unlisted operation is refused 422 operation_not_allowed before it runs. Allowed only over a link that an instance admin made on both sides (403 act_link_not_admin_made for one the person made), from a run that the person's own message in their own chat with you started (403 origin_not_person, origin_mixed or origin_unproven otherwise) and in which the person has not written again since (409 person_wrote_again) nor said No, set a condition or written on something that you asked them, such as a card, an approval, a decision, a task, a document or a permission prompt (409 person_declined, which names the place; a plain yes or an answer the run has received leaves it standing), each only where the act would be sent now, on a link whose other server said it takes acts (409 peer_cannot_act). The live, task-bound run must use its own token for its responsible person. Unlike listing links, a stored agent key naming the run is refused (403 run_not_task_bound). The receipt's state is settled (with the other server's status and the projection, or a refusal's code and reason), outcome_unknown (no usable answer: the server asks the other server what became of it, and the same idempotencyKey asks again), or not_executed (it never ran there; the same key may send it again). The same idempotencyKey from the same task never runs twice; with another request it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped or link_paused; 429 act_rate_limited past the hourly cap. A running turn (409 act_target_running) or a goal or goal action in the target's session history (409 act_goal_history_present) blocks a model change. On the paperclip_runner adapter a model change deletes that agent's saved task sessions and resets its runtime session state, not run history, and setting the model back doesn't bring them back. Only a Pi agent whose two model names both carry their provider keeps them. On another adapter nothing is deleted. Each act is recorded on both servers.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkActSchema),
+  },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Act sent" }, 400: r.badRequest,
+    410: { description: "act_receipt_expired: a repeat past seven days returns the audit state and status in details, with no projection or new execution." },
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links/{linkId}/acts/{actId}", tags: ["agents"],
+  summary: "Read the receipt of one of your acts over a link",
+  description: "The same live-run, person and credential checks as listing links. Returns the act's receipt here (at most 16 KiB of UTF-8 JSON): its state, the other server's status and the result or refusal. Only a success too large for the exchange or the complete receipt has result null and projectionOmitted true, including on an older receipt. After seven days the receipt expires, even if it has not been purged.",
+  request: { params: z.object({ linkId: z.string().uuid(), actId: z.string().uuid() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    410: { description: "act_receipt_expired: the audit state and status remain in details, without the projection." } },
 });
 
 const agentCommentaryAcknowledgementSchema = z.object({

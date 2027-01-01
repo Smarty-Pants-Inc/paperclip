@@ -50,6 +50,9 @@ import { refreshRecordRequirementCaches } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
 
+/** Fork: a task that was really filed under a responsibility while it was made, for the entry on that responsibility. */
+export type FiledTask = { responsibilityId: string; linkId: string; issueId: string };
+
 export async function inspectWorkFrontier(
   db: Db,
   companyId: string,
@@ -679,10 +682,13 @@ export async function createCoordinatedTasks(
   companyId: string,
   input: CreateCoordinatedTasksInput,
   actor?: RecordServiceActor,
-  deps?: { heartbeat?: IssueAssignmentWakeupDeps },
+  /** Fork: `filed` gets what was filed, once that is saved. */
+  deps?: { heartbeat?: IssueAssignmentWakeupDeps; filed?: FiledTask[] },
 ): Promise<CreateCoordinatedTasksResponse> {
   assertBatchKeysAcyclic(input.tasks);
   const issuesSvc = issueService(db);
+
+  const filed: FiledTask[] = [];
 
   const createdResults = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
@@ -832,7 +838,7 @@ export async function createCoordinatedTasks(
       }
 
       if (item.responsibilityId) {
-        await tx
+        const [link] = await tx
           .insert(responsibilityLinks)
           .values({
             companyId,
@@ -840,7 +846,9 @@ export async function createCoordinatedTasks(
             issueId: createdIssue.id,
             createdAt: now,
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing()
+          .returning({ id: responsibilityLinks.id });
+        if (link) filed.push({ responsibilityId: item.responsibilityId, linkId: link.id, issueId: createdIssue.id });
       }
 
       if (item.fulfillsRecordRequirementIds?.length) {
@@ -954,6 +962,7 @@ export async function createCoordinatedTasks(
 
     return results;
   });
+  deps?.filed?.push(...filed);
 
   // Queue wakeups only for ready, newly created assigned tasks
   if (deps?.heartbeat) {

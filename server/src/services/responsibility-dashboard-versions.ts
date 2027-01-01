@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, companySkills, issues, projects, responsibilities, responsibilityAreas, responsibilityDashboardVersions, responsibilityLinks, routines } from "@paperclipai/db";
 import {
@@ -615,6 +615,33 @@ export function responsibilityDashboardVersionService(db: Db) {
     }));
   }
 
+  /**
+   * Fork: whose changes the restore of `target` undoes: the agents behind the versions from `latest` back to it. What an earlier restore
+   * had already undone lies beside that way and does not count again.
+   */
+  async function agentsUndone(tx: DashboardTransaction, latest: VersionRow, target: VersionRow) {
+    const rows = await tx.select({
+      id: responsibilityDashboardVersions.id,
+      actorAgentId: responsibilityDashboardVersions.actorAgentId,
+      previousVersionId: responsibilityDashboardVersions.previousVersionId,
+      restoredFromVersionId: responsibilityDashboardVersions.restoredFromVersionId,
+      createdAt: responsibilityDashboardVersions.createdAt,
+    }).from(responsibilityDashboardVersions).where(and(
+      eq(responsibilityDashboardVersions.companyId, target.companyId),
+      eq(responsibilityDashboardVersions.ownerUserId, target.ownerUserId),
+      gt(responsibilityDashboardVersions.createdAt, target.createdAt),
+    ));
+    const newer = new Map(rows.map((row) => [row.id, row]));
+    const undone = new Set<string>();
+    let at = newer.get(latest.id);
+    while (at) {
+      newer.delete(at.id);
+      if (at.actorAgentId) undone.add(at.actorAgentId);
+      at = newer.get(at.restoredFromVersionId ?? at.previousVersionId ?? "");
+    }
+    return [...undone];
+  }
+
   async function getInCompany(database: DbOrTx, companyId: string, versionId: string) {
     const [row] = await database.select().from(responsibilityDashboardVersions)
       .where(and(eq(responsibilityDashboardVersions.id, versionId), eq(responsibilityDashboardVersions.companyId, companyId)));
@@ -679,6 +706,7 @@ export function responsibilityDashboardVersionService(db: Db) {
         // Pruned between reading it and taking the lock: it is gone.
         if (!(await getInCompany(tx, version.companyId, version.id))) throw notFound("Version not found");
         const before = await checkpoint(tx, version.companyId, version.ownerUserId, actor.userId);
+        const undoneAgentIds = await agentsUndone(tx, before.row, version);
         const source = { source: "dashboard_restore", restoredVersionId: version.id };
         const { events, createdAreaIds } = await applySnapshotInTx(tx, version.companyId, version.ownerUserId, target, before.snapshot, source);
         const after = await captureSnapshot(tx, version.companyId, version.ownerUserId, createdAreaIds);
@@ -690,7 +718,7 @@ export function responsibilityDashboardVersionService(db: Db) {
           actorUserId: actor.userId,
           restoredFromVersionId: version.id,
         });
-        return { version: saved.row, changed: saved.created, events };
+        return { version: saved.row, changed: saved.created, events, undoneAgentIds };
       });
     },
   };

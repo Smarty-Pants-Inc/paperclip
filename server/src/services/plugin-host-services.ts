@@ -3153,7 +3153,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         await assertPluginMayWriteConversation(issue);
-        await documents.deleteIssueDocument(params.issueId, params.key);
+        const removed = await documents.deleteIssueDocument(params.issueId, params.key);
         await logPluginActivity({
           companyId,
           action: "issue.document_deleted",
@@ -3162,6 +3162,10 @@ export function buildHostServices(
           details: {
             identifier: issue.identifier,
             documentKey: params.key,
+            // Fork: read by person-decided-since.ts. Empty where there was no such document.
+            ...(removed ? { documentId: removed.id } : {}),
+            writtenByAgents: removed?.writtenByAgents ?? {},
+            lastTouchedByUsers: removed?.lastTouchedByUsers ?? [],
           },
         });
       },

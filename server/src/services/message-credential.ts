@@ -195,6 +195,26 @@ export async function beforeCardDecision(
 }
 
 /**
+ * Before a full board key takes something back, decides something or changes the chat under the person's name. Such a key may
+ * answer the person's own cards here, so the messages keep that right and take the key's mark. An act over a link reaches
+ * another company and counts only the person signed in: their newer "Stop" may be what the key takes away. `chatId` names the
+ * one chat that is changed; without it, all chats of the person in these companies.
+ */
+export async function beforeKeyChange(db: Db, companyIds: string[], scope: { chatId: string } | { userId: string }): Promise<void> {
+  if (!companyIds.some(isUuid)) return;
+  const chats = "chatId" in scope ? sql`chat.id = ${scope.chatId}::uuid` : sql`chat.conversation_user_id = ${scope.userId}`;
+  await db.execute(sql`
+    with held as (
+      select message.id from issue_comments message
+        join issues chat on chat.id = message.issue_id and chat.company_id = message.company_id
+        where message.company_id = any(${sql.param(companyIds)}::uuid[]) and ${chats} and message.sender_credential in ('session', 'cloud_tenant')
+        order by message.id for update of message
+    )
+    update issue_comments message set sender_credential = 'board_key'
+      from held where message.id = held.id and message.company_id = any(${sql.param(companyIds)}::uuid[])`);
+}
+
+/**
  * Before a change of a person's chat that no route under /issues/:id makes, where the gate already asks: a file or a work product
  * there is added, changed or taken away. The person's own change ends nothing.
  */
@@ -204,5 +224,28 @@ export async function beforeChatPartChange(
   task: { id: string; companyId: string; conversationUserId: string | null },
 ): Promise<void> {
   if (!task.conversationUserId) return;
-  await beforeChatChange(db, actor, task);
+  if (messageCredentialOf(actor) === "board_key") await beforeKeyChange(db, [task.companyId], { chatId: task.id });
+  else await beforeChatChange(db, actor, task);
+}
+
+/**
+ * Whether the person sent the message themself, signed in: the saved form of `isSignedInPerson`
+ * (routes/primary-agent-listing.ts). An act over a primary agent link counts no other message, as it reaches another
+ * company, which a key, an assistant or a support login for this one does not. A mark that has ended (`:changed`, `:stopped`) is
+ * neither of these two.
+ */
+export function credentialIsSignedInPerson(credential: string | null | undefined): boolean {
+  return credential === "session" || credential === "cloud_tenant";
+}
+
+/**
+ * Only the same kind of sign-in preserves a signed-in message for an act over a link. Mixing the person's browser and
+ * Cloud sign-ins leaves the same authority as a full board key: the message can still answer cards here. Changing it
+ * again never restores the right to act over a link or revives a mark that has ended.
+ */
+export function markAfterChange(mark: string | null, by: string | null | undefined): string | null {
+  if (!mark || mark.includes(":") || mark === by) return mark;
+  if ((credentialIsSignedInPerson(mark) || mark === "board_key")
+    && (credentialIsSignedInPerson(by) || by === "board_key")) return "board_key";
+  return null;
 }

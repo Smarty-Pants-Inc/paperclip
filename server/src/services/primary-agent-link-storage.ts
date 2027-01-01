@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import {
   activityLog,
   companies,
+  primaryAgentLinkActs as acts,
   primaryAgentAccountLinks as claims,
   primaryAgentLinkAuditEvents as audit,
   primaryAgentLinkSigningKeys as keys,
@@ -9,6 +10,37 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { conflict, tooManyRequests, unprocessable } from "../errors.js";
+
+const ACT_ROWS_PER_HALF = 50_000;
+const ACT_ROWS_PER_COMPANY = 200_000;
+
+/**
+ * Both directions take this lock after the half lock and keep it through the audit insert.
+ * Count in a separate statement so a waiter sees the last writer's commit. Count the audit
+ * itself, not live receipts or current links: expiry, moves and ends never replenish a budget.
+ */
+export async function hasActAuditRoom(tx: Db, link: { companyId: string; id: string }) {
+  const key = `primary-agent-link-act-audit:${link.companyId}`;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+  const [used] = await tx.select({
+    company: sql<number>`count(*)::int`,
+    half: sql<number>`count(*) filter (where ${audit.linkId} = ${link.id})::int`,
+  }).from(audit).where(and(eq(audit.companyId, link.companyId), inArray(audit.event, ["act_sent", "act_received"])));
+  return !!used && used.company < ACT_ROWS_PER_COMPANY && used.half < ACT_ROWS_PER_HALF;
+}
+
+/**
+ * Whether the receiving half already holds this act, asked under the half lock and before the budget. Its receipt and
+ * its audit row commit together, and the audit row outlives the receipt; either one answers a repeat with no new row.
+ */
+export async function holdsReceivedAct(tx: Db, link: { companyId: string; id: string }, actId: string) {
+  const [receipt] = await tx.select({ id: acts.id }).from(acts).where(and(eq(acts.companyId, link.companyId),
+    eq(acts.linkId, link.id), eq(acts.direction, "inbound"), eq(acts.actId, actId))).limit(1);
+  if (receipt) return true;
+  const [event] = await tx.select({ id: audit.id }).from(audit).where(and(eq(audit.companyId, link.companyId),
+    eq(audit.linkId, link.id), eq(audit.event, "act_received"), eq(audit.actId, actId))).limit(1);
+  return !!event;
+}
 
 const HALVES_PER_PEER_COMPANY = 256;
 const HALVES_PER_COMPANY = 1024;

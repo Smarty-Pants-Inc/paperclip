@@ -300,7 +300,8 @@ export function responsibilityDashboardRoutes(db: Db, opts: { heartbeat?: IssueA
         action: "responsibility_dashboard.restored",
         entityType: "responsibility_dashboard_version",
         entityId: restored.version.id,
-        details: { ownerUserId: version.ownerUserId, restoredVersionId: version.id, summary: restored.version.summary },
+        // Fork: whose changes it undid (person-decided-since.ts).
+        details: { ownerUserId: version.ownerUserId, restoredVersionId: version.id, summary: restored.version.summary, undoneAgentIds: restored.undoneAgentIds },
       });
     }
     const body: RestoredDashboardVersion = { version: toDashboardVersionSummary(restored.version) };

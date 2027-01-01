@@ -1334,8 +1334,9 @@ export async function completeTaskClaim(
       });
     }
 
+    let workProductId: string | null = null;
     if (input.prUrl) {
-      await tx.insert(issueWorkProducts).values({
+      const [product] = await tx.insert(issueWorkProducts).values({
         companyId: issue.companyId,
         projectId: issue.projectId ?? null,
         issueId: issue.id,
@@ -1344,7 +1345,8 @@ export async function completeTaskClaim(
         url: input.prUrl,
         title: "Pull Request",
         status: "ready_for_review",
-      });
+      }).returning({ id: issueWorkProducts.id });
+      workProductId = product?.id ?? null;
     }
 
     const now = new Date();
@@ -1385,6 +1387,7 @@ export async function completeTaskClaim(
         ...(input.prUrl ? { prUrl: input.prUrl } : {}),
         fromStatus: issue.status,
         toStatus: updated!.status,
+        ...(workProductId ? { workProductId } : {}),
       },
     });
 

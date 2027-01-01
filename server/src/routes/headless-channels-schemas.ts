@@ -730,6 +730,7 @@ export function headlessChannelsSchemasRoutes(
             ? b.clientRequestId.trim()
             : null;
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
+      const senderCredential = targetIssue.conversationAgentId ? messageCredentialOf(req.actor) : null;
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
       // A peer message is run-authored even when sent through the headless API.
@@ -747,6 +748,7 @@ export function headlessChannelsSchemasRoutes(
             targetIssue,
             channelPath,
             authorUserId,
+            senderCredential,
             bodyText,
             mergedKvLabels,
             validatedBlocks,
@@ -852,7 +854,7 @@ export function headlessChannelsSchemasRoutes(
             schemaBlocks: validatedBlocks,
             noSync: Boolean(b.internal),
             clientRequestId,
-            senderCredential: targetIssue.conversationAgentId ? messageCredentialOf(req.actor) : null,
+            senderCredential,
             createdAt: now,
             updatedAt: now,
           })

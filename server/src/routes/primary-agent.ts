@@ -11,6 +11,7 @@ import {
   makePrimaryAgentLinkSchema,
   primaryAgentLinkAuditQuerySchema,
   primaryAgentLinkEmptyBodySchema,
+  primaryAgentLinkKeyRotationSchema,
   primaryAgentMessageSchema,
   reissuePrimaryAgentLinkSchema,
   updatePrimaryAgentSchema,
@@ -23,6 +24,7 @@ import { forbidden, notFound, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { PrimaryAgentLinkConflict, primaryAgentLinkService } from "../services/primary-agent-links.js";
 import { handlePrimaryAgentLinkExchangeWithOutcome } from "../services/primary-agent-link-trust.js";
+import { workloadIdentityService } from "../services/workload-identity.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
@@ -334,6 +336,20 @@ export function primaryAgentLinkRoutes(db: Db) {
     await assertLinkAdmin(req, companyId);
     primaryAgentLinkEmptyBodySchema.parse(req.body ?? {});
     res.json(await links.restart(companyId, req.params.linkId as string, { kind: "admin", actorUserId: req.actor.userId ?? LOCAL_BOARD_USER_ID }));
+  });
+
+  // The company's link signing keys: a planned rotation (begin, then complete once the next key has been published
+  // 24 hours) or an emergency one. Beginning one says hello to the company's usable halves with the next key named.
+  const linkKeys = workloadIdentityService(db, { purpose: "primary_agent_link" });
+  router.post("/companies/:companyId/primary-agent-links/key-rotation", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    await assertLinkAdmin(req, companyId);
+    const { step } = primaryAgentLinkKeyRotationSchema.parse(req.body ?? {});
+    const actor = { actorType: "user" as const, actorId: req.actor.userId ?? LOCAL_BOARD_USER_ID };
+    const result = step === "begin" ? await linkKeys.beginRotation(companyId, actor)
+      : step === "complete" ? await linkKeys.completeRotation(companyId, actor)
+        : await linkKeys.emergencyRotation(companyId, actor);
+    res.json({ step, keyId: result.keyId });
   });
 
   router.post("/companies/:companyId/primary-agent-links/:linkId/reissue", async (req, res) => {

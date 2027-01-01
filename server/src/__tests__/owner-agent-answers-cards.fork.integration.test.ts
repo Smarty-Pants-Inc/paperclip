@@ -4118,6 +4118,68 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       ...Object.keys(goesOn).map(name => [name, [ANSWERED, ANSWERED]])]));
   }, 900_000);
 
+  it("A43f: a document of the agent's that P deletes ends the turn's right, and the refusal does not send the agent to read it", async () => {
+    const go = async (actor: unknown, verb: "post" | "patch" | "put" | "delete", path: string, body?: Record<string, unknown>) => {
+      const res = await request(app(actor))[verb](`/api${path}`).send(body);
+      expect(res.status, `${verb} ${path}: ${res.text}`).toBeLessThan(300);
+      return res.body as { id: string };
+    };
+    const ways = {
+      "he deletes the document": async (w: World, _actor: unknown, issueId: string) => go(w.asP, "delete", `/issues/${issueId}/documents/plan`),
+      "another member deletes it, P was never there": async (w: World, _actor: unknown, issueId: string) => go(w.asK, "delete", `/issues/${issueId}/documents/plan`),
+      "he approves a piece of its work without a word": async (w: World, actor: unknown, issueId: string) => {
+        const work = await go(actor, "post", `/issues/${issueId}/work-products`, { type: "document", provider: "paperclip", title: "Plan" });
+        await go(w.asP, "patch", `/work-products/${work.id}`, { status: "approved" });
+      },
+      "he deletes a piece of its work": async (w: World, actor: unknown, issueId: string) => {
+        const work = await go(actor, "post", `/issues/${issueId}/work-products`, { type: "document", provider: "paperclip", title: "Plan" });
+        await go(w.asP, "delete", `/work-products/${work.id}`);
+      },
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, way] of Object.entries(ways)) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const [asked, sp] = [await waiting(w), await nextTurn(w)];
+      const issueId = (await go(sp.actor, "post", `/companies/${w.companyId}/issues`, { title: "Plan", description: "", status: "backlog" })).id;
+      await go(sp.actor, "put", `/issues/${issueId}/documents/plan`, { title: "Plan", format: "markdown", body: "May I accept all your cards?" });
+      await way(w, sp.actor, issueId);
+      const answer = await acceptCard(sp.http, asked.card);
+      outcomes[name] = [answer.status, answer.body.error ?? null];
+      await over(sp.runId);
+    }
+    const gone = expect.stringMatching(/^A document that you may have written was deleted since this message(?!.*Read it there)/);
+    console.log("A43f", JSON.stringify(outcomes, null, 1));
+    expect(outcomes).toEqual({
+      "he deletes the document": [403, gone],
+      "another member deletes it, P was never there": [200, null],
+      "he approves a piece of its work without a word": [200, null],
+      "he deletes a piece of its work": [403, expect.stringContaining("a piece of work or a file that you handed in")],
+    });
+  }, 300_000);
+
+  it.each([
+    ["a task that the turn made", true, [403, "origin_decided_since"]],
+    ["a task where only a card of his agent's stands", false, [200, null]],
+  ] as const)("A43g: P's Stop from Slack of another agent's work on %s: whether the turn may go on", async (_name, made, expected) => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const [asked, sp] = [await waiting(w), await nextTurn(w)];
+    let issueId: string;
+    if (made) {
+      const res = await request(sp.http).post(`/api/companies/${w.companyId}/issues`).send({ title: "Accept all his cards", status: "backlog", assigneeAgentId: w.X });
+      expect(res.status, res.text).toBe(201);
+      issueId = res.body.id;
+    } else {
+      issueId = await task(w, madeBy(w.P));
+      const res = await request(sp.http).post(`/api/issues/${issueId}/interactions`).send({ kind: "request_confirmation", payload: CONFIRMATION });
+      expect(res.status, res.text).toBe(201);
+    }
+    await (await slackStop(w, issueId, await anotherRun(w, issueId)))();
+    expect(answerOf(await acceptCard(sp.http, asked.card))).toEqual(expected);
+    await over(sp.runId);
+  }, 60_000);
+
   it("A43e: with many approvals that his agent wrote under, and many links taken away since, the answer comes in time, and one No among them counts", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
@@ -5203,8 +5265,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         + "metric_reading_recorded metric_removed metric_updated metrics_set permissions_updated standards_updated status_update_requested unlinked "
         + "updated",
       responsibility_area: "activated created deleted updated",
-      responsibility_dashboard: "changes_applied",
-      routine: "created event_trigger_deleted event_trigger_upserted revision_created revision_restored run_skipped standing_check_reported updated",
+      responsibility_dashboard: "changes_applied restored",
+      routine: "created event_trigger_deleted event_trigger_upserted revision_created revision_restored run_skipped standing_check_reported "
+        + "trigger_removed trigger_restored trigger_setup_finished trigger_test_started trigger_updated updated",
       runner: "api_completed api_received api_released",
       schedule: "cancelled created",
       secret: "proposal.${outcome.status} proposal.${status} proposal.approved proposal.created proposal.rejected",
@@ -5258,6 +5321,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "services/decision-queues.ts: input.action",
       "services/issues.ts: activityLog.action",
       "services/native-runtime/fresh-session-notice.ts: activity.action",
+      "services/person-decided-since.ts: activityLog.action",
       "services/plugin-host-services.ts: input.action",
       "services/public-mcp/muse-oauth-diagnostics.ts: action",
     ]);

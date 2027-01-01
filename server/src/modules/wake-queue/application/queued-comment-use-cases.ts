@@ -157,6 +157,8 @@ export type EditQueuedCommentInput = {
   queueId: string;
   revision: string;
   body: string;
+  /** The kind of sign-in that edits (`messageCredentialOf`). */
+  senderCredential?: string | null;
   now: Date;
 };
 
@@ -190,6 +192,7 @@ export function createEditQueuedComment(deps: { issueLock: QueuedCommentIssueLoc
           issueId: input.issue.id,
           commentId: input.commentId,
           body: input.body,
+          senderCredential: input.senderCredential,
           updatedAt: input.now,
         });
         if (!updated) {

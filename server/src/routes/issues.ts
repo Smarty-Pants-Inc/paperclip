@@ -13736,6 +13736,7 @@ export function issueRoutes(
         details: {
           key: keyParsed.data,
           documentKey: keyParsed.data,
+          documentId: comment.documentId,
           threadId: comment.threadId,
           commentId: comment.id,
           bodySnippet: comment.body.slice(0, 120),
@@ -14467,6 +14468,9 @@ export function issueRoutes(
         key: removed.key,
         documentId: removed.id,
         title: removed.title,
+        // Fork: read by person-decided-since.ts.
+        writtenByAgents: removed.writtenByAgents,
+        lastTouchedByUsers: removed.lastTouchedByUsers,
         ...summarizeIssueReferenceActivityDetails({
           addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
             summarizeIssueRelationForActivity,
@@ -14988,6 +14992,7 @@ export function issueRoutes(
           },
           targetIssueId: issue.id,
           promotedWorkProductId: product.id,
+          workProductId: product.id,
           decision: "promoted",
         },
       });
@@ -21228,6 +21233,7 @@ export function issueRoutes(
           queueId: req.body.queueId,
           revision: req.body.revision,
           body: req.body.body,
+          senderCredential: messageCredentialOf(req.actor),
           now: new Date(),
         }),
       );
@@ -25270,6 +25276,7 @@ export function issueRoutes(
         attachment = await svc.createAttachment({
           issueId,
           issueCommentId: parsedMeta.data.issueCommentId ?? null,
+          senderCredential: messageCredentialOf(req.actor),
           issueLevel: parsedMeta.data.issueLevel === true,
           provider: stored.provider,
           objectKey: stored.objectKey,

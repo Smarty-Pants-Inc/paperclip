@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import type { MessageCredential } from "./message-credential.js";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import {
   createActivityDetailsRedactor,
@@ -50,6 +51,7 @@ export interface CoalescedCommentInput {
   };
   channelPath: string | null;
   authorUserId: string | null;
+  senderCredential?: MessageCredential | null;
   bodyText: string;
   mergedKvLabels: Record<string, string>;
   validatedBlocks: SchemaBlock[];
@@ -205,6 +207,7 @@ async function runCoalescedCommentsBatch(
             schemaBlocks: item.validatedBlocks,
             noSync: item.internal,
             clientRequestId: null,
+            senderCredential: item.senderCredential ?? null,
             createdAt,
             updatedAt: createdAt,
           })),

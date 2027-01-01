@@ -959,6 +959,12 @@ export function teamsCatalogService(db: Db) {
       projectCount: result.projects.length,
       skillPreparationCount: prepared.skillPreparations.length,
     });
+    // Fork: a routine that comes with a team has the entry of a new routine too, under whoever installed the team (person-decided-since.ts).
+    for (const { id, title } of result.routines ?? []) {
+      if (!options.actor || !id) continue;
+      const { actorType, actorId, agentId, runId } = options.actor;
+      await logActivity(db, { companyId, actorType, actorId, agentId: agentId ?? null, runId: runId ?? null, action: "routine.created", entityType: "routine", entityId: id, details: { title } });
+    }
     return {
       team: prepared.team,
       portabilityImport: result,

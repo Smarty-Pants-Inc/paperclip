@@ -14,6 +14,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { isConversationReset } from "../../../services/agent-conversations.js";
+import { markAfterChange } from "../../../services/message-credential.js";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
@@ -74,8 +75,9 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
   // before then still leaves them queued. Queue edits keep them.
   let heldByFirstTurn: string[] = [];
   return {
-    async updateCommentBody({ issueId, commentId, body, updatedAt }) {
-      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent }).from(issueComments).where(and(
+    async updateCommentBody({ issueId, commentId, body, senderCredential, updatedAt }) {
+      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent,
+        senderCredential: issueComments.senderCredential }).from(issueComments).where(and(
         eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)));
       if (!existing) return false;
       await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
@@ -97,9 +99,13 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       // A save that leaves the text as it was is not an edit: the comment keeps its revision, so nothing
       // treats it as input that arrived now.
       const textChanged = body !== existing.body;
+      const mark = textChanged ? markAfterChange(existing.senderCredential, senderCredential) : existing.senderCredential;
       const updated = await tx
         .update(issueComments)
-        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt } : {}) })
+        // The mark says who sent the text, so a change by somebody else's sign-in ends it. One that changed since the read stays.
+        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt } : {}),
+          ...(mark !== existing.senderCredential ? { senderCredential: sql`case when ${issueComments.senderCredential} = ${existing.senderCredential}
+            then ${mark}::text else ${issueComments.senderCredential} end` } : {}) })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);
