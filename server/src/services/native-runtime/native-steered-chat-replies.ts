@@ -15,7 +15,9 @@ export function acknowledgedSteering(resultJson: unknown) {
     const ack = parseObject(value);
     return isCommentId(id) && ack.status === "acknowledged" && typeof ack.turnId === "string" &&
       typeof ack.afterEventSeq === "number" && Number.isSafeInteger(ack.afterEventSeq)
-      ? [{ id, turnId: ack.turnId, seq: ack.afterEventSeq, combinedOpeningId: isCommentId(ack.combinedOpeningId) ? ack.combinedOpeningId : null }] : [];
+      ? [{ id, turnId: ack.turnId, seq: ack.afterEventSeq,
+        acknowledgedAt: typeof ack.acknowledgedAt === "string" ? Date.parse(ack.acknowledgedAt) : 0,
+        combinedOpeningId: isCommentId(ack.combinedOpeningId) ? ack.combinedOpeningId : null }] : [];
   });
 }
 
@@ -79,7 +81,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
     .from(heartbeatRunEvents).where(and(eventScope, eq(heartbeatRunEvents.eventType, "turn.started")))
     .orderBy(asc(heartbeatRunEvents.seq)).limit(1);
   const ids = [...new Set([...openIds, ...applied.keys()])];
-  const people = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+  const people = await tx.select({ id: issueComments.id, createdAt: issueComments.createdAt }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
     eq(issueComments.authorUserId, input.userId), isNull(issueComments.authorAgentId), isNull(issueComments.derivedAuthorAgentId),
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
@@ -90,8 +92,13 @@ export async function readSteeredChatReplies(tx: Db, input: {
       and boundary.id = ${input.boundaryId})` : undefined,
   )).for("share");
   const person = new Set(people.map(({ id }) => id));
+  const enteredAfter = new Map(people.map(person => [person.id, person.createdAt.getTime()]));
+  for (const ack of acks) {
+    if (ack.acknowledgedAt) enteredAfter.set(ack.id, Math.max(enteredAfter.get(ack.id) ?? 0, ack.acknowledgedAt));
+  }
   const replies = [];
   const seen = new Set<string>();
+  const reused = new Set<string>();
   let answeredSteer = false, openingAnswered = false;
   /** The messages the last block that named steered messages answered: a later block with an empty list continues it (the driver drains its list per block). */
   let continuing: string[] | null = null;
@@ -103,10 +110,18 @@ export async function readSteeredChatReplies(tx: Db, input: {
     if (!final?.replyKey || !final.sourceEventId) continue;
     if (final.bounded || final.stopMarker || seen.has(final.replyKey)) return null;
     seen.add(final.replyKey);
-    const resolved = resolveHeartbeatRunResponse({ ...input.responseInput, existingComment: null, finalAgentMessage: final });
+    const answers = event.payload.answers;
+    // Do not credit a post made before the person spoke or the input was
+    // acknowledged, nor a note already used for a different final.
+    const inputs = Array.isArray(answers) && answers.length ? answers : continuing ?? openIds;
+    const after = inputs.reduce<number>((time, id) => Math.max(time, enteredAfter.get(id) ?? 0), 0);
+    const runComments = input.responseInput.runComments?.filter(comment =>
+      comment.authorAgentId === input.agentId && !reused.has(comment.id) &&
+      !comment.clientRequestId?.startsWith("native-final:") && (comment.createdAt?.getTime() ?? 0) > after);
+    const resolved = resolveHeartbeatRunResponse({ ...input.responseInput, existingComment: null, runComments,
+      finalAgentMessage: final, beforeClosingMessage: final.sourceEventId !== input.terminalSourceEventId });
     if (!resolved.text || resolved.decision.chosenSource !== "final_agent_message" ||
       resolved.decision.sourceEventId !== final.sourceEventId) continue;
-    const answers = event.payload.answers;
     if (!Array.isArray(answers)) return null;
     let questionCommentIds: string[];
     if (answers.length) {
@@ -132,7 +147,9 @@ export async function readSteeredChatReplies(tx: Db, input: {
       questionCommentIds = openIds;
       openingAnswered = true;
     }
-    replies.push({ key: final.replyKey, sourceEventId: final.sourceEventId, text: resolved.text, questionCommentIds });
+    const reuseCommentId = resolved.decision.commentAction === "reuse" ? resolved.decision.commentId : null;
+    if (reuseCommentId) reused.add(reuseCommentId);
+    replies.push({ key: final.replyKey, sourceEventId: final.sourceEventId, text: resolved.text, questionCommentIds, reuseCommentId });
   }
   return answeredSteer && replies.length >= 2 && replies.at(-1)?.sourceEventId === input.terminalSourceEventId ? replies : null;
 }

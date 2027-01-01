@@ -26,7 +26,7 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentation, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -128,6 +128,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   findHeartbeatRunCompletionComment,
+  nativeFinalReplyKey,
   isExternalChatPresentationContext,
   readAcceptedTaskContinuationSummary,
   completedPlanProposalIds,
@@ -1431,7 +1432,7 @@ async function recoverCommittedNativeChatResponseInScope(
       const boardResponseTaskReply = !conversation && !externalChatContext &&
         result.reportedWorkDisposition === "yielded" &&
         terminal.reportedWorkDisposition === "yielded" &&
-        await boardResponseWaitPresentsAnswer({
+        await boardResponseWaitPresentation({
           db: tx,
           companyId: input.companyId,
           issueId: input.issueId,
@@ -1507,9 +1508,14 @@ async function recoverCommittedNativeChatResponseInScope(
         }
         // Like live completion, a done task can answer with its accepted summary alone. Never promote
         // progress or a compatibility field from the interrupted run to the missing final message.
-        if (!finalAgentMessage && !savedTaskAnswer && !blockedTaskReply && !boardResponseTaskReply) return false;
+        const heldChatSummary = currentConversation && !externalChatContext && decision.reasonCode === "governed_response_waiting" &&
+          result.reportedWorkDisposition === "yielded" && record(result.continuation).kind === "response_wake" &&
+          !String(record(result.continuation).idempotencyKey).startsWith("interaction-response:") &&
+          Array.isArray(result.attentionRequests) && !result.attentionRequests.length;
+        if (!finalAgentMessage && !savedTaskAnswer && !blockedTaskReply && !boardResponseTaskReply && !heldChatSummary) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, deletedAt: issueComments.deletedAt })
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, deletedAt: issueComments.deletedAt,
+          createdAt: issueComments.createdAt })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
@@ -1531,8 +1537,9 @@ async function recoverCommittedNativeChatResponseInScope(
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
           }),
-          boardResponseTurnFinished: boardResponseTaskReply,
-          interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
+          boardResponseTurnFinished: Boolean(boardResponseTaskReply),
+          companyPrefix: issue.identifier?.split("-")[0] ?? null,
+          interactionOwnsResponse: boardResponseTaskReply === "own_card" || (conversation && await hasChatRunOwnedProviderInteraction(tx, input)),
           existingComment,
           finalAgentMessage,
         };
@@ -1552,7 +1559,8 @@ async function recoverCommittedNativeChatResponseInScope(
         // Where chat prose is posted beside a pending card (chatProseBesideCard) the steered replies are read like any others; elsewhere a run's own card owns the response.
         if (currentConversation && !externalChatContext && !(responseInput.interactionOwnsResponse && !responseInput.chatProseBesideCard) &&
             replyAuthorization === "internal_agent_write" && run.nativeSessionId && accepted.turnId && issue.conversationUserId &&
-            resolved.decision.commentAction === "create" && resolved.decision.chosenSource === "final_agent_message" &&
+            (resolved.decision.commentAction === "create" || resolved.decision.reasonCodes.includes("final_agent_message_with_closing_summary")) &&
+            resolved.decision.chosenSource === "final_agent_message" &&
             resolved.decision.sourceEventId && rows.length < 200 && !displayOnly) {
           const replies = await readSteeredChatReplies(tx, {
             companyId: run.companyId, issueId: issue.id, agentId: run.agentId, userId: issue.conversationUserId,
@@ -1565,11 +1573,15 @@ async function recoverCommittedNativeChatResponseInScope(
             const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
             let commentId: string | null = null;
             for (const reply of replies) {
-              // Include soft-deleted comments in the lookup. Replaying a reply
-              // must not resurrect it or turn a same-text note into its receipt.
+              // A saved event key wins even after deletion. Never resurrect a
+              // deleted reply, or use a text match instead of the exact key.
               const existing = comments.find(c => c.authorAgentId === run.agentId && c.clientRequestId === reply.key);
               if (existing) {
                 commentId = existing.id;
+              } else if (reply.reuseCommentId) {
+                // This final's verified inputs and matching same-run reply were
+                // resolved together. Save its receipt without re-posting it.
+                commentId = reply.reuseCommentId;
               } else {
                 const comment = await issueService(db).addComment(issue.id, reply.text, { agentId: run.agentId, runId: run.id },
                   { authorizationReason: replyAuthorization, completionReply: true, clientRequestId: reply.key }, tx);
@@ -1592,6 +1604,7 @@ async function recoverCommittedNativeChatResponseInScope(
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
                 continuousReplies,
                 presentationDecision: { ...resolved.decision, commentId,
+                  commentAction: replies.at(-1)?.reuseCommentId ? "reuse" : "create",
                   reasonCodes: [...resolved.decision.reasonCodes, "steered_chat_replies_materialized"] },
               })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
             }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
@@ -1607,6 +1620,7 @@ async function recoverCommittedNativeChatResponseInScope(
           if (reusedBody) {
             await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, resolved.decision.commentId, reusedBody);
           }
+          conversationReply = currentConversation && !externalChatContext;
           // The reply is already on the task (for example, the live path wrote
           // it but did not record its decision). Record it; never post again.
           await tx.update(heartbeatRuns).set({
@@ -1637,7 +1651,8 @@ async function recoverCommittedNativeChatResponseInScope(
           // Display text must not acknowledge a queued completion report.
           displayOnly && finalAgentMessage?.replyKey
             ? { authorizationReason: replyAuthorization, clientRequestId: finalAgentMessage.replyKey }
-            : { authorizationReason: replyAuthorization, completionReply: true }, tx);
+            : { authorizationReason: replyAuthorization, completionReply: true,
+              ...(resolved.distinctAnswer && { clientRequestId: nativeFinalReplyKey(run.id, "closing-answer") }) }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1732,8 +1747,9 @@ async function recoverCommittedNativeChatResponseInScope(
   if (input.steeredRepliesOnly) return materialized;
   if (promotionHeld) await promoteDeferredWorkIntentsAfterCommit(db, { ...promotionHeld, trigger: "lock_released" });
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId, { cardWaitNotice: true });
+  // Reusing a saved answer also consumes the last presentation work item.
+  if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
   if (materialized && agentId) {
-    if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
     publishChatPublicationCommitSignal({
       ...input,
       agentId,
