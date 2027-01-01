@@ -1,0 +1,1 @@
+{ "name": "fast-flows-leaflets", "version": "1.0.0", "private": true, "type": "module", "paperclipPlugin": { "manifest": "./manifest.js", "worker": "./worker.js", "ui": "./ui/" } }
