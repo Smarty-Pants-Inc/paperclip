@@ -17046,7 +17046,10 @@ export function createToolGatewayService(
           && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
           && earlierCallNeverRan(recorded.invocation)
           && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status)))
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status),
+              // A competing retry may already have failed again, this time after sending the write.
+              sql`${toolInvocations.errorCode} is not distinct from ${recorded.invocation.errorCode}`,
+              sql`${toolInvocations.errorMessage} is not distinct from ${recorded.invocation.errorMessage}`))
             .returning({ id: toolInvocations.id })).length > 0;
         resumesSentCall = recorded.replayed && !retryingUnsentCall;
         if (retryingGitHubPublication) {
