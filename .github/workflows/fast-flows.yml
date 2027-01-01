@@ -53,15 +53,25 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
           earlier="$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/runs" \
             -f head_sha="$HEAD_SHA" -f per_page=100 --jq '
               .workflow_runs[] | select(.path == ".github/workflows/fast-flows.yml"
               and .display_title == "Fast flows " + env.NUMBER and .id < (env.GITHUB_RUN_ID | tonumber)
-              and (.conclusion == "success" or .conclusion == "failure")) | .id')"
-          if [[ -n "$earlier" ]]; then
-            echo "Nothing to run, because this head already ran. Use count-again to request another report." | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          fi
+              and (.conclusion == "success" or .conclusion == "failure")) | .id' | sort -rn)"
+          # A failed build or an empty report proves nothing. Only reuse a completed verdict for this head.
+          while read -r id; do
+            [[ -n "$id" ]] || continue
+            verdict="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq -r '
+              .[].jobs[] | select(.name == "Fast flows" and .status == "completed"
+              and (.conclusion == "success" or .conclusion == "failure"))
+              | "[\(.conclusion)](\(.html_url))"')"
+            if [[ -n "$verdict" ]]; then
+              echo "Nothing to run, because this head has a verdict: $verdict. Use count-again for a new run." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done <<< "$earlier"
       # Only the merge's first parent supplies the program. Never run code from the change to decide what to omit.
       - name: Read the merge and the base rules
         if: github.event_name == 'pull_request' && steps.earlier.outputs.skip != 'true'
@@ -188,7 +198,12 @@ jobs:
           retention-days: 14
 
   verdict:
-    name: Fast flows
+    # As in fork-journeys.yml, GitHub expands the matrix name only when this job runs.
+    # An unrelated label or a duplicate ready event must not replace the last real Fast flows check.
+    name: Fast ${{ matrix.result }}
+    strategy:
+      matrix:
+        result: [flows]
     needs: [prepare, flows]
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
