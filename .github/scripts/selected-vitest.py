@@ -25,6 +25,7 @@ child_env.update(CI="true", NO_COLOR="1", MAX_WORKERS="2", PAPERCLIP_CI_NATIVE_R
                  DO_NOT_TRACK="1", E2E_TELEMETRY_DISABLED="1")
 tail = collections.deque(maxlen=200)
 failures = []
+notes = []
 
 
 def record(line):
@@ -99,11 +100,20 @@ def checkout():
         require("git", "restore", "--source", head, "--", *files)
 
 
+def install():
+    # Only the refresh bot may commit pnpm-lock.yaml, so on a branch that adds a
+    # package it is stale. Resolve it in place then, as the other CI lanes do.
+    if run("pnpm", "install", "--frozen-lockfile"):
+        require("pnpm", "install", "--resolution-only", "--ignore-scripts", "--no-frozen-lockfile")
+        require("pnpm", "install", "--frozen-lockfile")
+        notes.append("pnpm-lock.yaml was stale and was resolved in place")
+
+
 def test():
     if os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
         raise RuntimeError("Send a new dispatch instead of rerunning")
     checkout()
-    require("pnpm", "install", "--frozen-lockfile")
+    install()
     require("node", "scripts/ensure-plugin-build-deps.mjs")
     if any(f.startswith(("server/", "packages/paperclip-runner/")) for f in files):
         for task in ("ensure:eval-build-deps", "build:rust"):
@@ -142,7 +152,7 @@ except Exception as error:
 width = 2048
 while len("\n".join(line[:width] for line in tail).encode()) > 29000:
     width //= 2
-result = {"status": f"{status} in {int(time.time()) - START}s",
+result = {"status": "; ".join([f"{status} in {int(time.time()) - START}s", *notes]),
           "failed": "\n".join(failures).encode()[:12000].decode(errors="ignore"), "tail": "\n".join(line[:width] for line in tail)}
 with open(os.environ["GITHUB_OUTPUT"], "a") as out:
     print(f"{side}=" + json.dumps(result, ensure_ascii=False), file=out)
