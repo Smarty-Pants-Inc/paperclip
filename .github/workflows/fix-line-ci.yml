@@ -65,10 +65,12 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          git init -q --bare "$RUNNER_TEMP/base.git"
-          git -C "$RUNNER_TEMP/base.git" fetch -q --no-tags --filter=blob:none --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/base"
-          git -C "$RUNNER_TEMP/base.git" archive "$GITHUB_SHA^1" scripts/ci | tar -x -C "$RUNNER_TEMP/base"
+          # A sparse checkout asks for its files in one go; "git archive" asked for each by itself and took 20 seconds.
+          git init -q "$RUNNER_TEMP/base" && cd "$RUNNER_TEMP/base"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set scripts/ci
+          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
+          git checkout -q "$GITHUB_SHA^1"
       - name: Choose the tests near the change
         id: near
         if: github.event_name == 'pull_request' && steps.base.outcome == 'success' && hashFiles('scripts/ci/near-suites.mjs') != ''
@@ -868,10 +870,12 @@ jobs:
         if: needs.gate.outputs.near_general != ''
         run: |
           set -euo pipefail
-          git init -q --bare "$RUNNER_TEMP/base.git"
-          git -C "$RUNNER_TEMP/base.git" fetch -q --no-tags --filter=blob:none --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/base"
-          git -C "$RUNNER_TEMP/base.git" archive "$GITHUB_SHA^1" scripts/ci | tar -x -C "$RUNNER_TEMP/base"
+          # A sparse checkout asks for its files in one go; "git archive" asked for each by itself and took 20 seconds.
+          git init -q "$RUNNER_TEMP/base" && cd "$RUNNER_TEMP/base"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set scripts/ci
+          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
+          git checkout -q "$GITHUB_SHA^1"
       - name: Leave out the tests away from the change
         if: needs.gate.outputs.near_general != ''
         env:
@@ -1452,10 +1456,12 @@ jobs:
         if: needs.gate.outputs.near_general != ''
         run: |
           set -euo pipefail
-          git init -q --bare "$RUNNER_TEMP/base.git"
-          git -C "$RUNNER_TEMP/base.git" fetch -q --no-tags --filter=blob:none --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/base"
-          git -C "$RUNNER_TEMP/base.git" archive "$GITHUB_SHA^1" scripts/ci | tar -x -C "$RUNNER_TEMP/base"
+          # A sparse checkout asks for its files in one go; "git archive" asked for each by itself and took 20 seconds.
+          git init -q "$RUNNER_TEMP/base" && cd "$RUNNER_TEMP/base"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set scripts/ci
+          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
+          git checkout -q "$GITHUB_SHA^1"
       - name: Leave out the tests away from the change
         if: needs.gate.outputs.near_general != ''
         env:
@@ -2040,10 +2046,12 @@ jobs:
         if: needs.gate.outputs.near_general != ''
         run: |
           set -euo pipefail
-          git init -q --bare "$RUNNER_TEMP/base.git"
-          git -C "$RUNNER_TEMP/base.git" fetch -q --no-tags --filter=blob:none --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/base"
-          git -C "$RUNNER_TEMP/base.git" archive "$GITHUB_SHA^1" scripts/ci | tar -x -C "$RUNNER_TEMP/base"
+          # A sparse checkout asks for its files in one go; "git archive" asked for each by itself and took 20 seconds.
+          git init -q "$RUNNER_TEMP/base" && cd "$RUNNER_TEMP/base"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git sparse-checkout set scripts/ci
+          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
+          git checkout -q "$GITHUB_SHA^1"
       - name: Leave out the tests away from the change
         if: needs.gate.outputs.near_general != ''
         env:
