@@ -122,9 +122,9 @@ declare module "smarts-editor" {
   export const ColorScheme: { Light: "light"; Dark: "dark" };
 
   export type CommentId = string;
-  export type BaseSelection = { is<T>(type: new () => T): this is T };
+  export type BaseSelection = { blockId: string; is<T>(type: new () => T): this is T };
   export type TextPoint = { blockId: string; index: number; length: number };
-  export const TextSelection: new () => { from: TextPoint; to: TextPoint | null };
+  export const TextSelection: new (at?: { from: TextPoint; to: TextPoint | null }) => { from: TextPoint; to: TextPoint | null };
   export function CommentProviderExtension(provider: object): ExtensionType;
   export function EditorSettingExtension(options: { setting$: Signal<Record<string, unknown>> }): ExtensionType;
   export function FontConfigExtension(fonts: unknown[]): ExtensionType;

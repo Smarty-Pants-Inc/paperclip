@@ -1960,6 +1960,7 @@ export {
 export {
   anchorSnapshotToSelector,
   createDocumentAnchorSelector,
+  projectionRangeInMarkdown,
   normalizeAnchorText,
   projectMarkdownToText,
   remapDocumentAnchor,

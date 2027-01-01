@@ -14,6 +14,7 @@ people write in it at the same time. It is off until the experimental setting
 | `server/src/smarts/service/line.ts` | The connection on which the database says that somebody's rights may have changed |
 | `server/src/smarts/service/finish.ts` | When a draft becomes a finished version |
 | `server/src/smarts/versions.ts` | Saves finished versions like any other write of a document |
+| `server/src/smarts/comments.ts` | Comments on its words, and when agents get to read them |
 | `server/src/smarts/make.ts` | The one way to make a new Smart |
 | `server/src/routes/smart-documents.ts` | The addresses of one Smart, `/api/smarts/{id}` |
 | `packages/db/src/schema/smarts.ts` | Its tables. Only Paperclip's migrations create or change them |
@@ -131,6 +132,38 @@ closely are one version there. Whoever may write can bring one back.
   version of a person, or the stored copy. An agent's own version holds only its change,
   so it is no place to begin.
 - **Paperclip's own address for restoring a revision** still refuses a Smart (`409`).
+
+## Comments
+
+What people and agents say about words in a Smart are Paperclip's own comments on
+documents (`document_annotation_threads`). Agents read and answer them with the
+addresses they know, and a person's question mark starts the task's agent.
+
+- **The words carry the comment's id as a mark in the page** (`comment-<id>`; `false`
+  once it is resolved). So the mark moves with them, and each finished version notes
+  where they are in its text (`smart_versions.marks`). A comment that moves along with
+  a new version goes there. It isn't looked for by its words, unless it never had a mark.
+- **A comment on words that no finished version has yet waits** in `smart_comments`.
+  People see it in the page; agents don't, because they couldn't read what it is about.
+  Once a finished version has its words, it moves over with its answers, under the same
+  ids. A question mark on it starts the agent then, if whoever put it there still may.
+- **If the words are deleted before that,** it stays with people, and the page says so.
+  Agents get finished text only, and that holds for a comment's quote, too.
+- **Words that are finished already** don't wait: if the line they are in stands in the
+  finished text exactly once, the comment is Paperclip's at once. Its place is added to
+  that version's `marks`, so the server knows of the mark even if the words are gone by
+  the next version. A version without `marks` can't take it; then the comment waits.
+- **If the words are gone,** the comment keeps them as a quote (`orphaned`) and stays in
+  the list. It is never put on the same words elsewhere.
+- **A comment alone makes no new revision.** Its mark changes no letter of the text, also
+  on a part of bold or linked words. The version that has its marks takes the
+  place of the one before it, for the same revision.
+- **A comment that an agent made has no mark.** One open page gives it one, the one with
+  the lowest number among those who may write, if there is no doubt which words are meant.
+- **Who may comment** is whoever may write on the task. On a locked document people can
+  still answer, ask and resolve; a new comment needs a mark in the text.
+- An open page hears of comments as the rest of the app does, by the activity record.
+  A comment that waits is there without its words, because agents read that record too.
 
 ## Running it
 

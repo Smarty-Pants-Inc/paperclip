@@ -1,6 +1,6 @@
 // Saves the finished versions that the documents' process has made
 // (smart_versions), one after the other, like any other write of a document.
-import { and, asc, desc, eq, exists, gt, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { documents, issueDocuments, issues, smartDocuments, smartUpdates, smartVersions, type Db } from "@paperclipai/db";
 import { documentService } from "../services/documents.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -61,9 +61,19 @@ export function createSmartVersionSaver(db: Db, asDocumentWrite: AsDocumentWrite
       const [saved] = await tx.select({ uptoSeq: smartVersions.uptoSeq, revisionId: smartVersions.revisionId }).from(smartVersions)
         .where(and(eq(smartVersions.documentId, version.documentId), isNotNull(smartVersions.revisionId))).orderBy(desc(smartVersions.uptoSeq), desc(smartVersions.createdAt)).limit(1);
       const title = titleOf(version);
-      if (!current || (saved && saved.uptoSeq > version.uptoSeq) || (current.body === version.body && current.title === title)) {
-        // A newer one was saved already, or it was typed and taken back again: a new revision would only cancel an approval that waits for this one.
+      if (!current || (saved && saved.uptoSeq > version.uptoSeq)) {
+        // A newer one was saved already.
         await tx.delete(smartVersions).where(eq(smartVersions.id, versionId));
+        return null;
+      }
+      if (current.body === version.body && current.title === title) {
+        // Something was typed and taken back again, or somebody has commented: a new revision would only cancel an approval that waits for
+        // this one. The text's newest copy stands for it from now on, because it says where the words of the comments are. (An agent's own
+        // version stays: its call is known by it.) A comment whose mark only the older copies have keeps an entry without a place: it is
+        // never looked for by its words.
+        const older = await tx.delete(smartVersions).where(and(eq(smartVersions.documentId, version.documentId), eq(smartVersions.revisionId, current.revisionId!), ne(smartVersions.id, versionId), isNull(smartVersions.byAgentId))).returning({ marks: smartVersions.marks });
+        const without = Object.fromEntries(older.flatMap(({ marks }) => Object.keys(marks ?? {}).map((thread) => [thread, []])));
+        await tx.update(smartVersions).set({ revisionId: current.revisionId, body: null, marks: version.marks && { ...without, ...version.marks } }).where(eq(smartVersions.id, versionId));
         return null;
       }
       // A server on an older build doesn't know Smarts and may have saved a text beside the draft. It stays in the history, and we say so.

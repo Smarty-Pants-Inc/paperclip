@@ -102,24 +102,6 @@ export class LiveDocs implements DocSource {
     }
   }
 
-  /**
-   * Makes a change that touches several documents, and sends its edits in one message, so that a comment is never saved
-   * without its mark. The editor's own sync sends them once more, one by one; the service knows them by then.
-   */
-  together(docs: Y.Doc[], change: () => void) {
-    const edits: { id: string; data: Uint8Array }[] = [];
-    const offs = docs.map(doc => {
-      const note = (data: Uint8Array) => void edits.push({ id: doc.guid, data });
-      doc.on("update", note);
-      return () => doc.off("update", note);
-    });
-    try { change(); } finally { offs.forEach(off => off()); }
-    const byDoc = new Map<string, Uint8Array[]>();
-    for (const { id, data } of edits) byDoc.set(id, [...(byDoc.get(id) ?? []), data]);
-    if (byDoc.size < 2 || !this.conn.isOpen) return;
-    this.conn.together([...byDoc].map(([id, data]) => this.edit(id, Y.mergeUpdates(data)))).catch(() => {});
-  }
-
   async subscribe(cb: (docId: string, data: Uint8Array) => void, disconnect: (reason: string) => void) {
     await this.conn.ensureOpen();
     const offs = [

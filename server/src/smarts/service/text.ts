@@ -5,11 +5,11 @@
 import * as Y from "yjs";
 
 import * as memory from "./memory.ts";
-import { largeToMarkdown, toMarkdown } from "./markdown.ts";
+import { largeToMarkdown, type Markdown, toMarkdown } from "./markdown.ts";
 import * as own from "./own.ts";
 import type { SmartStore } from "./store.ts";
 
-export type Text = { title: string; body: string; state: Uint8Array; seq: string };
+export type Text = Markdown & { state: Uint8Array; seq: string };
 
 /**
  * `use` has the text for as long as it is counted. `through`: as it was right after this edit, not as it is now.

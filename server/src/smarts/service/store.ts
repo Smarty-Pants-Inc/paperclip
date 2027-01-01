@@ -550,16 +550,16 @@ export class SmartStore {
   }
 
   /** Keeps a finished version until Paperclip's server has saved its text. False if another one was made of these edits already. */
-  async saveVersion(documentId: string, docId: string, text: { title: string; body: string; state: Uint8Array; seq: string }): Promise<boolean> {
+  async saveVersion(documentId: string, docId: string, text: { title: string; body: string; marks: Record<string, [number, number][]>; state: Uint8Array; seq: string }): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query("begin");
       await this.mayWrite(client, documentId);
       const made = await client.query(
-        `insert into smart_versions (document_id, upto_seq, title, body, state, by_user_id)
-         select $1, $2, $3, $4, $5, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
+        `insert into smart_versions (document_id, upto_seq, title, body, state, marks, by_user_id)
+         select $1, $2, $3, $4, $5, $7, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
          on conflict (document_id, upto_seq) where by_agent_id is null do nothing`,
-        [documentId, text.seq, withoutNul(text.title), withoutNul(text.body), Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId],
+        [documentId, text.seq, withoutNul(text.title), withoutNul(text.body), Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId, JSON.stringify(text.marks)],
       );
       await client.query("update smart_documents set finished_seq = greatest(finished_seq, $2) where document_id = $1", [documentId, text.seq]);
       await client.query("commit");

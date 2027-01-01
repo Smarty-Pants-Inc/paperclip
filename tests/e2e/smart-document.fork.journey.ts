@@ -13,7 +13,7 @@ import { test as base, devices, expect, type APIRequestContext, type BrowserCont
 // Each journey makes a task and a document of its own. Everybody in here is made up.
 
 type Account = { name: string; email: string; password: string; session: Awaited<ReturnType<APIRequestContext["storageState"]>> };
-type World = { origin: string; databaseUrl: string; endSmartsProcess: () => void; company: { id: string; issuePrefix: string }; ada: Account; ben: Account; vera: Account; api: APIRequestContext };
+type World = { origin: string; databaseUrl: string; endSmartsProcess: () => void; company: { id: string; issuePrefix: string }; scout: string; ada: Account; ben: Account; vera: Account; api: APIRequestContext };
 type Smart = { id: string; key: string; title: string; task: { id: string; identifier: string }; url: string };
 type Tab = Page & {
   /** While it is cut, nothing of a document gets to the server or back. */
@@ -26,6 +26,29 @@ type Tab = Page & {
   /** From here on, the page never hears that an edit of this name was saved. */
   loseAnswerTo: (name: string) => void;
 };
+
+/**
+ * The agent of the tasks that have one: a program without a model. It answers each comment that has a question mark and no
+ * answer of its own. If the comment says so, it comments on words itself.
+ */
+const AGENT = `
+const api = process.env.PAPERCLIP_API_URL.replace(/\\/api\\/?$/, "") + "/api/", headers = { authorization: "Bearer " + process.env.PAPERCLIP_API_KEY, "content-type": "application/json", "x-paperclip-run-id": process.env.PAPERCLIP_RUN_ID };
+const get = async (route) => (await fetch(api + route, { headers })).json();
+const post = async (route, body, method = "POST") => { const answer = await fetch(api + route, { method, headers, body: JSON.stringify(body) }); if (!answer.ok) throw new Error(await answer.text()); };
+const me = await get("agents/me");
+for (const task of await get("companies/" + me.companyId + "/issues?assigneeAgentId=" + me.id))
+  for (const doc of await get("issues/" + task.id + "/documents")) {
+    const at = "issues/" + task.id + "/documents/" + doc.key + "/annotations";
+    for (const t of await get(at + "?includeComments=true")) {
+      if (!t.comments.some((c) => (c.reactions ?? []).some((r) => r.reaction === "question")) || t.comments.some((c) => c.authorAgentId === me.id)) continue;
+      await post(at + "/" + t.id + "/comments", { body: "I have read “" + t.selectedText + "”." });
+      const words = t.comments[0].body.match(/^Comment on “(.*)” yourself/)?.[1], from = doc.body.indexOf(words), to = from + (words ?? "").length;
+      if (words) await post(at, { baseRevisionId: doc.latestRevisionId, baseRevisionNumber: doc.latestRevisionNumber, body: "Which kind?", selector: { quote: { exact: words, prefix: "", suffix: "" }, position: { normalizedStart: from, normalizedEnd: to, markdownStart: from, markdownEnd: to } } });
+      // It leaves the task as it was. Else Paperclip starts it again to say what comes next, and the next question waits for that.
+      await post("issues/" + task.id, { status: "backlog", comment: "Answered in the document." }, "PATCH");
+    }
+  }
+`;
 
 async function startServer() {
   const socket = createServer().listen(0, "127.0.0.1");
@@ -43,7 +66,7 @@ async function startServer() {
       ...process.env, NODE_ENV: "test", PORT: String(address.port), PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: config,
       PAPERCLIP_API_URL: origin, PAPERCLIP_BIND: "loopback", PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private", PAPERCLIP_E2E_BUILD_UI: "0", PAPERCLIP_OPEN_ON_LISTEN: "false",
-      PAPERCLIP_UI_DEV_MIDDLEWARE: "false", BETTER_AUTH_SECRET: randomUUID(),
+      PAPERCLIP_UI_DEV_MIDDLEWARE: "false", BETTER_AUTH_SECRET: randomUUID(), PAPERCLIP_AGENT_JWT_SECRET: randomUUID(),
     },
   });
   const exited = once(server, "exit");
@@ -100,7 +123,10 @@ const test = base.extend<{ open: (who: Account | null, options?: BrowserContextO
         if (joined.status === "pending_approval") await ask(api, origin, "POST", `companies/${company.id}/join-requests/${joined.id}/approve`, {});
         return account;
       };
-      const world: World = { origin, databaseUrl, endSmartsProcess, company, ada, ben: await join("Ben Example", "operator"), vera: await join("Vera Example", "viewer"), api };
+      const { id: scout } = await ask(api, origin, "POST", `companies/${company.id}/agents`, {
+        name: "Scout", adapterType: "process", adapterConfig: { command: process.execPath, args: ["--input-type=module", "-e", AGENT] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+      });
+      const world: World = { origin, databaseUrl, endSmartsProcess, company, scout, ada, ben: await join("Ben Example", "operator"), vera: await join("Vera Example", "viewer"), api };
       await switchSmarts(world, true);
       await use(world);
       for (const request of people) await request.dispose();
@@ -125,9 +151,9 @@ const test = base.extend<{ open: (who: Account | null, options?: BrowserContextO
 });
 
 /** A document in a task of its own. */
-async function makeSmart(world: World): Promise<Smart> {
+async function makeSmart(world: World, agent?: string): Promise<Smart> {
   const title = "Launch week";
-  const task = await ask(world.api, world.origin, "POST", `companies/${world.company.id}/issues`, { title: `Plan ${randomUUID().slice(0, 8)}`, status: "backlog" });
+  const task = await ask(world.api, world.origin, "POST", `companies/${world.company.id}/issues`, { title: `Plan ${randomUUID().slice(0, 8)}`, status: "backlog", assigneeAgentId: agent });
   const made = await ask(world.api, world.origin, "POST", `issues/${task.id}/smarts`, { title });
   return { id: made.id, key: made.key, title, task, url: `${world.origin}/${world.company.issuePrefix}/issues/${task.identifier}` };
 }
@@ -227,6 +253,50 @@ async function newLine(tab: Page) {
   await cursorAt(lines(tab).last(), 0);
 }
 
+const threads = (tab: Page) => tab.locator(".smarts .panel .thread");
+/** The words on the page that have a comment, as the document holds them. */
+const commented = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
+  (host as unknown as { store: { getBlocksByFlavour(kind: string): { model: { text: { toDelta(): { insert: string; attributes?: object }[] } } }[] } }).store.getBlocksByFlavour("affine:paragraph")
+    .flatMap(block => block.model.text.toDelta()).filter(piece => Object.entries(piece.attributes ?? {}).some(([key, on]) => key.startsWith("comment-") && on === true)).map(piece => piece.insert));
+/** Selects words in a line with the keyboard. */
+async function select(tab: Page, line: Locator, words: string) {
+  const from = (await line.evaluate(el => (el as unknown as { inlineEditor: { yTextString: string } }).inlineEditor.yTextString)).indexOf(words);
+  await line.click();
+  await tab.keyboard.press("Home");
+  await cursorAt(line, 0);
+  for (let n = 1; n <= from; n += 1) { await tab.keyboard.press("ArrowRight"); await cursorAt(line, n); }
+  for (let n = 1; n <= words.length; n += 1) { await tab.keyboard.press("Shift+ArrowRight"); await cursorAt(line, from, n); }
+}
+/** Beside the conversation it lies over the document. */
+async function closePanel(tab: Page) {
+  const close = tab.locator(".smarts .panel").getByRole("button", { name: "Close" });
+  if (await close.isVisible()) await close.click();
+}
+async function startComment(tab: Page, line: Locator, words: string) {
+  await closePanel(tab);
+  await select(tab, line, words);
+  await tab.locator("editor-toolbar editor-icon-button[aria-label*='omment' i]").first().click();
+  await expect(tab.getByTestId("smart-comment-text").last()).toBeFocused();
+}
+const pastePicture = (tab: Page) => tab.evaluate(async () => {
+  const canvas = new OffscreenCanvas(240, 120), brush = canvas.getContext("2d")!;
+  brush.fillStyle = "#27a";
+  brush.fillRect(0, 0, 240, 120);
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([await canvas.convertToBlob()], "sea.png", { type: "image/png" }));
+  document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+});
+const leave = (tab: Page) => tab.goto("about:blank");
+/** Edits that follow each other closely are one version. After this, what comes next is another. */
+async function madeAWhileAgo(world: World, smart: Smart) {
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(world.databaseUrl, { max: 1 });
+  try {
+    await sql`update smart_updates set received_at = received_at - interval '1 hour' where document_id = ${smart.id}`;
+  } finally {
+    await sql.end();
+  }
+}
+
 const { defaultBrowserType: _android, ...android } = devices["Pixel 7"]!;
 const { defaultBrowserType: _iphone, ...iphone } = devices["iPhone 15"]!;
 
@@ -271,14 +341,7 @@ test("two people write in one document beside the conversation, with a comment a
   await expect(ben.locator(".smarts .panel .quoted")).toHaveText("Ada");
 
   await newLine(ben);
-  await ben.evaluate(async () => {
-    const canvas = new OffscreenCanvas(240, 120), brush = canvas.getContext("2d")!;
-    brush.fillStyle = "#27a";
-    brush.fillRect(0, 0, 240, 120);
-    const clipboardData = new DataTransfer();
-    clipboardData.items.add(new File([await canvas.convertToBlob()], "sea.png", { type: "image/png" }));
-    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
-  });
+  await pastePicture(ben);
   await expect.poll(() => ada.locator(".smarts .live affine-image img").evaluateAll(all => all.map(one => (one as HTMLImageElement).naturalWidth)), { timeout: 20_000 }).toEqual([240]);
   const attached = await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/attachments`);
   expect(attached.map((one: { contentType: string }) => one.contentType), "the picture is the task's attachment").toEqual(["image/png"]);
@@ -287,6 +350,270 @@ test("two people write in one document beside the conversation, with a comment a
   await ada.reload();
   await ready(ada);
   await expect.poll(async () => (await written(ada)).slice(0, 2), "after a reload it is all there").toEqual(both);
+});
+
+test("a comment on words just typed waits for them; its question mark starts the agent, whose answer appears on the open page", async ({ world, open }) => {
+  const smart = await makeSmart(world, world.scout);
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await openSmart(ben, smart);
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.type("A cake for forty people.");
+  await saved(ada);
+
+  await startComment(ada, lines(ada).first(), "forty");
+  // Somebody opens the document while she is still writing: her mark stays.
+  await ben.reload();
+  await ready(ben);
+  await expect.poll(() => commented(ben)).toEqual(["forty"]);
+  await ben.getByTestId("smart-comments").click();
+  await expect(threads(ben), "nobody sees a comment that isn't sent").toHaveCount(0);
+  await ada.keyboard.type("Or fifty?");
+  await ada.keyboard.press("Enter");
+  await expect(threads(ben)).toContainText("Or fifty?");
+  await expect(threads(ben)).toContainText("Scout can read this once the words it’s about are finished.");
+  await ben.getByTestId("smart-comment-text").fill("Fifty.");
+  await ben.keyboard.press("Enter");
+  await expect(threads(ada)).toContainText("Fifty.");
+  await ada.getByTestId("smart-ask").click();
+  await expect(ada.getByTestId("smart-asked")).toBeVisible();
+  const forAgents = `issues/${smart.task.id}/documents/${smart.key}/annotations?includeComments=true`;
+  expect(await ask(world.api, world.origin, "GET", forAgents), "no agent hears of it yet").toEqual([]);
+
+  // Everybody goes back. The words are finished, and the agent begins by itself.
+  await leave(ada);
+  await leave(ben);
+  await expect.poll(async () => (await ask(world.api, world.origin, "GET", forAgents))[0]?.comments.length, { timeout: 60_000 }).toBe(3);
+  await openSmart(ada, smart);
+  await ada.getByTestId("smart-comments").click();
+  await expect(threads(ada)).toContainText("I have read “forty”.");
+  await expect(threads(ada).locator(".state")).toHaveCount(0);
+
+  // On words that are finished it doesn't wait. The answer comes to the open page, and so does the agent's own comment.
+  await startComment(ada, lines(ada).first(), "people");
+  await ada.keyboard.type("Comment on “cake” yourself.");
+  await ada.keyboard.press("Enter");
+  const second = threads(ada).filter({ hasText: "yourself" });
+  await second.getByTestId("smart-ask").click();
+  await expect(second).toContainText("I have read “people”.", { timeout: 60_000 });
+  await expect(threads(ada).filter({ hasText: "Which kind?" }).locator(".quoted")).toHaveText("cake");
+  await expect.poll(() => commented(ada), "the agent's words are marked too").toEqual(["cake", "forty", "people"]);
+
+  // Undo takes back what she typed, never a mark that came from somebody else.
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.type("!");
+  await ada.keyboard.press("Control+z");
+  await ada.keyboard.press("Control+z");
+  await expect.poll(async () => (await commented(ada)).includes("cake")).toBe(true);
+  await ada.screenshot({ path: test.info().outputPath("comments.png") });
+  await threads(ada).filter({ hasText: "Which kind?" }).getByRole("button", { name: "Resolve" }).click();
+  await expect(threads(ada)).toHaveCount(2);
+  await expect.poll(async () => (await commented(ada)).includes("cake"), "a resolved comment marks nothing").toBe(false);
+});
+
+test("a comment isn't lost without a connection, stays on its words in an older version, and is never put on others", async ({ smart, world, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.type("Red balloons at the gate.");
+  await newLine(ada);
+  await ada.keyboard.type("Blue chairs inside.");
+  await saved(ada);
+  await startComment(ada, lines(ada).first(), "balloons");
+  await ada.keyboard.type("How many?");
+  await ada.cut(true);
+  await expect(ada.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  await ada.keyboard.press("Enter");
+  await expect(ada.locator(".smarts .toast")).toContainText("your comment isn’t sent");
+  await expect(ada.getByTestId("smart-comment-text")).toHaveValue("How many?");
+  await ada.cut(false);
+  await saved(ada);
+  await ada.getByTestId("smart-comment-text").press("Enter");
+  await expect(threads(ada).locator(".reply")).toContainText("How many?");
+  await leave(ada);
+  await madeAWhileAgo(world, smart);
+
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.press("Shift+Home");
+  await ada.keyboard.press("Backspace");
+  await ada.keyboard.type("Nothing here.");
+  await toEndOf(ada, lines(ada).nth(1));
+  await ada.keyboard.type(" No balloons.");
+  await saved(ada);
+  await leave(ada);
+  await openSmart(ada, smart);
+  await ada.getByTestId("smart-comments").click();
+  await expect(threads(ada)).toContainText("These words are no longer in the document.");
+  expect(await commented(ada), "the same word elsewhere gets no mark").toEqual([]);
+
+  await closePanel(ada);
+  await ada.getByTestId("smart-history").click();
+  await ada.locator(".smarts .version").nth(1).click();
+  await ada.getByTestId("smart-restore").click();
+  await expect.poll(() => written(ada)).toEqual(["Red balloons at the gate.", "Blue chairs inside."]);
+  await expect.poll(() => commented(ada)).toEqual(["balloons"]);
+  await saved(ada);
+  await leave(ada);
+  await expect.poll(async () => (await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}/annotations`))[0]?.anchorState).toBe("active");
+});
+
+test("a comment near an emoji is sent, and an agent's comment on a part of bold words changes no letter and cancels no approval", async ({ smart, world, open }) => {
+  const document = () => ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}`);
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.insertText(`Say word ${"a".repeat(46)}🎂 here.`); // the words kept beside the comment would end with half a cake
+  await newLine(ada);
+  await ada.keyboard.type("Pay ");
+  await ada.keyboard.press("Control+b");
+  await ada.keyboard.type("the important invoice");
+  await ada.keyboard.press("Control+b");
+  await ada.keyboard.type(" today");
+  await saved(ada);
+  await leave(ada);
+  await expect.poll(async () => (await document()).body, { timeout: 60_000 }).toContain("Pay **the important invoice** today");
+  const before = await document(), from = before.body.indexOf("import");
+  const asked = await ask(world.api, world.origin, "POST", `issues/${smart.task.id}/interactions`, { kind: "request_confirmation", continuationPolicy: "none", payload: { version: 1, prompt: "Go?", target: { type: "issue_document", issueId: smart.task.id, documentId: before.id, key: smart.key, revisionId: before.latestRevisionId, revisionNumber: before.latestRevisionNumber } } });
+  const plain = before.body.replaceAll("*", "").replace(/\n+/g, " "), at = plain.indexOf("import");
+  const { id } = await ask(world.api, world.origin, "POST", `issues/${smart.task.id}/documents/${smart.key}/annotations`, { baseRevisionId: before.latestRevisionId, baseRevisionNumber: before.latestRevisionNumber, body: "Which?", selector: { quote: { exact: "import", prefix: "", suffix: "" }, position: { normalizedStart: at, normalizedEnd: at + 6, markdownStart: from, markdownEnd: from + 6 } } });
+
+  // Her page marks those words by itself. She writes nothing but a comment.
+  await openSmart(ada, smart);
+  await expect.poll(() => commented(ada), { timeout: 20_000 }).toEqual(["import"]);
+  await startComment(ada, lines(ada).first(), "word");
+  await ada.keyboard.type("Which word?");
+  await ada.keyboard.press("Enter");
+  await expect(threads(ada).filter({ hasText: "Which word?" }).locator(".quoted")).toHaveText("word");
+  await saved(ada);
+  await leave(ada);
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(world.databaseUrl, { max: 1 });
+  try {
+    await expect.poll(async () => (await sql`select 1 from smart_versions where document_id = ${smart.id} and revision_id is not null and marks ? ${id}`).length, { message: "the version with the mark is saved", timeout: 60_000 }).toBe(1);
+  } finally {
+    await sql.end();
+  }
+  const after = await document();
+  expect([after.body, after.latestRevisionNumber]).toEqual([before.body, before.latestRevisionNumber]);
+  expect((await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/interactions`)).find((one: { id: string }) => one.id === asked.id).status).toBe("pending");
+});
+
+test("a comment whose words are deleted before they were finished stays with people, and the page says so", async ({ world, open }) => {
+  const smart = await makeSmart(world, world.scout), ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.type("Keep this.");
+  await newLine(ada);
+  await ada.keyboard.type("Drop the vendor.");
+  await startComment(ada, lines(ada).nth(1), "vendor");
+  await ada.keyboard.type("Not decided yet.");
+  await ada.keyboard.press("Enter");
+  await expect(threads(ada).getByTestId("smart-ask")).toBeVisible();
+  await closePanel(ada);
+  await toEndOf(ada, lines(ada).nth(1));
+  await ada.keyboard.press("Shift+Home");
+  await ada.keyboard.press("Backspace");
+  await saved(ada);
+  await leave(ada);
+  await expect.poll(async () => (await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}`)).body, { timeout: 60_000 }).toContain("Keep this.");
+  await openSmart(ada, smart);
+  await ada.getByTestId("smart-comments").click();
+  await expect(threads(ada).locator(".state")).toHaveText("These words were deleted before they were finished, so no agent reads this.");
+  await expect(threads(ada)).toContainText("Not decided yet.");
+  await expect(threads(ada).getByTestId("smart-ask"), "no agent could answer").toHaveCount(0);
+  expect(await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}/annotations?status=all&includeComments=true`)).toEqual([]);
+  await threads(ada).getByRole("button", { name: "Resolve" }).click();
+  await expect(threads(ada)).toHaveCount(0);
+});
+
+test("somebody comments on a word and then changes it: the comment doesn't go to the same word in another sentence", async ({ smart, world, open }) => {
+  const annotations = () => ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}/annotations`);
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).first());
+  const sentences = ["Drop the vendor.", "Pay the printer.", "Call the vendor on Monday.", "The printer is new."];
+  for (const [n, sentence] of sentences.entries()) {
+    if (n) await newLine(ada);
+    await ada.keyboard.type(sentence);
+  }
+  await saved(ada);
+  await leave(ada);
+  await expect.poll(async () => (await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}`)).body, { timeout: 60_000 }).toContain("The printer is new.");
+
+  await openSmart(ada, smart);
+  for (const [n, word, says] of [[0, "vendor", "This one is bankrupt."], [1, "printer", "Too dear."]] as const) {
+    await startComment(ada, lines(ada).nth(n), word);
+    await ada.keyboard.type(says);
+    await ada.keyboard.press("Enter");
+    await expect(threads(ada).filter({ hasText: says })).toHaveCount(1);
+    await expect.poll(async () => (await annotations()).length, "agents can read it at once").toBe(n + 1);
+    await closePanel(ada);
+  }
+  // One sentence goes, and in the other she types another word over it.
+  await select(ada, lines(ada).nth(1), "printer");
+  await ada.keyboard.type("painter");
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.press("Shift+Home");
+  await ada.keyboard.press("Backspace");
+  await saved(ada);
+  await leave(ada);
+  await expect.poll(async () => (await annotations()).map((one: { anchorState: string }) => one.anchorState), { timeout: 60_000 }).toEqual(["orphaned", "orphaned"]);
+
+  await openSmart(ada, smart);
+  await ada.getByTestId("smart-comments").click();
+  await expect(threads(ada)).toHaveCount(2);
+  for (const n of [0, 1]) await expect(threads(ada).nth(n)).toContainText("These words are no longer in the document.");
+  expect(await commented(ada), "nothing else is marked").toEqual([]);
+});
+
+test("a whole code block can be commented on by its button, a picture has no words for that, and who may only read gets no such button", async ({ smart, world, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).first());
+  await ada.keyboard.type("For Saturday:");
+  await newLine(ada);
+  await pastePicture(ada);
+  const picture = (tab: Page) => tab.locator(".smarts .live affine-image img");
+  await expect(picture(ada)).toBeVisible();
+  await picture(ada).click();
+  await ada.locator("editor-toolbar editor-icon-button[aria-label*='omment' i]").first().click();
+  await expect(ada.locator(".smarts .toast")).toContainText("Pictures and tables can’t have one yet.");
+  await expect(threads(ada)).toHaveCount(0);
+
+  await toEndOf(ada, lines(ada).first());
+  await newLine(ada);
+  await ada.keyboard.type("``` ");
+  const code = (tab: Page) => tab.locator(".smarts .live affine-code");
+  await expect(code(ada)).toHaveCount(1);
+  await ada.keyboard.type("make cake --for 40");
+  await saved(ada);
+  const button = (tab: Page, name: string) => tab.locator(`affine-code-toolbar editor-icon-button[aria-label="${name}"]`);
+  await code(ada).hover();
+  await button(ada, "Comment").click();
+  await expect(ada.getByTestId("smart-comment-text")).toBeFocused();
+  await ada.keyboard.type("Is forty right?");
+  await ada.keyboard.press("Enter");
+  await expect(threads(ada).locator(".reply")).toContainText("Is forty right?");
+  await expect(threads(ada).locator(".quoted")).toHaveText("make cake --for 40");
+  await expect(code(ada).locator("inline-comment").first()).toBeVisible();
+  await ada.screenshot({ path: test.info().outputPath("code-comment.png") });
+
+  // Vera may only read. She can copy the code and see the comment.
+  const vera = await open(world.vera);
+  await openSmart(vera, smart);
+  await code(vera).hover();
+  await expect(vera.locator("affine-code-toolbar editor-icon-button").first()).toBeVisible();
+  await vera.screenshot({ path: test.info().outputPath("code-reader.png") });
+  await expect(button(vera, "Comment")).toHaveCount(0);
+  await picture(vera).click();
+  await expect(vera.locator("editor-toolbar editor-icon-button[aria-label*='omment' i]")).toHaveCount(0);
+  await vera.getByTestId("smart-comments").click();
+  await expect(threads(vera)).toContainText("Is forty right?");
+  await expect(vera.getByTestId("smart-comment-text")).toHaveCount(0);
+
+  await leave(ada);
+  await leave(vera);
+  await expect.poll(async () => (await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}/annotations`))[0]?.selectedText, { timeout: 20_000 }).toBe("make cake --for 40");
 });
 
 test("one button to the whole screen and back, with an address; Escape closes one thing at a time", async ({ world, smart, open }) => {
@@ -743,16 +1070,6 @@ test("a card or a table with pictures of another site asks nobody for them", asy
   await expect(ada.locator(".smarts .live affine-database affine-database-image-cell").first()).toHaveText("https://pictures.invalid/face.png");
   expect(outside).toEqual([]);
 });
-
-/** Edits that follow each other closely are one version. After this, what was typed so far is an older one. */
-async function madeAWhileAgo(world: World, smart: Smart) {
-  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(world.databaseUrl, { max: 1 });
-  try {
-    await sql`update smart_updates set received_at = received_at - interval '1 hour' where document_id = ${smart.id}`;
-  } finally {
-    await sql.end();
-  }
-}
 
 test("an older version opens from the history and comes back", async ({ world, smart, open }) => {
   const ada = await open(world.ada), ben = await open(world.ben);

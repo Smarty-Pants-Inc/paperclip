@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -41,6 +42,7 @@ export function SmartDocument({ id, view, onView, onClose, onTitle }: {
   firstView.current = view;
   const [state, setState] = useState<"loading" | "open" | "failed">("loading");
   const [attempt, setAttempt] = useState(0);
+  const queries = useQueryClient();
 
   useEffect(() => {
     let left = false;
@@ -54,7 +56,7 @@ export function SmartDocument({ id, view, onView, onClose, onTitle }: {
         onView: next => around.current.onView(next),
         onClose: () => around.current.onClose(),
         onTitle: title => around.current.onTitle?.(title),
-      });
+      }, queries);
       setState("open");
     }, () => { if (!left) setState("failed"); });
     return () => {
@@ -63,7 +65,7 @@ export function SmartDocument({ id, view, onView, onClose, onTitle }: {
       opened.current = null;
       root.remove();
     };
-  }, [id, attempt]);
+  }, [id, attempt, queries]);
 
   useLayoutEffect(() => opened.current?.setView(view), [view]);
 

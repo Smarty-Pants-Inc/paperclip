@@ -179,6 +179,7 @@ export class Shell {
       if (this.menu$.peek() && !(ev.target as Element).closest(".smarts .menu, .smarts .menu-button")) this.menu$.value = false;
     }, { capture: true, signal: gone });
     page.comments.onShow = () => (this.panel$.value = "comments");
+    page.comments.onNoWords = () => this.say("A comment goes on words in a line or in code. Pictures and tables can’t have one yet.");
 
     const el = this.fresh();
     this.offs.push(
@@ -201,7 +202,7 @@ export class Shell {
       const id = page.comments.active$.value;
       if (this.panel$.value !== "comments" || !id) return;
       // Only for a comment just started. Whoever presses words that have one may mean to write there.
-      if (page.comments.threads$.peek().find(t => t.id === id)?.replies.length) return;
+      if (page.comments.threads$.peek().find(t => t.id === id)?.comments.length) return;
       requestAnimationFrame(() => el.querySelector<HTMLElement>(`.thread[data-id="${CSS.escape(id)}"] textarea`)?.focus());
     }));
     return live;
@@ -263,28 +264,47 @@ export class Shell {
       </aside>`;
   }
 
+  /** Sends what is in the field. It stays there until it is saved, and if it isn't, this says why. */
+  private async send(id: string, field: HTMLTextAreaElement) {
+    const text = field.value.trim();
+    if (!text || field.readOnly) return;
+    field.readOnly = true;
+    try {
+      await this.page!.comments.send(id, text);
+      field.value = "";
+      field.style.height = "";
+    } catch (err) {
+      this.say((err as Error).message, 8_000);
+    } finally {
+      field.readOnly = false;
+    }
+  }
+
   private commentList() {
     const { comments: c, may$ } = this.page!;
-    const writes = may$.value.write;
-    const mine = this.page!.user.id;
-    const list = c.threads$.value.filter(t => !t.resolved && (t.replies.length > 0 || t.by === mine));
-    if (!list.length) return html`<p class="empty">${writes ? 'Select some words and choose the comment button to start a comment.' : 'No comments yet.'}</p>`;
-    const send = (id: string, box: HTMLTextAreaElement) => {
-      c.reply(id, box.value);
-      box.value = '';
-      box.style.height = '';
-    };
+    const { write, why } = may$.value;
+    // A lock keeps the text as it is, not the talk about it.
+    const talks = write || why?.code === "locked";
+    const agent = c.asks$.value;
+    const list = c.threads$.value;
+    if (!list.length) return html`<p class="empty">${write ? "Select some words and choose the comment button to start a comment." : "No comments yet."}</p>`;
+    const tell = (what: Promise<void>) => what.catch((err: Error) => this.say(err.message, 8_000));
+    const about = { writing: null, placed: null, waiting: `${agent ?? "An agent"} can read this once the words it’s about are finished.`, gone: "These words are no longer in the document.", dropped: "These words were deleted before they were finished, so no agent reads this." };
     return repeat(list, t => t.id, t => html`
-      <article class="thread" data-id=${t.id} data-active=${c.active$.value === t.id} @click=${() => { if (c.active$.value !== t.id) c.highlightComment(t.id); }}>
-        ${t.quote ? html`<p class="quoted"><mark>${t.quote}</mark></p>` : nothing}
-        ${t.replies.map(r => html`<div class="reply">${avatar({ id: r.by, name: r.name })}<div><b>${who({ id: r.by, name: r.name })}</b><time>${ago(r.at)}</time><p>${r.text}</p></div></div>`)}
-        ${writes ? html`<form @submit=${(ev: SubmitEvent) => { ev.preventDefault(); send(t.id, (ev.target as HTMLFormElement).elements[0] as HTMLTextAreaElement); }}>
-          <textarea rows="1" data-testid="smart-comment-text" placeholder=${t.replies.length ? 'Reply' : 'Add a comment'} aria-label=${t.replies.length ? 'Reply' : 'Add a comment'}
-            @input=${(ev: Event) => { const b = ev.target as HTMLTextAreaElement; b.style.height = 'auto'; b.style.height = `${b.scrollHeight}px`; }}
-            @keydown=${(ev: KeyboardEvent) => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); send(t.id, ev.target as HTMLTextAreaElement); } }}></textarea>
+      <article class="thread" data-id=${t.id} data-active=${c.active$.value === t.id} data-state=${t.state} @click=${() => { if (c.active$.value !== t.id) c.highlightComment(t.id); }}>
+        ${t.quote ? html`<p class="quoted"><mark>${t.quote.length > 160 ? `${t.quote.slice(0, 160)}…` : t.quote}</mark></p>` : nothing}
+        ${about[t.state] ? html`<p class="state" role="note">${about[t.state]}</p>` : nothing}
+        ${repeat(t.comments, r => r.id, r => html`<div class="reply">${avatar(r.by)}<div><b>${who(r.by)}</b><time>${ago(r.at)}</time><p>${r.text}</p>
+          ${r.asked ? html`<span class="asked" data-testid="smart-asked">${icon.question} Asked</span>`
+            : talks && agent && t.state !== "dropped" && !isAgent(r.by.id) && r === t.comments.at(-1) ? html`<button class="quiet ask" data-testid="smart-ask" @click=${(ev: Event) => { ev.stopPropagation(); void tell(c.ask(t.id, r.id)); }}>${icon.question} Ask ${agent}</button>` : nothing}
+        </div></div>`)}
+        ${(t.state === "writing" ? write : talks) ? html`<form @submit=${(ev: SubmitEvent) => { ev.preventDefault(); void this.send(t.id, (ev.target as HTMLFormElement).elements[0] as HTMLTextAreaElement); }}>
+          <textarea rows="1" data-testid="smart-comment-text" placeholder=${t.comments.length ? "Reply" : "Add a comment"} aria-label=${t.comments.length ? "Reply" : "Add a comment"}
+            @input=${(ev: Event) => { const b = ev.target as HTMLTextAreaElement; b.style.height = "auto"; b.style.height = `${b.scrollHeight}px`; }}
+            @keydown=${(ev: KeyboardEvent) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); void this.send(t.id, ev.target as HTMLTextAreaElement); } }}></textarea>
           <button class="send" aria-label="Send">${icon.send}</button>
         </form>` : nothing}
-        ${writes && t.replies.length ? html`<button class="quiet done" @click=${(ev: Event) => { ev.stopPropagation(); c.resolveComment(t.id); }}>${icon.check} Resolve</button>` : nothing}
+        ${talks && t.comments.length ? html`<button class="quiet done" @click=${(ev: Event) => { ev.stopPropagation(); void tell(c.resolveComment(t.id)); }}>${icon.check} Resolve</button>` : nothing}
       </article>`);
   }
 

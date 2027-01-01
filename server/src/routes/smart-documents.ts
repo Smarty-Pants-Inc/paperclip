@@ -2,8 +2,8 @@
 // connection itself is in smarts/passthrough.ts.
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
-import { authSessions, documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
-import { newSmartOnTaskSchema, putSmartFileSchema, type OpenSmart, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
+import { agents, authSessions, documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
+import { newSmartOnTaskSchema, newSmartThreadSchema, putSmartFileSchema, smartAnswerSchema, type OpenSmart, type SmartComments, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
@@ -40,7 +40,7 @@ function refuse(res: Response, code: SmartRefusalCode) {
   res.status(status).json({ code, error } satisfies SmartRefusal);
 }
 
-export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "address" | "state" | "look">, { people }: { people: boolean }) {
+export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "address" | "state" | "look" | "comments">, { people }: { people: boolean }) {
   const router = Router();
   const access = accessService(db);
   const settings = instanceSettingsService(db);
@@ -143,6 +143,70 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
       if (res.headersSent) throw err;
       refuse(res, "failed");
     });
+  });
+
+  /** The agent of this document's task, as a question mark by this person starts it (services/document-annotations.ts). */
+  async function agentToAsk(req: Request, { issue }: Readable): Promise<string | null> {
+    const task = await issuesSvc.getById(issue.id);
+    if (!task?.assigneeAgentId || task.status === "done" || task.status === "cancelled") return null;
+    if (task.conversationAgentId && !(task.assigneeAgentId === task.conversationAgentId && task.conversationUserId === req.actor.userId)) return null;
+    const [agent] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, task.assigneeAgentId));
+    return agent?.name ?? null;
+  }
+
+  router.get("/smarts/:id/comments", async (req, res) => {
+    const found = await readable(req, res);
+    if (!found) return;
+    const comments = smarts.comments();
+    if (!comments) return refuse(res, "failed");
+    res.json({ ...(await comments.list(found.smart.id)), asks: await agentToAsk(req, found) } satisfies SmartComments);
+  });
+
+  /**
+   * Whoever may write on this task may comment on its documents: the rule that Paperclip has for any document. A lock keeps
+   * the text as it is, not the talk about it; only a new comment needs a mark in the text.
+   */
+  async function commenting(req: Request, res: Response, marks = false) {
+    const found = await readable(req, res);
+    if (!found) return null;
+    const { why } = await rightsOf(req, found);
+    if (why && (marks || why.code !== "locked")) {
+      res.status(403).json({ code: why.code, error: why.code === "locked" ? why.say : "You can read this document, but not comment on it." } satisfies SmartRefusal);
+      return null;
+    }
+    const comments = smarts.comments();
+    if (!comments) return refuse(res, "failed"), null;
+    return { comments, id: found.smart.id, userId: req.actor.userId! };
+  }
+  const threadOf = (req: Request) => uuid.safeParse(req.params.thread).data ?? "00000000-0000-0000-0000-000000000000";
+
+  router.post("/smarts/:id/comments", validate(newSmartThreadSchema), async (req, res) => {
+    const on = await commenting(req, res, true);
+    if (!on) return;
+    const { thread, ...comment } = req.body;
+    await on.comments.begin(on.id, { ...comment, threadId: thread, userId: on.userId });
+    res.status(201).json({ ok: true });
+  });
+
+  router.post("/smarts/:id/comments/:thread/answers", validate(smartAnswerSchema), async (req, res) => {
+    const on = await commenting(req, res);
+    if (!on) return;
+    await on.comments.answer(on.id, threadOf(req), req.body.text, on.userId);
+    res.status(201).json({ ok: true });
+  });
+
+  router.put("/smarts/:id/comments/:thread/:comment/question", async (req, res) => {
+    const on = await commenting(req, res);
+    if (!on) return;
+    await on.comments.ask(on.id, threadOf(req), uuid.safeParse(req.params.comment).data ?? "00000000-0000-0000-0000-000000000000", on.userId);
+    res.json({ ok: true });
+  });
+
+  router.put("/smarts/:id/comments/:thread/resolved", async (req, res) => {
+    const on = await commenting(req, res);
+    if (!on) return;
+    await on.comments.resolve(on.id, threadOf(req), on.userId);
+    res.json({ ok: true });
   });
 
   router.get("/smarts/:id/files/:key", async (req, res) => {

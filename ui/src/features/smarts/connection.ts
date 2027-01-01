@@ -228,15 +228,6 @@ export class Connection {
     return text.length > LARGE ? this.patiently(answer, LARGE_TIMEOUT_MS + text.length / SLOWEST) : answer;
   }
 
-  /** Several edits that are saved together or not at all. Each gets its own answer. */
-  together(msgs: Msg[]): Promise<Msg[]> {
-    if (!this.isOpen) return Promise.reject(new Error("not connected"));
-    const m = msgs.map(msg => ({ ...msg, id: this.nextId++ }));
-    const answers = Promise.all(m.map(({ id }) => this.expect(id)));
-    this.ws!.send(JSON.stringify({ t: "together", m }));
-    return answers;
-  }
-
   send(msg: Msg) {
     if (this.isOpen) this.ws!.send(JSON.stringify(msg));
   }

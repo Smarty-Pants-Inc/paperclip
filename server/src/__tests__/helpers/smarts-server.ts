@@ -101,6 +101,8 @@ export class TestServer {
 
   async end() {
     await this.stop();
+    // An agent's run leaves folders that nobody may open.
+    execFileSync("chmod", ["-R", "u+rwX", this.home]);
     rmSync(this.home, { recursive: true, force: true });
   }
 }
