@@ -36,7 +36,7 @@ function run(jobs, env = {}, baseline = red) {
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const jobs = JSON.parse(process.env.JOBS);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
-if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion }, id) => console.log(JSON.stringify({ id, name, conclusion })));
+if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion, labels = ['linux'], steps = [] }, id) => console.log(JSON.stringify({ id, name, conclusion, labels, steps })));
 else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log);
 else if (path.endsWith('/runs/42')) console.log('abcd1234');
 else throw new Error(path);
@@ -105,6 +105,15 @@ null
         |     ^
 `;
   compare(log, log.replace('waiting message', '(message lost)'));
+});
+
+test('an unrelated commit check has no runner labels or steps, but a real failed step counts', () => {
+  const suite = { name: native, conclusion: 'success', log: green };
+  const check = { name: 'Vitest / separate', conclusion: 'failure', labels: [], steps: [], log: 'Error: failed' };
+  assert.equal(run([suite, check]).state, 'success');
+  assert.equal(run([suite, { ...check, steps: [1] }]).state, 'failure');
+  assert.equal(run([suite, { ...check, labels: ['linux'] }]).state, 'failure');
+  assert.equal(run([{ ...check, name: native, conclusion: 'skipped' }]).state, 'pending');
 });
 
 test('a skipped own-server job is not a result', () => {
