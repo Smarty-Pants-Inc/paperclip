@@ -13,9 +13,6 @@
 import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  APP_DEFINITIONS,
-  APP_STORE_HIDDEN_SLUGS,
-  CONNECTABLE_APP_SLUGS,
   aiConnectionRouterPluginKey,
   aiConnectionRouterSlug,
   aiProviderPluginSlug,
@@ -26,6 +23,7 @@ import { authApi } from "@/api/auth";
 import { chatEndpointsApi, type ChatEndpoint } from "@/api/chatEndpoints";
 import { toolsApi } from "@/api/tools";
 import { useCompany } from "@/context/CompanyContext";
+import { appCatalogSummary } from "@/lib/app-catalog-summary";
 import { extractCompanyPrefixFromPath } from "@/lib/company-routes";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation } from "@/lib/router";
@@ -63,6 +61,12 @@ export {
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
   type ReplayConnectionInput,
 };
+
+// Every catalog app, with the fields read below. This module loads with every
+// page, so it must not import the catalog itself.
+const APP_DEFINITIONS = appCatalogSummary.apps;
+const CONNECTABLE_APP_SLUGS: ReadonlySet<string> = new Set(appCatalogSummary.connectableSlugs);
+const APP_STORE_HIDDEN_SLUGS: ReadonlySet<string> = new Set(appCatalogSummary.hiddenSlugs);
 
 /** Google (Gmail, Drive, Calendar, Docs, ...) and Slack, by slug, name or server URL. */
 const CONNECTED_ACCOUNT_PATTERN = /google|gmail|slack/i;

@@ -19,13 +19,13 @@ import {
 } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
+import { AiConnectionCredentialStep, AiProviderSetup, ConnectionSetupFlow, SetupLoading, startLoadingConnectionSetup } from "./DeferredConnectionSetup";
+import { SETUP_DIALOG_LAYOUT, SetupDialogFrame } from "./SetupDialogFrame";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
-import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { defaultAiConnectionName } from "@/components/ai-connections/model";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -38,11 +38,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import {
-  ConnectionSetupFlow,
-  type ConnectionSetupCompletion,
-  type ConnectionSetupFlowProps,
-} from "./ConnectionSetupFlow";
+import type { ConnectionSetupCompletion, ConnectionSetupFlowProps } from "./ConnectionSetupFlow";
 
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
@@ -292,7 +288,8 @@ export function ConnectionIntentInteractionBody({
     },
   });
 
-  const setupProps: ConnectionSetupFlowProps | null = setupQuery.data ? {
+  const cancelSetup = () => { closeSetup(); returnFocusToCard(); };
+  const setupProps: (ConnectionSetupFlowProps & { onCancel: () => void }) | null = setupQuery.data ? {
     host: "dialog",
     upstreamServiceName: interaction.payload.upstreamService?.name,
     serviceSlug: interaction.payload.serviceSlug.startsWith("connection:") ? undefined : interaction.payload.serviceSlug,
@@ -309,7 +306,7 @@ export function ConnectionIntentInteractionBody({
     onComplete: (completion) => { void finishNewConnection(completion); },
     onOAuthDeclined: () => declineMutation.mutate(),
     onPhaseChange: handlePhaseChange,
-    onCancel: () => { closeSetup(); returnFocusToCard(); },
+    onCancel: cancelSetup,
   } : null;
 
   const resultOutcome = interaction.result?.outcome;
@@ -474,10 +471,7 @@ export function ConnectionIntentInteractionBody({
     ? adoptionConnectionId ?? (selectedReady ? repair.connection.id : null)
     : null;
   const setupContent = setupQuery.isLoading || setupView.kind === "reconnecting" ? (
-                <div className="flex min-h-48 items-center justify-center gap-2 text-sm text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" /> Loading
-                  connection options…
-                </div>
+                <SetupLoading label="Loading connection options…" />
               ) : setupView.kind === "error" ? (
                 <div className="py-6">
                   <QueryErrorState
@@ -631,7 +625,7 @@ export function ConnectionIntentInteractionBody({
             </Button>}
             {isAi ? <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => open ? closeSetup() : setOpen(true)}>
               <Plug className="h-4 w-4" />{open ? "Close setup" : readyForAdoption ? "Continue setup" : needsOwnAiConnection ? `Connect ${aiProviderName}` : "Fix connection"}
-            </Button> : <Dialog open={open} onOpenChange={setOpen}>
+            </Button> : <Dialog open={open} onOpenChange={(next) => { if (next) startLoadingConnectionSetup(); setOpen(next); }}>
               <DialogTrigger asChild>
                 <Button type="button">
                   {authorizing ? (
@@ -648,7 +642,7 @@ export function ConnectionIntentInteractionBody({
                 </Button>
               </DialogTrigger>
               <DialogContent
-                className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl", ANALYTICS_MASK_CLASS)}
+                className={cn(SETUP_DIALOG_LAYOUT, "sm:max-w-3xl", ANALYTICS_MASK_CLASS)}
                 showCloseButton={false}
                 onCloseAutoFocus={(event) => {
                   event.preventDefault();
@@ -663,7 +657,18 @@ export function ConnectionIntentInteractionBody({
                     Complete connection setup without leaving this task.
                   </DialogDescription>
                 </DialogHeader>
-                {setupContent}
+                <SetupDialogFrame
+                  app={{
+                    name: interaction.payload.serviceName,
+                    // An app reached through a provider has a name of its own; the mark is the provider's.
+                    brandKey: interaction.payload.upstreamService ? interaction.payload.serviceSlug : undefined,
+                    logoUrl: interaction.payload.serviceLogoUrl ?? null,
+                    darkLogoUrl: interaction.payload.serviceDarkLogoUrl,
+                  }}
+                  onCancel={cancelSetup}
+                >
+                  {setupContent}
+                </SetupDialogFrame>
               </DialogContent>
             </Dialog>}
           </div>

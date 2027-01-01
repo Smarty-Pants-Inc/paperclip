@@ -1,6 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { InlineBanner } from "@/components/InlineBanner";
 import { ConnectionChoiceList } from "../ConnectionChoiceList";
+import { StepHeader } from "../ConnectionSetupHeader";
 
 /** Shared presentation for account reuse, including the requested external app. */
 export function RemoteMcpAccountChoice({
@@ -24,17 +25,15 @@ export function RemoteMcpAccountChoice({
 }) {
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-bold">
-          {upstreamServiceName
-            ? `Connect ${upstreamServiceName} through ${providerName}`
-            : `Connect ${providerName}`}
-        </h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Use an existing connection or connect a new account. Existing access
-          stays unchanged.
-        </p>
-      </div>
+      <StepHeader
+        title={upstreamServiceName ? `Connect ${upstreamServiceName} through ${providerName}` : undefined}
+        appIdentity={{ name: providerName, logoUrl: null }}
+        step="key" activeIndex={0} labels={[]} onCancel={onCancel} cancelDisabled={Boolean(pendingId)}
+      />
+      <p className="text-sm text-muted-foreground">
+        Use an existing connection or connect a new account. Existing access
+        stays unchanged.
+      </p>
       {upstreamServiceName && (
         <InlineBanner compact>
           {providerName} is an external service that handles the connection and
@@ -56,14 +55,7 @@ export function RemoteMcpAccountChoice({
           {error}
         </p>
       )}
-      <div className="flex items-center justify-between gap-3">
-        <Button
-          variant="ghost"
-          disabled={Boolean(pendingId)}
-          onClick={onCancel}
-        >
-          Cancel
-        </Button>
+      <div className="flex justify-end">
         <Button disabled={Boolean(pendingId)} onClick={onConnectNew}>
           Connect new
         </Button>

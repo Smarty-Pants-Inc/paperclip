@@ -1,18 +1,26 @@
-import { Component, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, Suspense, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
 import { cancelPendingChunkLoadReload, isChunkLoadError, onChunkLoadReloadAbandoned, reloadForChunkLoadError } from "../lib/chunk-load-recovery";
 import { captureBrowserException } from "../lib/sentry";
 import { PaperclipLoading } from "./AnimatedPaperclipIcon";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 
+export interface DeferredNoticeProps {
+  title: string;
+  onClose: () => void;
+  failed?: boolean;
+}
+
 interface DeferredOverlayProps {
   requested: boolean;
   title: string;
   onClose: () => void;
+  /** Shown while the code loads and when it can't. The default opens a window of its own. */
+  notice?: ComponentType<DeferredNoticeProps>;
   children: ReactNode;
 }
 
-function OverlayNotice({ title, onClose, failed = false }: Pick<DeferredOverlayProps, "title" | "onClose"> & { failed?: boolean }) {
+function OverlayNotice({ title, onClose, failed = false }: DeferredNoticeProps) {
   return <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
     <DialogContent showCloseButton={false} aria-describedby={undefined}>
       <DialogTitle>{failed ? `Couldn't open ${title.toLowerCase()}` : `Loading ${title.toLowerCase()}…`}</DialogTitle>
@@ -52,16 +60,17 @@ class OverlayErrorBoundary extends Component<DeferredOverlayProps, { failed: boo
   }
   render() {
     if (!this.state.failed) return this.props.children;
-    if (this.state.reloading) return this.props.requested ? <OverlayNotice title={this.props.title} onClose={this.props.onClose} /> : null;
-    return this.props.requested ? <OverlayNotice title={this.props.title} onClose={this.props.onClose} failed /> : null;
+    if (!this.props.requested) return null;
+    const { notice: Notice = OverlayNotice, title, onClose } = this.props;
+    return <Notice title={title} onClose={onClose} failed={!this.state.reloading} />;
   }
 }
 
-export function DeferredOverlay({ requested, title, onClose, children }: DeferredOverlayProps) {
+export function DeferredOverlay({ requested, title, onClose, notice: Notice = OverlayNotice, children }: DeferredOverlayProps) {
   const [activated, setActivated] = useState(requested);
   if (requested && !activated) setActivated(true);
   if (!requested && !activated) return null;
-  return <OverlayErrorBoundary requested={requested} title={title} onClose={onClose}>
-    <Suspense fallback={requested ? <OverlayNotice title={title} onClose={onClose} /> : null}>{children}</Suspense>
+  return <OverlayErrorBoundary requested={requested} title={title} onClose={onClose} notice={Notice}>
+    <Suspense fallback={requested ? <Notice title={title} onClose={onClose} /> : null}>{children}</Suspense>
   </OverlayErrorBoundary>;
 }

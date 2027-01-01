@@ -28,7 +28,8 @@ import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup"
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
-import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
+// Only an AI account needs this step, and it brings the whole agent form with it.
+import { AiConnectionCredentialStep } from "./DeferredConnectionSetup";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
 import { ManualOAuthCodePanel, type ManualOAuthCodeCompletionProps } from "./ManualOAuthCodePanel";
@@ -404,6 +405,10 @@ const ZAPIER_STEP_LABELS = ["Add MCP URL"];
 // append a trailing step the flow never lands on: a stepper that grows from one
 // dot to two the moment you press Connect reads as a step you missed.
 const OAUTH_SIGN_IN_STEP_LABELS = ["Sign in"];
+
+function identityOf(app: AppDefinition) {
+  return { name: app.name, logoUrl: app.branding.logoUrl, darkLogoUrl: app.branding.darkLogoUrl ?? null };
+}
 
 /**
  * Which identity a fresh connection should default to (PAP-17835).
@@ -2653,10 +2658,13 @@ function StandardConnectionSetupFlow({
   if (showConnectionChoice && onUseExisting) {
     return (
       <div className="max-w-5xl" data-testid="connection-existing-choice">
+        {fullRequestedDefinition ? <StepHeader
+          step="key" activeIndex={0} labels={[]} appIdentity={identityOf(fullRequestedDefinition)} onCancel={onCancel}
+        /> : null}
         <div className="mb-6">
-          <h1 className="text-2xl font-bold tracking-tight">
+          <h2 className="text-xl font-bold tracking-tight">
             Use an existing {requestedAppKey ? "connection" : "app connection"}
-          </h1>
+          </h2>
           <p className="mt-1 text-sm text-muted-foreground">
             Reuse a connection without changing who already has access, or connect a new one.
           </p>
@@ -2684,7 +2692,6 @@ function StandardConnectionSetupFlow({
           <Button type="button" variant="outline" onClick={() => setShowConnectionChoice(false)}>
             {configuredConnection ? "Review connection setup" : "Connect new"}
           </Button>
-          {onCancel ? <Button type="button" variant="ghost" onClick={onCancel}>Cancel</Button> : null}
         </div>
       </div>
     );
@@ -3138,6 +3145,11 @@ function StandardConnectionSetupFlow({
     onCancel={cancelSetup}
     onComplete={result => { onComplete?.({ connectionId: result.connectionId }); if (!onComplete) navigate(`/apps/${result.connectionId}/permissions`); }}
   /> : undefined);
+  // While the gallery resolves the requested app, its name comes from the
+  // bundled catalog, and there are no steps to count yet. A plugin's app isn't
+  // in that catalog; a dialog names it itself.
+  const resolvingRequestedApp = step === "key" && !entry && !linkUrl && !zapierSource && Boolean(requestedAppKey);
+  const headerApp = entry ?? (resolvingRequestedApp ? fullRequestedDefinition : null);
   // One screen per connector (PAP-659): a selected app has a single step, so
   // its stepper collapses to nothing rather than showing one lonely dot.
   const stepLabels = reconnectConnection?.connectionPurpose === "ai" ? ["Reconnect account"] : credentialStep !== undefined
@@ -3152,6 +3164,8 @@ function StandardConnectionSetupFlow({
       ? ["Share sheet"]
       : entry
         ? ["Add your key"]
+      : resolvingRequestedApp
+        ? []
       : byo
         ? BYO_STEP_LABELS
       : STEP_LABELS;
@@ -3162,8 +3176,10 @@ function StandardConnectionSetupFlow({
       : STEP_INDEX[step];
 
   function renderHeader(showCancel: boolean) {
-    if (step === "success" || (byoOnly && step === "gallery")) return null;
+    if (byoOnly && step === "gallery") return null;
+    if (resolvingRequestedApp && !headerApp && host === "dialog") return null;
     return <StepHeader
+      hidden={step === "success"}
       subtitle={
         step === "gallery"
           ? vercelConnectMode
@@ -3179,8 +3195,8 @@ function StandardConnectionSetupFlow({
       appIdentity={
         zapierSource
           ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
-          : entry && step !== "gallery"
-            ? { name: aiMethod?.provider === "github" ? "GitHub Copilot" : entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
+          : headerApp && step !== "gallery"
+            ? { ...identityOf(headerApp), ...(aiMethod?.provider === "github" ? { name: "GitHub Copilot" } : {}) }
           : undefined
       }
       unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
@@ -3422,7 +3438,7 @@ function StandardConnectionSetupFlow({
       {/* A deep link can arrive before the gallery resolves its definition.
           The Access step used to carry that wait; without it the connect screen
           has to show the wait itself rather than render nothing. */}
-      {step === "key" && !entry && !linkUrl && !zapierSource && requestedAppKey && (
+      {resolvingRequestedApp && (
         <div className="mx-auto max-w-xl" aria-busy="true" aria-label={`Loading ${requestedAppKey} setup`}>
           <Skeleton className="h-6 w-2/3 rounded-md" />
           <Skeleton className="mt-3 h-4 w-full rounded-md" />

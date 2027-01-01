@@ -1,10 +1,41 @@
-import type { Ref } from "react";
+import { createContext, useContext, useLayoutEffect, type Ref } from "react";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { UnverifiedServerBadge } from "@/pages/apps/UnverifiedServerBadge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-export function StepHeader({
+export interface StepHeaderProps {
+  title?: string;
+  headingRef?: Ref<HTMLHeadingElement>;
+  subtitle?: string;
+  step: string;
+  activeIndex: number;
+  labels: string[];
+  appIdentity?: { name: string; brandKey?: string; logoUrl: string | null; darkLogoUrl?: string | null };
+  /**
+   * Host of an unknown remote MCP server. Present for the whole generic flow so
+   * the operator can see whose server they are configuring at every step, not
+   * just on the screen where they pasted the address.
+   */
+  unverifiedHost?: string | null;
+  onCancel?: () => void;
+  /** Something the person chose is being saved, and closing would not stop it. */
+  cancelDisabled?: boolean;
+  /** A step without a header. It also takes away the one its dialog shows. */
+  hidden?: boolean;
+}
+
+/** Set by a dialog that shows the header itself (`SetupDialogFrame`); a step hands its header over. */
+export const DialogHeaderContext = createContext<((header: StepHeaderProps | null) => void) | null>(null);
+
+export function StepHeader(props: StepHeaderProps) {
+  const fillDialogHeader = useContext(DialogHeaderContext);
+  useLayoutEffect(() => fillDialogHeader?.(props));
+  useLayoutEffect(() => () => fillDialogHeader?.(null), [fillDialogHeader]);
+  return fillDialogHeader ? null : <SetupHeader {...props} />;
+}
+
+export function SetupHeader({
   title,
   headingRef,
   subtitle,
@@ -14,38 +45,30 @@ export function StepHeader({
   appIdentity,
   unverifiedHost,
   onCancel,
-}: {
-  title?: string;
-  headingRef?: Ref<HTMLHeadingElement>;
-  subtitle?: string;
-  step: string;
-  activeIndex: number;
-  labels: string[];
-  appIdentity?: { name: string; logoUrl: string | null; darkLogoUrl?: string | null };
-  /**
-   * Host of an unknown remote MCP server. Present for the whole generic flow so
-   * the operator can see whose server they are configuring at every step, not
-   * just on the screen where they pasted the address.
-   */
-  unverifiedHost?: string | null;
-  onCancel?: () => void;
+  cancelDisabled = false,
+  hidden = false,
+  keepPlace = false,
+}: StepHeaderProps & {
+  /** Keep the title where it is when a subtitle arrives: its line is always there, and nothing is centered on the text. */
+  keepPlace?: boolean;
 }) {
+  if (hidden) return null;
   return (
     <div className="mb-6">
       <div className="flex items-start justify-between gap-4">
-        <div className="flex items-center gap-3">
+        <div className={cn("flex gap-3", keepPlace ? "items-start" : "items-center")}>
           {appIdentity ? (
-            <AppLogo name={appIdentity.name} logoUrl={appIdentity.logoUrl} darkLogoUrl={appIdentity.darkLogoUrl} size={44} />
+            <AppLogo name={appIdentity.name} brandKey={appIdentity.brandKey} logoUrl={appIdentity.logoUrl} darkLogoUrl={appIdentity.darkLogoUrl} size={44} />
           ) : null}
           <div>
             <h1 ref={headingRef} tabIndex={headingRef ? -1 : undefined} className="text-2xl font-bold tracking-tight outline-none">
               {title ?? (appIdentity ? `Connect ${appIdentity.name}` : "Connect your own MCP server")}
             </h1>
-            {subtitle && <p className="mt-1 text-sm text-muted-foreground">{subtitle}</p>}
+            {(subtitle || keepPlace) && <p className="mt-1 min-h-5 text-sm text-muted-foreground">{subtitle}</p>}
             {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} className="mt-2" /> : null}
           </div>
         </div>
-        {onCancel && <Button variant="ghost" size="sm" onClick={onCancel}>
+        {onCancel && <Button variant="ghost" size="sm" disabled={cancelDisabled} onClick={onCancel}>
           Cancel
         </Button>}
       </div>
