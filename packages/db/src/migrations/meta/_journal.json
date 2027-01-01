@@ -4285,6 +4285,13 @@
       "when": 1798675200016,
       "tag": "0646_response_reservation_transactions",
       "breakpoints": true
+    },
+    {
+      "idx": 660,
+      "version": "7",
+      "when": 1798675200030,
+      "tag": "0660_workspace_snapshot_base",
+      "breakpoints": true
     }
   ]
 }
