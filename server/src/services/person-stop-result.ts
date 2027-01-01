@@ -25,13 +25,17 @@ export function personStopHolds(result: unknown): boolean {
   return afterResult !== true && interrupt?.state !== "no_turn";
 }
 
-/** Fork: the tasks among these where a person's request is saved and waits. It ends a Stop's hold on the task: a person wants it to go on. */
+/** Fork: the tasks among these where a person's request is saved and waits. It ends a Stop's hold on the task: a person wants it to go on.
+ * Not in the task's first turn: no conversation is saved yet, so a start would look for the lost computer and fall, and their Retry after it.
+ * Retry of the stopped turn itself begins anew. */
 export async function tasksWithWaitingPersonRequest(db: Pick<Db, "selectDistinct">, companyId: string, issueIds: string[]): Promise<Set<string>> {
   if (!issueIds.length) return new Set();
   const issueId = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const rows = await db.selectDistinct({ issueId }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-    eq(agentWakeupRequests.requestedByActorType, "user"), inArray(issueId, issueIds)));
+    eq(agentWakeupRequests.requestedByActorType, "user"), inArray(issueId, issueIds),
+    sql`exists (select 1 from ${heartbeatRuns} earlier where earlier.company_id = ${companyId} and earlier.status = 'succeeded'
+      and earlier.agent_id = ${agentWakeupRequests.agentId} and coalesce(earlier.native_issue_id, earlier.issue_id)::text = ${issueId})`));
   return new Set(rows.map(row => row.issueId));
 }
 

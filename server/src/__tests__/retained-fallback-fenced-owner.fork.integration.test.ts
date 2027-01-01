@@ -348,13 +348,24 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId))).filter(row => row.status === "deferred_issue_execution")).toEqual([]);
     }, 90_000);
 
-  it.each(["the first turn", "a chat"] as const)("hears a message that waits when it was %s that a person stopped", async of => {
-    const f = await crashWithPerson("acknowledged", of);
+  it("hears a message that waits in a chat whose later turn a person stopped", async () => {
+    const f = await crashWithPerson("acknowledged", "a chat");
     const said = (await f.post("/comments", { body: "Please go on.", clientRequestId: randomUUID() })).id;
     expect(await settle(f)).toBe(true);
     await f.quiet();
     for (const minutes of [20, 60]) await f.sweep(minutes);
     expect(await f.heard(said)).toBe(1);
+  }, 90_000);
+
+  // No conversation is saved yet. A start would look for the lost computer and fall, and the person's Retry would repeat that one.
+  it("starts nothing for a message that waits in the first turn: Retry of the stopped turn begins anew", async () => {
+    const f = await crashWithPerson("acknowledged", "the first turn");
+    await f.post("/comments", { body: "Please go on.", clientRequestId: randomUUID() });
+    expect(await settle(f)).toBe(true);
+    await f.quiet();
+    for (const minutes of [20, 60]) await f.sweep(minutes);
+    expect(await f.later()).toEqual([]);
+    expect((await readFacts(f)).task.status).toBe("blocked");
   }, 90_000);
 
   it.each([["not recorded", 0], ["pending", 0], ["unconfirmed", 0], ["acknowledged", 0], ["no_turn", 1], ["no stop", 1]] as const)(
