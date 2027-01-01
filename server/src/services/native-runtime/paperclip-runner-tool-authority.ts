@@ -86,6 +86,8 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
+import { ToolGatewayHttpError } from "../tool-gateway.js";
+import { defaultWarmTurnPrepareCache } from "../heartbeat/warm-turn-prepare-cache.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -1313,6 +1315,10 @@ export class PaperclipRunnerToolAuthority {
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
       } catch (error) {
+        // Fork: the winner for a repository can change at GitHub alone. The next turn must not replay the very
+        // preparation whose instructions the call just rejected (live-assigned-mcp-tools.ts returns the new ones at once).
+        if (error instanceof ToolGatewayHttpError && error.reasonCode === "connection_instructions_changed")
+          defaultWarmTurnPrepareCache.invalidateAgent(this.binding.companyId, this.binding.agentId);
         throw formatAssignedToolGatewayError(error);
       }
       const presentation = this.binding.assignedToolResultPresentation;

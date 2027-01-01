@@ -259,6 +259,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
       uiTheme: parsed.data.uiTheme ?? null,
+      productName: parsed.data.productName ?? null,
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
       // Fork: see model-after-refusal.fork.ts.
@@ -271,8 +272,13 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
     uiTheme: null,
+    productName: null,
   };
 }
+
+/** The product name last read from the settings, for text the server writes without waiting on the database. */
+let lastReadProductName: string | null = null;
+export const currentProductName = () => lastReadProductName;
 
 export function normalizeExperimentalSettings(raw: unknown): InstanceExperimentalSettings {
   const parsed = instanceExperimentalSettingsStorageSchema.safeParse(raw ?? {});
@@ -677,7 +683,9 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       readOptions?: { db?: InstanceSettingsWriteDb; withLinkSwitches?: boolean },
     ): Promise<InstanceGeneralSettings> => {
       const row = await getCachedRow(readOptions?.db);
-      return toGeneralView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
+      const general = toGeneralView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
+      lastReadProductName = general.productName ?? null;
+      return general;
     },
 
     getExperimentalReadOnly: async (runner: Pick<Db, "select"> = db): Promise<InstanceExperimentalSettingsWithManaged> => {

@@ -211,8 +211,8 @@ Daytona snapshot for future leases.
   `instance.experimental` floors every experimental toggle write.
 - Any Instance → General section: `instance.general.censorUsernameInLogs`,
   `instance.general.backupRetention`,
-  `instance.general.feedbackDataSharingPreference`, `instance.general.uiTheme`
-  (each also rejects value-changing writes via
+  `instance.general.feedbackDataSharingPreference`, `instance.general.uiTheme`,
+  `instance.general.productName` (each also rejects value-changing writes via
   `PATCH /api/instance/settings/general`), plus the UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
   `instance.experimental.enableSmokeLab`) — the card disappears and
@@ -307,7 +307,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference`, `reasoningDisplayDefault` and `uiTheme`). The operator value substitutes for the
+`feedbackDataSharingPreference`, `reasoningDisplayDefault`, `uiTheme` and `productName`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -325,6 +325,11 @@ also hides the control and floors value-changing writes.
 tag (the build supplies it). The server reads that tag and writes the list on `<html>` for the web app. A page without the
 tag, or without an `<html>` tag, shows no Theme section and is served unchanged. A theme the page does not list counts as
 none. Choosing Default in the Theme section stores no choice, so an operator `uiTheme` keeps applying.
+
+`productName` is the name the instance shows for itself, 1 to 40 characters, with no control characters. A page that lists
+themes (above) gets it in `<meta name="paperclip-product-name">`, right before the list tag, for the build to read, and
+`/site.webmanifest` carries it (not in development mode). Any other page and its manifest are served unchanged. Saving an
+empty field stores no name, so an operator `productName` keeps applying.
 
 Example: `PAPERCLIP_SETTING_DEFAULTS='{"reasoningDisplayDefault":"folded"}'`
 folds agents' reasoning in chats for everyone who has not set "Show reasoning"
