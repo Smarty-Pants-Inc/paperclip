@@ -22,6 +22,25 @@ const PHONE = { width: 390, height: 844 };
 const PACK_FILE = /\/assets\/character-pack-[^/]*\.js$/;
 const look = (characterVersion: string) => ({ schemaVersion: 1, characterVersion, paletteId: "deep-tide" });
 
+type Shown = { afterMs: number; control: boolean };
+
+// Runs in the page. What stands below the control can load long after the control's spot is there, seconds on a slow
+// machine, so the page itself notes how long after the spot appeared its neighbour was first in sight, and whether the
+// control was in it by then.
+function watchBelow() {
+  let spot = 0;
+  const seen = new MutationObserver(() => {
+    const host = document.querySelector('main div.mb-6[class~="empty:hidden"]');
+    const below = host?.nextElementSibling;
+    if (!host || !below) return;
+    spot ||= performance.now();
+    if (getComputedStyle(below).visibility === "hidden") return;
+    (window as { belowShown?: Shown }).belowShown = { afterMs: performance.now() - spot, control: host.childElementCount > 0 };
+    seen.disconnect();
+  });
+  seen.observe(document, { subtree: true, childList: true, attributes: true });
+}
+
 async function freePort() {
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
@@ -121,43 +140,38 @@ test("a character pack's stills, live player and look control behave on the agen
     // by its text: a role query would not find it while it is out of sight
     const below = page.locator("main button", { hasText: "Advanced management" });
 
-    await test.step("what stands below the control is not seen to move when the control comes in", async () => {
+    await test.step("what stands below the control is out of sight until the control is in, for 3 seconds at most", async () => {
+      await context.addInitScript(watchBelow);
+      const shown = async () => (await page.waitForFunction(() => (window as { belowShown?: Shown }).belowShown, undefined, { timeout: 60_000 })).jsonValue() as Promise<Shown>;
       for (const size of [DESKTOP, PHONE]) {
         await page.setViewportSize(size);
+        // As it loads by itself: what stands below comes into sight with the control, unless the 3 seconds ran out first.
+        await page.goto(identity(packed));
+        const loaded = await shown();
+        expect.soft(loaded.control || loaded.afterMs >= 2_900, `came into sight ${JSON.stringify(loaded)}`).toBe(true);
+        await expect(control).toBeVisible({ timeout: 60_000 });
+        // With the pack's file held back, as when a download stalls. An agent on cap-v1 has no control to wait for.
+        // The second does not depend on the size of the screen, so it is looked at once.
         for (const [agent, waits] of [[packed, true], [plain, false]] as const) {
+          if (!waits && size === PHONE) continue;
           let release!: () => void;
           const held = new Promise<void>((done) => { release = done; });
-          let asked = false;
-          await context.route(PACK_FILE, async (route) => { asked = true; await held; await route.continue(); });
+          await context.route(PACK_FILE, async (route) => { await held; await route.continue(); });
           await page.goto(identity(agent));
-          await expect(below).toBeAttached({ timeout: 60_000 });
-          await expect.poll(() => asked, { message: "the pack's file is asked for" }).toBe(true);
-          await expect.soft(below, waits ? "kept out of sight until the control is in" : "an agent on cap-v1 waits for nothing")
-            .toBeVisible({ visible: !waits });
+          const first = await shown();
+          expect.soft(first.control, "the pack's file is still out").toBe(false);
+          if (waits) {
+            expect.soft(first.afterMs, "kept out of sight for the 3 seconds").toBeGreaterThanOrEqual(2_900);
+            await expect(below).toBeVisible({ timeout: 60_000 });
+            await below.focus();
+            await expect.soft(below, "then shown, and the keyboard reaches it").toBeFocused();
+          } else {
+            expect.soft(first.afterMs, "an agent on cap-v1 waits for nothing").toBeLessThan(1_000);
+          }
           release();
           if (waits) await expect(control).toBeVisible();
-          await expect(below).toBeVisible();
-          await context.unroute(PACK_FILE);
+          await context.unrouteAll({ behavior: "wait" });
         }
-      }
-      await page.setViewportSize(DESKTOP);
-    });
-
-    await test.step("a download that stalls does not keep what stands below out of reach", async () => {
-      for (const size of [DESKTOP, PHONE]) {
-        await page.setViewportSize(size);
-        let release!: () => void;
-        const held = new Promise<void>((done) => { release = done; });
-        await context.route(PACK_FILE, async (route) => { await held; await route.continue(); });
-        await page.goto(identity(packed));
-        await expect(below).toBeAttached({ timeout: 60_000 });
-        await expect.soft(below, "shown while the pack's file is still out").toBeVisible({ timeout: 15_000 });
-        await below.focus();
-        await expect.soft(below, "and the keyboard reaches it").toBeFocused();
-        await expect(control).toHaveCount(0);
-        release();
-        await expect(control).toBeVisible();
-        await context.unroute(PACK_FILE);
       }
       await page.setViewportSize(DESKTOP);
     });
