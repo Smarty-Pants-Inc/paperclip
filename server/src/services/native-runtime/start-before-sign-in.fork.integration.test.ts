@@ -70,6 +70,11 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup); await t.heartbeat.promoteDueScheduledRetries(later);
     return t.drain();
   }
+  /** The same again and again. An hour passes with each start, for the server permits only so many in an hour. Not with each look: how often it looks
+   * before a stop is over is its own matter, and after a day it leaves a task to a person. */
+  async function passUntil(done: () => Promise<boolean>) {
+    for (const until = Date.now() + 300_000; !await done() && Date.now() < until;) await pass((await t.runs()).length);
+  }
   /** She writes, and the server does what it does until her words have reached the model. */
   async function untilHeard(words: string) {
     await t.say(words); await t.drain();
@@ -159,7 +164,7 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     if (fault.startsWith("the server")) t.provider.handedOut = async copy => { if (once && copy.endsWith("provider-state.json")) { once = false; await chmod(copy, 0); } };
     if (fault.startsWith("the sandbox")) t.provider.answersCommand = args => once && args[0] === "-c" && /^test -f .*codex-provider-state\.json/s.test(args[1] ?? "") ? (once = false, { exitCode: 1 }) : undefined;
     await t.say(WORDS); await t.drain();
-    for (let n = 1; n <= 40 && await t.heard(WORDS) === 0; n++) await pass(n);
+    await passUntil(async () => await t.heard(WORDS) > 0);
     process.stdout.write(`GOES ON, ${fault}: ${JSON.stringify({ reads, known: (await t.turns()).map(turn => turn.before), runs: (await t.runs()).map(r => [r.status.slice(0, 4), r.contextSnapshot?.forceFreshSession ?? false, r.error?.slice(-22)]) })}\n`);
     expect(once, "it did happen").toBe(false);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
@@ -204,14 +209,15 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     t.provider.refuse = transfer => transfer.to.endsWith("runtime-context.json") && uploads > 0 ? uploads-- > 0
       : uploads === 0 && reads > 0 && transfer.direction === "out" && transfer.from.endsWith("/codex-provider-state.json") ? (reads--, true) : refuse(transfer);
     await t.say(WORDS); await t.drain();
-    for (let n = 1; n <= 14; n++) await pass(n);
+    await passUntil(async () => (await t.runs()).length > 9);
+    for (let n = 11; n <= 14; n++) await pass(n);
     const starts = (await t.runs()).slice(1);
     process.stdout.write(`THE LIMIT: ${JSON.stringify(starts.map(r => [r.status, r.error?.slice(-30)]))}\n`);
     expect(starts.map(r => [r.status, r.nativeSessionId])).toEqual(Array.from({ length: 9 }, () => ["failed", first.nativeSessionId]));
     expect(await t.heard(WORDS)).toBe(0);
     reads = 0;
     await t.say(NEXT); await t.drain();
-    for (let n = 15; n <= 18 && await t.heard(NEXT) === 0; n++) await pass(n);
+    await passUntil(async () => await t.heard(NEXT) > 0);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect([await t.heard(WORDS), await t.heard(NEXT)]).toEqual([1, 1]);
@@ -230,7 +236,7 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
         await rm(join(files, lost[0]!));
       }
       await t.say(WORDS); await t.drain();
-      for (let n = 1; n <= 40 && await t.heard(WORDS) === 0; n++) await pass(n);
+      await passUntil(async () => await t.heard(WORDS) > 0);
       const runs = await t.runs(), [issue] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId));
       process.stdout.write(`NEW CONVERSATION, ${change}, ${fault}: ${JSON.stringify({ issue, heard: await t.heard(WORDS), known: (await t.turns()).map(turn => turn.before),
         runs: runs.map(r => [r.status, r.nativeSessionId?.slice(0, 6), r.contextSnapshot?.forceFreshSession ?? false, r.error?.slice(-110)]) })}\n`);
