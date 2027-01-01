@@ -1,3 +1,4 @@
+import { noteSteeredWakeRelease } from "./pending-steered-wake-release.js";
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { logger } from "../middleware/logger.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -96,7 +97,7 @@ async function ownerLost(tx: Db, input: AppendHeartbeatRunEventInput): Promise<n
 }
 
 type NativeSourceEventInput = AppendHeartbeatRunEventInput & Required<Pick<AppendHeartbeatRunEventInput, "nativeSource">>;
-type RunEventWakes = { recovery: boolean; reassessment: boolean; progress: boolean; response: boolean; retention: boolean };
+type RunEventWakes = { turnStart: boolean; recovery: boolean; reassessment: boolean; progress: boolean; response: boolean; retention: boolean };
 
 export type HeartbeatRunEventRunUpdate = Partial<Pick<typeof heartbeatRuns.$inferInsert,
   "legacyProcessSettlement" | "processPid" | "processGroupId" | "processHostHash" | "processStartedAt" | "contextSnapshot" |
@@ -150,6 +151,8 @@ async function reserveRunEventSeq(
 
 function runEventWakes(input: AppendHeartbeatRunEventInput): RunEventWakes {
   return {
+    // Serialize start evidence with settlement, including when a source batch is replayed.
+    turnStart: Boolean(input.nativeSource && (input.eventType === "turn.started" || input.eventType === "turn.accepted")),
     // Terminal proof may arrive after controller retirement and a quiet Stop
     // check. Register the scoped wake before writing it, in the same transaction.
     recovery: ["native.process_start_requested", "native.process_identity_recorded", "native.local_process_stopped"].includes(input.eventType)
@@ -325,7 +328,7 @@ async function appendRunEvent(
     const [receipt] = await appendOrdinaryRunEvents(targetDb, [input]);
     return receipt!;
   }
-  const progressOnly = wakes.progress && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
+  const progressOnly = wakes.progress && !wakes.turnStart && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
   if (input.nativeSource && !input.runUpdate && !input.retryExhaustion && (progressOnly || !Object.values(wakes).some(Boolean))
     && !is(db, PgTransaction)) {
     input.assertWritable?.();
@@ -646,10 +649,11 @@ async function appendNativeSourceEvent(
   const probes = wakes.reassessment || wakes.progress || wakes.response || wakes.retention;
   const columns = sql`"company_id", "agent_id", ("native_source_cursors" ->> ${source.sourceInstanceId})::bigint as "source_cursor"${
     wakes.progress || wakes.response || wakes.reassessment ? sql`, "runtime_mode"` : sql.empty()}${
+    wakes.turnStart ? sql`, finished_at is not null as ended` : sql.empty()}${
     wakes.progress ? sql`, ${boundRunIssueIdSql()} as "issue_id"` : sql.empty()}${
     Object.values(wakes).some(Boolean) ? sql`, pg_current_xact_id()::text as "xid"` : sql.empty()}`;
   const [run] = await tx.execute<{ company_id: string; agent_id: string; source_cursor: string | number | null;
-    runtime_mode?: string | null; issue_id?: string | null; xid?: string; probe_current?: boolean; replay_found?: boolean }>(probes
+    ended?: boolean; runtime_mode?: string | null; issue_id?: string | null; xid?: string; probe_current?: boolean; replay_found?: boolean }>(probes
     ? sql`with "snapshot_run" as (select "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId}),
         "locked_run" as (select ${columns}, "next_event_seq" from "heartbeat_runs" where "id" = ${input.runId}${ownerHeldSql(input)} for no key update)
       select "locked_run".*, "locked_run"."next_event_seq" = (select "next_event_seq" from "snapshot_run") as "probe_current",
@@ -746,6 +750,9 @@ async function appendNativeSourceEvent(
   const row = decodeRunEventRow(result);
   const appended = result.appended === true;
   if (!appended && row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
+  // If cancellation won the run lock it could not yet see this start. Leave the
+  // same durable note as terminal settlement, in the event's own transaction.
+  if (appended && run.ended) await noteSteeredWakeRelease(tx, { companyId: input.companyId, runId: input.runId, lateStart: true });
   return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: Number(result.contiguous_end) };
 }
 

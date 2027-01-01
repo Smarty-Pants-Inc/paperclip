@@ -4,7 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadI
 import { isUuidLike } from "@paperclipai/shared";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { beganWithMore, beganWithMoreSql } from "./pending-steered-wake-release.js";
-import { inSavedOrder, ownQuestionClosed, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { inSavedOrder, ownClosedCardId, repeatWithdrawalSql, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
@@ -236,6 +236,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   if (!scope.issueId && !scope.cardId) return [];
   const now = scope.now ?? new Date();
   const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status,
+      ${repeatWithdrawalSql} as repeated,
       card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id,
       card.continuation_policy as "continuationPolicy", card.payload
     from issue_thread_interactions card
@@ -255,9 +256,9 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         where own.company_id = card.company_id and own.id = card.source_run_id
           and hold.value->>'cardId' = card.id::text and hold.value->'settled' is null
           and not coalesce(own.result_json->'cardHoldSettlements' ? hold.key, false))`) as unknown as Array<{ card_id: string; run_id: string;
-    kind: string; status: string; outcome: string | null; by_user: boolean; source_comment_id: string | null; continuationPolicy: string | null; payload: unknown }>;
+    kind: string; status: string; repeated: boolean; outcome: string | null; by_user: boolean; source_comment_id: string | null; continuationPolicy: string | null; payload: unknown }>;
   const restored: string[] = [];
-  const cardWake = new Map<string, string>();
+  const cardWake = new Map<string, { id: string; commentIds: string[] }>();
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
     const cardIds = new Set(closed.filter(row => row.run_id === runId).map(row => row.card_id));
     const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
@@ -274,6 +275,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       const hold = record(value);
       if (hold.settled || settlements[commentId] || typeof hold.cardId !== "string" || !cardIds.has(hold.cardId)) continue;
       const settle = (settled: Record<string, unknown>) => { settlements[commentId] = { ...settled, cardId: hold.cardId, at: now.toISOString() }; changed = true; };
+      const card = closed.find(row => row.card_id === hold.cardId)!;
+      if (card.repeated && hold.opening) { settle({ skipped: "already_returned" }); continue; }
       const issueId = typeof hold.issueId === "string" ? hold.issueId : null;
       const [chat] = issueId ? await tx.select({ hiddenAt: issues.hiddenAt, generation: issues.conversationSessionGeneration, agentId: issues.conversationAgentId })
         .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, scope.companyId))) : [];
@@ -283,7 +286,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       if ((await unansweredHandedInputs(tx, scope.companyId, issueId!, [commentId])).length === 0) { settle({ skipped: "not_owed" }); continue; }
       const extra = { restoredFromCard: hold.cardId };
       let wakeId: string | null = null;
-      const mergeInto = scope.mergeIntoWakeId ?? cardWake.get(String(hold.cardId)) ?? null;
+      const mergeInto = scope.mergeIntoWakeId ?? cardWake.get(hold.cardId)?.id ?? null;
       if (mergeInto) {
         const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
@@ -299,9 +302,11 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }
       if (!wakeId) { settle({ skipped: "input_gone" }); continue; }
-      if (!cardWake.has(String(hold.cardId))) cardWake.set(String(hold.cardId), wakeId);
+      const group = cardWake.get(hold.cardId) ?? { id: wakeId, commentIds: [] };
+      group.commentIds.push(commentId);
+      cardWake.set(hold.cardId, group);
       // The card's state the input came back for: a dismissal's (the card still pending) is not a later close's.
-      settle({ restored: wakeId, cardStatus: closed.find(row => row.card_id === hold.cardId)?.status ?? null });
+      settle({ restored: wakeId, cardStatus: card.status });
       if (!released[commentId]) released[commentId] = { wakeId, at: now.toISOString(), card: hold.cardId };
       restored.push(commentId);
     }
@@ -315,8 +320,18 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   // status, bound to its message). The held messages' wake is the agent's one wake for that close, so it carries the same close, marked as that
   // wake was (`mutation: "interaction"`, and in the context for a question card, as run preparation marks it): a wake not so marked loses the
   // close when it becomes a run (wake-queue/domain/context.ts).
-  for (const [cardId, wakeId] of cardWake) {
+  for (const [cardId, { id: wakeId, commentIds }] of cardWake) {
     const card = closed.find(row => row.card_id === cardId);
+    // A hold is a JSON object, not a sequence. Set the place after the last merge, from
+    // the messages that actually came back. Never advance an answer or a decision.
+    if (card && (card.status === "pending" || card.status === "withdrawn")) {
+      await tx.execute(sql`update agent_wakeup_requests wake set requested_at = first.at
+        from (select min(message.created_at) as at from issue_comments message
+          where message.company_id = ${scope.companyId}::uuid and message.deleted_at is null
+            and message.id = any(${sql.param(commentIds)}::uuid[])) first
+        where wake.company_id = ${scope.companyId}::uuid and wake.id = ${wakeId}::uuid
+          and wake.status = 'deferred_issue_execution' and wake.requested_at > first.at`);
+    }
     if (scope.wakes && card && !card.by_user) {
       const [wake] = await tx.select({ userId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, scope.companyId)));
@@ -502,6 +517,15 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       // A turn that failed or was cancelled can still save a usable answer in the seconds after its end. A person's Stop owes none.
       sql`(${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} in ('failed', 'cancelled')
         and ${heartbeatRuns.finishedAt} > now() - interval '10 seconds' and ${heartbeatRuns.resultJson}->'personStop' is null))`,
+      // A cancelled turn whose first start arrived after its owner released the chat
+      // had no reply in flight at settlement. Do not wait for that owner to save one.
+      sql`(${heartbeatRuns.status} <> 'cancelled' or ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'->0 is null
+        or ${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'
+        or exists (select 1 from issues owner where owner.company_id = ${heartbeatRuns.companyId}
+          and owner.id = ${heartbeatRuns.nativeIssueId} and owner.execution_run_id = ${heartbeatRuns.id})
+        or exists (select 1 from heartbeat_run_events earlier where earlier.company_id = ${heartbeatRuns.companyId}
+          and earlier.run_id = ${heartbeatRuns.id} and (earlier.event_type = 'item.completed'
+            or (earlier.event_type in ('turn.accepted', 'turn.started') and earlier.created_at <= ${heartbeatRuns.finishedAt}))))`,
       sql`${heartbeatRuns.finishedAt} > now() - interval '10 minutes'`, sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
       sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql})`,
       sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
@@ -580,7 +604,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         holds[commentId] = { cardId: card.id, covers: card.covers, issueId: opening!.issueId, generation, at: now.toISOString(),
           opening: { userId: opening!.userId } };
         held = true;
-      } else if (!(opening!.comesBack ||= !opening!.broke && await ownQuestionClosed(tx, input.companyId, run.id))) continue;
+      } else if (!opening!.comesBack && (opening!.broke || !(opening!.closedCardId ??= await ownClosedCardId(tx, input.companyId, run.id)))) continue;
       // Its card is answered, and the answer goes first. What that reply leaves open comes after it.
       else if (!answer && await ownCardTakingUp(tx, input.companyId, run.id, commentId)) answered.push(commentId);
       else returned.push(commentId);
@@ -633,13 +657,14 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       released[commentId] = { wakeId, at: now.toISOString() };
       done.push(commentId);
     }
-    if (returned.length) {
+    if (opening && returned.length) {
       const { issueId, userId } = opening!, together = wakes.get(userId);
       // They stand where the person wrote the first of them: a text that has waited since must not pass it.
       const [written] = await tx.select({ at: sql<Date>`min(${issueComments.createdAt})`.mapWith(issueComments.createdAt) }).from(issueComments)
         .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, returned)));
       const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: returned, now })
-        : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now, at: written?.at });
+        : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now, at: written?.at,
+          extra: opening.closedCardId ? { restoredFromCard: opening.closedCardId } : undefined });
       // Only a message's own request moves. An answer's has its place already.
       if (together && wakeId && written?.at) await tx.update(agentWakeupRequests).set({ requestedAt: written.at }).where(and(
         eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, input.companyId),

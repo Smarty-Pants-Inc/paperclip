@@ -21,15 +21,18 @@ export const beganWithMoreSql = sql`((${heartbeatRuns.contextSnapshot}->'carried
 /** Whether that can be at all, from the context alone. */
 export const beganWithMore = (context: Record<string, unknown> | null | undefined) =>
   [[context?.carriedQuestionCommentIds, 0], [context?.wakeCommentIds, 1]].some(([ids, more]) => Array.isArray(ids) && ids.length > Number(more));
-function needsNote(input: Turn) {
+function needsNote(input: Turn & { lateStart?: boolean }) {
   return and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), ended,
     sql`${chat} is not null and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-    sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql}) and not coalesce(${pending}, false)`);
+    sql`not coalesce(${pending}, false)`,
+    input.lateStart
+      ? sql`${beganWithMoreSql} and ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}' is null`
+      : sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql})`);
 }
 
 /** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
  * even when it is the only message. */
-export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn & { joined?: boolean }) {
+export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn & { joined?: boolean; lateStart?: boolean }) {
   const written = await tx.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"steeredWakeReleasePending":true}'::jsonb`,
   }).where(needsNote(input)).returning({ id: heartbeatRuns.id });

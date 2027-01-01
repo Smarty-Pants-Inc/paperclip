@@ -1,3 +1,4 @@
+import { textAsUuid } from "../database-id-filter.js";
 import { beganWithMoreSql } from "./pending-steered-wake-release.js";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
@@ -207,11 +208,42 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
-const CLOSED_QUESTION = sql`card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null)`;
-/** Read again after waiting for the card's row: the person may have closed the question in that very moment, and then it holds nothing any more. */
-export async function ownQuestionClosed(db: Pick<Db, "execute">, companyId: string, runId: string) {
-  return (await db.execute(sql`select 1 from issue_thread_interactions card where card.company_id = ${companyId}::uuid and card.source_run_id = ${runId}::uuid
-    and ${CLOSED_QUESTION} limit 1`)).length > 0;
+// Follow the actual request that opened this turn, not the newest card in the chat.
+// A withdrawal can return its input once. Another withdrawal on that very return
+// is not new input. A person's dismissal or answer is always a separate action.
+export const repeatWithdrawalSql = sql<boolean>`(card.status = 'withdrawn' and card.dismissed_at is null
+  and card.resolved_by_user_id is null and exists (
+    select 1 from heartbeat_runs current_turn
+    join agent_wakeup_requests wake on wake.id = current_turn.wakeup_request_id
+      and wake.company_id = current_turn.company_id and wake.agent_id = current_turn.agent_id
+    join issue_thread_interactions prior on prior.id = ${textAsUuid(sql`wake.payload->>'restoredFromCard'`)}
+      and prior.company_id = wake.company_id and prior.issue_id = card.issue_id
+      and prior.source_run_id::text = wake.payload->>'steeredWakeReleasedFromRun'
+    join heartbeat_runs source on source.id = prior.source_run_id and source.company_id = wake.company_id
+      and source.agent_id = wake.agent_id
+    where current_turn.company_id = card.company_id and current_turn.id = card.source_run_id
+      and prior.status = 'withdrawn' and prior.dismissed_at is null and prior.resolved_by_user_id is null
+      -- A new message can join even a returned request. Do not take its first return away.
+      and not coalesce(jsonb_path_exists(current_turn.result_json, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)
+      and not exists (select 1 from jsonb_array_elements_text(
+        coalesce(current_turn.context_snapshot->'wakeCommentIds', '[]'::jsonb)
+        || coalesce(current_turn.context_snapshot->'carriedQuestionCommentIds', '[]'::jsonb)
+        || coalesce(current_turn.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb)) opening(id)
+        where opening.id is not null and source.result_json->'steeredWakeReleases'->opening.id->>'wakeId' is distinct from wake.id::text)))`;
+
+const closedOpeningCard = sql<string | null>`(select card.id from issue_thread_interactions card
+  where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
+    and card.issue_id::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')
+    and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation')
+    and (card.status in ('answered', 'withdrawn') or card.dismissed_at is not null)
+    and not ${repeatWithdrawalSql}
+  order by (card.status = 'withdrawn'), card.created_at desc, card.id limit 1)`;
+
+/** Check again after waiting for the card lock: the close may just have committed. */
+export async function ownClosedCardId(db: Pick<Db, "execute">, companyId: string, runId: string) {
+  const [card] = await db.execute<{ id: string | null }>(sql`select ${closedOpeningCard} as id from ${heartbeatRuns}
+    where ${heartbeatRuns.companyId} = ${companyId}::uuid and ${heartbeatRuns.id} = ${runId}::uuid`);
+  return card?.id ?? null;
 }
 
 /** A first-turn steer may leave its own opening unanswered. Name every opening message still owed, by the same per-message
@@ -220,9 +252,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
     broke: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')`,
-    /* The turn's own question, which the person has closed while it still worked: it holds nothing any more. */
-    asked: sql<boolean>`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
-      and ${CLOSED_QUESTION})`,
+    closedCardId: closedOpeningCard,
     joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)`,
     context: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
@@ -251,11 +281,10 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     .flat().filter((id): id is string => typeof id === "string" && isUuidLike(id));
   const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
   // Nothing joined the turn: what a card's answer had carried into it still comes back, once, as the next turn carries nothing. A turn that broke has its
-  // own retry. Messages that only opened a turn together were heard: they come back if the turn asked about one of them and the person has closed that
-  // question since. While it waits, it holds them all.
+  // own retry. A card holds the whole opening while it waits. A dismissal or the first withdrawal gives that opening back.
   const { carriedQuestionCommentIds: carried } = context;
-  const comesBack = row.joined || (!row.broke && (row.asked || (Array.isArray(carried) && carried.length > 0)));
-  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds, comesBack, broke: row.broke } : null;
+  const comesBack = row.joined || (!row.broke && (row.closedCardId !== null || (Array.isArray(carried) && carried.length > 0)));
+  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds, comesBack, closedCardId: row.closedCardId, broke: row.broke } : null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[], answeredBy?: string) {
