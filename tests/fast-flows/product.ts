@@ -192,6 +192,7 @@ const install = (admin: Api) => Promise.all(Object.keys(PLUGINS).map((name) => a
 export const pluginId = async (admin: Api, key: string): Promise<string> => (await admin.get('/api/plugins')).find((p: any) => p.pluginKey === key).id;
 
 // ---- the server
+const loader = path.join(root, 'cli/node_modules/tsx/dist/loader.mjs');
 const home = (state: string) => path.join(state, 'home');
 const config = (state: string) => path.join(home(state), 'instances', instance, 'config.json');
 
@@ -203,15 +204,16 @@ function keys(state: string): Record<string, string> {
   return Object.fromEntries(fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => l.split('=')));
 }
 
-const answers = () => fetch(`${base}/api/health`).then((r) => r.ok, () => false);
+// Health already answers during startup recovery, before the launcher can shut the server down.
+const readiness = () => fetch(`${base}/api/ready`, { method: 'HEAD' }).catch(() => null);
 async function start(state: string, how: { fresh?: boolean; log: string }) {
-  if (await answers()) throw new Error(`a server is running at ${base} already; the flows would talk to that one`);
+  if (await readiness()) throw new Error(`a server is running at ${base} already; the flows would talk to that one`);
   fs.mkdirSync(path.join(state, 'tmp'), { recursive: true });
   const closeApp = await press();
   const database = path.join(state, 'database');
   // The loader and not tsx's own command: that one passes a signal on a second time when the server is busy for 30 ms, and at the
   // second one the database ends at once, without what was written last.
-  const child = launch([process.execPath, '--import', path.join(root, 'cli/node_modules/tsx/dist/loader.mjs'), 'tests/e2e/start-e2e-server.ts'], root, how.log, {
+  const child = launch([process.execPath, '--import', loader, 'tests/e2e/start-e2e-server.ts'], root, how.log, {
       ...process.env, ...keys(state), NODE_ENV: 'production', PORT: String(port),
       // what the first server translated and compiled is not done again by the others
       NODE_COMPILE_CACHE: path.join(state, 'compiled'), TMPDIR: path.join(state, 'tmp'),
@@ -245,10 +247,15 @@ async function start(state: string, how: { fresh?: boolean; log: string }) {
     const failed = fs.readFileSync(how.log, 'utf8').split('\n').filter((l) => /"shutdown step (failed|timed out)/.test(l)).map((l) => /"step":"([^"]*)"/.exec(l)?.[1]);
     if (failed.length) throw Error(`the server did not end in order (${failed.join(', ')}); see ${how.log}`);
     if (how.fresh && !fs.existsSync(path.join(database, 'PG_VERSION'))) throw Error(`database was not kept; see ${how.log}`);
-    if (how.fresh) for (const key of [path.join(state, 'keys'), path.join(path.dirname(config(state)), 'secrets', 'master.key')]) fs.rmSync(key);
+    if (how.fresh) for (const file of [path.join(state, 'keys'), path.join(path.dirname(config(state)), 'secrets', 'master.key'), config(state)]) fs.rmSync(file);
   };
   for (let k = 0; k < 6000 && !exited; k++) {
-    if (await answers()) return { stop };
+    if ((await readiness())?.ok) {
+      if (!how.fresh) {
+        try { await setUp(state); } catch (error) { await stop(); throw error; }
+      }
+      return { stop };
+    }
     await pause(50);
   }
   await stop();
@@ -278,7 +285,7 @@ async function signUp(person: string): Promise<Api> {
 
 async function administrator(state: string): Promise<Api> {
   const api = await signUp('admin');
-  const out = execFileSync('pnpm', ['--filter', '@paperclipai/db', 'exec', 'tsx', path.join(root, 'packages/db/scripts/create-auth-bootstrap-invite.ts'), '--config', config(state), '--base-url', base], { cwd: root, encoding: 'utf8', env: { ...process.env, PAPERCLIP_HOME: home(state), FORCE_COLOR: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = execFileSync(process.execPath, ['--import', loader, 'packages/db/scripts/create-auth-bootstrap-invite.ts', '--config', config(state), '--base-url', base], { cwd: root, encoding: 'utf8', env: { ...process.env, PAPERCLIP_HOME: home(state), FORCE_COLOR: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
   await api.post(`/api/invites/${new URL(out.trim().split(/\s+/).at(-1)!).pathname.split('/').at(-1)}/accept`, { requestType: 'human' });
   return api;
 }
@@ -296,11 +303,20 @@ async function fill(by: Api, w: World) {
 const members = async (admin: Api, w: World): Promise<any[]> => (await admin.get(`/api/companies/${w.company.id}/members`)).members;
 const memberOf = async (admin: Api, w: World, person: string) => (await members(admin, w)).find((m) => m.user?.email === email(person));
 
-async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>, before?: Made<World>): Promise<Made<World>> {
-  const admin = before ? await signBackIn('admin') : await administrator(state), people: Record<string, Api> = {};
-  const worlds: Record<string, World> = { ...before?.worlds }, taken = Object.keys(worlds).length;
-  // two parts of the app are switched off on a new server: work folders and chat with Slack
-  if (!before) { await install(admin); await admin.patch('/api/instance/settings/experimental', { enableIsolatedWorkspaces: true, enableChatConnectors: true }); }
+// Bootstrap only the local copy, once per share or serve. No account, invitation or session goes into the template.
+async function setUp(state: string) {
+  const admin = await administrator(state);
+  try {
+    await install(admin);
+    await admin.patch('/api/instance/settings/experimental', { enableIsolatedWorkspaces: true, enableChatConnectors: true });
+  } finally {
+    await admin.post('/api/auth/sign-out');
+  }
+}
+
+async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>, taken: number): Promise<Made<World>> {
+  const admin = await signBackIn('admin'), people: Record<string, Api> = {};
+  const worlds: Record<string, World> = {};
   // Companies one after another, so that every list of them has the same order in each run; what is in them side by side.
   const signing = sideBySide([...new Set(jobs.map((j) => j.person))], 4, async (p) => { people[p] = await signUp(p); });
   signing.catch(() => {});
@@ -343,7 +359,7 @@ async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlo
     const atWork = async () => (await admin.get(`/api/companies/${world.company.id}/heartbeat-runs`)).some((r: any) => ['queued', 'scheduled_retry', 'running'].includes(r.status));
     for (const t0 = Date.now(); await atWork(); await pause(200)) if (Date.now() - t0 > 120_000) throw new Error(`an agent does not come to an end while "${j.id}" is prepared`);
   });
-  return { base, worlds, people: { ...before?.people, admin: admin.cookies, ...Object.fromEntries(Object.entries(people).map(([p, a]) => [p, a.cookies])) } };
+  return { base, worlds, people: { admin: admin.cookies, ...Object.fromEntries(Object.entries(people).map(([p, a]) => [p, a.cookies])) } };
 }
 
 // ---- in the page

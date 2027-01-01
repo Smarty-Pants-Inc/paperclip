@@ -35,7 +35,9 @@ node run.ts try /tmp/state /tmp/out --only 'task: comment' --times 5 # in anothe
 ```
 
 In CI (`.github/workflows/fast-flows.yml`) one machine plans and starts the server once, and each of the others takes a share. Every
-machine makes the companies of its own flows, runs a few flows to warm up, and then the time is taken.
+machine creates its own administrator, signs out after setup and signs back in to make its companies. The shared database has
+no accounts or sessions. Only the number of worlds is carried forward between rounds of `try`. Each machine runs a few flows
+to warm up, and then the time is taken.
 
 ```sh
 node run.ts make /tmp/state --machines 150                      # prints RUN and the run's number

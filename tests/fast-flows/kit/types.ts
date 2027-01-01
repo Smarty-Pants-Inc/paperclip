@@ -47,9 +47,8 @@ export interface Product<World = any, X = any> {
   rest: Rest;
   // start a server on a state folder; `fresh` when the state is still being made
   start(state: string, how: { fresh?: boolean; log: string }): Promise<Running>;
-  // make the people and worlds of these units on the running server. The first call has no units: it makes what all machines share.
-  // `before` is what an earlier call returned
-  make(state: string, units: Unit[], flows: Map<string, Flow<X>>, before?: Made<World>): Promise<Made<World>>;
+  // Only on the machine running the flows. Across rounds of try, keep the number of worlds, never their sign-ins.
+  make(state: string, units: Unit[], flows: Map<string, Flow<X>>, taken: number): Promise<Made<World>>;
   // runs in the page after it was sent to `path`: '' as soon as it shows this world, or after 10 seconds what is wrong
   arrived(world: World, path: string): [(arg: any) => Promise<string>, any];
   // the page's other look (dark beside light), if it has one: runs in the page and changes over at once, without a fade; called

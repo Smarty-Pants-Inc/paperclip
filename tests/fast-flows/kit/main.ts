@@ -11,7 +11,7 @@ import { read, times, type Result } from './result.ts';
 import { planOf, sum, type Delivery, type Plan } from './sum.ts';
 import type { Made, Product, Share, Times, Unit } from './types.ts';
 
-interface State { run: string; workers: number; shares: Unit[][]; warm: Unit[]; made: Made }
+interface State { run: string; workers: number; shares: Unit[][]; warm: Unit[]; taken: number }
 export interface Setup { dir: string; product: Product; flows: string; sources: string; times: string }
 
 const since = (t: number) => +((Date.now() - t) / 1000).toFixed(2);
@@ -59,10 +59,10 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
     if (fs.existsSync(state)) throw Error(state + ' is there already');
     fs.mkdirSync(state, { recursive: true, mode: 0o700 });
     const server = await product.start(state, { fresh: true, log: path.join(state, 'server.log') });
-    let made: Made;
-    try { active(); made = await product.make(state, [], flows); } finally { await server.stop(); }
+    // Keep only a started, migrated server. Even a signed-out session can survive in database files.
+    await server.stop();
     active();
-    write(path.join(state, 'flows.json'), { run: id, workers, shares, warm, made } satisfies State);
+    write(path.join(state, 'flows.json'), { run: id, workers, shares, warm, taken: 0 } satisfies State);
     write(path.join(state, 'plan.json'), { run: id, looks, shares: shares.map(ids), warm: ids(warm) } satisfies Plan);
     console.log(`${shares.flat().length} flows for ${machines} machines, ${since(t0)} s\nRUN ${id}`);
     return 0;
@@ -87,7 +87,7 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
         d.serverSeconds = lap();
         active();
         // each machine makes the worlds of its own flows, before the time is taken
-        const made = await product.make(state, [...list, ...s.warm], flows, s.made);
+        const made = await product.make(state, [...list, ...s.warm], flows, 0);
         d.worldSeconds = lap();
         if (s.warm.length) tell(d.warm = await run(made, out, tag + '-warm', s.warm, s.warm.length));
         d.warmSeconds = lap();
@@ -130,7 +130,8 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
     fs.mkdirSync(out, { recursive: true });
     for (let round = 1; round <= rounds; round++) {
       const stamp = Date.now().toString(36), list = cut(units(), known, 1, 1)[0].units.map((u) => ({ ...u, id: `${u.id} | ${stamp}`, person: `${u.person}-${stamp}` }));
-      const made = s.made = await product.make(state, list, flows, s.made);
+      const made = await product.make(state, list, flows, s.taken);
+      s.taken += list.length;
       write(path.join(state, 'flows.json'), s);
       const t0 = Date.now(), results = await run(made, out, 'try-' + stamp, list, whole(values.workers ?? '8')), bad = results.filter((r) => !r.ok).length;
       write(path.join(out, `try-${stamp}.result.json`), { results });

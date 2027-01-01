@@ -1,5 +1,5 @@
 // Pocket List: shopping lists on a small server of its own. Nobody signs in.
-import type { Product, Stage } from '../kit/types.ts';
+import type { Made, Product, Stage } from '../kit/types.ts';
 import { startBoard } from './ui/src/board.ts';
 
 const port = Number(process.env.FLOWS_PORT ?? 34781), base = `http://127.0.0.1:${port}`;
@@ -17,10 +17,10 @@ export const product: Product<Board, Shopper> = {
   sizes: { computer: { width: 1024, height: 700 }, phone: { width: 390, height: 844 } },
   rest: { main: 'main', loading: '^Loading', placeholders: '[aria-busy=true]', menu: 'nav', window: 'dialog[open]', closeNote: '[data-dismiss]', bare: '(?!)' },
   start: (state, how) => startBoard(state, port, how.fresh ? '' : process.env.DEMO),
-  async make(_state, units, _flows, before) {
-    const made = { base, people: { ...before?.people }, worlds: { ...before?.worlds } as Record<string, Board> };
+  async make(_state, units, _flows, taken) {
+    const made: Made<Board> = { base, people: {}, worlds: {} };
     for (const u of units) {
-      const id = Object.keys(made.worlds).length + 1;
+      const id = ++taken;
       await lists(id, 'PUT');
       made.people[u.person] = [];
       made.worlds[u.id] = { id };
