@@ -511,7 +511,7 @@ export const issueExecutionMonitorPolicySchema = z.object({
   wakeWhen: z.array(z.string().trim().min(1).max(256)).min(1).max(10).optional(),
   wakeBooking: z.object({
     agentId: z.string().uuid(), userIds: z.array(z.string()),
-    event: z.string().optional(), bookedFor: z.string().datetime().optional(), checkEnded: z.boolean().optional(),
+    event: z.string().optional(), bookedFor: z.string().datetime().optional(),
   }).optional(),
   notes: z.string().max(500).optional().nullable().default(null),
   scheduledBy: z

@@ -197,7 +197,7 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
   waits.sort((a, b) => priority(a) - priority(b));
 
   type Row = (typeof rows)[number];
-  async function save({ issue, state }: Row, event?: { name: string; message: string; checkEnded: boolean }) {
+  async function save({ issue, state }: Row, event?: { name: string; message: string }) {
     return db.transaction(async tx => {
       // Neither a canceled/replaced timer nor an older server's delayed
       // response can consume the new booking. Recheck holds after the HTTP call.
@@ -215,7 +215,6 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
       }
       return (await advanceIssueMonitors(tx, {
         companyId: issue.companyId, waitingIssueId: issue.id, names: [event.name], message: event.message,
-        checkEnded: event.checkEnded,
       })) > 0;
     }).catch(() => {
       // A rejected event, sighting or queue update belongs to this timer
@@ -232,7 +231,7 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
     const { name } = wait.watch;
     const message = eventLine(wait, answer);
     if (message) {
-      if (await save(row, { name, message, checkEnded: answer.kind === "done" })) active.delete(state.booking);
+      if (await save(row, { name, message })) active.delete(state.booking);
     } else if (answer.kind === "running" && !wait.seen) {
       state.seen.push(name);
       await save(row);

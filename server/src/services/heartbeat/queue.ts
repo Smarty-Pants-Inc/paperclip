@@ -4812,13 +4812,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     delete contextSnapshot.primaryAgentLinkResponsibleUserId;
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
-    // Only the scheduler's claimed timer can bring a check back. Strip caller
-    // fields before saving, deferring or merging a wake into a waiting run.
-    if (!opts.issueStateGuard?.monitorWakeRequestedAt || opts.requestedByActorType !== "system" ||
-        opts.requestedByActorId !== "heartbeat_scheduler" || reason !== "issue_monitor_due" || source !== "automation") {
-      delete contextSnapshot.monitorCheckEnded;
-      if (payload) delete payload.monitorCheckEnded;
-    }
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {

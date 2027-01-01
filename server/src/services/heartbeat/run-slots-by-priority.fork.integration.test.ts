@@ -1303,37 +1303,6 @@ describe("a free place goes to the most important waiting task", () => {
     expect(row!.stalled).toBe(replaced);
   }, 120_000);
 
-  it("keeps a person's place and the oldest tenth ahead of returning checks", async () => {
-    const s = server(11);
-    const oldest = await waits("low"), high = await waits("high");
-    const returns = [];
-    for (let n = 0; n < 9; n++) {
-      const next = await waits("low");
-      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: next.issueId, monitorCheckEnded: true } })
-        .where(eq(heartbeatRuns.id, next.runId));
-      returns.push(next);
-    }
-    const asked = await waits("medium", { asked: "issue_commented" });
-    await s.drain();
-    expect(s.started).toEqual([asked, ...returns.slice(0, 8), oldest, returns[8]!].map(r => r.runId));
-    expect(s.started).not.toContain(high.runId);
-  }, 120_000);
-
-  it("does not replace an older high task when finished checks took their rightful places", async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    const high = await waits("high");
-    for (let n = 0; n < 6; n++) {
-      await waits("medium", { agentId: high.agentId, run: { status: "succeeded", createdAt: new Date(),
-        startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { monitorCheckEnded: true } } });
-    }
-    const stalled = async () => (await db.select({ flag: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-      .from(heartbeatRuns).where(eq(heartbeatRuns.id, high.runId)))[0]!.flag;
-    expect(await stalled()).toBe(false);
-    await db.update(heartbeatRuns).set({ contextSnapshot: { monitorCheckEnded: "true" } }).where(eq(heartbeatRuns.status, "succeeded"));
-    expect(await stalled()).toBe(true);
-  });
-
   it("leaves a run in the line that its agent's more important ones go before, when only the server's own limit is set", async () => {
     const server = await controller("1"), agentId = await agent(), low = await waits("low", { agentId });
     for (let n = 0; n < 6; n++) {
