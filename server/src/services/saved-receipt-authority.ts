@@ -1,7 +1,7 @@
-import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper, ne } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { latestPress, micros, stopPress } from "./person-stop-clock.js";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db, agents, statusDecisions } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";

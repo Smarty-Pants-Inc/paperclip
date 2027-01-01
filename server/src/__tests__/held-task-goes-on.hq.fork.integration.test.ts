@@ -2,13 +2,13 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql, type SQL } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -191,6 +191,9 @@ describe("a task on hold after a failed setup", () => {
       await heartbeat.drainActiveRunExecutions();
       return check;
     };
+    /** On this line the order of starts is read from a run's claim as well, so it grows older with its run. */
+    const ageClaims = (back: SQL) => db.update(nativeRunFinalizations).set({ createdAt: sql`${nativeRunFinalizations.createdAt} ${back}` })
+      .where(eq(nativeRunFinalizations.companyId, companyId));
     /** The hold is `minutes` old: its times and those of every record so far move back. */
     const age = async (minutes: number) => {
       const back = sql`- make_interval(mins => ${minutes})`;
@@ -205,6 +208,7 @@ describe("a task on hold after a failed setup", () => {
       const back = sql`- make_interval(mins => ${minutes})`;
       await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, startedAt: sql`${heartbeatRuns.startedAt} ${back}`,
         finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` }).where(eq(heartbeatRuns.companyId, companyId));
+      await ageClaims(back);
     };
     /** Who named Blocked since the hold, in order. */
     const blockedRecords = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),

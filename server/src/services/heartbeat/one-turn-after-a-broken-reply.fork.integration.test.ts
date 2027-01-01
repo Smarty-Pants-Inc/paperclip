@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import express from "express";
 import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
   heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
@@ -224,6 +224,10 @@ describe("next chat turn after an interrupted reply", () => {
   }
 
 
+  // No server works beside this test. With its scheduler off, a run that ends sends the follow-ups off itself that a server's worker would send.
+  beforeEach(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", "false"); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   type Chat = Awaited<ReturnType<typeof chat>>;
   const combined = [["ALPHA"], ["ALPHA", "BETA"]];
   async function broken(read = true, third = false, provider: "codex" | "pi_rpc" = "codex") {
@@ -413,12 +417,12 @@ describe("next chat turn after an interrupted reply", () => {
     expect((await f.runs())[1]!.retryOfRunId).toBe(f.turns[0]!.id);
   }, 60_000);
 
-  it("leaves each unanswered steer on its own after a successful turn", async () => {
+  it("brings the unanswered steers together, without the answered opening, after a successful turn", async () => {
     const f = await chat();
     await f.join(0, "BETA", false);
     await f.join(0, "LIME", false);
     (await f.turn(0)).finish("reply");
-    expect(await f.drain()).toEqual([["ALPHA"], ["BETA"], ["LIME"]]);
+    expect(await f.drain()).toEqual([["ALPHA"], ["BETA", "LIME"]]);
   }, 60_000);
 
   it("does not put an inbound message on the shared request", async () => {
@@ -433,7 +437,7 @@ describe("next chat turn after an interrupted reply", () => {
     expect(starts).toContainEqual(["AUTO"]);
   }, 60_000);
 
-  it("keeps AUTO if one of the steers has no runnable request", async () => {
+  it("brings a steer whose own request is gone along with the others", async () => {
     const f = await chat();
     await f.join(0, "BETA");
     const id = await f.join(0, "LIME");
@@ -441,8 +445,8 @@ describe("next chat turn after an interrupted reply", () => {
       .where(eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + id));
     (await f.turn(0)).finish("break");
     const starts = await f.drain();
-    expect(starts).toContainEqual(["AUTO"]);
-    expect(starts.slice(1).flat()).toContain("BETA");
+    // On this line everything of one person goes onto one request, so this message needs none of its own.
+    expect(starts).toEqual([["ALPHA"], ["ALPHA", "BETA", "LIME"]]);
   }, 60_000);
 
   it("another person's message cannot enter the chat", async () => {

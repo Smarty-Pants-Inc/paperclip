@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { textAsUuid } from "../database-id-filter.js";
 import { nativeTurnWorkSql } from "./pre-dispatch-execution-evidence.js";
@@ -103,6 +103,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
   // alone doesn't mean the answering run ever saw this question.
   const retry = typeof only === "object" ? only : null;
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+  const reportNames = reportRunNamesSql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`, agentId: sql`answer_run.agent_id`,
+    status: sql`answer_run.status`, resultJson: sql`answer_run.result_json`, issueId: sql`person.issue_id` }, sql`person.id`);
   const openedRun = runOpenedWith(sql`person.id::text`);
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
@@ -145,8 +147,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             -- A message that joined the report's turn needs no such receipt: the checks below ask whether the reply names it.
             and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed'
               or answer_run.result_json->'queuedSteeringAcknowledgements'->(person.id::text)->>'status' = 'acknowledged'
-              or ${reportRunNamesSql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`, agentId: sql`answer_run.agent_id`,
-                status: sql`answer_run.status`, resultJson: sql`answer_run.result_json`, issueId: sql`person.issue_id` }, sql`person.id`)}
+              or ${reportNames}
               or exists (
               select 1 from chat_completion_deliveries answered
               where answered.company_id = person.company_id and answered.target_run_id = answer_run.id
@@ -159,6 +160,10 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
               answer_run.context_snapshot->>'taskId') = reply.issue_id::text
             and (case
+              -- A report run has no message of its own that opened it. The person's message which its first turn took is answered by
+              -- the one reply that a message joining later asked for, too.
+              when answer_run.context_snapshot->>'wakeReason' = 'chat_task_completed' and reply.author_agent_id = answer_run.agent_id
+                and ${reportNames} then true
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
               when ${openedRun}

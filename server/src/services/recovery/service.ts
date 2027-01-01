@@ -60,8 +60,7 @@ import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review
 import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
-import { isNativeWorkspaceExportRepairCause, readRunFailureCause } from "@paperclipai/shared";
-import { textAsUuid } from "../../database-id-filter.js";
+import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";

@@ -375,7 +375,7 @@ if (process.argv[2] === "--report-server") {
       expect(owed!.status).not.toBe("delivered");
     }, 120_000);
 
-    it("a report whose task is opened again holds no later turn behind the message it gave back", async () => {
+    it("a report whose task is opened again answers the message that joined it, and holds no later turn", async () => {
       const taskId = randomUUID(), delivery = randomUUID(), finish = hold(0);
       await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
       await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
@@ -388,7 +388,10 @@ if (process.argv[2] === "--report-server") {
       // The report's text is refused from here on: the turn never gets a saved answer of its own.
       await issueService(db).update(taskId, { status: "todo" });
       finish();
-      expect(await settled()).toEqual([["", words[0]], [words[0]]]);
+      // On this line the reply is posted all the same, with a line under it that the task is open again. So the message is answered.
+      expect(await settled()).toEqual([["", words[0]]]);
+      expect((await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(issueComments.createdAt)).map(comment => comment.authorType))
+        .toEqual(["user", "agent", "system"]);
       // The recovery worker's later pass over that turn, as it can come right after the message was given back.
       await ensureSteeredWakeRelease(db, { companyId, runId: report.run });
       await owner!.heartbeat.resumeDeferredExecutionReceipts({ companyId });

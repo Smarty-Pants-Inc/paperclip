@@ -106,24 +106,24 @@ describeEmbeddedPostgres("a start that breaks off before it has a Runner", () =>
     else await t.say(WORDS);
     expect((await t.drain())[1]!.error).toContain(words);
     breaks = false;
-    // Only the first try meets the silent provider, and asks it three times. The run's own further tries are refused, and none launches a Runner.
-    await expect.poll(async () => {
-      const run = (await pass())[1]!, [claim] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
-      if (claim!.phase === "retryable_failure") expect(await folderIsLetGo(run.id), "the run's next try is still due").toBe(false);
-      return run;
-    }, { timeout: 120_000, interval: 100 })
-      .toMatchObject({ status: "failed", error: "runner_state_identity_mismatch: authority_indeterminate", nativeSessionId: first.nativeSessionId });
-    expect({ asked, launches }, "no Runner was launched").toEqual({ asked: 3, launches: 0 });
+    // Only the first try meets the silent provider, and asks it three times. On this line the run's own next try launches a Runner, and
+    // the same run answers. Until then nobody may take the folder.
     if (again) await t.say(NEXT);
     let minutes = 0;
-    await expect.poll(async () => { await pass(Math.min(++minutes, 20)); return t.heard(again ? NEXT : WORDS); }, { timeout: 240_000, interval: 250 }).toBe(1);
+    await expect.poll(async () => {
+      const run = (await pass(Math.min(++minutes, 20)))[1]!, [claim] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+      if (claim?.phase === "retryable_failure") expect(await folderIsLetGo(run.id), "the run's next try is still due").toBe(false);
+      return t.heard(again ? NEXT : WORDS);
+    }, { timeout: 240_000, interval: 250 }).toBe(1);
     expect(await t.heard(WORDS), "heard once").toBe(1);
     const runs = await t.drain();
-    expect(runs.map(run => run.status), "one start more, and it is the one that answers").toEqual(["succeeded", "failed", "succeeded"]);
-    expect(runs[2]!.nativeSessionId).toBe(first.nativeSessionId);
+    expect({ asked, launches }, "one Runner").toEqual({ asked: 3, launches: 1 });
+    expect(runs.map(run => run.status), "the same start answers").toEqual(["succeeded", "succeeded"]);
+    expect(new Set(runs.map(run => run.nativeSessionId))).toEqual(new Set([first.nativeSessionId]));
     const [opened, ...later] = await t.opens();
-    expect(later, "the same conversation goes on").toEqual([{ event: "resume", thread: opened!.thread }]);
-    expect((await t.turns()).map(turn => turn.before), "the second turn knows the first").toEqual([0, 1]);
+    expect(later.length).toBeGreaterThan(0);
+    expect(later, "the same conversation goes on").toEqual(later.map(() => ({ event: "resume", thread: opened!.thread })));
+    expect((await t.turns()).map(turn => turn.before), "each turn knows the ones before").toEqual([0, 1]);
     expect(t.boxes.size, "in the same sandbox").toBe(1);
   }, 600_000);
 
@@ -192,7 +192,8 @@ describeEmbeddedPostgres("a start that breaks off before it has a Runner", () =>
       await t.say(WORDS);
       await t.drain();
       breaks = false;
-      await expect.poll(async () => (await pass())[1]!.error, { timeout: 120_000, interval: 100 }).toBe("runner_state_identity_mismatch: authority_indeterminate");
+      await expect.poll(async () => (await pass())[1]!.status, { timeout: 120_000, interval: 250, message: "the same run's next try answers" }).toBe("succeeded");
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
     } else {
       breaks = false;
       await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
@@ -207,14 +208,13 @@ describeEmbeddedPostgres("a start that breaks off before it has a Runner", () =>
     let minutes = 0;
     await expect.poll(async () => { await pass(Math.min(++minutes, 20)); return t.heard(NEXT); }, { timeout: 240_000, interval: 250 }).toBe(1);
     const runs = await t.drain();
-    // HQ's rule for every start that fell: only the person it acted for gets its conversation by writing. Another person's words
-    // begin a new one, unless the server's own recovery had already taken the task up again. After a good turn, all go on.
-    const last = runs.at(-1)!, byWords = after === "such a start" && last.contextSnapshot?.explicitUserContinuation != null;
+    // On this line such a start answers by itself at its next try. So another person's words follow a good turn in both cases.
+    const last = runs.at(-1)!;
     expect(last.responsibleUserId, "the run acts for the one who wrote").toBe(another);
-    expect(last.nativeSessionId === first.nativeSessionId).toBe(!byWords);
+    expect(last.nativeSessionId === first.nativeSessionId).toBe(true);
     const [opened, ...later] = await t.opens();
-    expect(later).toEqual([byWords ? { event: "start", thread: expect.not.stringMatching(opened!.thread) } : { event: "resume", thread: opened!.thread }]);
-    expect((await t.turns()).map(turn => turn.before)).toEqual([0, byWords ? 0 : 1]);
+    expect(later).toEqual(later.map(() => ({ event: "resume", thread: opened!.thread })));
+    expect((await t.turns()).map(turn => turn.before)).toEqual(after === "such a start" ? [0, 1, 2] : [0, 1]);
     expect(await t.heard(NEXT), "heard once").toBe(1);
   }, 600_000);
 });
