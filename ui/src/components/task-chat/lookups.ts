@@ -139,7 +139,7 @@ export function linkLookups(items: TaskChatItem[]): TaskChatItem[] {
   return items.map(item => {
     if (!isCall(item)) return item;
     const shown = partOf.get(item);
-    if (shown) return { ...item, partOfLookup: shown.id };
+    if (shown) return { ...item, partOfLookup: shown.id, lookup: lookups.get(shown)! };
     const lookup = lookups.get(item);
     return lookup ? { ...item, lookup } : item;
   });

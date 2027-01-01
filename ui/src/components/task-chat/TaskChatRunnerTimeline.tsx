@@ -4,7 +4,7 @@ import { useNativeRunReasoning } from "@/components/transcript/useNativeRunReaso
 import { useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { Terminal } from "lucide-react";
-import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity, foldReadRuns, HistoryRows, shownActivities } from "./TaskChatRunnerActivityGroup";
+import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity, foldReadRuns, foldShownActivities, HistoryRows } from "./TaskChatRunnerActivityGroup";
 import { TaskChatExpansionState, ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { taskChatAuthoredEventSeq } from "./TaskChatAnswerPlacement";
@@ -190,6 +190,7 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
   const fold = completed && Boolean(label);
   const single = names.length === 1 || (!names.length && activities.length === 1);
   const historyMessage = history?.message;
+  const drawn = new Map(foldShownActivities(activities, full).map(item => [item.id, item]));
   if (!rows.length && !fold) return null;
   return (
     <div className="flex min-w-0 flex-col gap-2" data-testid="task-chat-turn-timeline" data-work-disclosure={fold ? "" : undefined}>
@@ -207,7 +208,7 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
             {(fold || inlineFragment) && row.kind === "activity_phase" ? <>
               {row.interstitial && <TaskChatMessageBody item={row.interstitial} testId="task-chat-phase-interstitial" />}
               {expanded && (!inlineFragment || row.items.length > 0) && <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
-                {lookupRows(shownActivities(row.items, full)).map(entry => entry.kind === "single"
+                {lookupRows(row.items.flatMap(item => drawn.get(item.id) ?? [])).map(entry => entry.kind === "single"
                   ? <ExpandedActivity key={entry.item.id} item={entry.item} active={false}
                       showDetails={!full && single && (Boolean(callName(entry.item)) || activities.length === 1)} />
                   : <HistoryRows key={entry.items[0]!.id} rows={[entry]} live={() => false} />)}

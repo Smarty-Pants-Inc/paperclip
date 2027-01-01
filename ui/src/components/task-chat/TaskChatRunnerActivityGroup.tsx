@@ -129,6 +129,22 @@ export function shownActivities(activities: Activity[], full: boolean | undefine
 }
 
 /**
+ * Ours: the rows of one fold of a finished reply. A fold's line is named from all its calls, so it must not open to
+ * nothing: when a look-up's row stands in another fold, because words or a thought came between its calls, this fold
+ * shows it too, once.
+ */
+export function foldShownActivities(activities: Activity[], full: boolean | undefined): Activity[] {
+  if (full) return shownActivities(activities, full);
+  const rows = new Set(activities.map((item) => item.id));
+  return shownActivities(activities.map((item) => {
+    const row = "partOfLookup" in item ? item.partOfLookup : undefined;
+    if (!row || rows.has(row)) return item;
+    rows.add(row);
+    return { ...item, partOfLookup: undefined };
+  }), full);
+}
+
+/**
  * Ours: what the live line shows. Calls can run side by side, so the row begun last can be finished while an earlier
  * look-up is still being fetched: that one is what the agent does now.
  */

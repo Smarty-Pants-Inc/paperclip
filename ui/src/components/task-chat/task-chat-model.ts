@@ -299,7 +299,7 @@ export interface TaskChatLookup {
 export interface TaskChatFileCallFacts {
   fileCall?: TaskChatFileCall;
   lookup?: TaskChatLookup;
-  /** This call draws no row of its own: it is part of the look-up shown at this item. */
+  /** This call draws no row of its own: it is part of the look-up shown at this item. It carries that look-up too. */
   partOfLookup?: string;
 }
 
