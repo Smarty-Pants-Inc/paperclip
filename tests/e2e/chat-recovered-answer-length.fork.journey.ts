@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { expect, test, type Page } from "@playwright/test";
-import { json, send } from "./agent-chat.shared";
+import { expect, test, type APIResponse, type Page } from "@playwright/test";
+import { send } from "./agent-chat.shared";
 
 test.setTimeout(240_000);
 // The views below film their own pages; this films the last test's.
@@ -23,6 +23,29 @@ function createSql() {
   const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
   return postgres(config.database.connectionString, { max: 1, onnotice: () => {} });
+}
+
+/** Reads an answer. Playwright's report keeps the title of a check that passes, too, and the error for an answer that
+ * isn't JSON quotes it: so both name only the status, never the answer. */
+async function readAnswer(ok: boolean, status: number, parse: () => Promise<any>) {
+  expect(ok, `status ${status}`).toBe(true);
+  return parse().catch(() => { throw new Error(`The answer with status ${status} could not be read as JSON.`); });
+}
+const json = (response: APIResponse) => readAnswer(response.ok(), response.status(), () => response.json());
+
+/** Sends one request as the agent, with a key made for it. Playwright's own client writes the headers of a failed request
+ * into its error, and a trace keeps every answer. So Node's fetch sends both requests, and the key never leaves here. */
+async function asAgent(page: Page, agentId: string, method: "POST" | "DELETE", url: string,
+  headers: Record<string, string> = {}, data?: unknown) {
+  const { origin } = new URL(page.url());
+  const call = async (method: string, url: string, headers: Record<string, string>, data?: unknown) => {
+    const response = await fetch(origin + url, { method, headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(data), signal: AbortSignal.timeout(30_000) }).catch(() => null);
+    if (!response) throw new Error(`The ${method} request got no answer.`);
+    return readAnswer(response.ok, response.status, () => response.json());
+  };
+  const { token } = await call("POST", `/api/agents/${agentId}/keys`, {}, { name: "test" });
+  return call(method, url, { ...headers, authorization: `Bearer ${token}` }, data);
 }
 
 /**
@@ -131,8 +154,7 @@ async function prepare(page: Page, surface: "chat" | "task") {
       enableNativeRunner: settings.enableNativeRunner === true,
     } }));
   };
-  const agentKey = async () => (await json(await request.post(`/api/agents/${agent.id}/keys`, { data: { name: "test" } }))).token as string;
-  return { companyId: company.id, agentKey, sql, issueLock, issue: () => issue, route, first, replies, announcements, waiters, idle,
+  return { companyId: company.id, agentId: agent.id as string, sql, issueLock, issue: () => issue, route, first, replies, announcements, waiters, idle,
     startSecondTurn, holdEnding, endRun, wakeSettledAt, letRecoverySave, letTurnSave, turnSaved, close };
 }
 
@@ -276,8 +298,7 @@ for (const view of VIEWS) {
         if (view.name === "desktop-chat") {
           // A deleted answer is neither saved nor announced again, also after a later turn has run.
           // Only its author may delete it: the agent, with a key of its own.
-          await json(await page.request.delete(`/api/issues/${turn.issue().id}/comments/${reply.id}`,
-            { headers: { authorization: `Bearer ${await turn.agentKey()}` } }));
+          await asAgent(page, turn.agentId, "DELETE", `/api/issues/${turn.issue().id}/comments/${reply.id}`);
           await send(page, `And the quills. ${ASK}`);
           await expect.poll(async () => (await turn.replies()).length, WAIT).toBe(2);
           await turn.idle();
@@ -406,10 +427,8 @@ test("a waiting turn's report that the agent already wrote as a note is announce
   try {
     const runId = await turn.startSecondTurn(inAnHour());
     await turn.endRun();
-    const note = await json(await page.request.post(`/api/issues/${turn.issue().id}/comments`, {
-      data: { body: WAITING },
-      headers: { authorization: `Bearer ${await turn.agentKey()}`, "x-paperclip-run-id": runId },
-    }));
+    const note = await asAgent(page, turn.agentId, "POST", `/api/issues/${turn.issue().id}/comments`,
+      { "x-paperclip-run-id": runId }, { body: WAITING });
     await turn.letRecoverySave();
     await expect.poll(async () => (await turn.sql`select result_json->'presentationDecision'->>'commentId' as id
       from heartbeat_runs where company_id = ${turn.companyId}::uuid and id = ${runId}`)[0].id, WAIT).toBe(note.id);
