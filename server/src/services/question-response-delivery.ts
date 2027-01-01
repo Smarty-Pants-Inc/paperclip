@@ -602,7 +602,7 @@ async function signalLetGo(tx: Store, rows: DeliveryRow[]) {
       .where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)))
       .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
     if (!wake || await issueTreeControlService(tx as Db).getActivePauseHoldGate(row.companyId, row.issueId)) continue;
-    nameDeferredWakeAtCommit(tx, { companyId: row.companyId, requestId: wake.id });
+    await nameDeferredWakeAtCommit(tx, { companyId: row.companyId, requestId: wake.id });
   }
 }
 

@@ -1,5 +1,5 @@
 import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
-import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { signalDatabaseWorkAtCommit } from "@paperclipai/db/work-signals";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -55,10 +55,10 @@ export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExe
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.deferredExecutionReceipts, hint(scope));
 }
 
-/** Fork: names one saved wake once its transaction has committed, to this server as to the others. The signal above also tells this
- * server's own queue after a rollback, and a look at a wake whose change never happened can use it up. */
-export function nameDeferredWakeAtCommit(tx: object, scope: { companyId: string; requestId: string }) {
-  publishDatabaseWorkSettled(tx, DELIVERY_QUEUES.deferredExecutionReceipts, hint({ ...scope, immediate: true }));
+/** Fork: names one saved wake once its transaction has committed, to this server as to the others, also when the COMMIT's reply is lost.
+ * The signal above names it to this server's own queue after a rollback too, and a look at a wake whose change never happened can use it up. */
+export async function nameDeferredWakeAtCommit(tx: object, scope: { companyId: string; requestId: string }) {
+  await signalDatabaseWorkAtCommit(tx, DELIVERY_QUEUES.deferredExecutionReceipts, hint({ ...scope, immediate: true }));
 }
 
 /** The last gate holding one issue's saved wakes cleared (its run reached a
@@ -71,7 +71,7 @@ export async function notifyDeferredWakesForIssue(tx: object, scope: { companyId
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
   )).limit(25);
   for (const wake of wakes) {
-    if (atCommit) nameDeferredWakeAtCommit(tx, { companyId: scope.companyId, requestId: wake.id });
+    if (atCommit) await nameDeferredWakeAtCommit(tx, { companyId: scope.companyId, requestId: wake.id });
     else await notifyDeferredExecutionWork(tx, { companyId: scope.companyId, requestId: wake.id, immediate: true });
   }
 }

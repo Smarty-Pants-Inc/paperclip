@@ -10,9 +10,10 @@ import {
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
   issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
-import { DATABASE_WORK_CHANNEL, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, databaseWorkPending, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "../vendor/paperclip-runner/index.js";
+import { breakingDatabase, type Break } from "./helpers/breaking-database.fork.js";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
 import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
@@ -2391,6 +2392,17 @@ describe("an answer that the server lets go", () => {
     await new Promise((resolve, reject) => { other.once("message", resolve); void gone.then(() => reject(new Error("The other server ended"))); });
   }
 
+  /** This server's connections can break from here on. Returns how to lose the one that a step's COMMIT goes over. */
+  async function onBreakingConnections() {
+    const direct = db, breaking = await breakingDatabase(database.connectionString);
+    db = createDb(breaking.url);
+    ends.push(async () => { await db.$client.end({ timeout: 5 }); await breaking.stop(); db = direct; });
+    return (when: Break, step: (tx: Db) => Promise<unknown>) => db.transaction(async tx => {
+      await step(tx as unknown as Db);
+      await breaking.breakAt(tx, when);
+    });
+  }
+
   /** An answer is with a live turn, and its own wake is still saved. Then a pause or the person's Stop ends that turn before the model has read
    * the answer. A pause is over again by now, unless it goes on. The answer comes back in one of two ways:
    * `handed back`: by the provider. The person had pressed Steer on it, and its receipt was written down after the run had ended.
@@ -2466,7 +2478,10 @@ describe("an answer that the server lets go", () => {
     const nothingBegins = async () => {
       for (const until = Date.now() + 10_000; Date.now() < until; await new Promise(resolve => setTimeout(resolve, 250))) expect(await begun()).toEqual([]);
     };
-    return { ...scope, agentId, userId, holdId: hold.id, wakeId: wake.id, delivery, ownWake, answerBegan, nothingBegins, comeBack: handedBack ? providerHandsBack : runEnds };
+    /** A message that the provider hands back beside the answer. */
+    const message = async () => (await db.insert(issueComments).values({ ...scope, authorType: "user", authorUserId: userId, body: "And one more thing" })
+      .returning()).map(comment => comment.id);
+    return { ...scope, agentId, userId, message, holdId: hold.id, wakeId: wake.id, delivery, ownWake, answerBegan, nothingBegins, comeBack: handedBack ? providerHandsBack : runEnds };
   }
 
   it.each([
@@ -2490,20 +2505,23 @@ describe("an answer that the server lets go", () => {
     { word: "MACADAMIA", comesBack: "handed back", where: "this server", undone: "by the server" },
     { word: "MEDLAR", comesBack: "handed back", where: "this server", undone: "by PostgreSQL at the COMMIT" },
     { word: "NUTMEG", comesBack: "handed back", where: "this server", undone: "by the server, a message with it" },
+    { word: "ROWAN", comesBack: "handed back", where: "this server", undone: "by a connection lost before the COMMIT" },
   ] as const)("signals nothing and starts nothing when its transaction is rolled back ($comesBack, $where, $undone)", async ({ word, comesBack, where, undone }) => {
+    const losing = undone === "by a connection lost before the COMMIT" ? await onBreakingConnections() : null;
     await serverAtWork(where);
     const heard: string[] = [], listener = createDb(database.connectionString, { maxConnections: 1 });
     ends.push(() => listener.$client.end({ timeout: 5 }),
       subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, (_event, hints) => { heard.push(...hints ?? []); }));
     await listener.$client.listen(DATABASE_WORK_CHANNEL, payload => { heard.push(payload); });
     const f = await inTurn(word, comesBack), named = () => heard.filter(payload => payload.includes(f.wakeId));
-    const messages = undone === "by the server, a message with it" ? (await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId,
-      body: "And one more thing" }).returning()).map(message => message.id) : [];
+    const messages = undone === "by the server, a message with it" ? await f.message() : [];
     if (undone === "by PostgreSQL at the COMMIT") {
       await db.execute(sql.raw(`create function refuse_commit() returns trigger language plpgsql as $$ begin raise exception 'refused at the commit'; end $$;
         create constraint trigger refuse_commit after update on issue_question_response_deliveries deferrable initially deferred for each row execute function refuse_commit()`));
       await expect(f.comeBack()).rejects.toMatchObject({ message: expect.stringContaining("refused at the commit") });
       await db.execute(sql.raw("drop function refuse_commit() cascade"));
+    } else if (losing) {
+      await expect(losing("before the COMMIT", tx => f.comeBack(tx))).rejects.toThrow();
     } else {
       await expect(db.transaction(async tx => {
         await f.comeBack(tx as unknown as Db, messages);
@@ -2514,10 +2532,30 @@ describe("an answer that the server lets go", () => {
     await f.nothingBegins();
     expect(await f.delivery()).toMatchObject({ status: "reserved" });
     expect(named()).toEqual([]);
+    if (where === "this server") expect(databaseWorkPending(db, DELIVERY_QUEUES.deferredExecutionReceipts)).toBe(false);
     // The same step, kept this time. A server that has just looked at this wake looks again after 30 seconds at most.
     await f.comeBack(db, messages);
     await f.answerBegan(45_000);
     expect(named()).not.toEqual([]);
+  }, 180_000);
+
+  it.each([
+    { word: "OLIVE", comesBack: "handed back", beside: "alone" },
+    { word: "PLUM", comesBack: "run ends", beside: "alone" },
+    { word: "QUINCE", comesBack: "handed back", beside: "with a message" },
+  ] as const)("starts its agent once when the COMMIT went through and only its reply was lost ($comesBack, $beside)", async ({ word, comesBack, beside }) => {
+    const losing = await onBreakingConnections();
+    await serverAtWork("this server");
+    const f = await inTurn(word, comesBack), messages = beside === "with a message" ? await f.message() : [];
+    await expect(losing("after the COMMIT", tx => f.comeBack(tx, messages))).rejects.toThrow();
+    expect(await f.delivery()).toMatchObject({ status: "fallback_queued", heldAt: null, targetRunId: null });
+    await f.answerBegan();
+    expect((await f.ownWake()).runId).toBeTruthy();
+    expect(databaseWorkPending(db, DELIVERY_QUEUES.deferredExecutionReceipts)).toBe(false);
+    // The server was told that the step failed, so it takes it once more. That starts nothing else.
+    if (comesBack === "handed back") await f.comeBack(db, messages);
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+    await f.answerBegan();
   }, 180_000);
 
   it.each([
