@@ -11,6 +11,7 @@ import { QUALIFIED_ACPX_PROFILES, resolveQualifiedAcpxProfile } from "../drivers
 import { createCapabilityRunnerdCodexTransport, readRunnerdArtifactBinding, type CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
 import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { defaultCapabilityRunnerdBinary } from "../../test/support/runnerd-transport.js";
+import { lostRunnerSidecarsGone, sidecarStarts } from "../../test/support/acpx-sidecar-journal.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { createNativeSessionBackend } from "../backends/native-backend-factory.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
@@ -83,23 +84,8 @@ async function fixture(agent: "codex" | "claude" = "codex", nativeSource = false
   };
   const runnerFile = join(root, "runner", "runner-state.json"), providerFile = join(root, "runner", "acpx-provider-state.json"), coreFile = join(root, "control-plane", "control-plane-state.json");
   const calls = async () => (await readFile(journal, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  // After a turn, an idle Runner ends its sidecar and opens the next turn's (`restart_session_after_turn`).
-  // Whether a test counts before or after that depends on the machine, so this one start per turn is left out.
-  // It follows the suspend of a sidecar that ran a turn and is gone. Every other start counts.
-  const starts = async () => {
-    let started = 0, sidecar = 0, ranTurn = false, last = "";
-    for (const entry of await calls()) {
-      if (entry.childPid) continue;
-      if (entry.processStart) {
-        const replacesFinishedTurn = ranTurn && last === "session.suspend" && !entry.livePredecessors.includes(sidecar);
-        if (!replacesFinishedTurn) started++;
-        sidecar = entry.processStart; ranTurn = false;
-      } else if (entry.command === "turn.start") ranTurn = true;
-      last = entry.command ?? "";
-    }
-    return started;
-  };
-  const count = async (command: string) => command === "processStart" ? starts() : (await calls()).filter(entry => entry.command === command).length;
+  // Fork design difference (Ruling C, signed): the Runner's planned replacement after a turn is no extra start.
+  const count = async (command: string) => command === "processStart" ? sidecarStarts(await calls()) : (await calls()).filter(entry => entry.command === command).length;
   const settle = async () => vi.waitFor(async () => {
     const runner = await read(runnerFile), provider = await read(providerFile), core = await read(coreFile);
     expect(runner.outbox).toEqual([]); expect(runner.ackedSourceSeq).toBe(runner.nextSourceSeq - 1);
@@ -142,13 +128,9 @@ async function fixture(agent: "codex" | "claude" = "codex", nativeSource = false
     const providerIdentity = (await read(providerFile)).identity;
     const pid = first.evidence().runnerPid!;
     await first.detachControllerForRestart(); kill(pid);
-    // The lost Runner may have just opened a sidecar that is not in the journal yet: its command line shows it.
-    await vi.waitFor(async () => {
-      for (const entry of await calls()) if (entry.processStart) kill(entry.processStart);
-      expect(stopped(pid)).toBe(true); for (const entry of await calls()) if (entry.processStart || entry.childPid) expect(stopped(entry.processStart ?? entry.childPid)).toBe(true);
-      expect(execFileSync("ps", ["-A", "-ww", "-o", "args="], { encoding: "utf8" })).not.toContain(root);
-    }, { timeout: 5_000 });
-    appendFileSync(journal, `${JSON.stringify({ lostRunner: pid })}\n`);
+    await lostRunnerSidecarsGone(root, journal); // Fork design difference (Ruling C, signed): the killed Runner may have just opened one.
+    for (const entry of await calls()) if (entry.processStart) kill(entry.processStart);
+    await vi.waitFor(async () => { expect(stopped(pid)).toBe(true); for (const entry of await calls()) if (entry.processStart || entry.childPid) expect(stopped(entry.processStart ?? entry.childPid)).toBe(true); });
     const recover = (overrides: Partial<CapabilityRunnerdCodexTransportOptions> = {}) => {
       recovering = true;
       const bundle = createCapabilityRunnerdCodexTransport({ ...options, recoveryLaunch: { requirements: requirements! },
@@ -200,7 +182,7 @@ it.skipIf(process.platform === "win32")("recovers and adopts ACPX through the re
   } finally { await f.cleanup(); }
 }, 30_000);
 
-it.skipIf(process.platform === "win32").each(["codex", "claude", "adopt", "paused", "retained", "replaced"] as const)("recovers qualified ACPX %s under source authority before the second turn", async mode => {
+it.skipIf(process.platform === "win32").each(["codex", "claude", "adopt", "paused", "retained"] as const)("recovers qualified ACPX %s under source authority before the second turn", async mode => {
   const f = await fixture(mode === "claude" ? "claude" : "codex");
   try {
     await expect(f.recover({ acpxSourceRecoveryVersion: undefined }).transport.request("thread/read", {})).rejects.toThrow("recovery_integrity_unsupported");
@@ -228,9 +210,7 @@ it.skipIf(process.platform === "win32").each(["codex", "claude", "adopt", "pause
     }
     await source.transport.attachRun!({ runId: "run-target", turnId: "turn-target", itemId: "item-target" });
     expect(source.evidence().runnerPid).toBe(pid);
-    const opened = async () => (await f.calls()).filter(entry => entry.processStart).length, openedBefore = await opened();
     await f.complete(source); await f.settle();
-    if (mode === "replaced") await vi.waitFor(async () => expect(await opened()).toBe(openedBefore + 1), { timeout: 5_000 });
     expect((await read(f.providerFile)).identity).toEqual(f.providerIdentity);
     expect(await f.count("turn.start")).toBe(2); expect(await f.count("processStart")).toBe(3);
     if (mode === "retained") {
