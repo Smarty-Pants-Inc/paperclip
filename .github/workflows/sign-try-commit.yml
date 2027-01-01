@@ -1,0 +1,49 @@
+# Two tiny made-up images, built and signed in one run. "own" names the commit that this run stands on, "other" names the one before it. Only to try a signature check.
+name: Try the image signature with two commits
+on:
+  push:
+    branches: [ci/sign-try-commit]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      own: ${{ steps.build.outputs.own }}
+      other: ${{ steps.build.outputs.other }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: build
+        name: Build both, and start each once
+        run: |
+          for one in "own $(git rev-parse HEAD)" "other $(git rev-parse HEAD^)"; do
+            read -r name commit <<< "$one"
+            digest=$(python3 tiny_image.py "$commit" "$name.tar")
+            docker load -q -i "$name.tar"
+            docker run --rm --network none "made-up.invalid/tiny:${commit:0:12}" | grep -x "PAPERCLIP_BUILD_COMMIT=$commit"
+            echo "$name: $digest, file $(sha256sum "$name.tar" | cut -d' ' -f1)"
+            echo "$name=$digest" >> "$GITHUB_OUTPUT"
+          done
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Sign the image that names this run's commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ github.repository }}
+          subject-digest: ${{ needs.build.outputs.own }}
+      - name: Sign the image that names another commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ github.repository }}
+          subject-digest: ${{ needs.build.outputs.other }}
