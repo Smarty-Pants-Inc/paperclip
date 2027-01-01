@@ -21,8 +21,8 @@ const newAgent = async (db: Db, companyId: string, patch: Partial<typeof agents.
   name: randomUUID(), role: "engineer", status: "idle", adapterType: "process", adapterConfig: { command: "true" },
   runtimeConfig: { heartbeat: { maxConcurrentRuns: 9 } }, ...patch }).returning())[0]!.id;
 /** A run of a task of its own that has waited for so many minutes. */
-async function waits(db: Db, companyId: string, minutes: number, o: { agentId?: string; priority?: Priority; run?: object } = {}) {
-  const agentId = o.agentId ?? await newAgent(db, companyId), issueId = randomUUID(), runId = randomUUID();
+async function waits(db: Db, companyId: string, minutes: number, o: { agentId?: string; runId?: string; priority?: Priority; run?: object } = {}) {
+  const agentId = o.agentId ?? await newAgent(db, companyId), issueId = randomUUID(), runId = o.runId ?? randomUUID();
   await db.insert(issues).values({ companyId, id: issueId, title: "Task", status: "todo", priority: o.priority ?? "medium", assigneeAgentId: agentId });
   await db.insert(heartbeatRuns).values({ companyId, agentId, id: runId, issueId, status: "queued", invocationSource: "automation", triggerDetail: "system",
     createdAt: ago(minutes), contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" }, ...o.run });
@@ -286,19 +286,31 @@ describe("since when a run counts as waiting", () => {
     expect(await tenth()).toBe(old.runId);
   });
 
+  const LEFT = [false, "ok", "queued"], REPLACED = [true, "replaced_stalled_run", "cancelled"];
+  /** Asks the sweep about a run that waits while only the server's own number limits the starts: whether it is stalled, what the
+   * server's own check does, which starts nothing here itself, and what then becomes of the run. */
+  async function sweeps(waiting: { issueId: string; runId: string }) {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", undefined);
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
+    await person();
+    await db.insert(companyMemberships).values({ companyId: company, principalType: "user", principalId: PERSON, status: "active", membershipRole: "operator" });
+    await db.update(issues).set({ status: "in_progress", responsibleUserId: PERSON }).where(eq(issues.id, waiting.issueId));
+    const service = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    return async () => {
+      const [asked] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) }).from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.runId));
+      const outcome = (await service.checkAssignedWorkInvariant({ companyId: company, issueId: waiting.issueId }))?.outcome;
+      return [asked!.stalled, outcome, (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.runId)))[0]!.status];
+    };
+  }
+
   const asked = (run: { issueId: string }) => request(run, { requestedByActorType: "user", requestedByActorId: PERSON }, 300);
   it.each<[string, (run: { issueId: string; agentId: string }) => Promise<unknown>]>([
     ["had waited longer", run => earlier(run, 600, 569)],
     ["a person had asked for", async run => earlier(run, 300, 1, { wakeupRequestId: await asked(run) })],
     ["had got no computer", run => earlier(run, 300, 1, { errorCode: "environment_provider_unavailable" })],
   ])("leaves a waiting run in the line when starts came back and went before it that %s", async (_why, fell) => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", undefined);
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    await person();
-    await db.insert(companyMemberships).values({ companyId: company, principalType: "user", principalId: PERSON, status: "active", membershipRole: "operator" });
-    const waiting = await waits(db, company, 200, { agentId: busy }), cameBack: Awaited<ReturnType<typeof waits>>[] = [];
-    await db.update(issues).set({ status: "in_progress", responsibleUserId: PERSON }).where(eq(issues.id, waiting.issueId));
+    const waiting = await waits(db, company, 200, { agentId: busy }), cameBack: Awaited<ReturnType<typeof waits>>[] = [], sweep = await sweeps(waiting);
     for (let n = 0; n < 5; n++) {
       const run = await waits(db, company, 30, { agentId: busy });
       await fell(run);
@@ -309,15 +321,52 @@ describe("since when a run counts as waiting", () => {
     expect(order.at(-1)).toBe(waiting.runId);
     for (const [n, run] of cameBack.entries()) await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: ago(20 - n), finishedAt: ago(20 - n) })
       .where(eq(heartbeatRuns.id, run.runId));
-    const stalled = async () => (await db.select({ is: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, waiting.runId)))[0]!.is;
-    // The server's own check, which starts nothing here itself.
-    const service = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-    const check = async () => (await service.checkAssignedWorkInvariant({ companyId: company, issueId: waiting.issueId }))?.outcome;
-    const status = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.runId)))[0]!.status;
-    expect([await stalled(), await check(), await status()]).toEqual([false, "ok", "queued"]);
+    expect(await sweep()).toEqual(LEFT);
     // Had they been new, they would have passed it over, and it gets a new run.
     await db.delete(heartbeatRuns).where(sql`${inArray(heartbeatRuns.issueId, cameBack.map(run => run.issueId))} and ${heartbeatRuns.status} = 'failed'`);
-    expect([await stalled(), await check(), await status()]).toEqual([true, "replaced_stalled_run", "cancelled"]);
+    expect(await sweep()).toEqual(REPLACED);
   }, 60_000);
+
+  // The sweep asks long after the starts, so it has to see the line as it was at each of them, down to its last rule. Five went
+  // before a run that has waited 200 minutes; it gets a new one only when none of the five stood before it.
+  type Waits = Awaited<ReturnType<typeof waits>>;
+  const OWN_ID = "80000000-0000-4000-8000-000000000000", NO_COMPUTER = { errorCode: "environment_provider_unavailable" };
+  const first = () => `0${randomUUID().slice(1)}`, last = () => `f${randomUUID().slice(1)}`;
+  it.each<[string, number, (n: number, at: (minutes: number, ms?: number) => Date) => Promise<Waits>, ((run: Waits, n: number, waiting: Waits) => Promise<unknown>)?]>([
+    ["with the time of a start that fell, all have waited exactly as long, and their IDs come first", 5, (n, at) => cameBackAt(n, at, 0, first())],
+    ["one has waited exactly as long, and its ID comes first", 1, (n, at) => n < 4 ? isNew(at) : cameBackAt(n, at, 0, first())],
+    ["one has waited exactly as long, and its ID comes last", 0, (n, at) => n < 4 ? isNew(at) : cameBackAt(n, at, 0, last())],
+    ["one has waited a millisecond longer", 1, (n, at) => n < 4 ? isNew(at) : cameBackAt(n, at, -1, last())],
+    ["one has waited a millisecond less", 0, (n, at) => n < 4 ? isNew(at) : cameBackAt(n, at, 1, first())],
+    ["a younger start of each one's task had got no computer", 5, async n => {
+      const run = await waits(db, company, 180 - n, { agentId: busy });
+      await earlier(run, 170 - n, 2, NO_COMPUTER);
+      return run;
+    }],
+    ["a younger start of each one's task got no computer only later", 0, n => waits(db, company, 180 - n, { agentId: busy }),
+      (run, n) => earlier(run, 170 - n, 110, NO_COMPUTER)],
+    ["a younger start of its own task got no computer only later", 5, async n => {
+      const run = await waits(db, company, 100, { agentId: busy });
+      await earlier(run, 600 - n, 300);
+      return run;
+    }, (_run, n, waiting) => n ? Promise.resolve() : earlier(waiting, 65, 2, NO_COMPUTER)],
+  ])("sees the line as it was when five went before a waiting run: %s", async (_what, before, comes, later) => {
+    const now = Date.now(), at = (minutes: number, ms = 0) => new Date(now - 60_000 * minutes + ms);
+    const waiting = await waits(db, company, 200, { agentId: busy, runId: OWN_ID, run: { createdAt: at(200) } }), five: Waits[] = [], sweep = await sweeps(waiting);
+    // What its agent has at work began before all this, so only the five count.
+    await db.update(heartbeatRuns).set({ startedAt: at(300) }).where(eq(heartbeatRuns.status, "running"));
+    for (let n = 0; n < 5; n++) five.push(await comes(n, at));
+    expect((await line()).findIndex(run => run.id === waiting.runId)).toBe(before);
+    for (const [n, run] of five.entries()) await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: at(75 - n), finishedAt: at(75 - n) })
+      .where(eq(heartbeatRuns.id, run.runId));
+    for (const [n, run] of five.entries()) await later?.(run, n, waiting);
+    expect(await sweep()).toEqual(before ? LEFT : REPLACED);
+  }, 60_000);
+  const isNew = (at: (minutes: number) => Date) => waits(db, company, 100, { agentId: busy, run: { createdAt: at(100) } });
+  /** It waited 100 minutes and some, fell, and its next try has waited the rest of 200 minutes. */
+  async function cameBackAt(n: number, at: (minutes: number, ms?: number) => Date, ms: number, runId: string) {
+    const run = await waits(db, company, 100, { agentId: busy, runId, run: { createdAt: at(100 - n) } });
+    await earlier(run, 350, 100, { createdAt: at(350, ms), startedAt: at(250 - n), finishedAt: at(250 - n) });
+    return run;
+  }
 });
