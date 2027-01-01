@@ -5,12 +5,13 @@ import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, vi } from "vitest";
-import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
+import { heartbeatRunEvents, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
 import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
 import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
@@ -18,6 +19,7 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { returnedMessageMayStart } from "./crash-start-returned.fork.js";
 import { CRASH_START_OWED_TEXT, withCrashStartWait } from "./crash-start-waiting.fork.js";
 import { completeTerminatedLocalNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
+import { attentionService } from "../attention.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { savedAnswerWait } from "../question-response-delivery.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -48,9 +50,15 @@ const realProcessIt = inParts(nativeTest, 3);
 
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
-  async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace") {
+  async function personIn({ db, companyId }: Pick<Awaited<ReturnType<typeof crash>>, "db" | "companyId">) {
+    const id = randomUUID();
+    await db.insert(authUsers).values({ id, name: "Second", email: `${id}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "admin" });
+    return id;
+  }
+  async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace", asItFalls?: Parameters<typeof crash>[2]) {
     if (fault === "timeout") shortenProviderWait();
-    const t = await crash(fault, during);
+    const t = await crash(fault, during, asItFalls);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
     await t.db.update(agentWakeupRequests).set({ status: "cancelled" }).where(and(ne(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
@@ -99,12 +107,7 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
         expect(retry.accepted).toBe(true);
         await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
       },
-      async person() {
-        const id = randomUUID();
-        await t.db.insert(authUsers).values({ id, name: "Second", email: `${id}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-        await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: id, principalType: "user", status: "active", membershipRole: "admin" });
-        return id;
-      },
+      person: () => personIn(t),
       /** The fall lies this many minutes back. */
       async age(minutes: number) {
         const at = new Date(Date.now() - minutes * 60_000);
@@ -1188,4 +1191,241 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await answered(t, 1);
     expect(await answersIn(t)).toEqual(["new"]);
   }, 240_000);
+
+  /** A person's Stop that reaches this run in the moment in which it falls. */
+  const stopAsItFalls = async (t: Pick<Task, "db">, runId: string, userId: string) => void await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+    || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+  /** The server's own start falls, with this person's Stop on it. The provider works again from the next start on. */
+  async function stoppedFall(t: Task, stopper: string) {
+    t.edits.beforeResume = async execution => {
+      if ((await t.runs()).findIndex(run => run.id === execution.binding.runId) === 2) await stopAsItFalls(t, execution.binding.runId, stopper);
+      else await writeFile(t.mode, "ok");
+    };
+    await t.recover("exit");
+    t.edits.beforeResume = undefined;
+    await writeFile(t.mode, "ok");
+  }
+  /** What these persons find in the Inbox about the task, read as its page reads it. */
+  async function inbox(t: Task, ...people: string[]) {
+    const feeds = await Promise.all([t.owner, ...people].map(userId => attentionService(t.db).list(t.companyId, { userId, view: "all" })));
+    return feeds.flatMap(feed => feed.items).filter(item => item.subject.id === t.issueId || item.subject.metadata?.sourceIssueId === t.issueId).map(item => item.sourceKind);
+  }
+  /** The task as it is after that time: everything of it lies further back, and the server has made its regular passes, also those that look for a task on which nobody works. */
+  async function minutesLater(t: Task, minutes = 25) {
+    for (let passed = 0; passed < minutes; passed += 5) {
+      for (const table of ["issues", "issue_comments", "issue_thread_interactions", "heartbeat_runs", "heartbeat_run_events", "native_run_finalizations", "issue_recovery_actions", "agent_wakeup_requests"]) {
+        const columns = [...await t.db.execute<{ column_name: string }>(sql`select column_name from information_schema.columns
+          where table_schema = 'public' and table_name = ${table} and data_type = 'timestamp with time zone' and is_generated = 'NEVER'`)];
+        await t.db.execute(sql`update ${sql.identifier(table)} set ${sql.join(columns.map(({ column_name: name }) => sql`${sql.identifier(name)} = ${sql.identifier(name)} - interval '5 minutes'`), sql`, `)}
+          where company_id = ${t.companyId}`);
+      }
+      await t.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'` }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+      await t.passes(true, 1);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.promoteDueScheduledRetries(new Date());
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+      await t.drain();
+    }
+  }
+  const openHolds = async (t: Task) => (await t.holds()).filter(hold => hold.status === "active").map(hold => [hold.cause, hold.ownerType]);
+
+  // The Stop ends nothing that others wait for, and the fall is told by its own name. So the answer finds the conversation, and its end closes the hold.
+  realProcessIt.each((["answer to a card", "message"] as const).flatMap(what => (["finishes the task", "leaves the task open"] as const).map(turn => [what, turn] as const)))(
+    "somebody else stops the server's start as it falls: the %s that waited goes on in the saved conversation, once, and nothing stays in the Inbox when the turn %s", async (what, turn) => {
+    const t = await task(), second = await t.person();
+    if (what === "message") await t.write(ORANGE); else await t.answerCard(ORANGE);
+    t.edits.everyTurnLeavesOpen = turn === "leaves the task open";
+    await stoppedFall(t, second);
+    await t.passes(true, 5);
+    const after = async () => ({ answers: await answersIn(t), heard: (await t.heard()).orange.filter(Boolean).length, waiting: (await t.waiting()).length, holds: await openHolds(t),
+      inbox: (await inbox(t, second)).filter(kind => kind === "recovery_action"), status: await t.status() });
+    const settled = { answers: ["saved"], heard: 1, waiting: 0, holds: [], inbox: [], status: turn === "finishes the task" ? "done" : "in_review" };
+    expect(await after()).toEqual(settled);
+    expect((await t.runs()).at(-1)!.responsibleUserId, "in the name of the person who gave it").toBe(t.owner);
+    await minutesLater(t);
+    expect(await after(), "25 minutes later").toEqual(settled);
+  }, 300_000);
+
+  realProcessIt("somebody else stops the server's start as it falls, and files of that run are not saved: that hold stays when the message is answered", async () => {
+    const t = await task(), second = await t.person();
+    await t.write(VIOLET);
+    await stoppedFall(t, second);
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog", cause: "native_workspace_finalization_owner_unverified",
+      fingerprint: "files", ownerType: "board", returnOwnerAgentId: t.agentId, nextAction: "Check the files.", evidence: { runId: (await t.runs())[2]!.id } });
+    await t.passes(true, 5);
+    await answered(t, 1);
+    expect(await openHolds(t)).toEqual([["native_workspace_finalization_owner_unverified", "board"]]);
+  }, 240_000);
+
+  realProcessIt.each(["writes", "sets the task to done"] as const)("somebody else stops the server's start as it falls, nobody waits, and then a person %s: nothing stays in the Inbox", async then => {
+    const t = await task(), second = await t.person();
+    await stoppedFall(t, second);
+    await minutesLater(t);
+    expect((await t.runs()).map(run => run.status), "nothing starts by itself").toEqual(["succeeded", "failed", "failed"]);
+    if (then === "writes") {
+      await t.write(VIOLET);
+      await t.passes();
+      await answered(t, 1);
+      expect(sum((await t.heard()).violet)).toBe(1);
+      expect(await answersIn(t)).toEqual(["saved"]);
+    } else {
+      await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "done" });
+      // The regular pass over finished tasks.
+      await minutesLater(t, 5);
+      expect(await t.runs()).toHaveLength(3);
+    }
+    expect([await openHolds(t), await inbox(t, second)]).toEqual([[], []]);
+    await minutesLater(t);
+    expect([await openHolds(t), await inbox(t, second)], "25 minutes later").toEqual([[], []]);
+  }, 400_000);
+
+  realProcessIt("the person who answered stops the server's start as it falls: the answer stays saved and nothing starts, and with their next message the agent has both and the Inbox is empty", async () => {
+    const t = await task();
+    await t.answerCard(ORANGE);
+    await stoppedFall(t, t.owner);
+    await t.passes(true, 5);
+    await minutesLater(t);
+    expect([(await t.runs()).length, sum((await t.heard()).orange), (await t.waiting()).length]).toEqual([3, 0, 1]);
+    await t.write(VIOLET);
+    await t.passes(true, 3);
+    expect(await t.waiting()).toEqual([]);
+    const { violet, orange } = await t.heard();
+    expect([violet.filter(Boolean).length > 0, orange.filter(Boolean).length > 0]).toEqual([true, true]);
+    const later = (await t.runs()).slice(3);
+    expect(later.filter(run => run.contextSnapshot?.interactionId).length, "one turn at most is started for the answer").toBeLessThanOrEqual(1);
+    expect((await t.took()).flat(), "and one for the message").toEqual([1]);
+    expect(await answersIn(t)).toEqual(later.map(() => "saved"));
+    expect([await openHolds(t), await inbox(t)]).toEqual([[], []]);
+  }, 400_000);
+
+  // The server does not go on from this crash by itself: the task stays where the Stop left it, until a person writes.
+  realProcessIt.each((["nothing", "the owner's message"] as const).flatMap(carried => (["the owner", "somebody else"] as const).map(stopper => [carried, stopper] as const)))(
+    "the first start falls with a Stop on it (it carried %s, pressed by %s): nothing starts by itself, and the next message goes on in the saved conversation and leaves nothing in the Inbox", async (carried, stopper) => {
+    let second = "";
+    const t: Task = await task("exit", carried === "nothing" ? undefined : "opening", async (opening, runId) => {
+      second = await personIn(opening);
+      await stopAsItFalls(opening, runId, stopper === "the owner" ? opening.owner : second);
+    });
+    await writeFile(t.mode, "ok");
+    await t.passes(true, 5);
+    await minutesLater(t);
+    expect([(await t.runs()).map(run => run.status), sum((await t.heard()).violet), await t.status()]).toEqual([["succeeded", "failed"], 0, "blocked"]);
+    expect((await openHolds(t)).map(([, owner]) => owner), "a person decides").toEqual(["board"]);
+    await t.write(ORANGE);
+    await t.passes();
+    await answered(t, carried === "nothing" ? 1 : 2);
+    expect(await answersIn(t)).toEqual(["saved"]);
+    // The run that takes the carried message along names no run before it. The regular pass over finished tasks ends the hold then.
+    if (carried !== "nothing") await minutesLater(t, 5);
+    expect([await openHolds(t), await inbox(t, second)]).toEqual([[], []]);
+  }, 400_000);
+
+  // The model may have read what that start brought. Its hold keeps the name of the Stop, and the board decides.
+  realProcessIt.each(["the turn is out when it falls", "the turn was committed to go out, and nothing of it is written"] as const)("somebody else stops the server's start, and %s: nothing goes out again, and the hold stays", async how => {
+    const t = await task("exit", "opening"), second = await t.person();
+    if (how === "the turn is out when it falls") {
+      const turns = async () => (await readFile(t.turns, "utf8")).trim().split("\n").length, before = await turns();
+      const falls = t.recover("exit-turn-late").catch(error => { if (!/did not durably suspend|command_journal_full/.test(String(error))) throw error; });
+      await expect.poll(turns, { timeout: 60_000 }).toBe(before + 1);
+      await stopAsItFalls(t, (await t.runs())[2]!.id, second);
+      await writeFile(t.mode, "exit-turn");
+      await falls;
+    } else {
+      t.edits.beforeResume = async ({ binding: { runId } }) => {
+        await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
+        await stopAsItFalls(t, runId, second);
+      };
+      await t.recover("exit");
+      t.edits.beforeResume = undefined;
+    }
+    await writeFile(t.mode, "ok");
+    await t.passes();
+    await minutesLater(t);
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed", "failed"]);
+    expect(sum((await t.heard()).violet), "what the turn had taken").toBe(how === "the turn is out when it falls" ? 1 : 0);
+    expect(await openHolds(t)).toEqual([["native_session_interrupted", "board"]]);
+    expect(await inbox(t, second)).toEqual(["recovery_action", "recovery_action"]);
+  }, 400_000);
+
+  /** The card is answered, stopped and written after as the page does it: each press is its own route. */
+  async function askedCard(t: Task) {
+    const id = randomUUID();
+    await t.db.insert(issueThreadInteractions).values({ id, companyId: t.companyId, issueId: t.issueId, sourceRunId: t.first.id, createdByAgentId: t.agentId, kind: "ask_user_questions",
+      status: "pending", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "which", prompt: "Which one first?", selectionMode: "single",
+        options: [{ id: "it", label: ORANGE }, { id: "none", label: "None" }] }] } });
+    const post = async (person: string, path: string, body: object, status: number) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = { type: "board", source: "session", userId: person, companyIds: [t.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] }; next(); });
+      app.use("/api", issueRoutes(t.db as never, {} as never, {}));
+      const response = await request(app).post(`/api/issues/${t.issueId}/${path}`).send(body);
+      expect(response.status, JSON.stringify(response.body)).toBe(status);
+      return response.body as { id: string };
+    };
+    return { delivery: () => t.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id)), answer: (person: string) => post(person, `interactions/${id}/respond`, { answers: [{ questionId: "which", optionIds: ["it"] }] }, 200),
+      async say(person: string, body: string) {
+        const comment = await post(person, "comments", { body, clientRequestId: randomUUID() }, 201);
+        await expect.poll(async () => (await t.wakes()).some(wake => JSON.stringify(wake.payload).includes(comment.id)), { timeout: 15_000 }).toBe(true);
+        return comment.id;
+      } };
+  }
+
+  /** The server's own start falls while this person's Stop, pressed on the page, is on its way to it. */
+  async function stoppedOnThePage(t: Task, stopper: string) {
+    let pressed: Promise<void> | undefined;
+    t.edits.beforeResume = async ({ binding: { runId } }) => {
+      if (pressed) return;
+      pressed = pressStop(t, runId, stopper);
+      await expect.poll(async () => (await t.runs()).find(run => run.id === runId)?.resultJson, { timeout: 20_000 })
+        .toSatisfy((result: any) => Boolean(result?.personStop || result?.startupCancellation));
+    };
+    await t.recover("exit");
+    await pressed;
+    t.edits.beforeResume = undefined;
+    await writeFile(t.mode, "ok");
+  }
+
+  realProcessIt.each(["somebody else", "the person who answered", "somebody else, before the conversation is noted under that start,"] as const)("a card is answered on the page, and %s presses Stop there as the server's start falls: the answer waits, and goes with its person's next message, once, in the saved conversation", async who => {
+    const t = await task(), second = await t.person(), card = await askedCard(t), stopper = who === "the person who answered" ? t.owner : second;
+    await card.answer(t.owner);
+    await stoppedOnThePage(t, stopper);
+    // About one press in ten ends the run before its server gets to that. Its row is then as the run before left it.
+    if (who.includes("before")) await t.db.update(agentTaskSessions).set({ lastRunId: t.crashed.id }).where(and(eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.taskKey, t.issueId)));
+    await t.passes(true, 3);
+    await minutesLater(t);
+    expect([(await t.runs()).length, sum((await t.heard()).orange)], "nobody else starts it").toEqual([3, 0]);
+    expect(await card.delivery()).toMatchObject([{ status: "held", answeringUserId: t.owner }]);
+    await card.say(t.owner, VIOLET);
+    await t.passes(true, 3);
+    const runs = (await t.runs()).slice(3);
+    expect(runs.map(run => [run.status, run.responsibleUserId === t.owner]), "one turn, in the name of the person who gave it").toEqual([["succeeded", true]]);
+    expect(await card.delivery(), "the card's delivery names that turn").toMatchObject([{ status: "delivered", targetRunId: runs[0]!.id }]);
+    const { violet, orange } = await t.heard();
+    expect([violet.filter(Boolean).length, orange.filter(Boolean).length]).toEqual([1, 1]);
+    expect(await answersIn(t)).toEqual(["saved"]);
+    expect([await openHolds(t), await inbox(t, second)]).toEqual([[], []]);
+    await minutesLater(t);
+    expect([(await t.runs()).length, await openHolds(t), await inbox(t, second)], "25 minutes later").toEqual([4, [], []]);
+  }, 400_000);
+
+  realProcessIt("a card is answered on the page, somebody else stops the server's start as it falls and writes first: their turn is not given the answer, and it still goes with its own person's next message, once", async () => {
+    const t = await task(), second = await t.person(), card = await askedCard(t);
+    await card.answer(t.owner);
+    await stoppedOnThePage(t, second);
+    await card.say(second, "Check the green ledger");
+    await t.passes(true, 3);
+    expect([sum((await t.heard()).orange), (await t.runs()).at(-1)]).toMatchObject([0, { status: "succeeded", responsibleUserId: second }]);
+    expect((await t.runs()).at(-1)!.nativeSessionId, "nor the conversation that worked for the other person").not.toBe(t.first.nativeSessionId);
+    expect(await card.delivery()).toMatchObject([{ status: "held", answeringUserId: t.owner }]);
+    const before = (await t.runs()).length;
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    await card.say(t.owner, VIOLET);
+    await t.passes(true, 3);
+    const own = (await t.runs()).slice(before);
+    expect(own.map(run => [run.status, run.responsibleUserId === t.owner])).toEqual([["succeeded", true]]);
+    expect(await card.delivery()).toMatchObject([{ status: "delivered", targetRunId: own[0]!.id }]);
+    expect((await t.heard()).orange.filter(Boolean)).toHaveLength(1);
+  }, 400_000);
 });

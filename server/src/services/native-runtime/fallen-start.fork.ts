@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { startedAfter } from "./native-run-order.fork.js";
@@ -64,6 +64,16 @@ export async function providerWorkedFor(db: Pick<Db, "select">, { companyId, run
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
   return !!event || !!result;
+}
+
+/** Whether nothing of this run can have reached the model: its first turn was not committed to go out, and the provider did nothing for it.
+ * Asked while it ends. A run that can't be read proves nothing. */
+export async function noTurnWentOut(db: Pick<Db, "select">, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
+  try {
+    const [run] = await db.select({ committed: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    return run?.committed === false && !await providerWorkedFor(db, { companyId, runId });
+  } catch { return false; }
 }
 
 /** `fellOpeningConversation` for a run of which only the id is at hand. */

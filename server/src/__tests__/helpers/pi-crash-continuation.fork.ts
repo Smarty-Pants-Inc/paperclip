@@ -113,6 +113,10 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(join(root, "cut-turn"))}, String(JSON.stringify(params.input ?? []).split('The last turn was cut short and may already have taken action.').length - 1) + '\\n');
     // The provider got the turn and ended before it accepted it.
     if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-turn') { child.stdin.end(); process.exit(1); }
+    // The same, but the turn stays out until the play writes another mode.
+    if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-turn-late') return void setInterval(() => {
+      if (readFileSync(${JSON.stringify(mode)}, 'utf8') !== 'exit-turn-late') { child.stdin.end(); process.exit(1); }
+    }, 20);
   }
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
@@ -325,7 +329,8 @@ child.on('exit', code => process.exit(code ?? 0));
 
 export function piCrashFixture(externalRunner?: ExternalRunner) {
   const open = piConversationFixture(externalRunner);
-  return async (firstFault: Fault = "exit", duringCrash?: DuringCrash) => {
+  /** `asItFalls` comes in while the first start opens the conversation, just before it falls. */
+  return async (firstFault: Fault = "exit", duringCrash?: DuringCrash, asItFalls?: (t: Awaited<ReturnType<typeof open>>, runId: string) => Promise<void>) => {
     const t = await open(duringCrash, false, false, firstFault);
     const { db, heartbeat, companyId, agentId, issueId, owner, first, holds, drain, mode, wake } = t;
     await writeFile(mode, firstFault);
@@ -350,7 +355,9 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
       }
       t.edits.holdClaim = false;
     }
+    if (asItFalls) t.edits.beforeResume = execution => asItFalls(t, execution.binding.runId);
     const [, crashed] = compaction || duringCrash?.startsWith("opening") ? await drain() : await wake();
+    if (asItFalls) t.edits.beforeResume = undefined;
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     if (firstFault === "policy") {
