@@ -263,6 +263,7 @@ import {
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
 import { assertAgentDeletesNoTaskRecord } from "./task-record-delete.fork.js";
+import { assertNewTaskTextSave, type TaskTextSave } from "./task-text-save.fork.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
 import {
@@ -13800,6 +13801,11 @@ export function issueService(db: Db) {
         expectedExecutionStageId?: string;
         expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
+        /** Fork: the task text the caller edited from. */
+        expectedTitle?: string;
+        expectedDescription?: string | null;
+        /** Fork: a save its page can repeat; one that was taken before throws RepeatedTaskTextSave. */
+        textSave?: TaskTextSave;
         /**
          * The execution lock the caller checked before allowing a status change
          * that releases it. A run holding the lock under the row lock that the
@@ -13921,6 +13927,9 @@ export function issueService(db: Db) {
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedTitle,
+        expectedDescription,
+        textSave,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -14179,9 +14188,12 @@ export function issueService(db: Db) {
           .select()
           .from(issues)
           .where(idPredicate)
-          .for("update")
+          // A text save never changes a key. Serialize writers but allow the
+          // key-share lock a mention from another task needs, in either order.
+          .for(textSave ? "no key update" : "update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (textSave) await assertNewTaskTextSave(tx, receiptExisting, actorUserId ?? "", textSave);
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
@@ -14329,6 +14341,12 @@ export function issueService(db: Db) {
         )) {
           throw conflict("The task execution settings changed. Try cancelling the monitor again.", {
             code: "execution_policy_changed",
+          });
+        }
+        if ((expectedTitle !== undefined && receiptExisting.title !== expectedTitle) ||
+          (expectedDescription !== undefined && (receiptExisting.description ?? "") !== (expectedDescription ?? ""))) {
+          throw conflict("This task's text changed after you read it, so nothing was overwritten.", {
+            code: "issue_text_changed",
           });
         }
         if (expectedExecutionStageId !== undefined) {
