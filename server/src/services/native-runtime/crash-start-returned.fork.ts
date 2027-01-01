@@ -292,6 +292,7 @@ export async function returnedMessageKeepsConversation(db: Db, run: { id: string
   from: { personId: string | null | undefined; byPerson: boolean; commentId: string | null }): Promise<boolean> {
   const [fallen] = await db.select({ kept: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'crashStartKept'` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.agentId, run.agentId)));
+  console.log("ZZK", new Date().toISOString(), "returned asks", run.id, "kept", fallen?.kept, "writer", await waitedRunActedForWriter(db, { companyId: run.companyId, runId: run.id, ...from }), "fellOpening", await runFellOpeningConversation(db, { companyId: run.companyId, runId: run.id }));
   if (!fallen || fallen.kept !== null || !await waitedRunActedForWriter(db, { companyId: run.companyId, runId: run.id, ...from })
     || !await runFellOpeningConversation(db, { companyId: run.companyId, runId: run.id })) return false;
   // Loaded when it is asked: this file is read early, and that one reads much of the server.

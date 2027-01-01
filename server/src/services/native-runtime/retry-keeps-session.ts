@@ -94,6 +94,10 @@ type RetrySource = { companyId: string; issueId: string; agentId: string; adapte
 
 /** Only the crash disposition worker waits for publication. An ordinary Retry still needs a positive proof now. */
 export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
+  const said = await retrySessionDecision0(tx, input); const [row] = await tx.select({ last: agentTaskSessions.lastRunId, params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.taskKey, input.issueId)));
+  console.log("ZZK", new Date().toISOString(), "decision", said, "for", input.sourceRunId, "pointer", row?.last, "session", record(row?.params).sessionId); return said;
+}
+async function retrySessionDecision0(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
   if (input.adapterType !== "paperclip_runner") return false;
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);

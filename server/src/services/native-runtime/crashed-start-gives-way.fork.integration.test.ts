@@ -151,6 +151,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   /** The last start answered in the first turn's conversation and box, once. */
   async function expectSameConversation(first: Awaited<ReturnType<typeof savedConversation>>, resumes: number, words = 1) {
+    for (const r of await t.runs()) { const c = r.contextSnapshot ?? {}; console.log("ZZR", r.id, r.createdAt.toISOString(), r.startedAt?.toISOString(), r.finishedAt?.toISOString(), r.status, r.errorCode, r.nativeSessionId, JSON.stringify(Object.fromEntries(Object.entries(c).filter(([k]) => /fresh|reason|source|recover|retry|continu|previous|session/i.test(k)).map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 120) : JSON.stringify(v)?.slice(0, 300)])))); }
     const last = (await t.runs()).at(-1)!, [opened] = await t.opens();
     expect(last, last.error ?? "answer").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
     expect(await t.opens()).toEqual([opened, ...Array.from({ length: resumes }, () => ({ event: "resume", thread: opened!.thread }))]);
