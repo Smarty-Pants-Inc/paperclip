@@ -48,7 +48,9 @@ Private projects have a separate access-member list. A task-level grant can
 expose one task without exposing its containing private project. Direct reads
 by non-members return `404`, and list, count, search, attention, status-card,
 activity, run-history, and tree-control surfaces apply the same predicate.
-Visible blocker and mention edges may show a locked identifier-only stub; they
+In activity and audit responses, an otherwise visible entry stays visible when its details refer to another task. The server omits structured references to tasks the reader cannot open, including deleted tasks, without changing the stored entry. This also applies to the activity of an individual task and the audit export.
+
+Outside activity, visible blocker and mention edges may show a locked identifier-only stub; they
 never include the private task's title or content.
 
 Audit logs remain company-wide because they are the sanctioned oversight path.
@@ -207,7 +209,7 @@ it protects:
 | Search and machine extract | `company-search-service.test.ts`, `company-search-extract-service.test.ts` |
 | Attention feed | `attention-service.test.ts` |
 | Status-card hydrate and dry-run | `status-cards.test.ts` |
-| Activity stream | `activity-service.test.ts`, `activity-routes.test.ts` |
+| Activity stream | `activity-service.test.ts`, `activity-routes.test.ts`, `activity-feed-task-visibility.fork.integration.test.ts` |
 | Run list, live run, detail, transcript, events, logs, operation history | `heartbeat-run-privacy-routes.test.ts` |
 | Tree holds and tree control | `issue-tree-control-routes.test.ts` |
 | Blocker and mention identifier-only stubs | `issue-access-grants-routes.test.ts` |

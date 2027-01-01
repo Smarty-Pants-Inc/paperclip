@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { authUsers } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { authUsers, heartbeatRuns, issues } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { accessService } from "../services/access.js";
 
@@ -15,8 +16,7 @@ describe("task entries in the company activity feed", () => {
   }, 90_000);
   afterAll(async () => { await server?.close(); vi.unstubAllEnvs(); });
 
-  async function member(companyId: string, role: "owner" | "viewer") {
-    const id = randomUUID();
+  async function member(companyId: string, role: "owner" | "viewer", id = randomUUID()) {
     await server.db.insert(authUsers).values({ id, name: `Fixture ${role}`, email: `${id}@fixture.invalid`, emailVerified: true,
       createdAt: new Date(), updatedAt: new Date() });
     const access = accessService(server.db);
@@ -73,6 +73,120 @@ describe("task entries in the company activity feed", () => {
     // on the closed task, and three more that this agent cannot see lie between its two.
     await call(owner, "POST", `/companies/${companyId}/activity`, { actorId: "person", action: "note.kept", entityType: "issue", entityId: closed.id });
     expect(await notes(other.headers, "entityType=issue&limit=2")).toEqual([open.id, open.id]);
+  }, 90_000);
+
+  it("keeps entries but shows the tasks they name only to readers, including in both audit scopes", async () => {
+    const { companyId, foreignCompanyId, projectId: project, agentId: grantee } = await server.fixture();
+    const base = `/companies/${companyId}`;
+    const ownerId = randomUUID(), adminId = randomUUID(), viewerId = randomUUID();
+    const owner = await member(companyId, "owner", ownerId);
+    const viewer = await member(companyId, "viewer", viewerId);
+    const admin = await member(companyId, "viewer", adminId);
+    const access = accessService(server.db);
+    await access.promoteInstanceAdmin(adminId);
+    for (const id of [viewerId, ownerId]) await access.setPrincipalPermission(companyId, "user", id, "audit:view_agent_actions", true, ownerId);
+    const agent = async (name: string) => {
+      const { id } = await call(owner, "POST", `${base}/agents`, { name, role: "engineer", adapterType: "process", adapterConfig: { command: "true" } });
+      const { token } = await call(owner, "POST", `/agents/${id}/keys`, { name: "activity" });
+      return { id: id as string, headers: { authorization: `Bearer ${token}` } };
+    };
+    const own = await agent("Assigned");
+    const other = await agent("Other");
+    const task = (title: string, visibility: string) => call(owner, "POST", `${base}/issues`, {
+      title, status: "backlog", visibility, assigneeAgentId: own.id,
+    }).then(({ id, identifier, title }) => ({ id: id as string, identifier: identifier as string, title: title as string }));
+    const open = await task("Visible task", "open");
+    const closed = await task("Restricted task", "private");
+    const chat = await task("Personal thread", "private");
+    await server.db.update(issues).set({ originKind: "automation_conversation", responsibleUserId: ownerId }).where(eq(issues.id, chat.id));
+    const environmentId = randomUUID(), executionWorkspaceId = randomUUID();
+    const post = (entityType: string, entityId: string, action: string, details: Record<string, unknown>) =>
+      call(owner, "POST", `${base}/activity`, { agentId: own.id, actorId: own.id, actorType: "agent", entityType, entityId, action, details });
+
+    const references: Array<{ id: string; lease: string; grant: string; routine: string; runId: string }> = [];
+    for (const { id } of [chat, closed]) {
+      const runId = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: own.id, issueId: id, status: "running", invocationSource: "assignment" });
+      const routine = await call(owner, "POST", `${base}/routines`, { title: "Recurring work", assigneeAgentId: own.id });
+      await call({ ...own.headers, "x-paperclip-run-id": runId }, "PATCH", `/routines/${routine.id}`, {
+        title: "Changed routine", baseRevisionId: routine.latestRevisionId,
+      });
+      const grant = await call(owner, "POST", `/issues/${id}/access-grants`, { subjectType: "agent", subjectId: grantee });
+      await call(owner, "POST", `/issues/${id}/access-grants/${grant.id}/revoke`, {});
+      const lease = randomUUID();
+      for (const action of ["environment.lease_acquired", "environment.lease_released"]) {
+        await post("environment_lease", lease, action, { issueId: id, environmentId, executionWorkspaceId });
+      }
+      references.push({ id, lease, grant: grant.id, routine: routine.id, runId });
+    }
+    const visibleLease = randomUUID();
+    await post("environment_lease", visibleLease, "environment.lease_acquired", { issueId: open.id, environmentId });
+    await post("project", project, "reference.saved", {
+      issueId: closed.id, issueTitle: closed.title, issueIdentifier: closed.identifier, title: "Project title", agentId: own.id,
+      linkedTaskIdentifiers: [open.identifier, chat.identifier], nested: { sourceIssueIdentifier: chat.identifier, sourceTitle: chat.title },
+    });
+    const missing = await task("Deleted task", "open");
+    const foreign = randomUUID();
+    await server.db.insert(issues).values({ id: foreign, companyId: foreignCompanyId, title: "Other company" });
+    await post("issue", open.id, "relation.changed", {
+      identifier: open.identifier, parentId: chat.id, blockedByIssueIds: [closed.id, open.id], blockedByIssues: [closed, open],
+      _previous: { sourceIssueId: missing.id, sourceIdentifier: missing.identifier, sourceIssueTitle: missing.title, taskId: foreign },
+    });
+    await server.db.delete(issues).where(eq(issues.id, missing.id));
+    type Row = { entityId: string; action: string; details: Record<string, unknown>; runId?: string };
+    for (const [reader, headers, readsChat, readsTask, audit] of [
+      ["member", viewer, false, false, true], ["other agent", other.headers, false, false, false],
+      ["admin", admin, false, true, true], ["owner", owner, true, true, true], ["assigned", own.headers, true, true, false],
+    ] as const) {
+      for (const [item, allowed] of [[chat, readsChat], [closed, readsTask]] as const) {
+        const response = await fetch(`${server.apiUrl}/api/issues/${item.id}`, { headers });
+        expect(response.status, `${reader} opens ${item.title}`).toBe(allowed ? 200 : 404);
+      }
+      const check = (rows: Row[], scope: string) => {
+        const find = (id: string, action: string) => rows.find(row => row.entityId === id && row.action === action);
+        expect(find(visibleLease, "environment.lease_acquired")?.details).toMatchObject({ issueId: open.id, environmentId });
+        expect.soft(find(project, "reference.saved")?.details, reader).toEqual({
+          title: "Project title", agentId: own.id,
+          linkedTaskIdentifiers: readsChat ? [open.identifier, chat.identifier] : [open.identifier],
+          nested: readsChat ? { sourceIssueIdentifier: chat.identifier, sourceTitle: chat.title } : {},
+          ...(readsTask ? { issueId: closed.id, issueTitle: closed.title, issueIdentifier: closed.identifier } : {}),
+        });
+        for (const ref of references) {
+          const allowed = ref.id === chat.id ? readsChat : readsTask;
+          const label = `${reader} ${scope} ${ref.id}`;
+          for (const action of ["environment.lease_acquired", "environment.lease_released"]) {
+            expect.soft(find(ref.lease, action)?.details, label).toEqual({ environmentId, executionWorkspaceId, ...(allowed ? { issueId: ref.id } : {}) });
+          }
+          if (scope !== "agents") for (const action of ["issue_access_grant.created", "issue_access_grant.revoked"]) {
+            const row = find(ref.grant, action);
+            expect(row?.details).toMatchObject({ subjectId: grantee });
+            expect.soft(row?.details.issueId, label).toBe(allowed ? ref.id : undefined);
+          }
+          const change = rows.find(row => row.entityId === ref.routine && row.action === "routine.revision_created" && row.runId === ref.runId);
+          expect(change?.details).toMatchObject({ routineTitle: "Changed routine" });
+          expect.soft(change?.details.sourceIssueId, label).toBe(allowed ? ref.id : undefined);
+        }
+      };
+      for (const path of [`${base}/activity`, `/issues/${open.id}/activity`]) {
+        const rows: Row[] = await call(headers, "GET", path);
+        if (path === `${base}/activity`) check(rows, "feed");
+        expect.soft(rows.find(row => row.action === "relation.changed")?.details, reader).toEqual({
+          identifier: open.identifier, ...(readsChat ? { parentId: chat.id } : {}), _previous: {},
+          blockedByIssueIds: readsTask ? [closed.id, open.id] : [open.id], blockedByIssues: readsTask ? [closed, open] : [open],
+        });
+      }
+      if (!audit) continue;
+      for (const scope of ["agents", "all"]) {
+        const path = `${server.apiUrl}/api${base}/audit/agent-actions`;
+        check((await call(headers, "GET", `${base}/audit/agent-actions?actorScope=${scope}`)).items, scope);
+        const csv = await fetch(`${path}.csv?actorScope=${scope}`, { headers });
+        expect(csv.status).toBe(200);
+        const content = await csv.text();
+        expect(content).toContain(visibleLease);
+        if (!readsChat) expect(content).not.toContain(chat.title);
+        if (!readsTask) expect(content).not.toContain(closed.title);
+      }
+    }
   }, 90_000);
 
   it("keeps the feeds of two companies apart, also when an entry names the other company's task", async () => {

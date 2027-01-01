@@ -2,6 +2,7 @@ import { ISSUE_RUN_PREVIEW_LIMIT, queryWorkPreviewsForRuns, type WorkMark } from
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isReadableEventHint } from "./public-mcp/event-hints.js";
+import { redactActivityTasks } from "./activity-task-references.fork.js";
 import { skillAccessService } from "./skill-access.js";
 import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
 import {
@@ -619,7 +620,7 @@ export function activityService(db: Db) {
       if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
       const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
-      return db.select({ activityLog: activityColumns, agentName: agents.name, userName: authUsers.name })
+      const rows = await db.select({ activityLog: activityColumns, agentName: agents.name, userName: authUsers.name })
         .from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
         .leftJoin(agents, and(eq(activityLog.actorType, "agent"), eq(agents.companyId, activityLog.companyId), sql`${agents.id} = ${actorAgentUuid}`))
@@ -627,6 +628,7 @@ export function activityService(db: Db) {
         .where(eq(activityLog.companyId, filters.companyId))
         .orderBy(sql`matched.ord asc`)
         .then((rows) => rows.map((row) => ({ ...row.activityLog, actorName: resolveActivityActorName(row.activityLog, row.agentName, row.userName) })));
+      return filters.readCondition ? redactActivityTasks(db, filters.companyId, rows, filters.readCondition) : rows;
     },
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {
