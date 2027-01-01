@@ -39,6 +39,7 @@ import {
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import { safeChatTaskUrl } from "../../chat-task-url.js";
 
+import { retryDeadlockVictim } from "../../transient-lock-contention.js";
 import { classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import { ATTACHMENT_FAILURE_NOTICE_PREFIX, definiteAttachmentProviderRejection, attachmentFailureKind } from "./policy.js";
@@ -123,7 +124,8 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
       waitingBeforeSend && disposition.kind === "retry"
         ? disposition.retryAfterMs
         : undefined;
-    const finalized = await db.transaction(async (tx) => {
+    const settle = () => db.transaction(async (tx) => {
+      invalidateCurrentRuntime = false;
       await credentialLease?.assertOwned(tx);
       let waitRetryMs: number | null =
         disposition.kind === "retry" && !terminalRetry
@@ -359,6 +361,9 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
       await credentialLease?.assertOwned(tx);
       return true;
     });
+    // Losing the write for an unsent attempt would leave it streaming
+    // until the stale scan classified it as possibly delivered.
+    const finalized = providerInvocation === "not_started" ? await retryDeadlockVictim(settle) : await settle();
     if (finalized && invalidateCurrentRuntime) {
       await credentialLease?.assertOwned();
       await invalidateRuntime(publication.endpointId).catch(() => undefined);
