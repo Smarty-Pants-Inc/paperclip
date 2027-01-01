@@ -6941,7 +6941,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   display: block;
   inline-size: var(--sz-200px);
   block-size: var(--sz-200px);
-  background: var(--muted);
+  background: #cfe3d4;
   mask: url("/favicon.svg") center / contain no-repeat;
 }
 /* Let a page-level empty state take the space left by its own toolbar and labels. */
