@@ -200,6 +200,8 @@ export interface IssueDocumentSummary {
   sourceTrust?: SourceTrustMetadata | null;
   createdAt: Date;
   updatedAt: Date;
+  /** A Smart: it opens in the editor. Only there while Smarts are switched on. */
+  smart?: true;
 }
 
 export interface IssueDocument extends IssueDocumentSummary {

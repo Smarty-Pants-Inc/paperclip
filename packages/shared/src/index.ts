@@ -3324,3 +3324,4 @@ export * from "./validators/primary-agent-link.js";
 export * from "./types/primary-agent-link-message.js";
 export * from "./validators/primary-agent-link-message.js";
 export * from "./microsoft-foundry.js";
+export * from "./smart-documents.js";

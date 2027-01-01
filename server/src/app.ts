@@ -91,6 +91,9 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { smartDocumentRoutes } from "./routes/smart-documents.js";
+import { withUncachedMembershipReads } from "./services/membership-read-cache.js";
+import { hasSmartsPeople, NO_SMARTS, type SmartsSupervisor } from "./smarts/supervisor.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
@@ -523,6 +526,8 @@ export async function createApp(
   db: Db,
   opts: {
     cloudWarmStandby?: CloudWarmStandby;
+    /** The documents' process, in a server that is meant to run it. */
+    smarts?: SmartsSupervisor;
     uiMode: UiMode;
     serverPort: number;
     storageService: StorageService;
@@ -619,6 +624,7 @@ export async function createApp(
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby: isHttpWarmStandby,
+    smarts: opts.smarts?.state,
   });
   const captureRawBody = (
     req: express.Request,
@@ -786,6 +792,9 @@ export async function createApp(
     .getExperimental()
     .catch(() => {});
   app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
+  // Whether somebody may still be in a Smart is asked again and again: each answer comes from the database, not from a
+  // cache that may be some seconds old.
+  app.use("/api/smarts", (_req, _res, next) => void withUncachedMembershipReads(async () => next()));
   app.use(
     actorMiddleware(db, {
       deploymentMode: opts.deploymentMode,
@@ -1162,6 +1171,7 @@ export async function createApp(
     approveToolActionRequest: (input) => toolGateway.approveActionRequest(input),
     declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
   }), { scopeMiddlewareToRoutes: true });
+  apiDispatch.use(smartDocumentRoutes(db, opts.smarts ?? NO_SMARTS, { people: hasSmartsPeople(opts.deploymentMode) }));
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);

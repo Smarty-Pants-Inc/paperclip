@@ -4271,6 +4271,13 @@
       "when": 1798675200005,
       "tag": "0635_messy_celestials",
       "breakpoints": true
+    },
+    {
+      "idx": 654,
+      "version": "7",
+      "when": 1798675200024,
+      "tag": "0654_smarts",
+      "breakpoints": true
     }
   ]
 }

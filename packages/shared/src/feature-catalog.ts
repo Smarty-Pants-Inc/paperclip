@@ -306,6 +306,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableSmarts: {
+    title: "Smarts",
+    description:
+      "Living documents: people write in one document at the same time, beside the conversation or on the whole screen. Starts a second process beside this server, which may use up to 512 MB.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableExternalObjects: {
     title: "External Objects",
     description:

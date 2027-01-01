@@ -687,6 +687,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Smarts"
+          description="Living documents: people write in one document at the same time, beside the conversation or on the whole screen."
+          footnote="Turning this off closes open Smarts. What was saved is kept."
+          checked={experimentalQuery.data?.enableSmarts === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableSmarts: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableSmarts"
+          managed={managedKeys.enableSmarts}
+          ariaLabel="Toggle Smarts experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Interactive Decision Views"
           description="Allow agents to attach sandboxed interactive HTML/JS review and decision surfaces (request_decision_view) to task decisions. Agents only receive the decision view tool when enabled."
           footnote="Turning this off hides the tool and blocks new decision views while keeping existing cards readable and resolvable."

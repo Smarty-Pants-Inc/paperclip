@@ -1,5 +1,6 @@
 import { assertModelAfterRefusalConnections } from "../services/native-runtime/model-after-refusal.fork.js";
 import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
+import { lastTyped } from "../smarts/documents.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
@@ -349,7 +350,9 @@ export function instanceSettingsRoutes(
     if (req.query.upgradeReadiness === "1") {
       // This covers all companies and must not expose instance-wide work to a member.
       assertCanManageInstanceSettings(req);
-      res.json({ ...heartbeat.getTaskDrainStatus(), upgradeReadiness: await heartbeat.readUpgradeReadiness() });
+      res.json({ ...heartbeat.getTaskDrainStatus(), upgradeReadiness: await heartbeat.readUpgradeReadiness(),
+        // Beside the readiness, never part of it: whoever updates decides what somebody typing means.
+        ...(await lastTyped(db)) });
       return;
     }
     if (req.query.idleSleepSafety === "1") {

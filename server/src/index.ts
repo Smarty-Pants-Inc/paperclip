@@ -191,6 +191,11 @@ import {
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { trustedWebSocketUpgradeOrigin } from "./middleware/board-mutation-guard.js";
+import { INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateInstanceSettingsCache } from "./services/instance-settings-cache.js";
+import { setupSmartsPassthrough } from "./smarts/passthrough.js";
+import { createSmartsSupervisor, runsSmartsHere } from "./smarts/supervisor.js";
 import { registerCrossProcessLiveEvents } from "./realtime/cross-process-live-events.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
@@ -1098,7 +1103,14 @@ async function startServerWithDatabaseTeardown(
   const budgetResumeDelivery: BudgetResumeDelivery = {};
   await installManagedSandboxFloor(db as any);
   await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
+  const smarts = runsSmartsHere(config.deploymentMode) ? createSmartsSupervisor({
+    databaseUrl: activeDatabaseConnectionString,
+    paperclipUrl: resolveLocalRuntimeApiUrl,
+    isOn: async () => (await instanceSettingsService(db as any).getExperimental()).enableSmarts,
+    log: logger,
+  }) : undefined;
   const app = await createApp(db as any, {
+    smarts,
     idleDeadlineOwners,
     budgetResumeDelivery,
     prepareIdleDatabaseBackup: idleDatabaseBackupEnabled
@@ -1234,6 +1246,10 @@ async function startServerWithDatabaseTeardown(
 
   let startupListenerBound = false;
   try {
+  setupSmartsPassthrough(server, {
+    address: () => smarts?.address() ?? null,
+    isTrustedOrigin: (req) => trustedWebSocketUpgradeOrigin(req, { allowedHostnames: config.allowedHostnames }) !== null,
+  });
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
     pluginWorkerManager,
   });
@@ -1285,6 +1301,18 @@ async function startServerWithDatabaseTeardown(
     });
   }));
   startupListenerBound = true;
+  if (smarts) {
+    // Smarts never keep Paperclip from starting. Without this, a switch turned in another server is noticed when somebody opens one.
+    try {
+      subscribeDatabaseWork(db as any, INSTANCE_SETTINGS_CHANGED_TOPIC, () => {
+        invalidateInstanceSettingsCache();
+        void smarts.look();
+      });
+    } catch (err) {
+      logger.warn({ err }, "the switch for Smarts can't be listened for");
+    }
+    void smarts.look();
+  }
   startupTimeline.mark("listening");
   // A blocked event loop lapses every controller lease and freezes every
   // request, so record each long block with the deltas that name its class.
@@ -2528,6 +2556,8 @@ async function startServerWithDatabaseTeardown(
       }, err => { logger.warn({ err, signal }, "early native run hand-off failed; the graceful drain hands them off"); })
       : null;
     setStartupRecoveryPhase("draining");
+    // First of all: its last saves still ask this server about the person, so it has to be listening.
+    if (smarts) await runBoundedShutdownStep({ step: "smarts_stop", signal, timeoutMs: 6_000, run: () => smarts.stop(), log: logger });
     for (const client of liveEventsWebSocketServer.clients) client.close(1012, "Server restarting");
     liveEventsWebSocketServer.close();
     // Finish admitted HTTP requests while their services, workers and database

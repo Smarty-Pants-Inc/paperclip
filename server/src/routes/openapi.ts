@@ -39,6 +39,7 @@ import {
   experimentalApiQueries,
 } from "./experimental-api-paths.js";
 import { registerRecordOpenApiRoutes } from "./openapi-records.js";
+import { registerSmartDocumentOpenApiRoutes } from "./openapi-smart-documents.js";
 import { Router } from "express";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { unauthorized } from "../errors.js";
@@ -15921,3 +15922,4 @@ for (const route of [
 }
 
 registerRecordOpenApiRoutes(registerCurrentRoute, r);
+registerSmartDocumentOpenApiRoutes(registerCurrentRoute);

@@ -415,6 +415,8 @@ import {
   markPrivateThreadAnswer,
   resolveBoardFormalApprovalAuthority,
 } from "./authz.js";
+import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
+import { smartsAsSwitched } from "../smarts/documents.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
@@ -5923,44 +5925,10 @@ export function issueRoutes(
 
   async function decideIssueAccess(
     req: Request,
-    issue: {
-      id: string;
-      companyId: string;
-      projectId: string | null;
-      parentId: string | null;
-      assigneeAgentId: string | null;
-      assigneeUserId: string | null;
-      status: string;
-      originKind?: string | null;
-      originId?: string | null;
-      responsibleUserId?: string | null;
-    },
+    issue: DecidedIssue,
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
-    return access.decide({
-      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
-      action,
-      resource: {
-        type: "issue",
-        companyId: issue.companyId,
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        originKind: issue.originKind,
-        originId: issue.originId,
-        responsibleUserId: issue.responsibleUserId,
-        status: issue.status,
-      },
-      scope: {
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-      },
-    });
+    return decideIssueAccessWith(access, req, issue, action);
   }
 
   async function canUseIssueBreakGlass(req: Request, issue: { companyId: string }) {
@@ -13984,7 +13952,7 @@ export function issueRoutes(
       });
     }
 
-    res.json(result.document);
+    res.json((await smartsAsSwitched(db, [result.document]))[0]);
   });
 
   router.post("/issues/:id/documents/:key/unlock", async (req, res) => {
@@ -14038,7 +14006,7 @@ export function issueRoutes(
       });
     }
 
-    res.json(result.document);
+    res.json((await smartsAsSwitched(db, [result.document]))[0]);
   });
 
   router.get("/issues/:id/documents/:key/revisions/:revisionId", async (req, res) => {
