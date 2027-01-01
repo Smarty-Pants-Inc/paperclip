@@ -20,6 +20,9 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   const cases = ["task", "chat"].flatMap(where => ["alone", "message", "message before refusal"].map(next => ({ where, next })));
   cases.push({ where: "task", next: "work recorded" }, { where: "task", next: "save withdrawn" });
+  for (const where of ["task", "chat"]) {
+    for (const next of ["save lost before message", "save lost at allocation", "work at allocation"]) cases.push({ where, next });
+  }
   boxIt.each(cases)("requires a stopped source and the last good turn: $where, $next", async ({ where, next }) => {
     const t = await refusingSandboxTask(fixture);
     const { db, issueId, companyId, agentId, owner, environmentId, heartbeat } = t;
@@ -104,7 +107,24 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         expect(t.boxes.size).toBe(1);
         return;
       }
-      if (next === "message") await say("And May.");
+      const lateFailure = next === "save lost before message" || next === "save lost at allocation" || next === "work at allocation";
+      let changed = false;
+      const invalidate = async () => {
+        if (next === "work at allocation") await db.update(heartbeatRuns).set({
+          resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+        }).where(eq(heartbeatRuns.id, fallen.id));
+        else await db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
+        changed = true;
+      };
+      if (next === "save lost before message") await invalidate();
+      if (lateFailure && !changed) {
+        const before = t.provider.before!;
+        t.provider.before = async (method, id) => {
+          await before(method, id);
+          if (method === "environmentAcquireLease" && !changed) await invalidate();
+        };
+      }
+      if (next === "message" || lateFailure) await say("And May.");
 
       await expect.poll(async () => {
         await files();
@@ -114,6 +134,18 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
       }, { timeout: 180_000, interval: 1_000 }).toBe(true);
       await Promise.all([recover(heartbeat.wakeup), other.recover()]);
       const runs = await t.drain();
+      if (lateFailure || next === "message") expect(runs[3]?.contextSnapshot?.requireSameSession).toBe(true);
+      if (lateFailure) {
+        expect(changed).toBe(true);
+        expect(runs.map(r => r.status), runs.at(-1)?.error ?? "no fresh turn").toEqual(["succeeded", "failed", "failed", "failed"]);
+        expect(runs[3]!.errorCode).toBe("native_checkpoint_resume_refused");
+        expect((await t.holds()).some(h => h.status === "active" && h.ownerType === "board" && h.cause === runs[3]!.errorCode)).toBe(true);
+        expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
+        expect(await t.turns()).toHaveLength(1);
+        expect(await t.heard("And May.")).toBe(0);
+        expect(await t.heard("Check April too.")).toBe(0);
+        return;
+      }
       expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual(["succeeded", "failed", "failed", "succeeded"]);
       expect(runs[3]!.nativeSessionId).toBe(first!.nativeSessionId);
       const [opened] = await t.opens();

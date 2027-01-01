@@ -1492,7 +1492,7 @@ export function rebindNativeSessionCheckpoint(input: {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     // The delivery names the fallen opening. Its pinned writer must not itself have been superseded.
-    const source = input.previousRun.supersededByFreshContinuation === true
+    const source = input.previousRun.supersededByFreshContinuation === true || input.previousRun.unadmittedOpening
       ? input.previousRun.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.previousRun.id
       : input.previousRun[retriedOpening];
     if (!crash || !input.requireSameSession || !source || source !== crash.sourceRunId

@@ -66,7 +66,7 @@ export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, k
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
 type CrashSession = { nativeSessionId: string; sessionId: string; providerSessionId: string };
-export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string };
+export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string; stoppedOpening?: true };
 
 /** The watchdog records the exact three identities only on the first crash of a saved Pi session.
  * A second failure consumes no more attempts, even with a different sandbox (or none). */
@@ -113,7 +113,7 @@ export async function crashSourceStillSaved(tx: Pick<Db, "select">, binding: Run
  * conversation, also once somebody closed the hold. A second such start in a row has no `crashSession`, and a later
  * run or a reset moves the saved pointer: neither is one. Nor is a start that was stopped, or one after which another
  * agent worked on the task. For the person's own next run, never the system's recovery. */
-export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBinding): Promise<CrashSession | null> {
+async function unansweredOpening(db: Pick<Db, "select">, binding: RunBinding) {
   const [row] = await db.select({ saved: sql<CrashSession>`${issueRecoveryActions.evidence}->'crashSession'`,
     pin: sql<unknown>`${nativeRunFinalizations.failureDetail}->'unadmittedOpening'` }).from(issueRecoveryActions)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.runId, binding.runId),
@@ -132,11 +132,45 @@ export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBind
     .where(and(eq(issueRecoveryActions.companyId, binding.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, binding.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
       eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'runId' = ${binding.runId}`)).limit(1);
+  return row;
+}
+
+// This only restricts the owner's message. Losing the stop, no-work proof or save must never
+// change an exact opening into permission for a fresh one. The worker checks those proofs.
+export async function messageOpeningPolicy(db: Pick<Db, "select">, binding: RunBinding) {
+  const row = await unansweredOpening(db, binding);
+  return row?.pin ? "exact" : row?.saved ? "keep" : null;
+}
+
+export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBinding): Promise<CrashSession | null> {
+  const row = await unansweredOpening(db, binding);
   if (row?.pin && !await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db, binding, row.pin)) return null;
   return row?.saved ?? null;
 }
 
-/** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
+// A message can win before the watchdog delivers. Only its own committed continuation
+// receipt binds the message to this run. Recheck the person, pointer, stop and save on every read.
+async function explicitOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
+  const { companyId, issueId, agentId, runId } = binding;
+  const context = heartbeatRuns.contextSnapshot;
+  const receipt = sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'`;
+  const [source] = await db.select({ id: sql<string>`${receipt}->>'previousRunId'` }).from(heartbeatRuns)
+    .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "cancelled"),
+      sql`${receipt}->>'runId' = ${heartbeatRuns.id}::text`,
+      sql`${receipt}->>'actorId' = ${heartbeatRuns.responsibleUserId}`,
+      sql`${receipt}->>'commentId' = ${context}#>>'{explicitUserContinuation,commentId}'`,
+      sql`${receipt}->>'previousRunId' = ${context}#>>'{explicitUserContinuation,previousRunId}'`))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
+      sql`${nativeRunFinalizations.runId}::text = ${receipt}->>'previousRunId'`,
+      sql`${nativeRunFinalizations.failureDetail}->'unadmittedOpening' is not null`))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId),
+      sql`${context}->'requireSameSession' = 'true'::jsonb and ${context}->>'issueId' = ${issueId}`)).limit(1);
+  const kept = source && await personsPiCrash(db, binding, source.id);
+  return kept ? { ...kept, stoppedOpening: true } : null;
+}
+
+/** A wake can demand an exact resume, but only a committed delivery or explicit message can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
   const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence })
@@ -154,7 +188,8 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${issueRecoveryActions.evidence}#>>'{crashSession,nativeSessionId}'`,
     )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
-  const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
+  if (!row) return explicitOpening(db, binding);
+  const fresh = row.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
   const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
   if (!row?.sourceRunId || row.evidence.runId !== row.sourceRunId || row.evidence.continuationDelivery !== "delivered"
     || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE
@@ -162,7 +197,8 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
   if (row.evidence.unadmittedOpening && !await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db,
     { ...binding, runId: row.sourceRunId }, row.evidence.unadmittedOpening)) return null;
-  return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
+  return { ...binding, ...(row.evidence.unadmittedOpening ? { stoppedOpening: true as const } : {}),
+    sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
 }
 

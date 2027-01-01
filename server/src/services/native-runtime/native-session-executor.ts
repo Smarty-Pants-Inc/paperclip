@@ -18792,6 +18792,13 @@ async function executePaperclipNativeSessionAttempt(
                 }
                 // Resume itself can outlast a Reset. Serialize the last pointer check with
                 // the first dispatch, without holding any lock while opening the session.
+                if (keptCrash?.stoppedOpening && !run?.resultJson?.firstTurnDispatchCommitted) {
+                  const current = await readKeptPiCrash(tx as unknown as Db, binding);
+                  if (!current?.stoppedOpening || current.sourceRunId !== keptCrash.sourceRunId || current.nativeSessionId !== keptCrash.nativeSessionId
+                    || current.sessionId !== keptCrash.sessionId || current.providerSessionId !== keptCrash.providerSessionId) {
+                    throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The saved Pi conversation changed before the first turn.");
+                  }
+                }
                 if (preTurnRetrySession != null && !run?.resultJson?.firstTurnDispatchCommitted) {
                   await assertPreTurnRetrySession(tx, binding, preTurnRetrySession, retryCheckpoint, "dispatch");
                 }
