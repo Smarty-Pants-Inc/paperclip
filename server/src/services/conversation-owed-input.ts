@@ -6,6 +6,7 @@ import { nativeTurnWorkSql } from "./pre-dispatch-execution-evidence.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql, firstTurnJoinAnsweredSql, reportRunNamesSql } from "./queued-comment-delivery.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -245,7 +246,8 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
     inbound: sql<boolean>`exists (select 1 from agent_wakeup_requests w where w.id = ${heartbeatRuns.wakeupRequestId}
       and w.company_id = ${heartbeatRuns.companyId} and w.idempotency_key like 'chat-inbound:%')`,
-    context: heartbeatRuns.contextSnapshot })
+    // Only what is read below: a run's whole context can be a megabyte.
+    context: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["wakeCommentIds", "carriedQuestionCommentIds", "firstTurnQueuedInput"]) })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
