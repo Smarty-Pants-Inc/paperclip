@@ -1,7 +1,8 @@
 // Fork: the server went on in a saved conversation after a crash, and that start fell too, before its turn began.
-import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { isUuidLike } from "@paperclipai/shared";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
@@ -295,8 +296,24 @@ export async function returnedMessageKeepsConversation(db: Db, run: { id: string
   if (!fallen || fallen.kept !== null || !await waitedRunActedForWriter(db, { companyId: run.companyId, runId: run.id, ...from })
     || !await runFellOpeningConversation(db, { companyId: run.companyId, runId: run.id })) return false;
   // Loaded when it is asked: this file is read early, and that one reads much of the server.
-  const { retryKeepsSession } = await import("./retry-keeps-session.js");
-  return retryKeepsSession(db, { companyId: run.companyId, issueId, agentId: run.agentId, adapterType: "paperclip_runner", sourceRunId: run.id });
+  const { retrySessionDecision } = await import("./retry-keeps-session.js");
+  const kept = await retrySessionDecision(db, { companyId: run.companyId, issueId, agentId: run.agentId, adapterType: "paperclip_runner", sourceRunId: run.id });
+  return kept === true || kept === "awaiting_publication" && stoppedBeforeItsSessionWasNoted(db, run, issueId);
+}
+
+/** A Stop that crosses the fall ends the run before its server notes the conversation under it. It is then still noted under the run before, and
+ * no other run of the task has started since: it is where that one left it. */
+async function stoppedBeforeItsSessionWasNoted(db: Db, run: { id: string; companyId: string; agentId: string }, issueId: string): Promise<boolean> {
+  const noted = alias(heartbeatRuns, "noted");
+  const [found] = await db.select({ id: noted.id }).from(agentTaskSessions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), sql`${heartbeatRuns.resultJson}->'personStop' is not null`,
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${heartbeatRuns.nativeSessionId}::text`))
+    .innerJoin(noted, and(eq(noted.companyId, run.companyId), eq(noted.id, agentTaskSessions.lastRunId), eq(noted.agentId, run.agentId), eq(noted.nativeIssueId, issueId),
+      eq(noted.nativeSessionId, heartbeatRuns.nativeSessionId), lt(noted.createdAt, heartbeatRuns.createdAt)))
+    .where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
+      eq(agentTaskSessions.taskKey, issueId), sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${run.companyId} and other.native_issue_id = ${issueId}
+        and other.started_at is not null and other.created_at > ${noted.createdAt} and other.id <> ${run.id})`)).limit(1);
+  return found !== undefined;
 }
 
 /** A start can fall by itself in the very moment in which a person stops it. The run then says that it fell, and after a Stop the server starts

@@ -56,7 +56,7 @@ import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../enviro
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
 import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
-import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
+import { noTurnWentOut, providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
@@ -21732,8 +21732,14 @@ async function executePaperclipNativeSessionAttempt(
         && missedRunnerSignIns((await input.db.select({ history: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
             eq(nativeRunFinalizations.runId, input.execution.binding.runId))).catch(() => []))[0]?.history) > 0;
+      const stoppedByPerson = await personStoppedRun(input.db, input.execution.binding);
+      // Fork: a provider that crashed before any turn went out is never tried again on the same run, with a Stop or without one. So the crash
+      // keeps its name: by it the next message finds the conversation as it was, and its answer ends the hold. The Stop still holds the task:
+      // the server does not go on from this crash by itself (crashSession below).
+      const stoppedCrash = stoppedByPerson && classifiedSourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+        && recoveryEvidence.recoveryMode !== "ambiguous_state" && await noTurnWentOut(input.db, input.execution.binding);
       // Fork: a person's Stop ended this turn, and the run fell before the turn had ended. A same-run retry would open it again and go on.
-      const disposition = await personStoppedRun(input.db, input.execution.binding)
+      const disposition = stoppedByPerson && !stoppedCrash
         ? { phase: "terminal_failure" as const, failureCode: "native_session_interrupted" as const, nextAttemptAt: null }
         : silentBox
         ? { phase: "terminal_failure" as const, failureCode: "native_session_retry_exhausted" as const, nextAttemptAt: null }
@@ -21860,7 +21866,7 @@ async function executePaperclipNativeSessionAttempt(
         })
         : null;
       // A continuation submits a task opening. Never turn a maintenance control into task work.
-      const crashSession = plannedPhase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+      const crashSession = plannedPhase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && !stoppedCrash
         && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
         && input.execution.provider.kind === "pi_rpc" && !requireSameSession
         ? await firstPiCrashSession(input.db, input.execution.binding) : null;
