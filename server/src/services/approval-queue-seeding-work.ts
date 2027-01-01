@@ -1,8 +1,8 @@
 import { and, asc, desc, eq, gt, lte, sql, type SQL } from "drizzle-orm";
-import { approvals, companies, issues, issueWorkProducts, type Db } from "@paperclipai/db";
+import { approvals, companies, decisionTriageEvents, issues, issueWorkProducts, type Db } from "@paperclipai/db";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { executionIssueCondition } from "./issue-visibility.js";
-import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { pullRequestSeedProductCondition, takenOutByHandCondition } from "./decision-queue-seed-rules.js";
 import { decisionQueueService } from "./decision-queues.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -28,7 +28,10 @@ export function approvalQueueSeedingService(db: Db) {
             and ${issueWorkProducts.issueId} = ${issues.id}))`,
         sql`not exists (select 1 from decision_queues queue where queue.company_id = ${approvals.companyId} and queue.key = 'prs'
           and (not queue.seed_rules_enabled or exists (select 1 from decision_queue_items item where item.queue_id = queue.id
-            and item.company_id = ${approvals.companyId} and item.source_kind = 'approval' and item.source_id = ${approvals.id}::text)))`,
+            and item.company_id = ${approvals.companyId} and item.source_kind = 'approval' and item.source_id = ${approvals.id}::text)
+          or exists (select 1 from ${decisionTriageEvents} where ${takenOutByHandCondition(approvals.companyId)}
+            and ${decisionTriageEvents.queueId} = queue.id and ${decisionTriageEvents.sourceKind} = 'approval'
+            and ${decisionTriageEvents.sourceId} = ${approvals.id}::text)))`,
       )).orderBy(order(approvals.id));
   }
   async function sweep(signal?: AbortSignal) {

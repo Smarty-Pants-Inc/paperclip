@@ -442,6 +442,8 @@
   "queue: no new cards by itself | owner | computer": 1.25,
   "queue: take a card out | operator | computer": 1.8,
   "queue: take a card out | owner | computer": 1.34,
+  "queue: take a card out while it fills itself | operator | computer": 1.8,
+  "queue: take a card out while it fills itself | owner | computer": 1.34,
   "search window: find by a word | operator | computer": 3.08,
   "search window: find by a word | operator | phone": 3.17,
   "search window: find by a word | owner | computer": 3.55,

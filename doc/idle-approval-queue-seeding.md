@@ -27,7 +27,8 @@ is introduced. `approvalQueueSeedingService` selects missing memberships for:
 - Its first linked issue, ordered by issue ID, in the same company and eligible
   under the attention feed's execution-issue visibility predicate.
 - A pull-request work product belonging to that issue and company.
-- A missing PR queue or an enabled seed rule without this approval's membership.
+- A missing PR queue or an enabled seed rule without this approval's membership,
+  unless someone removed the approval from the queue by hand.
 
 Disabled rules, nonmatching approvals, completed approvals, and existing seeded
 history are passive. A pending approval itself prevents its linked Slack/Speko
@@ -54,7 +55,7 @@ change, including the proposal in #13364.
 | Issue visibility changes and issue deletion | Existing approval notification before the update or cascading delete. Routine failure cleanup retains this signal. |
 | Company activation, pause, archive, deletion and budget pause/resume | Existing company notification wakes both approval consumers. |
 | Work-product create, type/issue update, import batch, delete | The owning work-product transaction notifies seeding when a pull-request row is involved. |
-| PR queue creation, rule update and manual approval membership removal | The queue mutation transaction notifies seeding. An enabled rule can re-add a still-matching manually removed item, as the old scan did. |
+| PR queue creation, rule update and manual approval membership removal | The queue mutation transaction notifies seeding. An enabled rule never re-adds an item that was removed by hand; adding it by hand still works. |
 
 Other direct work-product writes only create artifacts or update title, metadata,
 or trust. They cannot create a pull-request match. Supported writes use these
