@@ -3755,7 +3755,8 @@ export function routineService(
       actor: RoutineActor,
       /** Runs inside the restore transaction with the agent the restored revision assigns; throws to refuse. */
       options: {
-        assertMayRestoreAssignee?: (agentId: string | null, txDb: Db) => Promise<void>;
+        assertMayRestoreAssignee?: (agentId: string | null, txDb: Db,
+          restored: { projectId: string | null; currentAgentId: string | null }) => Promise<void>;
         expectedLatestRevisionId?: string | null;
       } = {},
     ): Promise<{
@@ -3818,7 +3819,8 @@ export function routineService(
             currentRevisionId: locked.latestRevisionId,
           });
         }
-        await options.assertMayRestoreAssignee?.(routineSnapshot.assigneeAgentId ?? null, txDb);
+        await options.assertMayRestoreAssignee?.(routineSnapshot.assigneeAgentId ?? null, txDb,
+          { projectId: routineSnapshot.projectId ?? null, currentAgentId: locked.assigneeAgentId });
         if (actor.agentId) {
           await assertAgentHoldsAddedEnvSecretRefs(txDb, actor.agentId, {
             companyId: locked.companyId, nextEnv: routineSnapshot.env, previousEnv: locked.env, target: "routine",

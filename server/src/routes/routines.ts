@@ -28,6 +28,7 @@ import { responsibilitiesDisabledError } from "../services/responsibilities-disa
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
+import { assertRoutineAssignmentPolicy } from "./routine-assignment-policy.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -46,7 +47,12 @@ const listRoutinesQuerySchema = z.object({
 
 export function routineRoutes(
   db: Db,
-  options: { pluginWorkerManager?: PluginWorkerManager; primaryPolicy?: PrimaryAgentPolicy } = {},
+  options: {
+    pluginWorkerManager?: PluginWorkerManager;
+    primaryPolicy?: PrimaryAgentPolicy;
+    /** The app turns this on: a request that names an agent for a routine follows that agent's assignment policy. */
+    followAssignmentPolicy?: boolean;
+  } = {},
 ) {
   const router = Router();
   const svc = routineService(db, {
@@ -197,6 +203,14 @@ export function routineRoutes(
     return false;
   }
 
+  async function assertAssignmentPolicy(
+    req: Request,
+    routine: Parameters<typeof assertRoutineAssignmentPolicy>[2],
+    deciding: Parameters<typeof assertRoutineAssignmentPolicy>[0] = access,
+  ) {
+    if (options.followAssignmentPolicy) await assertRoutineAssignmentPolicy(deciding, req, routine);
+  }
+
   const recordRoutineRevisionCreated = (
     req: Request,
     input: Parameters<typeof logRoutineRevisionCreated>[2],
@@ -227,6 +241,7 @@ export function routineRoutes(
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
     await options.primaryPolicy?.checkRoutineAssignment(req, companyId, req.body.assigneeAgentId);
+    await assertAssignmentPolicy(req, { companyId, agentId: req.body.assigneeAgentId, projectId: req.body.projectId });
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -563,7 +578,14 @@ export function routineRoutes(
       await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
     }
     await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId);
-    if (assigneeWillChange) await options.primaryPolicy?.checkRoutineAssignment(req, routine.companyId, req.body.assigneeAgentId);
+    if (assigneeWillChange) {
+      await options.primaryPolicy?.checkRoutineAssignment(req, routine.companyId, req.body.assigneeAgentId);
+      await assertAssignmentPolicy(req, {
+        companyId: routine.companyId,
+        agentId: req.body.assigneeAgentId,
+        projectId: req.body.projectId === undefined ? routine.projectId : req.body.projectId,
+      });
+    }
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
@@ -650,7 +672,17 @@ export function routineRoutes(
       requester: req.actor,
     };
     const revisionId = req.params.revisionId as string;
-    const restoreOptions = options.primaryPolicy?.restoreOptions(req, routine.companyId);
+    const primaryRestore = options.primaryPolicy?.restoreOptions(req, routine.companyId);
+    // Which agent and project the revision names is known only inside the restore transaction.
+    const restoreOptions = !options.followAssignmentPolicy ? primaryRestore : {
+      assertMayRestoreAssignee: async (agentId: string | null, txDb: Db,
+        restored: { projectId: string | null; currentAgentId: string | null }) => {
+        await primaryRestore?.assertMayRestoreAssignee(agentId, txDb);
+        if (agentId === restored.currentAgentId) return;
+        await assertAssignmentPolicy(req, { companyId: routine.companyId, agentId, projectId: restored.projectId },
+          accessService(txDb));
+      },
+    };
     const result = expectedLatestRevisionId || restoreOptions
       ? await svc.restoreRevision(routine.id, revisionId, restoreActor, {
           ...restoreOptions,
@@ -912,6 +944,14 @@ export function routineRoutes(
     // Starting another agent's routine starts that agent's work, as an assignment does.
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId, req.body.assigneeAgentId);
+    // The routine's own agent keeps running it. Only another agent named here is a new assignment.
+    if (req.body.assigneeAgentId !== routine.assigneeAgentId) {
+      await assertAssignmentPolicy(req, {
+        companyId: routine.companyId,
+        agentId: req.body.assigneeAgentId,
+        projectId: req.body.projectId ?? routine.projectId,
+      });
+    }
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
       ...(input.executionWorkspaceSettings?.sandboxSize !== undefined && { workspaceSelectionActor: req.actor }),

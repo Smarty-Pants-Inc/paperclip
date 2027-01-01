@@ -1033,7 +1033,7 @@ export async function createApp(
     loadSavedWorkspace: createSavedWorkspaceLoader(db, opts.storageService),
     openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(db, opts.storageService),
   }) }));
-  apiDispatch.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy }));
+  apiDispatch.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy, followAssignmentPolicy: true }));
   apiDispatch.use(tailscaleConnectionRoutes(db));
   apiDispatch.use(workloadIdentityRoutes(db));
   apiDispatch.use(agentSetupProgressBoardRoutes(db));

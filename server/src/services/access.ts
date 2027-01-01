@@ -1405,6 +1405,7 @@ export function accessService(db: Db) {
   return {
     isInstanceAdmin,
     decide,
+    assignmentPolicyRefusal: authorization.assignmentPolicyRefusal,
     decideReads: authorization.decideReads,
     projectDiscoveryCandidateIds: authorization.projectDiscoveryCandidateIds,
     canUser,
