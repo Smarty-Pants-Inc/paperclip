@@ -1621,11 +1621,11 @@ POST /api/responsibilities/{responsibilityId}/status-report
 | GET    | `/api/companies/:companyId/secrets` | List secrets (metadata only)        |
 | POST   | `/api/companies/:companyId/secrets` | Create secret                       |
 | PATCH  | `/api/secrets/:secretId`            | Update secret value (creates new version) |
-| POST   | `/api/agents/me/secret-proposals`   | Propose a secret or agent binding for approval |
+| POST   | `/api/agents/me/secret-proposals`   | Propose a secret or agent binding for approval. A binding puts a card on the task and ends your turn until a person answers, so write what you still have to say first |
 | GET    | `/api/agents/me/secret-proposals`   | List proposals created by the agent and incoming bindings targeting it |
 | DELETE | `/api/agents/me/secret-proposals/:id` | Withdraw one pending proposal created by the agent |
 | GET    | `/api/agents/me/secrets`             | List secrets accessible to the current run (metadata only) |
-| POST   | `/api/agents/me/secrets/:key/value`  | Fetch one granted secret value; request body is empty |
+| POST   | `/api/agents/me/secrets/:key/value`  | Fetch one granted secret value; request body is empty. The path takes the `key` that GET /api/agents/me/secrets lists, not the binding's alias or config path; any other key answers 403 |
 
 #### Agent secret proposals
 
