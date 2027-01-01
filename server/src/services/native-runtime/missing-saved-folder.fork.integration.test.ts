@@ -26,7 +26,7 @@ import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { getStorageService } from "../../storage/index.js";
 import { remoteWorkspaceSnapshotRetentionService } from "../remote-workspace-snapshot-retention.js";
-import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "../remote-workspace-snapshot-storage.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, openWorkspaceSnapshotRanges, uploadWorkspaceSnapshot, verifyRetentionSnapshot } from "../remote-workspace-snapshot-storage.js";
 import { readRemoteWorkspaceArchiveDirectories } from "../remote-workspace-snapshot-archive.js";
 import { createRemoteWorkspaceFiles } from "../remote-workspace-files.js";
 import { createSavedWorkspaceLoader } from "../remote-workspaces.js";
@@ -48,14 +48,17 @@ describeEmbeddedPostgres("a task whose saved folder is missing in the store", ()
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, directory: string, alone: undefined | (() => Promise<void>);
 
   /** Between the server and its store. It can answer in the store's place, as an outage does. */
-  const store = { endpoint: "", own: "", answer: null as null | ((req: IncomingMessage, res: ServerResponse) => boolean), asked: [] as string[] };
+  const store = { endpoint: "", own: "", answer: null as null | ((req: IncomingMessage, res: ServerResponse) => boolean), asked: [] as string[], missed: [] as string[] };
+  const keyOf = (req: IncomingMessage) => decodeURIComponent(new URL(req.url!, store.endpoint).pathname.replace(/^\/[^/]+\//, ""));
+  /** Keeps which object the store said is not there, once for each answer. */
+  const counted = (req: IncomingMessage, status: number) => { if (status === 404) store.missed.push(keyOf(req)); return status; };
   const between = createServer((req, res) => {
     store.asked.push(`${req.method} ${req.url}`);
     if (store.answer?.(req, res)) return;
     const { pathname, searchParams } = new URL(req.url!, store.endpoint);
     if (searchParams.has("versions") || searchParams.has("uploads")) return void listing(searchParams, res);
     const onward = request(`${store.endpoint}${searchParams.has("versionId") ? pathname : req.url}`, { method: req.method, headers: req.headers }, answer => {
-      res.writeHead(answer.statusCode!, answer.headers); answer.pipe(res);
+      res.writeHead(counted(req, answer.statusCode!), answer.headers); answer.pipe(res);
     });
     onward.on("error", () => res.destroy());
     req.pipe(onward);
@@ -96,7 +99,7 @@ exec $own "$@"
     await rm(directory, { recursive: true, force: true });
   });
   beforeEach(async () => {
-    store.answer = null; ownFolder = false; projectId = undefined;
+    store.answer = null; store.missed = []; ownFolder = false; projectId = undefined;
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
     // The cases share a company. Work that an earlier one left waiting must not start in this one.
@@ -1127,10 +1130,11 @@ exec $own "$@"
 
   boxIt("writes a line in the server's log for each save that was wanted and is not in the store, and none for a save that is there", async () => {
     const log = vi.spyOn(logger, "warn");
-    /** Which save was wanted and what for, since the last question. A line names no file. */
+    /** Which save was wanted and what for, since the last question: one line for each time the store said that it is not there. A line names no file. */
     const lines = () => {
       const found = log.mock.calls.map(([fields]) => fields as unknown as Record<string, unknown>).filter(fields => fields?.code === "workspace_save_not_there");
-      log.mockClear();
+      expect(found.map(fields => fields.objectKey).sort()).toEqual(store.missed.filter(key => kept.has(key)).sort());
+      log.mockClear(); store.missed = [];
       for (const fields of found) {
         expect(Object.keys(fields).sort()).toEqual(["code", "companyId", "generation", "objectKey", "snapshotId", "wantedFor", "workspaceId"]);
         expect(fields).toMatchObject({ companyId: t.companyId, objectKey: kept.has(String(fields.objectKey)) ? fields.objectKey : "a save that was taken away" });
@@ -1143,15 +1147,22 @@ exec $own "$@"
     app.use("/api", fileResourceRoutes(t.db, { remoteFiles: createRemoteWorkspaceFiles(t.db, {
       loadSavedWorkspace: createSavedWorkspaceLoader(t.db), openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(t.db) }) }));
     app.use(errorHandler);
+    /** The next read of this save breaks off in the middle, and by then the save is gone. */
+    let breaksOff: string | null = null;
     // Files reads parts of a save. The store of these tests has whole objects only, so the parts are cut here.
     store.answer = (req, res) => {
-      const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
-      if (!range) return false;
+      const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? ""), key = keyOf(req);
+      if (req.method !== "GET" || (!range && key !== breaksOff)) return false;
       void fetch(`${store.endpoint}${req.url}`).then(async whole => {
         const bytes = Buffer.from(await whole.arrayBuffer());
-        if (!whole.ok) return void res.writeHead(whole.status, { "content-type": "application/xml" }).end(bytes);
-        const from = Number(range[1]), part = bytes.subarray(from, Number(range[2]) + 1);
-        res.writeHead(206, { "content-length": part.length, "content-range": `bytes ${from}-${from + part.length - 1}/${bytes.length}`, etag: whole.headers.get("etag")! }).end(part);
+        if (!whole.ok) return void res.writeHead(counted(req, whole.status), { "content-type": "application/xml" }).end(bytes);
+        const from = Number(range?.[1] ?? 0), part = bytes.subarray(from, range ? Number(range[2]) + 1 : undefined);
+        res.writeHead(range ? 206 : 200, { "content-length": part.length, etag: whole.headers.get("etag")!,
+          ...(range ? { "content-range": `bytes ${from}-${from + part.length - 1}/${bytes.length}` } : {}) });
+        // The first part that is read is only the head of the save.
+        if (key !== breaksOff || part.length < 100) return void res.end(part);
+        breaksOff = null; await takeAway(key);
+        res.write(part.subarray(0, part.length >> 1), () => res.destroy());
       }).catch(() => res.destroy());
       return true;
     };
@@ -1170,7 +1181,7 @@ exec $own "$@"
       await t.say(WORDS); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
       expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
       expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in February\n");
-      expect(lines()).toEqual([[newest.id, "archive"], [older[0]!.id, "older_save"]]);
+      expect(lines()).toEqual([[newest.id, "archive"], [newest.id, "asked_again"], [older[0]!.id, "older_save"], [newest.id, "asked_again"]]);
 
       // The folder is still in its sandbox and nothing in it changes. The save of the next turn notices that the last one is gone.
       const last = (await snapshots()).find(row => row.id === older[1]!.id)!;
@@ -1178,12 +1189,37 @@ exec $own "$@"
       await takeAway(last.objectKey!);
       await t.say("Check June."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
       expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
-      // It can ask more than once, and each answer has its line.
+      // It can ask more than once.
       expect([...new Set(lines().map(line => line.join(" ")))]).toEqual([`${last.id} unchanged_check`]);
       // So the whole folder is in the store again, in a save of its own.
       const current = (await authority()).snapshotId, now = (await snapshots()).find(row => row.id === current)!;
       expect(now).toMatchObject({ status: "committed", parentSnapshotId: last.id });
       expect([newest, ...older].map(row => row.id)).not.toContain(now.id); expect(await inStore(now)).toBe(true);
+
+      // A save that was uploaded before is read back, and the cleanup asks for its size.
+      const storage = getStorageService(), of = { companyId: t.companyId, workspaceId: last.executionWorkspaceId };
+      const readBack = () => uploadWorkspaceSnapshot({ db: t.db, storage, ...of, snapshotId: last.id, archivePath: join(directory, "none"), manifestDigest: last.manifestDigest! });
+      await expect(readBack()).rejects.toMatchObject({ status: 404 });
+      expect(lines()).toEqual([[last.id, "readback"]]);
+      await expect(verifyRetentionSnapshot(storage, last, "candidate")).rejects.toThrow("object_size_mismatch");
+      expect(lines()).toEqual([[last.id, "size_check"]]);
+
+      // The store hides a save while it is being read. The reader gets the same error as before.
+      const reference = (await getWorkspaceSnapshot(t.db, { ...of, snapshotId: now.id }))!;
+      breaksOff = now.objectKey!;
+      await expect(loadWorkspaceSnapshotArchive({ storage, reference, targetPath: join(directory, "broken-off"), temporaryParent: directory, bypassCache: true }))
+        .rejects.toMatchObject({ name: "NoSuchKey" });
+      expect(lines()).toEqual([[now.id, "archive"]]);
+      await putBack({ saved: now });
+      breaksOff = now.objectKey!;
+      const ranges = await openWorkspaceSnapshotRanges({ storage, reference });
+      try { await expect((await ranges.read(0, ranges.plaintextBytes)).toArray()).rejects.toMatchObject({ name: "NoSuchKey" }); } finally { ranges.close(); }
+      expect(lines()).toEqual([[now.id, "file"]]);
+
+      // A log that can't be written changes nothing for whoever asked.
+      log.mockImplementation(() => { throw new Error("the log is closed"); });
+      await expect(readBack()).rejects.toMatchObject({ status: 404 });
+      expect(lines()).toEqual([[last.id, "readback"]]);
     } finally { log.mockRestore(); }
   }, 280_000);
 });

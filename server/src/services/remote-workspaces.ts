@@ -45,7 +45,7 @@ import {
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
+  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, headSave, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { savedWorkspaceGitCheck, withWorkspaceGitCheck } from "./remote-workspace-git-check.js";
@@ -728,7 +728,7 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
   const askedByPerson = await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
   const decided = older !== null || askedByPerson || await hasAnotherFolder(input.db, storage, saved);
   // All this takes a while. Somebody can have brought the object back meanwhile, or have stopped the run.
-  if ((await storage.headObject(companyId, objectKey)).exists) return "as_before";
+  if ((await headSave(storage, saved, "asked_again")).exists) return "as_before";
   if (!decided) {
     await recordMissingSave(input.db, { companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, epoch: authority.epoch, objectKey, setAside: false });
     return "person_decides";

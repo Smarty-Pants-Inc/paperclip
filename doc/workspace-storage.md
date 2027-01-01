@@ -711,12 +711,14 @@ warning with the code `workspace_save_not_there`. It has `companyId`, `workspace
 |---|---|
 | `archive` | a start, a recovery, or a view that needs the whole folder |
 | `file` | somebody opened or listed files of the save |
-| `older_save` | a start whose newest save is missing looked for an older one |
+| `asked_again` | that start asked again for the newest save before it gave it up |
+| `older_save` | and then looked for an older save |
 | `unchanged_check` | the save after a turn compared itself with the last one; it then saves the whole folder |
-| `size_check` | the cleanup of replaced saves, or an upload that was read back |
+| `size_check` | the cleanup of replaced saves, or an upload whose size was checked |
+| `readback` | an upload that was read back |
 
-One save can leave several lines, so count by `snapshotId`. A start writes one more
-warning, with its `runId`. A save that the server reads from its own cache asks the
+Each answer "not there" for a wanted save has its own line, so count by `snapshotId`.
+A start writes one more warning, with its `runId`. A save that the server reads from its own cache asks the
 store for nothing and leaves no line.
 
 Database backups contain snapshot receipts, not S3 payloads or encryption keys.

@@ -18,7 +18,7 @@ import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
 import { readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
-import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, noteSaveNotThere } from "./remote-workspace-snapshot-storage.js";
+import { getWorkspaceSnapshot, headSave, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -75,7 +75,7 @@ type SavedFolder = { companyId: string; workspaceId: string; id: string; generat
 /** Asks a second time for an object the store answered "not there" for. A store that doesn't answer throws, as every read of it does. */
 export async function isThereAfterAll(storage: StorageService, saved: SavedFolder): Promise<boolean> {
   await new Promise(resolve => setTimeout(resolve, SECOND_QUESTION_MS));
-  return (await storage.headObject(saved.companyId, saved.objectKey)).exists;
+  return (await headSave(storage, saved, "asked_again")).exists;
 }
 
 /** What an archive that isn't whole ends with. An outage, a refusal or a full disk says nothing about the archive. */
@@ -95,7 +95,7 @@ export async function findOlderSave(db: Db, storage: StorageService, missing: Sa
     try {
       const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
       if (!reference) continue;
-      if (!(await storage.headObject(missing.companyId, reference.objectKey)).exists) { noteSaveNotThere(reference, "older_save"); continue; }
+      if (!(await headSave(storage, reference, "older_save")).exists) continue;
       const archivePath = path.join(scratch, "workspace.pcws");
       await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: archivePath, temporaryParent: scratch, bypassCache: true });
       return { ...save, directories: await readRemoteWorkspaceArchiveDirectories(archivePath, reference.manifestDigest) };
