@@ -245,7 +245,7 @@ test("a mock is seen however it is called, and named when only a run would tell"
     "given-back-and-taken-out": ["NAMED unread-mock", 'const swap = vi.useRealTimers().resetModules().doMock;\nswap("./store", () => ({}));'],
     "given-back-later": ["NAMED unread-mock", 'const fresh = await vi.runAllTimersAsync();\nfresh.doMock("./store", () => ({}));'],
     "given-back-and-handed-on": ["NAMED unread-mock", "fakeStore(vi.resetModules());"],
-    "given-back-in-a-circle": ["NAMED unread-mock", "const a = () => vi.resetModules();\n{ const b = () => a(); const a = () => b(); }"],
+    "given-back-in-a-circle": ["NAMED unread-mock", "const a = () => vi.resetModules();\n{ const a = () => b(); const b = () => a(); }"],
     "given-back-by-a-function": ["NAMED unread-mock", 'const fresh = () => vi.resetModules();\nfresh().doMock("./store", () => ({}));'],
     "imported-while-it-runs": ["NAMED unread-mock", 'const { vi: swap } = await import("vitest");\nswap.doMock("./store", () => ({}));'],
     "global-taken-out": ["NAMED unread-mock", 'const swap = globalThis.vi.doMock;\nswap("./store", () => ({}));'],
