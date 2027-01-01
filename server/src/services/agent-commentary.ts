@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { refused } from "./native-runtime/tool-refusal.js";
 import { and, eq } from "drizzle-orm";
 import { agentCommentary, agents, heartbeatRuns, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike, submitAgentCommentarySchema, type AgentCommentaryAcknowledgement } from "@paperclipai/shared";
@@ -69,7 +70,8 @@ export async function submitAgentCommentary(
       if (prior) {
         if (prior.payloadHash !== payloadHash) {
           if (options?.receiptOnly) return { result: null, publication: null };
-          throw conflict("Feedback retry key was already used with different content");
+          throw refused(input.kind === "suggestion" ? "submit_suggestion" : "submit_complaint",
+            conflict("Feedback retry key was already used with different content"));
         }
         return { result: { id: prior.id, kind: prior.kind, createdAt: prior.createdAt.toISOString(), replayed: true }, publication: null };
       }

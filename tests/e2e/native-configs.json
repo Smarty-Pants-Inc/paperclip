@@ -12,6 +12,11 @@
       "native": true
     },
     {
+      "config": "playwright-external-agent-refused-tool.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-fold-under-reader.config.ts",
       "mode": "strict"
     },

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { checkToolInput, refused, refusalMessage } from "./tool-refusal.js";
 import { nativeQuestionSourceCommentId } from "./native-question-source.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { PERSON_AGNOSTIC_TOOLS, recordPersonScopedRead } from "../managed-ai-session-personal-use.js";
@@ -71,7 +73,7 @@ import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
+import { createIssueThreadInteractionSchema, fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -83,7 +85,7 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
-import { ToolGatewayHttpError } from "../tool-gateway.js";
+import { ToolGatewayHttpError, ToolGatewayPreDispatchRefusal, ToolGatewayReportedError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -297,6 +299,20 @@ const TRANSACTIONAL_RECOVERY_REFUSALS = new Set([
   "paperclip_runner_tool_idempotency_conflict", "paperclip_runner_tool_input_invalid",
   "paperclip_runner_tool_mode_denied",
 ]);
+
+// Only these handlers do all their writing inside the receipt transaction.
+// In particular, reassignment may already have stopped work, and file and
+// instruction tools may already have changed storage. This is NOT a replay list.
+const ROLLBACK_SAFE_WRITES = new Set([
+  ...TRANSACTIONAL_RECEIPT_OPERATIONS, "request_human_input", "report_progress",
+  "create_task", "set_dependencies", "set_task_monitor",
+]);
+
+function transactionalRefusal(error: unknown): error is Error {
+  return error instanceof HttpError ? error.status >= 400 && error.status < 500
+    : error instanceof Error && TRANSACTIONAL_RECOVERY_REFUSALS.has(error.message);
+}
+
 // Closed vocabulary for run-log and OpenTelemetry `operation` attributes. It is
 // derived from the same definition lists this authority dispatches, so a new
 // first-party tool is attributed without a second list. App and assigned MCP
@@ -335,15 +351,22 @@ const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
   "paperclip_runner_read_result_too_large",
 ]);
+function readRefusal(error: unknown, phase: "live" | "recovery"): error is Error {
+  if (error instanceof HttpError) return [400, 404, 422].includes(error.status);
+  if (!(error instanceof Error)) return false;
+  // Preserve recovery's named errors with details. For live calls, a prefix
+  // alone does not make the rest public; mark those at the throw site.
+  return RECOVERABLE_READ_ERRORS.has(phase === "live" ? error.message : error.message.split(":")[0]!);
+}
 // A tool result travels as one durable PRP command. A document read larger than
 // that bound cannot be journaled: it would disconnect the run, and restart
 // recovery would read it again and fail the run. Return a small named error.
 function boundedDocumentRead<T>(tool: string, result: T): T {
   const bytes = Buffer.byteLength(JSON.stringify(result) ?? "");
   if (bytes <= RUNNER_TOOL_RESULT_MAX_BYTES) return result;
-  throw new Error(`paperclip_runner_read_result_too_large: The ${tool} result is ${bytes} bytes, above the `
+  throw refused(tool, new Error(`paperclip_runner_read_result_too_large: The ${tool} result is ${bytes} bytes, above the `
     + `${RUNNER_TOOL_RESULT_MAX_BYTES}-byte limit for one tool result.`
-    + (tool === "list_document_revisions" ? " Request fewer revisions with a smaller limit, such as limit: 1." : ""));
+    + (tool === "list_document_revisions" ? " Request fewer revisions with a smaller limit, such as limit: 1." : "")));
 }
 const idSimilarity = (left: string, right: string) => {
   const a = left.toLowerCase(), b = right.toLowerCase();
@@ -1043,11 +1066,9 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) {
       // Each of these is raised before the transaction commits, so it rolls the
       // write back: the call's outcome is this refusal, not an unknown one.
-      const definite = error instanceof HttpError ? error.status >= 400 && error.status < 500
-        : error instanceof Error && TRANSACTIONAL_RECOVERY_REFUSALS.has(error.message);
-      if (!definite) throw error;
+      if (!transactionalRefusal(error)) throw error;
       return { isError: true, result: {
-        success: false, contentItems: [{ type: "inputText", text: (error as Error).message }],
+        success: false, contentItems: [{ type: "inputText", text: error.message }],
       } };
     }
   }
@@ -1062,8 +1083,7 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) {
       // A known read failure is a tool outcome, not a failed transport. Keep
       // authorization, uncertain effects, and unexpected storage errors fatal.
-      if (!(error instanceof Error && (RECOVERABLE_READ_ERRORS.has(error.message.split(":")[0]!)
-        || (error instanceof HttpError && [400, 404, 422].includes(error.status))))) throw error;
+      if (!readRefusal(error, "recovery")) throw error;
       await this.binding.assertBridgeAuthority?.();
       await this.#boundContext();
       return { isError: true, result: {
@@ -1108,14 +1128,14 @@ export class PaperclipRunnerToolAuthority {
 
   async #assertToolScopeUntimed(tool: string): Promise<void> {
     // Not advertised while switched off, so never authorized either: a forged call is refused, not run.
-    if (tool === RUN_PAPERCLIP_SCRIPT && !runPaperclipScriptEnabled()) throw forbidden("Tool is not available to this run");
+    if (tool === RUN_PAPERCLIP_SCRIPT && !runPaperclipScriptEnabled()) throw refused(tool, forbidden("Tool is not available to this run"));
     if (this.binding.museRuntime) {
       await this.binding.assertBridgeAuthority?.();
-      if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw forbidden("This operation is outside the Muse first-party runtime profile");
+      if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw refused(tool, forbidden("This operation is outside the Muse first-party runtime profile"));
     }
-    if (this.binding.firstPartyOnly && (EXTERNAL_WORKSPACE_OPERATIONS.has(tool) || tool.startsWith("workspace_"))) throw forbidden("Paperclip workspace access is unavailable to this Grok Bot session.");
+    if (this.binding.firstPartyOnly && (EXTERNAL_WORKSPACE_OPERATIONS.has(tool) || tool.startsWith("workspace_"))) throw refused(tool, forbidden("Paperclip workspace access is unavailable to this Grok Bot session."));
     if (this.binding.nativeReview && tool !== "resolve_review" && !NATIVE_REVIEW_READ_TOOLS.has(tool)) {
-      throw forbidden("This review run may only inspect the assigned task and resolve its review.");
+      throw refused(tool, forbidden("This review run may only inspect the assigned task and resolve its review."));
     }
   }
 
@@ -1124,7 +1144,42 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
-    return asAgentCall(() => this.#execute(call));
+    try {
+      return await asAgentCall(() => this.#execute(call));
+    } catch (error) {
+      if (RECOVERABLE_READ_OPERATIONS.has(call.tool) && !this.binding.assignedMcpTools?.has(call.tool)
+        && !isConnectorTool(call.tool) && readRefusal(error, "live")) throw refused(call.tool, error);
+      // Some operations deduplicate across runs. A changed precondition
+      // (e.g. a terminated assignee) cannot disprove an earlier commit.
+      if ((this.binding.museRuntime || this.binding.dotRuntime || this.binding.firstPartyOnly)
+        && refusalMessage(call.tool, error) !== undefined
+        && await this.#hasMatchingReceipt(call.tool, record(call.arguments))) {
+        throw new SemanticToolOutcomeUnknownError("An earlier result may exist but could not be replayed.", { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  async #hasMatchingReceipt(tool: string, input: Record<string, unknown>) {
+    if (!ROLLBACK_SAFE_WRITES.has(tool) && tool !== "reassign_task") return false;
+    const key = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
+    if (!key) return false;
+    const { companyId, issueId, runId } = this.binding;
+    const acrossRuns = tool === "create_task" || tool === "request_human_input" || tool === "set_task_monitor" || tool === "reassign_task";
+    // The monitor ledger stores parsed, redacted input rather than the wire form.
+    if (tool === "set_task_monitor") {
+      const parsed = parseMonitorInput(input);
+      if (!parsed.success) return false;
+      input = parsed.data;
+    }
+    const receipt = sql`${heartbeatRuns.resultJson}->'semanticToolReceipts'->${key}::text`;
+    const [prior] = await this.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.agentId, this.binding.agentId),
+      acrossRuns ? undefined : eq(heartbeatRuns.id, runId),
+      sql`${receipt}->>'operationId' = ${tool} and ${receipt}->'input' = ${JSON.stringify(input)}::jsonb`,
+    )).limit(1);
+    return Boolean(prior);
   }
 
   async #grokAttachmentResult<T>(
@@ -1148,7 +1203,7 @@ export class PaperclipRunnerToolAuthority {
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
       const variantError = toolInputVariantError(call.tool, call.arguments);
-      if (variantError) throw unprocessable(variantError);
+      if (variantError) throw refused(call.tool, unprocessable(variantError));
     }
     await this.#assertToolScope(call.tool);
     if (call.tool !== "get_task_context" || this.binding.assignedMcpTools?.has(call.tool)) {
@@ -1282,7 +1337,26 @@ export class PaperclipRunnerToolAuthority {
           await this.#queueConnectionRefresh(error.details.digest);
           throw new Error("Connection instructions changed. A continuation with updated instructions is queued. Finish independent work, then yield.");
         }
-        throw formatAssignedToolGatewayError(error);
+        // App errors are results, not refusals. Never forward provider
+        // content or imply that a write didn't happen.
+        if (error instanceof ToolGatewayReportedError
+          && (this.binding.dotRuntime || this.binding.museRuntime || this.binding.firstPartyOnly)) {
+          return { outcome: "failed", error: "The connected tool reported an error. Check in the app before you send it again." };
+        }
+        const formatted = formatAssignedToolGatewayError(error);
+        if (error instanceof ToolGatewayPreDispatchRefusal && formatted instanceof Error) {
+          // For an approval, the formatted message carries the gateway's instructions.
+          throw refused(call.tool, formatted);
+        }
+        // Only the gateway's own reference check (before tool resolution),
+        // never an app's rejection, a remote error or a failed capture.
+        if (error instanceof ToolGatewayHttpError && error.reasonCode === "run_tool_reference_invalid"
+          && formatted instanceof Error) {
+          throw refused(call.tool, formatted, "run_tool_reference_invalid: Search again for this action");
+        }
+        if (call.tool === "paperclip_search_assigned_tools" && error instanceof Error
+          && error.message.split(":")[0] === "assigned_mcp_tool_invalid_arguments") throw refused(call.tool, error);
+        throw formatted;
       }
       const presentation = this.binding.assignedToolResultPresentation;
       // Fork: the action completed, so a failure to save its result is an answer. An unknown outcome would leave the
@@ -1312,10 +1386,10 @@ export class PaperclipRunnerToolAuthority {
       };
       const connections = connectionIntentService(this.db);
       if (call.tool === "connections_search") {
-        const input = connectionsSearchInputSchema.parse(call.arguments);
+        const input = checkToolInput(call.tool, () => connectionsSearchInputSchema.parse(call.arguments));
         return connections.search(claims, input.query, { retryProviderChoice: input.retryProviderChoice });
       }
-      const input = connectionRequestInputSchema.parse(call.arguments);
+      const input = checkToolInput(call.tool, () => connectionRequestInputSchema.parse(call.arguments));
       const result = await connections.request(claims, input.service, { selectionInteractionId: input.selectionInteractionId, targetService: input.targetService, connectionId: input.connectionId, toolNames: input.toolNames });
       if (result.state === "ready" && !this.binding.assignedMcpTools?.prepareDirectTools && this.binding.pinnedMcpDigest && this.binding.enqueueWakeup) {
         const current = await resolveNativeRuntimeMcpSnapshot({ db: this.db, agent: { id: this.binding.agentId, companyId: this.binding.companyId }, runId: this.binding.runId });
@@ -1370,10 +1444,10 @@ export class PaperclipRunnerToolAuthority {
       const identityKeys = ["companyId", "issueId", "runId", "agentId"] as const;
       if (!scope || identityKeys.some((key) => scope.options.binding[key] !== this.binding[key])) {
         if (this.binding.firstPartyOnly) return grokAttachmentDenied();
-        throw new Error("paperclip_runner_chat_attachment_read_scope_unavailable");
+        throw refused(call.tool, new Error("paperclip_runner_chat_attachment_read_scope_unavailable"));
       }
       if (Object.keys(input).some((key) => key !== "sourceCommentId" && key !== "attachmentId")) {
-        throw new Error("paperclip_runner_chat_attachment_read_arguments_invalid");
+        throw refused(call.tool, new Error("paperclip_runner_chat_attachment_read_arguments_invalid"));
       }
       return this.#grokAttachmentResult(() => scope.read({
         sourceCommentId: requiredUuid(input.sourceCommentId),
@@ -1389,7 +1463,7 @@ export class PaperclipRunnerToolAuthority {
             message: "This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation.",
           };
         }
-        throw new Error("paperclip_runner_current_wake_comments_unavailable: This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation.");
+        throw refused(call.tool, new Error("paperclip_runner_current_wake_comments_unavailable: This turn has no bound external-chat comments. Use the current request or get_task_history for the conversation."));
       }
       return readCurrentWakeComments(
         this.db,
@@ -1410,6 +1484,11 @@ export class PaperclipRunnerToolAuthority {
           input.cursor === null || input.cursor === undefined
             ? null
             : requiredString(input.cursor),
+      }).catch((error: unknown) => {
+        if (error instanceof Error && error.message === "paperclip_runner_chat_attachment_binding_denied") {
+          throw refused(call.tool, error);
+        }
+        throw error;
       }));
     }
     if (call.tool === REUSE_CHAT_ATTACHMENT_TOOL_NAME) {
@@ -1424,11 +1503,29 @@ export class PaperclipRunnerToolAuthority {
         context.issue.workMode as "standard" | "planning" | "ask",
       )
     ) {
-      throw new Error("paperclip_runner_tool_mode_denied");
+      // A changed mode is not proof that an earlier attempt had no
+      // effect. Only reads and writes whose receipt we check here can
+      // settle this way. Projects and hires have other receipt owners.
+      const error = new Error("paperclip_runner_tool_mode_denied");
+      if (RECOVERABLE_READ_OPERATIONS.has(call.tool) || ROLLBACK_SAFE_WRITES.has(call.tool) || call.tool === "reassign_task") {
+        throw refused(call.tool, error);
+      }
+      throw error;
     }
     // Fork: Plan mode writes the plan and nothing else.
     const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
-    if (planRefusal) return planRefusal;
+    const external = this.binding.museRuntime || this.binding.dotRuntime || this.binding.firstPartyOnly;
+    if (planRefusal) {
+      if (!external || this.binding.workMode === "planning") return planRefusal;
+      // A plan restriction that appeared mid-run has the same replay
+      // hazard as a changed catalog mode. Only a checked write is definite.
+      const error = new Error(planRefusal.code);
+      if (ROLLBACK_SAFE_WRITES.has(call.tool)) throw refused(call.tool, error, planRefusal.message);
+      throw error;
+    }
+    if (external) {
+      checkExternalLookupIds(call.tool, input);
+    }
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -1565,7 +1662,8 @@ export class PaperclipRunnerToolAuthority {
       // full operations.
       case "search_api": return withCompanyPagePaths(searchRunnerApi(call.arguments, { shortHits: true }), context.companyPrefix);
       case "hire_agent": {
-        return hireAgentResult(await this.#callApi(call.callId, hireAgentApiRequest(input, this.binding), context), context.actor.adapterConfig?.provider);
+        const request = checkToolInput(call.tool, () => hireAgentApiRequest(input, this.binding));
+        return hireAgentResult(await this.#callApi(call.callId, request, context), context.actor.adapterConfig?.provider);
       }
       case "call_api": {
         // PRP reserves operationId/callId for semantic result identity. The
@@ -1896,7 +1994,7 @@ export class PaperclipRunnerToolAuthority {
         await this.#refuseLowTrustCompanyRead(context, call.tool);
         const actorId = requiredString(input.actorId);
         const actor = await agentService(this.db).getById(actorId);
-        if (!actor || actor.companyId !== this.binding.companyId) throw await this.#agentNotFound(actorId);
+        if (!actor || actor.companyId !== this.binding.companyId) throw refused(call.tool, await this.#agentNotFound(actorId));
         return { actor: redactedActor(actor) };
       }
       case "list_approvals":
@@ -2021,7 +2119,10 @@ export class PaperclipRunnerToolAuthority {
     // again before any I/O would only repeat the same authority reads.
     const bound = preBound ?? await this.#boundContext();
     const context = { ...this.binding, issueIdentifier: bound.issue.identifier, workMode: bound.issue.workMode };
-    const { input, operation } = validateRunnerApiCall(value, context);
+    // Mark mode denial only at initial admission to a read-only task.
+    // Rechecks may run after the response or after a change of mode.
+    const { input, operation } = checkToolInput("call_api", () => validateRunnerApiCall(value, context),
+      { allowForbidden: this.binding.workMode === context.workMode && ["planning", "ask"].includes(context.workMode) });
     const assertAvailable = () => {
       if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) {
         throw new Error("paperclip_runner_tool_not_advertised");
@@ -2030,7 +2131,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.firstPartyOnly && /\/(?:workspaces|workspace-runtime|repositories|tool-gateway|tool-connections|tool-profiles|tools|connection-intents|connections|plugins)(?:\/|$)/.test(operation.path)) throw forbidden("Third-party tools through Paperclip are unavailable for this Grok Bot connection.");
     const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
     if (this.binding.firstPartyOnly && requiresGrokFileGrant(operation.path, input)) return grokAttachmentDenied();
-    await this.#assertDotApiFileAccess(operation.path, input);
+    await this.#assertDotApiFileAccess(operation.path, input, "preflight");
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
     if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
     const token = this.#apiToken(bound);
@@ -2089,7 +2190,7 @@ export class PaperclipRunnerToolAuthority {
       }
       // A new call that would be rejected before dispatch must not reserve a
       // pending receipt; that would make its callId report an unknown outcome.
-      assertRunnerApiDispatchable(operation, input, record(value));
+      checkToolInput("call_api", () => assertRunnerApiDispatchable(operation, input, record(value)));
       if (Object.keys(receipts).length >= 512) throw badRequest("Run API mutation limit reached");
       // `arrival: "marked"`: the server writes a runner.api_received row for this call key before
       // its route runs (middleware/runner-call-outcome.ts), so a finished run with no such row never sent it.
@@ -2626,7 +2727,7 @@ export class PaperclipRunnerToolAuthority {
 
   async #readToolResult(value: unknown): Promise<unknown> {
     if (!this.binding.assignedMcpTools) throw forbidden("Saved app-tool results are unavailable to this run");
-    const input = readToolResultSchema.parse(value);
+    const input = checkToolInput(READ_TOOL_RESULT, () => readToolResultSchema.parse(value));
     const context = await this.#boundContext();
     const authorize = async () => {
       await this.#boundContext();
@@ -2640,7 +2741,7 @@ export class PaperclipRunnerToolAuthority {
           eq(heartbeatRuns.agentId, this.binding.agentId),
           eq(heartbeatRuns.nativeIssueId, this.binding.issueId),
         )).limit(1);
-      if (!capture) throw forbidden("Saved tool result is not available to this task");
+      if (!capture) throw refused(READ_TOOL_RESULT, forbidden("Saved tool result is not available to this task"));
     };
     await authorize();
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
@@ -2855,27 +2956,32 @@ export class PaperclipRunnerToolAuthority {
     return !!output;
   }
 
-  async #assertDotApiFileAccess(path: string, input: { pathParams?: Record<string, string>; files?: RunnerApiFile[] }) {
+  async #assertDotApiFileAccess(path: string, input: { pathParams?: Record<string, string>; files?: RunnerApiFile[] },
+    phase: "preflight" | "recheck" = "recheck") {
+    // Only this method's own file policy decisions, not a failed authority
+    // or storage lookup. The same checks also run after dispatch.
+    const denied = (message: string) => phase === "preflight"
+      ? refused("call_api", forbidden(message)) : forbidden(message);
     if (this.binding.firstPartyOnly && requiresGrokFileGrant(path, input)) {
-      throw forbidden("Use this Grok work session's bounded upload or download grant; direct file API access is unavailable.");
+      throw denied("Use this Grok work session's bounded upload or download grant; direct file API access is unavailable.");
     }
     if (!this.binding.dotRuntime) return;
     const current = await this.#boundContext();
     await this.binding.assertBridgeAuthority?.();
     if (/^\/api\/attachments\/\{[^}]+\}\/content$/.test(path))
-      throw forbidden("Dot must use read_task_attachment for verified contents of its current assigned task; direct attachment API downloads are disabled.");
+      throw denied("Dot must use read_task_attachment for verified contents of its current assigned task; direct attachment API downloads are disabled.");
     if (/^\/api\/issues\/\{[^}]+\}\/file-resources\/content$/.test(path))
-      throw forbidden("Dot must use workspace_read with its separate workspace grant; direct workspace API downloads are disabled.");
+      throw denied("Dot must use workspace_read with its separate workspace grant; direct workspace API downloads are disabled.");
     if (/^\/api\/assets\/\{[^}]+\}\/content$/.test(path)) {
       const assetId = input.pathParams?.assetId;
       if (!assetId || !/^[0-9a-f-]{36}$/i.test(assetId) || !await this.#dotOwnsApiAsset(assetId))
-        throw forbidden("Dot may read API captures and outputs from this run only. Use read_task_attachment for assigned input files.");
+        throw denied("Dot may read API captures and outputs from this run only. Use read_task_attachment for assigned input files.");
     }
     for (const file of input.files ?? []) {
       if (file.path && (!this.binding.workspaceBridge || !this.binding.workspaceRoot || current.actor.adapterConfig?.dotWorkspaceAccess !== true))
-        throw forbidden("Dot workspace access is required for API file uploads.");
+        throw denied("Dot workspace access is required for API file uploads.");
       if (file.artifactId && (!/^[0-9a-f-]{36}$/i.test(file.artifactId) || !await this.#dotOwnsApiAsset(file.artifactId)))
-        throw forbidden("Dot may upload API captures and outputs from this run only.");
+        throw denied("Dot may upload API captures and outputs from this run only.");
     }
   }
 
@@ -3569,10 +3675,10 @@ export class PaperclipRunnerToolAuthority {
     const input = record(value);
     if (Object.keys(input).some((key) => !["decision", "reason"].includes(key))
       || !["accept", "reject"].includes(String(input.decision))) {
-      throw badRequest("Choose accept or reject for this run's assigned review.");
+      throw refused("resolve_review", badRequest("Choose accept or reject for this run's assigned review."));
     }
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
-    if (input.decision === "reject" && !reason) throw badRequest("Explain the changes required before rejecting the review.");
+    if (input.decision === "reject" && !reason) throw refused("resolve_review", badRequest("Explain the changes required before rejecting the review."));
     const context = await this.#boundContext();
     const review = await getNativeReviewAssignment(this.db, {
       ...this.binding, contextSnapshot: this.binding.nativeReview,
@@ -3581,7 +3687,7 @@ export class PaperclipRunnerToolAuthority {
     if (!review) throw forbidden("Review is no longer assigned to this run.");
     const expectedStatus = input.decision === "accept" ? "accepted" : "rejected";
     if (review.interaction.status !== "pending") {
-      if (review.interaction.status !== expectedStatus) throw badRequest("This review already has a different decision.");
+      if (review.interaction.status !== expectedStatus) throw refused("resolve_review", badRequest("This review already has a different decision."));
       return { interactionId: review.interaction.id, status: expectedStatus, deduplicated: true };
     }
     const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
@@ -3609,8 +3715,8 @@ export class PaperclipRunnerToolAuthority {
   async #reportProgress(input: Record<string, unknown>): Promise<unknown> {
     const body = typeof input.body === "string" ? input.body.trim() : "";
     const idempotencyKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
-    if (!body || !idempotencyKey) throw new Error("paperclip_runner_tool_input_invalid");
-    const kvLabels = normalizeRunnerKvLabelsInput(input.kvLabels);
+    if (!body || !idempotencyKey) throw refused("report_progress", new Error("paperclip_runner_tool_input_invalid"));
+    const kvLabels = checkToolInput("report_progress", () => normalizeRunnerKvLabelsInput(input.kvLabels));
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt(
       "report_progress",
@@ -3745,16 +3851,16 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #createTask(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
-    const idempotencyKey = requiredString(input.idempotencyKey);
+    const idempotencyKey = checkToolInput("create_task", () => requiredString(input.idempotencyKey));
     if (input.status !== undefined && input.status !== "backlog" && input.status !== "todo") {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
     const assigneeUserId = input.assigneeUserId == null ? null : requiredString(input.assigneeUserId);
-    if (assigneeUserId && input.assigneeActorId != null) throw badRequest("Choose one agent or person assignee");
+    if (assigneeUserId && input.assigneeActorId != null) throw refused("create_task", badRequest("Choose one agent or person assignee"));
     const assigneeAgentId = assigneeUserId ? null : input.assigneeActorId == null ? this.binding.agentId : requiredString(input.assigneeActorId);
     if (assigneeAgentId) {
       const assignee = await agentService(this.db).getById(assigneeAgentId);
-      if (!assignee || assignee.companyId !== this.binding.companyId) throw await this.#agentNotFound(assigneeAgentId);
+      if (!assignee || assignee.companyId !== this.binding.companyId) throw refused("create_task", await this.#agentNotFound(assigneeAgentId));
     }
     const priority = input.priority === "critical" || input.priority === "high"
       || input.priority === "medium" || input.priority === "low"
@@ -3763,7 +3869,7 @@ export class PaperclipRunnerToolAuthority {
     const blockedByIssueIds = Array.isArray(input.blockedByTaskIds)
       ? input.blockedByTaskIds.map(requiredString)
       : [];
-    const kvLabels = normalizeRunnerKvLabelsInput(input.kvLabels);
+    const kvLabels = checkToolInput("create_task", () => normalizeRunnerKvLabelsInput(input.kvLabels));
     const rawResultSchemaRef = nullableProviderId(input.resultSchemaRef);
     const rawChannel = nullableProviderId(input.channel);
     const durableIdempotencyKey =
@@ -4135,30 +4241,37 @@ export class PaperclipRunnerToolAuthority {
 
 
   async #reassignTask(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
-    const key = requiredString(input.idempotencyKey);
-    const taskId = requiredUuid(input.taskId);
-    const assigneeUserId = input.assigneeUserId == null ? null : requiredString(input.assigneeUserId);
-    if (assigneeUserId && input.assigneeActorId != null) throw badRequest("Choose one agent or person assignee");
-    const assigneeAgentId = assigneeUserId ? null : requiredUuid(input.assigneeActorId);
-    const expectedUser = input.expectedAssigneeUserId == null ? null : requiredString(input.expectedAssigneeUserId);
-    const expectedOwner = input.expectedAssigneeActorId === null ? null : requiredUuid(input.expectedAssigneeActorId);
-    const expectedVersion = input.expectedStatusVersion;
-    const reason = requiredString(input.reason);
-    if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 0 || key.length > 240 || reason.length > 20_000) {
-      throw new Error("paperclip_runner_tool_input_invalid");
-    }
-    if (taskId === this.binding.issueId) {
-      throw new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller");
-    }
+    const { key, taskId, assigneeUserId, assigneeAgentId, expectedUser, expectedOwner, expectedVersion, reason } =
+      checkToolInput("reassign_task", () => {
+        const key = requiredString(input.idempotencyKey);
+        const taskId = requiredUuid(input.taskId);
+        const assigneeUserId = input.assigneeUserId == null ? null : requiredString(input.assigneeUserId);
+        if (assigneeUserId && input.assigneeActorId != null) throw badRequest("Choose one agent or person assignee");
+        const assigneeAgentId = assigneeUserId ? null : requiredUuid(input.assigneeActorId);
+        const expectedUser = input.expectedAssigneeUserId == null ? null : requiredString(input.expectedAssigneeUserId);
+        const expectedOwner = input.expectedAssigneeActorId === null ? null : requiredUuid(input.expectedAssigneeActorId);
+        const expectedVersion = input.expectedStatusVersion;
+        const reason = requiredString(input.reason);
+        if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 0 || key.length > 240 || reason.length > 20_000) {
+          throw new Error("paperclip_runner_tool_input_invalid");
+        }
+        if (taskId === this.binding.issueId) {
+          throw refused("reassign_task", new Error("paperclip_runner_reassignment_current_task: delegate with create_task; this tool cannot interrupt its own caller"));
+        }
+        return { key, taskId, assigneeUserId, assigneeAgentId, expectedUser, expectedOwner, expectedVersion, reason };
+      });
     const durableKey = `reassign:${this.binding.issueId}:${key}`;
     const fingerprint = createHash("sha256").update(canonicalJson(input)).digest("hex");
-    const priorReceipt = async (tx: Db): Promise<Record<string, unknown> | null> => {
+    const priorReceipt = async (tx: Db, preflight = false): Promise<Record<string, unknown> | null> => {
       const [prior] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
         eq(activityLog.companyId, this.binding.companyId), eq(activityLog.action, "issue.reassigned"),
         sql`${activityLog.details}->>'reassignmentKey' = ${durableKey}`,
       )).limit(1);
       if (!prior) return null;
-      if (prior.details?.inputFingerprint !== fingerprint) throw new Error("paperclip_runner_tool_idempotency_conflict");
+      if (prior.details?.inputFingerprint !== fingerprint) {
+        const error = new Error("paperclip_runner_tool_idempotency_conflict");
+        throw preflight ? refused("reassign_task", error) : error;
+      }
       return record(prior.details?.receipt);
     };
     const authorize = async (tx: Db, run: LockedMutationRun) => {
@@ -4218,9 +4331,18 @@ export class PaperclipRunnerToolAuthority {
     const prepared = receiptOnly ? null : await this.db.transaction(async (tx) => {
       const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       if (context.issue.workMode !== "standard") throw new Error("paperclip_runner_tool_mode_denied");
-      const target = await authorize(tx as unknown as Db, context.run);
-      if (await priorReceipt(tx as unknown as Db)) return null;
-      await validate(tx as unknown as Db, context.run, target);
+      // Only the first checks precede the stop. The same errors during
+      // the second check or receipt replay must stay open for recovery.
+      const db = tx as unknown as Db;
+      const target = await authorize(db, context.run).catch(async (error: unknown) => {
+        if (isReassignmentRefusal(error) && !await priorReceipt(db)) throw refused("reassign_task", error);
+        throw error;
+      });
+      if (await priorReceipt(db, true)) return null;
+      await validate(db, context.run, target).catch((error: unknown) => {
+        if (isReassignmentRefusal(error)) throw refused("reassign_task", error);
+        throw error;
+      });
       if (assigneeAgentId && target.assigneeAgentId !== assigneeAgentId) {
         await assertTaskReassignmentStorageCompatible(tx as unknown as Db, {
           companyId: this.binding.companyId,
@@ -4359,7 +4481,7 @@ export class PaperclipRunnerToolAuthority {
 
   async #submitCommentary(tool: "submit_complaint" | "submit_suggestion", input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
     const parsed = agentCommentaryToolInputSchema.safeParse(input);
-    if (!parsed.success) throw badRequest("Feedback accepts only a nonempty body of at most 524288 characters and a retry key of at most 240 characters");
+    if (!parsed.success) throw refused(tool, badRequest("Feedback accepts only a nonempty body of at most 524288 characters and a retry key of at most 240 characters"));
     const value = { ...parsed.data, kind: tool === "submit_complaint" ? "complaint" : "suggestion" };
     const authorize = (tx: Db) => this.#lockAuthorizedMutationContext(tx);
     const result = receiptOnly
@@ -4369,18 +4491,30 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #setTaskTitle(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
-    const titleInput = setIssueTitleSchema.parse(input);
+    const parsed = setIssueTitleSchema.safeParse(input);
+    if (!parsed.success) throw refused("set_task_title", parsed.error,
+      "Invalid title input: provide a nonblank title of at most 240 characters and a bounded retry key.");
+    const titleInput = parsed.data;
     requiredString(titleInput.idempotencyKey);
     // Use the shared title receipt so native and HTTP retries have the same
     // identity and cannot overwrite a later user edit when switching surfaces.
     const receipt = await this.db.transaction(async (tx) => {
-      await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+      const { run } = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
       const actor = {
         actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId,
       } as const;
       return receiptOnly
         ? setIssueTitle(tx as unknown as Db, this.binding.companyId, this.binding.issueId, titleInput, actor, { receiptOnly: true })
-        : setIssueTitle(tx as unknown as Db, this.binding.companyId, this.binding.issueId, titleInput, actor);
+        : setIssueTitle(tx as unknown as Db, this.binding.companyId, this.binding.issueId, titleInput, actor)
+          .catch((error: unknown) => {
+            // Title receipts have their own transaction. Do not include the
+            // publish or external sync below in this refusal boundary.
+            const saved = record(run.resultJson?.taskTitleReceipts)[`title:${titleInput.idempotencyKey}`];
+            if (transactionalRefusal(error) && (!saved || (error instanceof HttpError && error.status === 409))) {
+              throw refused("set_task_title", error);
+            }
+            throw error;
+          });
     });
     if (!receipt) return undefined;
     const { result, publication } = receipt;
@@ -4393,8 +4527,10 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #setTaskMonitor(value: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
-    const input = setTaskMonitorSchema.parse(value);
-    if (input.monitor?.externalRef) input.monitor.externalRef = redactIssueMonitorExternalRef(input.monitor.externalRef);
+    const parsed = parseMonitorInput(value);
+    if (!parsed.success) throw refused("set_task_monitor", parsed.error,
+      "Invalid task monitor: check the task and retry key, nextCheckAt date and notes.");
+    const input = parsed.data;
     const targetId = input.taskId ?? this.binding.issueId;
     let publication: Parameters<typeof publishActivity>[0] | null = null;
     let replayed = false;
@@ -4645,14 +4781,14 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #reuseChatAttachment(input: Record<string, unknown>): Promise<unknown> {
-    const idempotencyKey = requiredString(input.idempotencyKey);
-    if (idempotencyKey.length > 200) {
-      throw new Error("paperclip_runner_tool_input_invalid");
-    }
-    const sourceCommentId = requiredUuid(input.sourceCommentId);
-    const attachmentId = requiredUuid(input.attachmentId);
-    const title = requiredString(input.title);
-    if (title.length > 500) throw new Error("paperclip_runner_tool_input_invalid");
+    const { idempotencyKey, sourceCommentId, attachmentId, title } = checkToolInput(REUSE_CHAT_ATTACHMENT_TOOL_NAME, () => {
+      const idempotencyKey = requiredString(input.idempotencyKey);
+      const sourceCommentId = requiredUuid(input.sourceCommentId);
+      const attachmentId = requiredUuid(input.attachmentId);
+      const title = requiredString(input.title);
+      if (idempotencyKey.length > 200 || title.length > 500) throw new Error("paperclip_runner_tool_input_invalid");
+      return { idempotencyKey, sourceCommentId, attachmentId, title };
+    });
     const current = await this.#boundContext({
       tool: REUSE_CHAT_ATTACHMENT_TOOL_NAME,
       includeChatWake: true,
@@ -4695,6 +4831,13 @@ export class PaperclipRunnerToolAuthority {
           contextSnapshot: current.run.contextSnapshot,
           sourceCommentId,
           attachmentId,
+        }).catch((error: unknown) => {
+          // No receipt of this run has this key or this file, and nothing is
+          // uploaded yet. A replay authorizes in the transaction, unmarked.
+          if (error instanceof Error && error.message === "paperclip_runner_chat_attachment_binding_denied") {
+            throw refused(REUSE_CHAT_ATTACHMENT_TOOL_NAME, error);
+          }
+          throw error;
         });
         stagedUpload = await stageReusedChatAttachment({
           binding: this.binding,
@@ -4710,7 +4853,14 @@ export class PaperclipRunnerToolAuthority {
           if (context.issue.workMode === "ask") {
             throw new Error("paperclip_runner_tool_mode_denied");
           }
-          await authorize(tx, context.run.contextSnapshot);
+          // This is the fresh-effect path only. Replay also authorizes,
+          // but there a denial cannot undo the earlier attachment.
+          await authorize(tx, context.run.contextSnapshot).catch((error: unknown) => {
+            if (error instanceof Error && error.message === "paperclip_runner_chat_attachment_binding_denied") {
+              throw refused(REUSE_CHAT_ATTACHMENT_TOOL_NAME, error);
+            }
+            throw error;
+          });
           const resultJson = record(context.run.resultJson);
           for (const receipt of Object.values(record(resultJson.semanticToolReceipts))) {
             const candidate = receipt as ToolReceipt | undefined;
@@ -5026,8 +5176,12 @@ export class PaperclipRunnerToolAuthority {
       // license to run the instruction write a second time.
       const reserved = recoveryOnly ? false : await this.db.transaction(async (tx) => {
         const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
-        const bound = await authorize(tx as unknown as Db);
         const resultJson = record(context.run.resultJson);
+        const bound = await authorize(tx as unknown as Db).catch((error: unknown) => {
+          if (!record(resultJson.instructionToolAttempts)[key] && !record(resultJson.semanticToolReceipts)[key]
+            && error instanceof HttpError && error.status === 404) throw refused(tool, error, "Agent not found");
+          throw error;
+        });
         if (record(resultJson.semanticToolReceipts)[key] !== undefined) return false;
         const attempts = record(resultJson.instructionToolAttempts);
         const prior = record(attempts[key]);
@@ -5098,6 +5252,9 @@ export class PaperclipRunnerToolAuthority {
               { cause: new AggregateError([error, persistenceError], "Definite instruction failure could not be saved") },
             );
           }
+          // Expose only the explicit pre-write compare-and-swap refusal,
+          // and only after the failure receipt was durably saved.
+          if (record(error.details).code === "INSTRUCTION_ENTRY_CHANGED") throw refused(tool, error);
           throw error;
         }
         throw new SemanticToolOutcomeUnknownError(
@@ -5137,6 +5294,10 @@ export class PaperclipRunnerToolAuthority {
     } = {},
   ): Promise<unknown> {
     const mutate = async (tx: ExternalAdmissionTransaction) => {
+      // Failure to acquire authority or reauthorize a replay says nothing
+      // about a prior commit. Only a proven mismatch or a new effect can
+      // establish refusal, never a failure to read an existing result.
+      let fresh = false;
       try {
         const isFilePreparation = FILE_PREPARATION_TOOLS.has(operationId);
         const context = await this.#lockAuthorizedMutationContext(
@@ -5200,12 +5361,14 @@ export class PaperclipRunnerToolAuthority {
             canonicalJson(prior.input) !== canonicalJson(input)
           ) {
             if (effect === null || options.receiptOnly) return undefined;
-            throw new Error("paperclip_runner_tool_idempotency_conflict");
+            const conflict = new Error("paperclip_runner_tool_idempotency_conflict");
+            throw ROLLBACK_SAFE_WRITES.has(operationId) ? refused(operationId, conflict) : conflict;
           }
           await options.beforeReceiptReplay?.(tx as unknown as Db, context);
           return describeResult(prior.result);
         }
         if (effect === null || options.receiptOnly) return undefined;
+        fresh = true;
         const result = JSON.parse(
           JSON.stringify(
             describeResult(await measureToolPhase("handler", () => effect(tx as unknown as Db, context))),
@@ -5228,6 +5391,12 @@ export class PaperclipRunnerToolAuthority {
         return result;
       } catch (error) {
         await options.onDefinitePreCommitFailure?.().catch(() => undefined);
+        // Inside the callback: the transaction must roll back. Neither a
+        // failed COMMIT nor a later publish/wake passes through this catch.
+        if (fresh && ROLLBACK_SAFE_WRITES.has(operationId) && (transactionalRefusal(error)
+          || (operationId === "create_task" && error instanceof Error && error.message === "paperclip_runner_task_not_found"))) {
+          throw refused(operationId, error);
+        }
         throw error;
       }
     };
@@ -5343,8 +5512,12 @@ export class PaperclipRunnerToolAuthority {
     const kind = interactionKinds[
       interactionKind as keyof typeof interactionKinds
     ];
-    if (!kind) throw new Error("paperclip_runner_interaction_kind_invalid");
-    const prompt = requiredString(input.prompt);
+    if (!kind) throw refused("request_human_input", new Error("paperclip_runner_interaction_kind_invalid"));
+    if (typeof input.prompt !== "string" || !input.prompt.trim()) {
+      throw refused("request_human_input", new Error("paperclip_runner_tool_input_invalid"),
+        "paperclip_runner_tool_input_invalid: prompt must not be blank");
+    }
+    const prompt = input.prompt.trim();
     const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const apply = async (tx: Db, context: {
@@ -5369,7 +5542,7 @@ export class PaperclipRunnerToolAuthority {
             }
           : null;
         if (targetRevisionId !== null && suppliedPayload.target === undefined && inferredPlanningTarget === null) {
-          throw new Error('paperclip_runner_interaction_target_incomplete: targetRevisionId also requires payload.target = { type: "issue_document", key: "plan", revisionId: targetRevisionId }. Use the actual document key. If the source plan already authorized this scope, do not request approval again merely because the execution task has a new plan document.');
+          throw refused("request_human_input", new Error('paperclip_runner_interaction_target_incomplete: targetRevisionId also requires payload.target = { type: "issue_document", key: "plan", revisionId: targetRevisionId }. Use the actual document key. If the source plan already authorized this scope, do not request approval again merely because the execution task has a new plan document.'));
         }
         const normalizedPayload = inferredPlanningTarget !== null
           ? { ...suppliedPayload, target: inferredPlanningTarget }
@@ -5411,7 +5584,7 @@ export class PaperclipRunnerToolAuthority {
         // Fork: optional user addressee. Chat ownership is checked here; the service checks membership and task access.
         const addresseeUserId = input.addresseeUserId === undefined ? undefined : requiredString(input.addresseeUserId);
         assertAgentChatAddressee(context.issue, addresseeUserId);
-        const interaction = await issueThreadInteractionService(tx).create(context.issue, {
+        const interactionInput = {
           kind,
           idempotencyKey,
           sourceRunId: this.binding.runId,
@@ -5436,11 +5609,26 @@ export class PaperclipRunnerToolAuthority {
               supersedeOnUserComment: normalizedPayload.supersedeOnUserComment ?? false,
             } : {}),
           },
-        } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
+        };
+        const interaction = await issueThreadInteractionService(tx).create(context.issue, interactionInput as never,
+        { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
         { replayAcceptedInteractionIds, requireAcceptedReplay, requireMemberAddressee: true, // Fork: requireMemberAddressee
           // A run's questions on a task each stay answerable, as the other question paths keep them; a newer card
           // never expires an older one. A confirmation still replaces its own earlier draft.
-          ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) });
+          ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) }).catch((error: unknown) => {
+          // Never publish a schema dump or classify a failure to parse
+          // stored data. Confirm the request itself failed the input schema.
+          if (!requireAcceptedReplay && error instanceof z.ZodError) {
+            const parsed = createIssueThreadInteractionSchema.safeParse(interactionInput);
+            if (!parsed.success) {
+              const options = parsed.error.issues.some(issue => issue.path.includes("options"));
+              throw refused("request_human_input", error, options
+                ? "Invalid question options: provide valid options with unique ids within each question."
+                : "Invalid interaction input: check the requested interaction and its payload.");
+            }
+          }
+          throw error;
+        });
         if (interaction.sourceRunId !== this.binding.runId) return { interaction, disposition: "duplicate" };
         const activity = await persistActivity(tx, {
           companyId: this.binding.companyId,
@@ -5834,6 +6022,47 @@ export class PaperclipRunnerToolAuthority {
   }
 }
 
+const CANONICAL_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+// These inputs go directly to UUID columns. Refuse a display name or
+// task number here, not by interpreting a PostgreSQL diagnostic later.
+function checkExternalLookupIds(tool: string, input: Record<string, unknown>) {
+  const check = (field: string, id: unknown) => {
+    if (typeof id !== "string" || !CANONICAL_UUID.test(id.trim().toLowerCase())) {
+      throw refused(tool, badRequest(`Invalid ${field}: use the UUID, not a name or task number.`));
+    }
+  };
+  if (tool === "get_agent") check("actorId", input.actorId);
+  if (tool === "get_approval" || tool === "get_approval_context") check("approvalId", input.approvalId);
+  if (tool === "create_task") {
+    if (input.assigneeActorId != null) check("assigneeActorId", input.assigneeActorId);
+    const project = checkToolInput(tool, () => nullableProviderId(input.projectId));
+    if (project) check("projectId", project);
+    const parent = checkToolInput(tool, () => nullableProviderId(input.parentTaskId));
+    if (parent) check("parentTaskId", parent);
+  }
+  if ((tool === "create_task" || tool === "set_dependencies") && Array.isArray(input.blockedByTaskIds)) {
+    for (const id of input.blockedByTaskIds) check("blockedByTaskIds", id);
+  }
+}
+
+function isReassignmentRefusal(error: unknown): error is Error {
+  if (error instanceof HttpError) return [400, 403, 404, 422].includes(error.status);
+  return error instanceof Error && [
+    "paperclip_runner_task_not_found", "paperclip_runner_reassignment_state_denied",
+    "paperclip_runner_reassignment_conversation_locked",
+    "paperclip_runner_reassignment_conflict: refresh search_tasks before deciding again",
+  ].includes(error.message);
+}
+
+function parseMonitorInput(value: unknown) {
+  const parsed = setTaskMonitorSchema.safeParse(value);
+  if (parsed.success && parsed.data.monitor?.externalRef) {
+    parsed.data.monitor.externalRef = redactIssueMonitorExternalRef(parsed.data.monitor.externalRef);
+  }
+  return parsed;
+}
+
 const ADDRESSEE_REFUSAL_CODES = new Set(["interaction_addressee_task_private", "interaction_addressee_user_unavailable", "interaction_chat_addressee_mismatch"]);
 
 /** Fork: put a named person's refusal code in the words the agent reads, as assigned tools do ("code: message"). */
@@ -5841,7 +6070,8 @@ function withAddresseeRefusalCode(error: unknown): unknown {
   if (!(error instanceof HttpError)) return error;
   const { code } = record(error.details);
   if (typeof code !== "string" || !ADDRESSEE_REFUSAL_CODES.has(code)) return error;
-  return new HttpError(error.status, `${code}: ${error.message}`, error.details);
+  const coded = new HttpError(error.status, `${code}: ${error.message}`, error.details);
+  return refusalMessage("request_human_input", error) === undefined ? coded : refused("request_human_input", coded);
 }
 
 function requiredString(value: unknown): string {

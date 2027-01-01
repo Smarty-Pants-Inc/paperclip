@@ -1,5 +1,6 @@
 import { projectDiscoverySchema, createProjectSchema, createIssueSchema, setIssueTitleSchema, requiredQualityReviewSchema } from "@paperclipai/shared";
 import { z } from "zod";
+import { checkToolInput, refused } from "./native-runtime/tool-refusal.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG } from "../vendor/paperclip-runner/index.js";
 import { badRequest } from "../errors.js";
 import { fetchPaperclipApi } from "./paperclip-api-loopback.js";
@@ -39,7 +40,8 @@ export async function callProjectTool(input: {
     path += `?${query}`;
   }
   else if (input.name === "create_project") {
-    body = createProjectSchema.extend({ idempotencyKey: z.string().min(1).max(255) }).parse(args);
+    body = checkToolInput(input.name, () =>
+      createProjectSchema.extend({ idempotencyKey: z.string().min(1).max(255) }).parse(args));
   } else if (input.name === "create_task") {
     const normalizeNullableId = (value: unknown) =>
       value === "null" || value === "undefined" ? null : value;
@@ -78,7 +80,21 @@ export async function callProjectTool(input: {
   });
   if (input.receiptOnly && response.status === 204) return undefined;
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Project tool failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(typeof result.error === "string" ? result.error : `Project tool failed (${response.status})`);
+    // These two route decisions are inside the project transaction, after
+    // checking the key and before committing. Other 4xx responses (including
+    // an inaccessible replay) prove nothing about whether a project exists.
+    if (input.name === "create_project" && !input.receiptOnly) {
+      if (response.status === 409 && result.error === "Project idempotency key was used with different inputs") {
+        throw refused(input.name, error);
+      }
+      if (response.status === 422 && Array.isArray(result.details?.unknownGoalIds)) {
+        throw refused(input.name, error, "Unknown goal id(s) for this company. Check the project goals.");
+      }
+    }
+    throw error;
+  }
   // Chat replies link a project only when they know its real page; without an
   // href the agent wrote the route as an unclickable path or omitted it.
   if (page && input.companyPrefix && Array.isArray(result.projects)) {

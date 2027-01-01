@@ -1,4 +1,5 @@
 import { HttpError } from "../../errors.js";
+import { refused, refusalMessage } from "./tool-refusal.js";
 import { nativeSha256 } from "./canonical.js";
 
 /** Identical failures after which the exact call is no longer run. */
@@ -24,6 +25,8 @@ type Failure = {
   details?: unknown;
   /** Returned by the route as an `ok: false` response rather than refused before sending. */
   returned: boolean;
+  /** Only a marked failure can supply public text to a replacement error. */
+  publicMessage?: string;
   refusals?: number;
 };
 
@@ -74,14 +77,17 @@ export class RepeatedToolFailureGuard {
       prior.refusals = (prior.refusals ?? 0) + 1;
       this.#runRefusals += 1;
       if (prior.refusals >= TOOL_CALL_LOOP_REFUSAL_LIMIT || this.#runRefusals >= TOOL_CALL_LOOP_RUN_REFUSAL_LIMIT) {
-        throw new ToolCallLoopError(call.tool, prior.refusals, this.#runRefusals, argumentNames(call.arguments), prior.status,
+        const loop = new ToolCallLoopError(call.tool, prior.refusals, this.#runRefusals, argumentNames(call.arguments), prior.status,
           `This call was not run, and Paperclip stopped this turn: ${call.tool} was refused ${prior.refusals} times in this run with these exact arguments. `
           + `${receivedArguments(call.arguments)} The task continues in a fresh session. ${TOOL_CALL_LOOP_HINT}`,
           prior.details);
+        throw prior.publicMessage === undefined ? loop : refused(call.tool, loop);
       }
-      throw new HttpError(prior.status, `This call was not run: ${call.tool} already failed ${prior.count} times in this run with these exact arguments. `
+      const repeated = new HttpError(prior.status, `This call was not run: ${call.tool} already failed ${prior.count} times in this run with these exact arguments. `
         + `${receivedArguments(call.arguments)} ${prior.returned ? `The response each time was HTTP ${prior.status}: ` : "The error each time was: "}${prior.message} `
         + "Repeating it unchanged cannot succeed. Send it again only with the change that error asks for, or stop calling it and tell the user what blocked you.", prior.details);
+      throw prior.publicMessage === undefined ? repeated : refused(call.tool, repeated,
+        `This call was not run: ${prior.publicMessage} Change the arguments before trying again.`);
     }
     let result: T;
     try {
@@ -89,9 +95,12 @@ export class RepeatedToolFailureGuard {
     } catch (error) {
       const failure = thrownFailure(error);
       if (!failure) throw error;
-      const count = this.#record(key, failure);
+      const publicMessage = refusalMessage(call.tool, error);
+      const count = this.#record(key, { ...failure, publicMessage });
       if (count < REPEATED_TOOL_FAILURE_LIMIT) throw error;
-      throw new HttpError(failure.status, `${failure.message} ${repeatedNote(count, call)}`, failure.details);
+      const note = repeatedNote(count, call);
+      const repeated = new HttpError(failure.status, `${failure.message} ${note}`, failure.details);
+      throw publicMessage === undefined ? repeated : refused(call.tool, repeated, `${publicMessage} ${note}`);
     }
     const failure = returnedFailure(result);
     if (!failure) {

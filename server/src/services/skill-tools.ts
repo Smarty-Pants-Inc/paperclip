@@ -1,5 +1,6 @@
 import { parseFrontmatterMarkdown, skillFrontmatterSchema } from "@paperclipai/shared";
 import { z } from "zod";
+import { checkToolInput, refused } from "./native-runtime/tool-refusal.js";
 
 /** A complete single-file skill. Identity and permissions come from the run. */
 export const createSkillToolInput = z.object({
@@ -35,7 +36,7 @@ export const updateSkillToolInput = z.object({
 export async function callUpdateSkillTool(input: {
   arguments: Record<string, unknown>; apiUrl: string; token: string; companyId: string;
 }, fetcher: typeof fetch = fetch) {
-  const { skillId, markdown, expectedVersionId, idempotencyKey } = updateSkillToolInput.parse(input.arguments);
+  const { skillId, markdown, expectedVersionId, idempotencyKey } = checkToolInput("update_skill", () => updateSkillToolInput.parse(input.arguments));
   const response = await fetcher(`${input.apiUrl.replace(/\/+$/, "").replace(/\/api$/, "")}/api/companies/${encodeURIComponent(input.companyId)}/skills/${encodeURIComponent(skillId)}/files`, {
     method: "PATCH",
     headers: { Authorization: `Bearer ${input.token}`, "Content-Type": "application/json" },
@@ -51,7 +52,7 @@ export async function callUpdateSkillTool(input: {
 export async function callCreateSkillTool(input: {
   arguments: Record<string, unknown>; apiUrl: string; token: string; companyId: string;
 }, fetcher: typeof fetch = fetch) {
-  const body = createSkillToolInput.parse(input.arguments);
+  const body = checkToolInput("create_skill", () => createSkillToolInput.parse(input.arguments));
   const response = await fetcher(`${input.apiUrl.replace(/\/+$/, "").replace(/\/api$/, "")}/api/companies/${encodeURIComponent(input.companyId)}/skills`, {
     method: "POST",
     headers: { Authorization: `Bearer ${input.token}`, "Content-Type": "application/json" },
@@ -79,7 +80,7 @@ export const updateSkillDetailsToolInput = z.object({
 export async function callUpdateSkillDetailsTool(input: {
   arguments: Record<string, unknown>; apiUrl: string; token: string; companyId: string;
 }, fetcher: typeof fetch = fetch) {
-  const { skillId, ...details } = updateSkillDetailsToolInput.parse(input.arguments);
+  const { skillId, ...details } = checkToolInput("update_skill_details", () => updateSkillDetailsToolInput.parse(input.arguments));
   if (details.tagline === undefined && details.categories === undefined) {
     return { id: skillId, changed: false, note: "Nothing changed: send tagline, categories or both." };
   }
@@ -89,7 +90,11 @@ export async function callUpdateSkillDetailsTool(input: {
     body: JSON.stringify(details), signal: AbortSignal.timeout(60_000),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Skill update failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(typeof result.error === "string" ? result.error : `Skill update failed (${response.status})`);
+    if (response.status === 404 && result.error === "Skill not found") throw refused("update_skill_details", error);
+    throw error;
+  }
   return { id: result.id, name: result.name, slug: result.slug, tagline: result.tagline ?? null, categories: result.categories ?? [],
     studioPath: `/skills/studio/${encodeURIComponent(result.id)}` };
 }

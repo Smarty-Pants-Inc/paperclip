@@ -28,7 +28,7 @@ import {
   isIgnoringAssignedMcpNewUnboundProfileInsert,
 } from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
-import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import { deduplicateToolDescriptors, ToolGatewayHttpError, ToolGatewayReportedError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import type { ToolDiscoveryAdmission } from "../tool-discovery-scheduler.js";
 import {
   acquireDigestCatalogEntry,
@@ -356,9 +356,12 @@ function runnerToolCode(code: string | undefined): string {
 export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
 const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
-export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
+export function toolReportedError(
+  details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string },
+  Failure: typeof ToolGatewayHttpError = ToolGatewayReportedError,
+): ToolGatewayHttpError {
   const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || (details.toolCode === "deferred_to_person" ? "The connected tool did not make this change: it asked for a person to submit it by hand instead, and nothing changed. Do not call it again for this change; tell the person or your manager it still needs doing." : "The connected tool reported an error.");
-  return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
+  return new Failure(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
     "tool_error", details.retryable ? { retryable: true } : undefined);
 }
 
@@ -955,7 +958,7 @@ export async function executeAssignedAction(
         toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
         retryable: error.details.retryable === true,
         paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
-      });
+      }, error instanceof ToolGatewayReportedError ? ToolGatewayReportedError : ToolGatewayHttpError);
     }
     throw error;
   }

@@ -1,5 +1,6 @@
 import { listTaskWorkspacesSchema, prepareWorkspaceRepositorySchema, selectTaskWorkspaceSchema } from "@paperclipai/shared";
 import { badRequest } from "../errors.js";
+import { checkToolInput, refused } from "./native-runtime/tool-refusal.js";
 import { executionWorkspaceRepositories, type Db } from "@paperclipai/db";
 import { and, asc, eq, inArray } from "drizzle-orm";
 
@@ -106,7 +107,7 @@ export async function callTaskWorkspaceTool(input: { name: string; arguments: Re
   let route = `/issues/${input.issueId}/workspace`;
   let method = "GET";
   let body: unknown;
-  const page = input.name === "list_workspaces" ? listTaskWorkspacesSchema.parse(input.arguments) : null;
+  const page = input.name === "list_workspaces" ? checkToolInput(input.name, () => listTaskWorkspacesSchema.parse(input.arguments)) : null;
   switch (input.name) {
     case "get_workspace": break;
     case "list_workspaces": {
@@ -115,13 +116,23 @@ export async function callTaskWorkspaceTool(input: { name: string; arguments: Re
       route = `/companies/${input.companyId}/execution-workspaces?${query}`;
       break;
     }
-    case "select_workspace": method = "PUT"; body = selectTaskWorkspaceSchema.parse(input.arguments); break;
-    case "prepare_repository": method = "POST"; route += "/repositories"; body = prepareWorkspaceRepositorySchema.parse(input.arguments); break;
+    case "select_workspace": method = "PUT"; body = checkToolInput(input.name, () => selectTaskWorkspaceSchema.parse(input.arguments)); break;
+    case "prepare_repository": method = "POST"; route += "/repositories"; body = checkToolInput(input.name, () => prepareWorkspaceRepositorySchema.parse(input.arguments)); break;
     default: throw badRequest("Unknown workspace tool");
   }
   const response = await fetch(`${input.apiUrl.replace(/\/+$/, "").replace(/\/api$/, "")}/api${route}`, { method, headers: { Authorization: `Bearer ${input.token}`, "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(60_000) });
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Workspace tool failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(typeof result.error === "string" ? result.error : `Workspace tool failed (${response.status})`);
+    if (method === "GET" && [400, 404, 422].includes(response.status)) throw refused(input.name, error);
+    // Only the checks before scheduling selection or preparing files.
+    // Generic conflicts can also mean that a prior receipt is inaccessible.
+    if (response.status === 409 && (
+      (input.name === "select_workspace" && result.error === "Task workspace binding changed; inspect it before selecting again")
+      || (input.name === "prepare_repository" && result.error === "The task has no admitted workspace yet. Start it once before preparing a repository.")
+    )) throw refused(input.name, error);
+    throw error;
+  }
   if (page) {
     const prefix = await pagePrefix;
     return workspacePage(result.map((row: Record<string, unknown>) => ({ ...row, ...workspaceHref(prefix, row.id) })), page.limit);
