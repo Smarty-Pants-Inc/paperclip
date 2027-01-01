@@ -133,6 +133,11 @@ function history() {
     if (edges.size === 1 && !beforeBase.has(commit) && modified.has(path)) touched.push(change);
   }
 
+  // Only what the pull request itself takes over from upstream counts. A file that the base had and dropped again
+  // doesn't come back, with cases of our own in it, because an old branch still has it.
+  const fresh = new Set(candidates.length && upstream.size
+    ? git(["rev-list", "--stdin"], [...upstream, "--not", mergeBase, ""].join("\n")).trim().split("\n") : []);
+  const begun = new Set(); // new files with a side that is a test of our own, not upstream's or a copy
   const tip = graph.keys().next().value;
   const kept = new Set();
   for (const path of new Set([...candidates, ...touched.map((change) => change.path)])) {
@@ -140,7 +145,7 @@ function history() {
     const seen = new Set([tip]);
     for (const commit of seen) {
       const edges = graph.get(commit);
-      if (!existing && upstream.has(commit)) changed.add(path);
+      if (!existing && fresh.has(commit) && upstream.has(commit)) changed.add(path);
       if (!edges || (existing && beforeBase.has(commit))) continue;
       // Like git log -- <path>, follow an identical parent alone: the other side was dropped. When several are
       // identical, any of them can hold a new file's way to upstream; a case is counted on the first only.
@@ -151,13 +156,18 @@ function history() {
       }
       // Follow both sides of a resolution. For a new file, stop at an addition or type
       // change: a replacement counts only if upstream introduced it.
+      let continued = existing;
       for (const [parent, diff] of edges) {
         const change = diff.get(path);
         if (existing) kept.add(change);
-        if (existing || change.status === "M") seen.add(parent);
+        if (!existing && change.status !== "M") continue;
+        continued = true;
+        seen.add(parent);
       }
+      if (!continued && !fromUpstream.get(path).has([...edges.values()][0].get(path).state)) begun.add(path);
     }
   }
+  for (const path of begun) changed.delete(path);
   return { changed, own: touched.filter((change) => kept.has(change)) };
 }
 const { changed, own } = history();

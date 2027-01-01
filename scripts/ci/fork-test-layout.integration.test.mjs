@@ -221,7 +221,7 @@ test("an upstream merge can itself introduce a test that the fork adapts", (t) =
 });
 
 for (const first of ["fork", "upstream"]) {
-  test(`a resolved add/add conflict counts as upstream-changed (${first} first)`, (t) => {
+  test(`a new test of our own doesn't get in under the name of one of upstream's (${first} first)`, (t) => {
     const { upstream, fork, judge } = repositories(t);
     const sides = first === "fork" ? [fork, upstream] : [upstream, fork];
     for (const side of sides) side.commit("add", { "both.test.ts": side === fork ? "ours\n" : "theirs\n" });
@@ -230,8 +230,28 @@ for (const first of ["fork", "upstream"]) {
     assert.equal(fork.git("status", "--porcelain"), "AA both.test.ts");
     fork.commit("resolve", { "both.test.ts": "ours\ntheirs\n" });
     const run = judge(...upstreamHead);
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.lines[0], "PASS upstream-changed\tboth.test.ts");
+    assert.equal(run.status, 1, run.stderr);
+    assert.equal(run.lines[0], "REFUSE unit-shaped\tboth.test.ts");
+  });
+}
+
+for (const way of ["merges the line and keeps its version", "merges an old branch"]) {
+  test(`upstream's test that the line deleted doesn't come back with our own cases: the pull request ${way}`, (t) => {
+    const { upstream, fork, judge } = repositories(t);
+    upstream.commit("add", { "old.test.ts": "theirs\n" });
+    fork.git("fetch", "-q", upstream.cwd, "master");
+    fork.git("merge", "-q", "FETCH_HEAD");
+    fork.git("checkout", "-q", "-b", "ours");
+    fork.commit("our cases", { "old.test.ts": "theirs\nours\n" });
+    fork.git("checkout", "-q", "-");
+    const line = fork.git("symbolic-ref", "--short", "HEAD");
+    const base = fork.commit("delete it", { "old.test.ts": null });
+    if (way.startsWith("merges the line")) fork.git("checkout", "-q", "ours");
+    assert.throws(() => fork.git("merge", "-q", way.startsWith("merges the line") ? line : "ours"), { status: 1 });
+    fork.commit("keep it", { "old.test.ts": "theirs\nours\n" });
+    const run = judge(...upstreamHead, "--base", base);
+    assert.equal(run.status, 1, run.stderr);
+    assert.equal(run.lines[0], "REFUSE unit-shaped\told.test.ts");
   });
 }
 
