@@ -191,7 +191,8 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
   }
   // A refusal while a stopped turn's sandbox is being put away can give the message a named wait.
   // Its author's own Stop still decides, just as on the first try and for a message returned after a crash.
-  const by = typeof wake.payload?.crashStartReturned === "string" || (decision.kind === "comment" && decision.sourceRunId &&
+  // So it does for a message that had waited behind a turn somebody else stopped: that Stop let it start (promotedAfterPersonStopRunId).
+  const by = typeof wake.payload?.crashStartReturned === "string" || typeof wake.payload?.promotedAfterPersonStopRunId === "string" || (decision.kind === "comment" && decision.sourceRunId &&
     await stoppedTurnNeverEnded(tx, { companyId: task.companyId, runId: decision.sourceRunId })) ? wake.person : undefined;
   if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId, by, queuedCommentIdsFromWakePayload(wake.payload))) return false;
   if (decision.kind === "dependency" || decision.kind === "recorded") {

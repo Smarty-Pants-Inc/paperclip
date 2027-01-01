@@ -67,7 +67,14 @@ interface MuseSubjectIdentity {
 export type AgentConnectionSubject = MuseSubjectIdentity & (
   { credentialSource: "oauth"; grantId: string }
   | { credentialSource: "legacy"; grantId?: never }
+  /** One fixed agent key, held by the owner's own computer. It does not rotate. */
+  | { credentialSource: "computer_key"; grantId?: never }
 );
+/** An agent whose work is done by one person's own computer. It speaks this same worker protocol. */
+export const OWN_COMPUTER_PROVIDER = "own_computer";
+export function isMuseWireProvider(provider: unknown): provider is "muse" | typeof OWN_COMPUTER_PROVIDER {
+  return provider === "muse" || provider === OWN_COMPUTER_PROVIDER;
+}
 export const MUSE_MAX_BODY_BYTES = 256 * 1024;
 export const MUSE_TICKET_TTL_MS = 10 * 60_000;
 export const MUSE_ACCESS_TTL_MS = 15 * 60_000;

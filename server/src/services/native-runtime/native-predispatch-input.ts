@@ -440,6 +440,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       const ids = parseObject(value).questionCommentIds;
       return Array.isArray(ids) ? ids : [];
     }));
+    // Fork: the turn that asked has read the message its card came from. The answer has its own way back (fallen-card-answer.fork.ts).
+    if (contextSnapshot.source === "issue.interaction.respond" && contextSnapshot.interactionKind === "ask_user_questions" &&
+        typeof contextSnapshot.sourceCommentId === "string") answered.add(contextSnapshot.sourceCommentId);
     // A comment a person's Stop handed back to the input box is the person's to send again, never the next run's.
     const returned = parseObject(result.personStop).returned;
     if (Array.isArray(returned)) for (const id of returned) answered.add(id);

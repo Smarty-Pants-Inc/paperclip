@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, issueComments, issues } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { HttpError } from "../../errors.js";
 import { documentService } from "../documents.js";
@@ -22,6 +22,15 @@ const { startRunnerToolBridge } = (await import(
 const { startOpenCodeMcpBridge } = (await import(
   new URL("../../../../packages/paperclip-runner/src/drivers/opencode/mcp-bridge.ts", import.meta.url).href
 )) as { startOpenCodeMcpBridge: StartBridge };
+
+/** Ways to write one UUID that PostgreSQL reads as the same value. */
+const UUID_SPELLINGS: Record<string, (id: string) => string> = {
+  uppercase: (id) => id.toUpperCase(),
+  hyphenless: (id) => id.replaceAll("-", ""),
+  braced: (id) => `{${id}}`,
+  "groups of four": (id) => id.replaceAll("-", "").match(/.{4}/g)!.join("-"),
+  "braced groups of four": (id) => `{${id.replaceAll("-", "").match(/.{4}/g)!.join("-")}}`,
+};
 
 describe("task tools accept short task numbers", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -634,7 +643,8 @@ describe("task tools accept short task numbers", () => {
     };
     const missing = await answerTo(randomUUID());
     if (field === "blockedByTaskIds") expect(missing).toMatchObject({ status: 422 });
-    for (const ref of [s.targetId, s.targetIdentifier.toLowerCase(), "ABSENT-987654"]) {
+    const spellings = field === "blockedByTaskIds" ? Object.values(UUID_SPELLINGS).map((spell) => spell(s.targetId)) : [];
+    for (const ref of [s.targetId, s.targetIdentifier.toLowerCase(), "ABSENT-987654", ...spellings]) {
       const answer = await answerTo(ref);
       expect(answer).toEqual(missing);
       expect(JSON.stringify(answer)).not.toContain(s.targetId);
@@ -647,6 +657,31 @@ describe("task tools accept short task numbers", () => {
     expect(await taskRows()).toEqual(before);
     expect((await s.docs.getIssueDocumentByKey(s.targetId, "notes"))?.latestRevisionId).toBe(s.targetRevisionId);
     expect(await server.db.select().from(issueComments).where(eq(issueComments.issueId, s.targetId))).toHaveLength(0);
+  }, 30_000);
+
+  it.each(Object.entries(UUID_SPELLINGS))("create_task and set_dependencies take a UUID as %s", async (_name, spell) => {
+    const s = await setupTasks(randomUUID().slice(0, 8).toUpperCase());
+    const ref = spell(s.siblingId);
+    const execute = async (tool: string, args: Record<string, unknown>) => {
+      const call = { tool, callId: randomUUID(), arguments: { idempotencyKey: randomUUID(), blockedByTaskIds: [ref], ...args } };
+      const result = await s.authority.execute(call);
+      await expect(s.authority.recover(call)).resolves.toEqual({ result });
+      // A receipt keeps a UUID as the caller wrote it, so that a retry finds it.
+      const [run] = await server.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, s.fixture.runId));
+      expect(run?.resultJson).toMatchObject({
+        semanticToolReceipts: { [call.arguments.idempotencyKey]: { input: call.arguments } },
+      });
+      return result;
+    };
+    const created = await execute("create_task", { title: "Child", parentTaskId: ref }) as { task: { id: string; parentId: string } };
+    expect(created.task.parentId).toBe(s.siblingId);
+    await execute("set_dependencies", {});
+    for (const id of [created.task.id, s.fixture.issueId]) {
+      await expect(issueService(server.db).getRelationSummaries(id)).resolves.toMatchObject({
+        blockedBy: [expect.objectContaining({ id: s.siblingId })],
+      });
+    }
   }, 30_000);
 
   it("a repeated or recovered call reads its blockers again", async () => {

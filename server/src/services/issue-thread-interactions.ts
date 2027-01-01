@@ -125,6 +125,7 @@ import type {
 import {
   acceptIssueThreadInteractionSchema,
   askUserQuestionsPayloadSchema,
+  issueThreadInteractionKindSchema,
   ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
   onboardingWelcomeQuestionPayload,
   askUserQuestionsResultSchema,
@@ -167,6 +168,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
+import { readableQuestionPayload } from "./written-question.fork.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
@@ -206,6 +208,7 @@ import { questionResponseDeliveryValues } from "./question-response-delivery.js"
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { assertMayCloseOwnComputerQuestion, ownComputerPerson, ownComputerPersonColumn } from "../modules/external-agents/index.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,
@@ -844,6 +847,23 @@ function hydrateInteractionForIssue(
     result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as IssueThreadInteraction;
 }
 
+/** For showing cards only: null for one that cannot be read. The log names the card and the place, never its text. */
+function hydrateReadableInteraction(...args: Parameters<typeof hydrateInteractionForIssue>): IssueThreadInteraction | null {
+  try {
+    // Treat an unknown kind as invalid data here only; strict hydration still reports 422.
+    issueThreadInteractionKindSchema.parse(args[0].kind);
+    return hydrateInteractionForIssue(...args);
+  } catch (error) {
+    if (!(error instanceof z.ZodError)) throw error;
+    const [row] = args;
+    logger.warn({
+      companyId: row.companyId, issueId: row.issueId, interactionId: row.id, kind: row.kind,
+      validationIssues: error.issues.map(({ code, path }) => ({ code, path })),
+    }, "Saved interaction is invalid; showing the task's other cards without it");
+    return null;
+  }
+}
+
 export function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
@@ -907,7 +927,7 @@ export function hydrateInteraction(
       return {
         ...base,
         kind: "ask_user_questions",
-        payload: askUserQuestionsPayloadSchema.parse(row.payload),
+        payload: askUserQuestionsPayloadSchema.parse(readableQuestionPayload(row.payload)),
         result: parseStoredInteractionResult(
           askUserQuestionsResultSchema,
           row.result,
@@ -5158,7 +5178,11 @@ export function issueThreadInteractionService(
     },
     listForIssue: async (
       issueId: string,
-      known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      known?: {
+        status: string; companyId: string; executionWorkspaceId: string | null;
+        /** For showing cards only: leave out one that cannot be read. A caller that decides on pending cards must fail instead. */
+        skipUnreadable?: boolean;
+      },
       /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
       options: { withholdHeldAnswers?: boolean } = {},
       // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
@@ -5196,14 +5220,17 @@ export function issueThreadInteractionService(
         ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
-        .map(({ resultSha256, ...row }) => {
-          // A withheld answer was not read: it gets no receipt.
-          if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
-          return hydrateInteractionForIssue(row, issue, withheld);
+        .flatMap(({ resultSha256, ...row }) => {
+          const interaction = known?.skipUnreadable
+            ? hydrateReadableInteraction(row, issue, withheld) : hydrateInteractionForIssue(row, issue, withheld);
+          // A withheld answer was not read, and neither was a card left out: they get no receipt.
+          if (interaction && resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
+          return interaction ? [interaction] : [];
         });
       return withAcceptanceReadiness(interactions, issue);
     },
 
+    /** For showing cards only: one that cannot be read is left out, so that it fails neither its task nor the others. */
     listForIssues: async (
       companyId: string,
       issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
@@ -5230,7 +5257,8 @@ export function issueThreadInteractionService(
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
-        hydratedItems.push(hydrateInteractionForIssue(row, issue, withheld));
+        const item = hydrateReadableInteraction(row, issue, withheld);
+        if (item) hydratedItems.push(item);
       }
       const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
       for (const item of readyItems) {
@@ -5681,14 +5709,28 @@ export function issueThreadInteractionService(
       const usedDeprecatedResolverPolicyAlias =
         data.resolverPolicy === "board_or_agents" ||
         data.resolverPolicy === "board_only";
-      const governance = await db
+      const company = await db
         .select({
           interactionResolverGovernance:
             companies.interactionResolverGovernance,
+          ...(actor.agentId ? { computerOwnerId: ownComputerPersonColumn(issue.companyId, actor.agentId) } : {}),
         })
         .from(companies)
         .where(eq(companies.id, issue.companyId))
-        .then((rows) => rows[0]?.interactionResolverGovernance ?? {});
+        .then((rows) => rows[0]);
+      const governance = company?.interactionResolverGovernance ?? {};
+      // A question from a person's own computer is that person's, like a chat question. A required review keeps the
+      // reviewer whom the task's policy names.
+      const computerOwnerId = defaultAddresseeUserId || qualityItems.length ? null : company?.computerOwnerId;
+      if (computerOwnerId) {
+        if (data.addresseeAgentId || (data.addresseeUserId && data.addresseeUserId !== computerOwnerId)) {
+          throw unprocessable("Questions from a person's own computer must address that person; omit the addressee", {
+            code: "interaction_own_computer_addressee_mismatch",
+          });
+        }
+        defaultAddresseeUserId = computerOwnerId;
+        data.addresseeUserId = computerOwnerId;
+      }
       const policy = resolveInteractionPolicy({
         kind: data.kind,
         requested: data.resolverPolicy,
@@ -7146,7 +7188,16 @@ export function issueThreadInteractionService(
           ),
         );
 
+      // A teammate's comment is no answer to a question from a person's own computer, so it stays open for that person.
+      const computerOwners = new Map<string, string | null>();
+      for (const { createdByAgentId } of rows) {
+        if (createdByAgentId && !computerOwners.has(createdByAgentId)) {
+          computerOwners.set(createdByAgentId, await ownComputerPerson(db, issue.companyId, createdByAgentId));
+        }
+      }
       const superseded = rows.filter((row) => {
+        const computerOwnerId = row.createdByAgentId ? computerOwners.get(row.createdByAgentId) : null;
+        if (computerOwnerId && computerOwnerId !== comment.authorUserId) return false;
         if (row.kind === "ask_user_questions" && scope?.conversationAgentId && scope.conversationUserId) return false;
         if (!isUserCommentSupersedableKind(row.kind)) return false;
         const interaction = interactionForCommentSupersession(row);
@@ -7717,6 +7768,7 @@ export function issueThreadInteractionService(
       ) {
         throw interactionNotFoundError();
       }
+      await assertMayCloseOwnComputerQuestion(db, current, actor);
       if (current.status !== "pending") throw interactionTerminalError(current);
 
       const reason = data.reason?.trim() || null;
@@ -7835,6 +7887,11 @@ export function issueThreadInteractionService(
         throw interactionNotFoundError();
       }
       assertInteractionResolutionAllowed(current, actor);
+      // Cards that were already open when this agent moved might have no addressee.
+      const owner = await ownComputerPerson(db, issue.companyId, current.createdByAgentId);
+      if (owner && (actor.userId !== owner || actor.agentId || actor.systemId)) {
+        throw forbidden("Only this computer's owner can answer its questions.", { code: "own_computer_owner_only" });
+      }
       if (current.kind !== "ask_user_questions") {
         throw unprocessable(
           "Only ask_user_questions interactions can be answered",
@@ -8082,6 +8139,7 @@ export function issueThreadInteractionService(
       ) {
         throw interactionNotFoundError();
       }
+      await assertMayCloseOwnComputerQuestion(db, current, actor);
       if (current.status !== "pending") throw interactionTerminalError(current);
 
       const reason = data.reason?.trim() || null;
@@ -8181,6 +8239,7 @@ export function issueThreadInteractionService(
           "Only ask_user_questions and request_decision_view interactions can be cancelled",
         );
       }
+      await assertMayCloseOwnComputerQuestion(db, current, actor);
       if (current.status !== "pending") {
         throw interactionTerminalError(current);
       }

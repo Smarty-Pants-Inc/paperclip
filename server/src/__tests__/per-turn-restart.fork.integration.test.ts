@@ -81,7 +81,8 @@ describe("the next message after a server restart, one turn at a time", () => {
   realProcessIt.each(["codex", "pi_rpc"] as const)("new sandbox for each turn, save cut off: a new conversation, no failed start (%s)", async provider => {
     const task = await secondSaveCutOff(provider, { reuseLease: false });
     await task.say("three");
-    expect((await task.ended(3)).status).toBe("succeeded");
+    const third = await task.ended(3);
+    expect([third.status, third.error]).toEqual(["succeeded", null]);
     expect((await opens(task)).slice(2)).toEqual([["thread/start", []]]);
     expect([await inputsWith(task, "three"), (await task.runs()).length]).toEqual([1, 3]);
   }, CASE_MS);

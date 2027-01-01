@@ -18,6 +18,7 @@ import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { assignTask, handoffTask } from "../services/headless-task-workflows.js";
 import { HELD_ANSWER_PLACEHOLDER } from "../services/held-answer-reads.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueService } from "../services/issues.js";
@@ -712,6 +713,62 @@ describe("Stop-held question answers", () => {
     // The purge refuses an agent that asked a question (as before this change); nothing is lost or detached.
     await expect(f.removeAgent()).rejects.toThrow();
     expect((await f.delivery()).status).toBe("reserved");
+  });
+
+  it.each([["/assign", "LARCHES"], ["/handoff", "ASPENS"]])("10: an answer that a Stop holds goes along with %s and starts nothing by itself", async (way, word) => {
+    const f = await stopped(word), next = id();
+    await f.worker(next);
+    const by = { companyId: f.companyId, companyName: word, companyPrefix: word, agentIdentityPolicy: "open_local_profiles" as const, principalType: "user" as const,
+      userId: f.userId, agentId: null, agentName: null, agentRole: null, actorProfile: null, scopes: null, isInstanceAdmin: true, responsibleUserId: f.userId };
+    const heartbeat = { wakeup: async () => null } as never;
+    await (way === "/assign" ? assignTask(db, f.issueId, by, { assigneeAgentId: next }, { heartbeat })
+      : handoffTask(db, f.issueId, by, { assignee: next }, undefined, { heartbeat }));
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.agentId, next)))).toEqual([]);
+    expect((await f.start((await f.send(next)).id, next))?.match(new RegExp(word, "g"))).toHaveLength(1);
+  });
+
+  it.each([["the page", "it names the stopped run", "before its person wrote again", "MEDLARS"], ["/assign", "it names the stopped run", "before its person wrote again", "QUINCES"],
+    ["the page", "its wake is bound to the stopped run", "before its person wrote again", "LOQUATS"], ["/handoff", "its wake is bound to the stopped run", "before its person wrote again", "ROWANS"],
+    ["/assign", "it names the stopped run", "while its person's message waits", "DAMSONS"], ["/handoff", "its wake is bound to the stopped run", "while its person's message waits", "BULLACES"],
+  ])("10: an answer that the server before this one held goes along with %s: %s, %s", async (way, how, when, word) => {
+    const f = await stopped(word, { unsteered: true }), next = id(), wake = and(eq(wakes.companyId, f.companyId), eq(wakes.idempotencyKey, `question-response:${f.interactionId}`));
+    const [stop] = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.status, "cancelled"))), bound = how.includes("bound");
+    await db.update(wakes).set({ status: "cancelled", finishedAt: new Date(), runId: bound ? stop.id : null,
+      payload: sql`(${wakes.payload} - 'executionWait') || ${JSON.stringify(bound ? {} : { heldByPersonStop: stop.id })}::jsonb` }).where(wake);
+    await db.update(deliveries).set({ status: "fallback_queued", deliveryMode: "wake_fallback", heldAt: null, answeringUserId: null }).where(eq(deliveries.interactionId, f.interactionId));
+    const waits = when.startsWith("while"), server = heartbeatService(db);
+    let waiting: string | undefined;
+    if (waits) {
+      // The agent is paused, so the message stays in the line until the task is handed on.
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+      const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId, body: "Go on with my answer" }).returning();
+      waiting = comment.id;
+      const context = { issueId: f.issueId, taskId: f.issueId, commentId: comment.id, wakeCommentId: comment.id, wakeReason: "issue_commented", source: "issue.comment" };
+      await heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: f.userId,
+        payload: { issueId: f.issueId, commentId: comment.id, mutation: "comment" }, contextSnapshot: context }).catch(() => undefined);
+      expect(await db.select({ agentId: wakes.agentId, status: wakes.status }).from(wakes).where(and(eq(wakes.companyId, f.companyId), sql`${wakes.payload}->>'commentId' = ${comment.id}`)))
+        .toEqual([{ agentId: f.agentId, status: "deferred_issue_execution" }]);
+    }
+    await f.worker(next);
+    await db.update(agents).set({ adapterConfig: { command: "true" } }).where(eq(agents.id, next));
+    const by = { companyId: f.companyId, companyName: word, companyPrefix: word, agentIdentityPolicy: "open_local_profiles" as const, principalType: "user" as const,
+      userId: f.userId, agentId: null, agentName: null, agentRole: null, actorProfile: null, scopes: null, isInstanceAdmin: true, responsibleUserId: f.userId };
+    const heartbeat = waits ? server : { wakeup: async () => null } as never;
+    await (way === "the page" ? f.reassign(next) : way === "/assign" ? assignTask(db, f.issueId, by, { assigneeAgentId: next }, { heartbeat })
+      : handoffTask(db, f.issueId, by, { assignee: next }, undefined, { heartbeat }));
+    expect(await f.delivery()).toMatchObject({ status: "held" });
+    if (!waits) expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    if (!waits) return void expect((await f.start((await f.send(next)).id, next))?.match(new RegExp(word, "g"))).toHaveLength(1);
+    // The new agent's first run is for the assignment. Her message starts the next one.
+    const ran = () => db.select().from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.agentId, next))).orderBy(runs.createdAt);
+    await expect.poll(async () => { await server.drainActiveRunExecutions(); await server.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      return (await ran()).map(run => run.status); }, { timeout: 30_000 }).toEqual(["succeeded", "succeeded"]);
+    const [assigned, hers] = await ran();
+    expect(assigned!.contextSnapshot?.stopHeldAnswerIds ?? []).toEqual([]);
+    expect(hers!.contextSnapshot).toMatchObject({ wakeCommentId: waiting, stopHeldAnswerIds: [f.interactionId] });
+    expect(await f.delivery()).toMatchObject({ targetRunId: hers!.id });
   });
 
   it("10: deleting the questioner is refused, and the card and its saved answer stay held", async () => {

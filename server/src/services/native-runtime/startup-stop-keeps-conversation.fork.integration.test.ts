@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
@@ -40,6 +40,15 @@ async function line(target: string) {
   server.unref();
   return { url: target.replace(`:${port}`, `:${(server.address() as { port: number }).port}`), cut: () => { for (const socket of open) socket.destroy(); } };
 }
+
+// The Stop route's own server part: the same stand-in model as the fixture's, because in the product both are one server.
+vi.mock("../heartbeat.js", async original => {
+  const real = await original<typeof import("../heartbeat.js")>(), stand = globalThis as { standIn?: unknown };
+  return { ...real, heartbeatService: (db: never, options: { nativeSessionBackendFactory?: unknown } = {}) => {
+    stand.standIn = options.nativeSessionBackendFactory ?? stand.standIn;
+    return real.heartbeatService(db, { ...options, nativeSessionBackendFactory: stand.standIn } as never);
+  } };
+});
 
 describeEmbeddedPostgres("a person's Stop while a run is still starting (fork)", () => {
   const fixture = nativeRestartFixture();

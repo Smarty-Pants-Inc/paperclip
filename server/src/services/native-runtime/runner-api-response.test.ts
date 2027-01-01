@@ -183,7 +183,7 @@ describe("large response concurrency", () => {
     };
     try {
       const reads = Array.from({ length: RUNNER_API_COMPANY_CAPTURE_SLOTS + RUNNER_API_COMPANY_CAPTURE_WAITERS }, read);
-      await vi.advanceTimersByTimeAsync(21_000);
+      await vi.advanceTimersByTimeAsync(RUNNER_API_CAPTURE_WAIT_MS);
       await Promise.all(reads);
       expect([done, most]).toEqual([reads.length, RUNNER_API_COMPANY_CAPTURE_SLOTS]);
     } finally { vi.useRealTimers(); }

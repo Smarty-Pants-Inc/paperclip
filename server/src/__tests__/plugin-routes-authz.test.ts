@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 
 const mockRegistry = vi.hoisted(() => ({
@@ -154,6 +154,11 @@ function readyPlugin() {
     status: "ready",
   });
 }
+
+// The first test paid for loading the routes: 6 to 20 seconds on a machine that has just started, out of its own 20.
+beforeAll(async () => {
+  await createApp(boardActor());
+}, 60_000);
 
 describe("plugin install and upgrade authz", () => {
   beforeEach(() => {

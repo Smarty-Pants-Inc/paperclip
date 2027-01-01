@@ -24,7 +24,7 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
 /** A conversation file as the current save has it, named as in the Runner's state directory. */
-type SavedFile = { path: string; bytes: number; sha256: string };
+type SavedFile = { path: string; bytes: number; sha256: string; /** Instead of them for a damaged file: a copy with fewer entries is older. */ entries?: number };
 type Run = { db: Db; execution: NativeExecutionInput; savedHistories?: () => Promise<SavedFile[]> };
 /** What names a start, also before its input is written. */
 type RunName = { db: Db; execution: { binding: Pick<NativeExecutionInput["binding"], "companyId" | "agentId" | "issueId" | "runId">;
@@ -37,7 +37,7 @@ function missingConversationFile(error: NodeJS.ErrnoException) {
 }
 
 /** Fork: the conversation files in this session's save, or none when the save is not of this session. */
-export async function savedConversationFiles(backup: string, sessionId: string | undefined): Promise<SavedFile[]> {
+export async function savedConversationFiles(backup: string, sessionId: string | undefined, damaged = false): Promise<SavedFile[]> {
   const missing = (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; };
   const manifest = await readFile(join(backup, "manifest.json"), "utf8").catch(missing);
   if (manifest === null || JSON.parse(manifest).normalizedSessionId !== sessionId) return [];
@@ -49,7 +49,7 @@ export async function savedConversationFiles(backup: string, sessionId: string |
     const hash = createHash("sha256");
     let bytes = 0;
     for await (const chunk of createReadStream(saved) as AsyncIterable<Buffer>) { hash.update(chunk); bytes += chunk.length; }
-    files.push({ path, bytes, sha256: hash.digest("hex") });
+    files.push({ path, bytes, sha256: hash.digest("hex"), ...damaged && { entries: await entriesIn(saved) } });
   }
   return files;
 }
@@ -62,6 +62,8 @@ async function* entriesOf(file: string) {
     if (entry) yield { id: typeof entry.id === "string" ? entry.id : line, begins: entry.type === "session" };
   }
 }
+
+async function entriesIn(file: string) { let entries = 0; for await (const _ of entriesOf(file)) entries++; return entries; }
 
 /** Fork: what a new copy of this session is beside the current save. Null: it holds the whole conversation of the save, or
  * another conversation. `older`: it lacks entries and has none that the save doesn't know. A sandbox that was just woken can
@@ -86,6 +88,16 @@ export async function besideTheSave(saved: string, copy: string, sessionId: stri
     if (!another && held < known.length) return own ? "parted" : "older";
   }
   return null;
+}
+
+/** Fork: whether a new copy has fewer entries of the conversation than this server's file of the last save. For a file that is damaged, while
+ * the store has no whole one to compare with: which entries are the same can't be told any more, but an older version has fewer. */
+export async function hasFewerEntries(saved: string, copy: string, sessionId: string | undefined): Promise<boolean> {
+  for (const { path, entries } of await savedConversationFiles(saved, sessionId, true)) {
+    const file = join(copy, "runner", path);
+    if (!(await stat(file).catch(missingConversationFile))?.isFile() || await entriesIn(file) < entries!) return true;
+  }
+  return false;
 }
 
 /** Every state a Runner writes for itself. */
@@ -395,7 +407,13 @@ for (const saved of JSON.parse(process.argv[2])) {
   try { file = fs.openSync(path.join(process.argv[1], saved.path), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') less(); throw error; }
   const stat = fs.fstatSync(file), hash = crypto.createHash('sha256'), part = Buffer.alloc(1048576);
+  // The file only grows, and damage can take entries away, or all of them. So its length counts beside a damaged file, too.
   if (!stat.isFile() || stat.size < saved.bytes) less();
+  if (saved.entries !== undefined) {
+    const held = fs.readFileSync(file, 'utf8').split(/\\r?\\n/).filter(line => { try { return !!JSON.parse(line); } catch { return false; } }).length;
+    if (held < saved.entries) less();
+    continue;
+  }
   for (let at = 0; at < saved.bytes;) {
     const read = fs.readSync(file, part, 0, Math.min(part.length, saved.bytes - at), at);
     if (!read) less();

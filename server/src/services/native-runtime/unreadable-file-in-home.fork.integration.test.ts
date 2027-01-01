@@ -9,7 +9,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { environments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 
 describeEmbeddedPostgres("a conversation with a file in its folder that its user can't read", () => {
   const fixture = nativeRestartFixture();

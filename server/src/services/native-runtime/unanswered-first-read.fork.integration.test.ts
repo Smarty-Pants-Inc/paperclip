@@ -128,8 +128,12 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
   boxIt.each([[API, "his last turn is saved"], [LATE, "his last turn is saved"], [UNSURE, "there is no save"]])(
     "keeps the conversation after one start without an answer: %s, %s", async (what, save) => {
     if (save === "there is no save") await withoutSave();
-    instead = () => looks <= 2 ? what : undefined;
+    // However often this start looks: this line asks again more often when a command was cut off at its limit than after an error.
+    let fell = false;
+    instead = () => fell ? undefined : what;
     await expectFall();
+    process.stdout.write(`LOOKS of the start that fell: ${looks}\n`);
+    fell = true;
     await nextStart();
     await expectAnswer("same", 1);
   }, 300_000);

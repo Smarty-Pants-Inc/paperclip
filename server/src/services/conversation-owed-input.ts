@@ -6,6 +6,8 @@ import { nativeTurnWorkSql } from "./pre-dispatch-execution-evidence.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql, firstTurnJoinAnsweredSql, reportRunNamesSql } from "./queued-comment-delivery.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
+import { turnStoppedAtSql } from "./person-stop-clock.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -103,6 +105,10 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
   // alone doesn't mean the answering run ever saw this question.
   const retry = typeof only === "object" ? only : null;
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+  const onlyCarried = sql`(${runOpenedWith(sql`person.id::text`)}
+    and answer_run.context_snapshot->>'wakeCommentId' is distinct from person.id::text
+    and not coalesce(answer_run.context_snapshot->'wakeCommentIds' ? person.id::text, false)
+    and coalesce(answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))`;
   const reportNames = reportRunNamesSql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`, agentId: sql`answer_run.agent_id`,
     status: sql`answer_run.status`, resultJson: sql`answer_run.result_json`, issueId: sql`person.issue_id` }, sql`person.id`);
   const openedRun = runOpenedWith(sql`person.id::text`);
@@ -166,7 +172,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 and ${reportNames} then true
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
-              when ${openedRun}
+              -- Not for a message that only came along with a card's answer: a note about a prepared file is no reply to it.
+              when ${openedRun} and not ${onlyCarried}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
                 and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
@@ -240,13 +247,14 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
     inbound: sql<boolean>`exists (select 1 from agent_wakeup_requests w where w.id = ${heartbeatRuns.wakeupRequestId}
       and w.company_id = ${heartbeatRuns.companyId} and w.idempotency_key like 'chat-inbound:%')`,
-    context: heartbeatRuns.contextSnapshot })
+    // Only what is read below: a run's whole context can be a megabyte.
+    context: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["wakeCommentIds", "carriedQuestionCommentIds", "firstTurnQueuedInput"]) })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
-      sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
+      sql`${turnStoppedAtSql} is null`,
       // A turn that failed reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
       // But the planned retry of such a turn, as after a full provider, begins with that opening again.
       sql`(((${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')

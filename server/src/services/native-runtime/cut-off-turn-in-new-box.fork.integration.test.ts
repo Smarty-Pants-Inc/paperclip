@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, vi } from "vitest";
 import { activityLog, agents, authUsers, companyMemberships, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/cut-line-refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/cut-line-server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
@@ -24,7 +25,7 @@ const PERSON = "The connection to the agent’s computer broke in the middle of 
 describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a start in another sandbox", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 11);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => {
     if (!boxSupported) return;
@@ -50,7 +51,8 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     t.provider.inspect = id => !t.boxes.has(id) ? "destroyed" : still.has(id) && !(id === old && awake?.()) ? "stopped" : "active";
     t.provider.before = async (method, id) => {
       if (id && ["environmentStopLease", "environmentReleaseLease"].includes(method)) still.add(id);
-      if (id && method === "environmentResumeLease" && !(id === old && gone)) still.delete(id);
+      // Given back to a start (`comesBack`), it's awake like any other.
+      if (id && method === "environmentResumeLease" && !(id === old && gone && !back)) still.delete(id);
       if (broken && ["environmentExecute", "environmentSyncIn", "environmentSyncOut"].includes(method))
         throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command result_unconfirmed, evidence=unknown (possibly ran)." });
     };

@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
+import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
@@ -24,6 +26,14 @@ import { requestTaskRetry } from "../task-retry.js";
 // run are saved. A person who wrote before that lost the conversation, and a Retry fell. Both wait for that start now, and go with it.
 // The server tries once. When that start falls too, takes longer than twenty minutes or the conversation is gone, the message is
 // answered by itself in a new conversation; nobody has to write again.
+// The Stop route's own server part: the same stand-in model as the fixture's, because in the product both are one server.
+vi.mock("../heartbeat.js", async original => {
+  const real = await original<typeof import("../heartbeat.js")>(), stand = globalThis as { standIn?: unknown };
+  return { ...real, heartbeatService: (db: never, options: { nativeSessionBackendFactory?: unknown } = {}) => {
+    stand.standIn = options.nativeSessionBackendFactory ?? stand.standIn;
+    return real.heartbeatService(db, { ...options, nativeSessionBackendFactory: stand.standIn } as never);
+  } };
+});
 const VIOLET = "Check the violet ledger", ORANGE = "Check the orange ledger";
 /** A conversation is told once what a Stop gave back, with the note that it isn't to be done, and a new one is told again. No turn gets it
  * without the note or as a requirement. */
@@ -34,9 +44,12 @@ const toldAsStopped = (input: string, text: string, heardBefore = false) => {
   expect(input.replace(noted, ""), "without the note").not.toContain(text);
   expect(input, "as a requirement").not.toMatch(/requirement\\*":\\*"\[Its sender stopped this/);
 };
+const realProcessIt = inParts(nativeTest, 3);
+
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
   async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace") {
+    if (fault === "timeout") shortenProviderWait();
     const t = await crash(fault, during);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));

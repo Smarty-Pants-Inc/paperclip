@@ -170,9 +170,12 @@ async function turnHandedBack(db: Db, scope: RetryScope, runId: string, queuedWa
     earlier,
     successor: { id: heartbeatRuns.id, status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson, finishedAt: heartbeatRuns.finishedAt },
-    // Reading a decision can cancel its own queued run. A reply may merely acknowledge it.
-    readDecision: sql<boolean>`exists (select 1 from heartbeat_run_events e where e.company_id = ${companyId} and e.run_id = ${heartbeatRuns.id}
-      and e.event_type = 'interaction.response_read'
+    // Reading a decision can cancel its own queued run. A reply may merely acknowledge it, also that of a turn in between,
+    // which belonged to another card.
+    readDecision: sql<boolean>`exists (select 1 from heartbeat_runs reader join heartbeat_run_events e
+        on e.company_id = reader.company_id and e.run_id = reader.id and e.event_type = 'interaction.response_read'
+      where reader.company_id = ${companyId} and reader.agent_id = ${agentId} and reader.context_snapshot->>'issueId' = ${issueId}
+      and coalesce(reader.finished_at, 'infinity'::timestamptz) >= ${source.createdAt.toISOString()}::timestamptz
       and coalesce((e.payload->>'resolvedAt')::timestamptz >= ${source.createdAt.toISOString()}::timestamptz, true)
       and not exists (select 1 from heartbeat_runs own where own.company_id = ${companyId} and own.agent_id = ${agentId} and own.status = 'succeeded'
         and own.context_snapshot->>'issueId' = ${issueId} and own.context_snapshot->>'interactionId' = e.payload->>'interactionId'))`,

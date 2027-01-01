@@ -86,6 +86,8 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
+import { ToolGatewayHttpError } from "../tool-gateway.js";
+import { defaultWarmTurnPrepareCache } from "../heartbeat/warm-turn-prepare-cache.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -135,7 +137,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_INLINE_BYTES, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes, releaseStaleRunnerApiCaptureReservations } from "./runner-api-capture-retention.js";
-import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { type CaptureAttempt, acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { pinnedColumn } from "../prepared-pins.js";
@@ -1313,6 +1315,10 @@ export class PaperclipRunnerToolAuthority {
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
       } catch (error) {
+        // Fork: the winner for a repository can change at GitHub alone. The next turn must not replay the very
+        // preparation whose instructions the call just rejected (live-assigned-mcp-tools.ts returns the new ones at once).
+        if (error instanceof ToolGatewayHttpError && error.reasonCode === "connection_instructions_changed")
+          defaultWarmTurnPrepareCache.invalidateAgent(this.binding.companyId, this.binding.agentId);
         throw formatAssignedToolGatewayError(error);
       }
       const presentation = this.binding.assignedToolResultPresentation;
@@ -2799,7 +2805,7 @@ export class PaperclipRunnerToolAuthority {
   async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedBytes?: number) {
     const { companyId, runId } = this.binding;
     const canWait = wait !== undefined || completedBytes !== undefined;
-    const run = { startedAt: performance.now(), ready: () => !fullRuns.has(runId) };
+    const run: CaptureAttempt = { runId, startedAt: performance.now(), ready: () => !fullRuns.has(runId) };
     const capture = { runId, refundable: RUNNER_API_RESPONSE_MAX_BYTES - (completedBytes ?? wait?.bufferedBytes ?? 0) };
     let releaseSlot: (() => void) | undefined;
     const release = () => {
@@ -2809,19 +2815,20 @@ export class PaperclipRunnerToolAuthority {
     let id: string | undefined;
     let cleanupFailing = false;
     let attempt = 0;
+    const takeSlot = async () => {
+      let waited = false;
+      releaseSlot = canWait ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
+        companyId, AbortSignal.any([this.#scriptAbortController.signal, signal, ...(wait ? [wait.signal] : [])]),
+        () => { waited = true; }, completedBytes,
+        wait && { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes }, run, releaseSlot,
+      )) : acquireRunnerApiResponseSlot(companyId);
+      wait?.signal.throwIfAborted();
+      if (waited) await wait?.checkAuthority?.();
+      wait?.signal.throwIfAborted();
+    };
     try {
+      await takeSlot();
       while (id === undefined) {
-        if (!releaseSlot) {
-          let waited = false;
-          releaseSlot = canWait ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
-            companyId, AbortSignal.any([this.#scriptAbortController.signal, signal, ...(wait ? [wait.signal] : [])]),
-            () => { waited = true; }, completedBytes,
-            wait && { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes }, run,
-          )) : acquireRunnerApiResponseSlot(companyId);
-          wait?.signal.throwIfAborted();
-          if (waited) await wait?.checkAuthority?.();
-          wait?.signal.throwIfAborted();
-        }
         const result = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
@@ -2873,9 +2880,8 @@ export class PaperclipRunnerToolAuthority {
           return reserve();
         });
         if (result === null) {
-          // Rejoin the same bounded queue without holding a connection or a company slot.
-          releaseSlot();
-          releaseSlot = undefined;
+          // Hand the slot back only in exchange for a bounded place to wait.
+          await takeSlot();
           continue;
         }
         id = result;
@@ -2886,6 +2892,7 @@ export class PaperclipRunnerToolAuthority {
         }
       }
     } catch (error) { release(); throw error; }
+    finally { run.releaseAdmission?.(); }
     remeasureRunnerApiCaptures(this.db, this.binding.companyId);
     const reservationId = id;
     let settled = false;
@@ -4621,11 +4628,15 @@ export class PaperclipRunnerToolAuthority {
   // Reads the whole list in the transaction that saves it, also when a receipt
   // is replayed.
   async #assertReadableBlockers(tx: Db, run: LockedMutationRun, blockerIds: string[]) {
-    if (!blockerIds.length) return;
+    const given = [...new Set(blockerIds)];
+    if (!given.length) return;
+    // PostgreSQL accepts a UUID in several spellings, so it does the matching.
+    const blockers = await tx.select({ issueId: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, this.binding.companyId), inArray(issues.id, given)));
     const decisions = await authorizationService(tx).decideReads(this.#privacyActor(run),
-      [...new Set(blockerIds)].map(issueId => ({ type: "issue", companyId: this.binding.companyId, issueId })),
+      blockers.map(({ issueId }) => ({ type: "issue", companyId: this.binding.companyId, issueId })),
       { requireExistingIssues: true });
-    if (decisions.some(decision => !decision.allowed)) {
+    if (blockers.length !== given.length || decisions.some(decision => !decision.allowed)) {
       throw unprocessable("Blocked-by issues must belong to the same company");
     }
   }
