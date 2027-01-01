@@ -2472,6 +2472,7 @@
     "server/src/services/native-runtime/person-ends-turn-then-writes-several-between.fork.integration.test.ts": 660000,
     "server/src/services/native-runtime/person-ends-turn-then-writes-several.fork.integration.test.ts": 265000,
     "server/src/services/native-runtime/person-ends-turn-then-writes.fork.integration.test.ts": 265000,
+    "server/src/__tests__/agy-context.fork.integration.test.ts": 260000,
     "server/src/__tests__/agy-launch-record.fork.integration.test.ts": 80541,
     "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-lease.fork.integration.test.ts": 172123,
     "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-owner.fork.integration.test.ts": 181462,

@@ -251,6 +251,7 @@ export interface HeartbeatRuntimeSelectionInput {
     instructionsReplayed?: boolean;
     /** Fork: the keep rule kept the saved session, whatever its settings (conversation-keep-rule.fork.ts). */
     settingsKept?: boolean;
+    antigravitySourceRunId?: string;
     /** Fork: the one line that tells the kept conversation what changed, when something did. */
     settingsNotice?: string | null;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
@@ -1516,6 +1517,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // One input for both selections below: a field that only one of them had would make the second refuse the checkpoint.
       const checkpointSelection = {
         piLegacyMcpDigest, vetoPiPromptComposition,
+        antigravitySourceRunId: taskResumeSessionId && requestedNativeSessionId === taskResumeSessionId
+          && previousNativeRun?.id === input.session.antigravitySourceRunId ? input.session.antigravitySourceRunId : undefined,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiSettingsChange,

@@ -178,7 +178,7 @@ function readSavedIdentity(value: unknown, lastRunId: string | null): SavedConve
 export type LastRunRecord = {
   /** Everyone the run acted for: at its launch, now, and after each accepted steering. Null is nobody in particular. */
   persons: (string | null)[];
-  executionPolicy: unknown; manifest: unknown; agentEnvFingerprint: string | null; provider: string | null;
+  executionPolicy: unknown; manifest: unknown; agentEnvFingerprint: string | null; provider: string | null; acpxAgent?: string | null;
   skills: NativeRuntimeContextSnapshot["skills"] | null; connectionInstructions: { text: string } | null; hasRuntimeContext: boolean;
 };
 
@@ -198,6 +198,7 @@ async function readLastRun(db: Pick<Db, "select">, input: { companyId: string; a
     manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'`,
     agentEnvFingerprint: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipHeldConfiguration,agentEnvFingerprint}'`,
     provider: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,kind}'`,
+    acpxAgent: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,agent}'`,
     skills: sql<LastRunRecord["skills"]>`${context} -> 'skills'`,
     connectionInstructions: sql<LastRunRecord["connectionInstructions"]>`${context} -> 'connectionInstructions'`,
     hasRuntimeContext: sql<boolean>`coalesce(jsonb_typeof(${context}) = 'object', false)`,
@@ -261,6 +262,8 @@ export type ConversationKeepDecision = {
   trustReset: boolean; providerReset: boolean; samePerson: boolean; lowTrust: boolean; sameAccount: boolean | null; sameProvider: boolean;
   /** Undefined where the saved session does not say it. */
   savedReasoningLevel?: string | null;
+  /** Identity permission only. The caller must also reproduce the saved settings. */
+  canRefreshAntigravity?: boolean;
 };
 
 /**
@@ -269,7 +272,7 @@ export type ConversationKeepDecision = {
  * saved without it may need one read of the agent's settings history too, once.
  */
 export async function decideConversationKeep(db: Db, input: {
-  companyId: string; agentId: string; lastRunId: string | null; settingsDiffer: boolean; sameModelRule: boolean;
+  companyId: string; agentId: string; lastRunId: string | null; settingsDiffer: boolean; sameModelRule: boolean; antigravity?: boolean;
   storedModel: string | null; configuredModel: string | null;
   /** taskSessionCredentialCompatible: the saved conversation may continue for this person on this managed account. */
   credentialCompatible: boolean; savedIdentity: unknown; storedManagedIdentity: boolean; current: SavedConversationIdentity;
@@ -285,14 +288,18 @@ export async function decideConversationKeep(db: Db, input: {
     ? await readLastRun(db, { companyId: input.companyId, agentId: input.agentId, runId: input.lastRunId }) : null;
   const savedTrust = saved?.trust ?? (lastRun ? trustOfRunContext(lastRun) : null);
   const sameAccount = input.movedByServer || (saved ? saved.account === input.current.account : lastRun && await sameAccountByRecord(db, input, lastRun));
-  const sameProvider = lastRun === null || lastRun.provider === null || lastRun.provider === "pi_rpc";
+  const sameProvider = input.antigravity
+    ? lastRun?.provider === "acpx" && lastRun.acpxAgent === "antigravity" && lastRun.hasRuntimeContext
+    : lastRun === null || lastRun.provider === null || lastRun.provider === "pi_rpc";
   const lowTrust = savedTrust === "low" || input.current.trust === "low";
   // The run's own record goes first: somebody can have steered into it after the row's field was written. Two runs for nobody
   // in particular had no person's own access either.
   const samePerson = lastRun ? lastRun.persons.every(person => person === input.current.person) : saved?.person === input.current.person;
   const everyCategory = input.credentialCompatible && samePerson && savedTrust === "standard" && !lowTrust && sameAccount === true && sameProvider && input.sameModelRule;
   return {
-    keptCategories: !everyCategory ? CATEGORIES_THAT_KEPT_BEFORE : input.sandboxChange ? [...CATEGORIES_THAT_KEEP, "environment"] : CATEGORIES_THAT_KEEP,
+    // Unlike Pi, never forgive the entire adapter category on an ACPX session.
+    canRefreshAntigravity: input.antigravity && everyCategory,
+    keptCategories: input.antigravity ? [] : !everyCategory ? CATEGORIES_THAT_KEPT_BEFORE : input.sandboxChange ? [...CATEGORIES_THAT_KEEP, "environment"] : CATEGORIES_THAT_KEEP,
     providerReset: !sameModelRoute(input.storedModel, input.configuredModel),
     trustReset: savedTrust !== null && savedTrust !== input.current.trust,
     lastRun, samePerson, lowTrust, sameAccount, sameProvider, savedReasoningLevel: saved?.reasoningLevel,

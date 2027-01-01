@@ -1104,6 +1104,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   allowPiInstructionChange?: boolean;
   /** Fork: the keep rule kept this exact saved task session (conversation-keep-rule.fork.ts): any change of settings. */
   allowPiSettingsChange?: boolean;
+  antigravitySourceRunId?: string;
   /** The fingerprint verified the prior guidance and app selection of this task session. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
@@ -1140,6 +1141,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
         piLegacyMcpDigest: input.piLegacyMcpDigest,
+        antigravitySourceRunId: input.antigravitySourceRunId,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1162,6 +1164,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         previousRun: input.previousRun,
         currentExecution: execution,
         piLegacyMcpDigest: input.piLegacyMcpDigest,
+        antigravitySourceRunId: input.antigravitySourceRunId,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1411,13 +1414,26 @@ export function piLiveAppComparison(previous: NativeExecutionInput, current: Nat
 }
 
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
-  options: PiReplayAuthority & { allowPiSettingsChange?: boolean; allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean; piLegacyMcpDigest?: string }): boolean {
+  options: PiReplayAuthority & { antigravitySourceRunId?: string; allowPiSettingsChange?: boolean; allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean; piLegacyMcpDigest?: string }): boolean {
   const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
   if (!options.vetoPiPromptComposition) previous = piLiveAppComparison(previous, current, options);
   // A Pi prompt, skill or notice exception cannot authorize stale app declarations.
   if (usesLiveApps(previous) !== usesLiveApps(current) || (usesLiveApps(current) && !toolRefreshOnResume)) return false;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
+  if (previous.provider.kind === "acpx" && previous.provider.agent === "antigravity"
+      && current.provider.kind === "acpx" && current.provider.agent === "antigravity"
+      && previous.binding.runId === options.antigravitySourceRunId && previous.binding.runId !== current.binding.runId) {
+    const saved = previous.runtimeContext, next = current.runtimeContext;
+    const replay = replayedSkillVersions(saved, next);
+    if (!replay || !isDeepStrictEqual(saved.prompt, next.prompt)) return false;
+    const { connectionInstructions: _notes, ...rest } = saved;
+    return canonicalNativeRuntimeContextDigest({
+      ...rest, instructions: next.instructions, skills: replay.skills,
+      ...(next.connectionInstructions ? { connectionInstructions: next.connectionInstructions } : {}),
+      ...(toolRefreshOnResume ? { mcp: next.mcp } : {}),
+    }) === next.aggregateDigest;
+  }
   if (!pi) return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume);
   if (options.allowPiSettingsChange === true && !options.vetoPiPromptComposition && previous.binding.runId !== current.binding.runId
     && piSettingsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) return true;
@@ -1475,6 +1491,7 @@ export function rebindNativeSessionCheckpoint(input: {
   allowPiInstructionChange?: boolean;
   /** Fork: the keep rule kept this exact saved task session (conversation-keep-rule.fork.ts): any change of settings. */
   allowPiSettingsChange?: boolean;
+  antigravitySourceRunId?: string;
   /** The fingerprint verified the prior guidance and app selection of this task session. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a

@@ -215,6 +215,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     agentInstructionsService(db).getManagedEntryFingerprint({ ...agent, adapterConfig: runtimeConfig }),
   ]);
   const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
+  const antigravity = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "acpx"
+    && runtimeConfig.acpxAgent === "antigravity" && conversationKeepRuleIsOn();
   const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
   let sessionConfigMetadataInput = {
       retainPiModel: !piModelSelection,
@@ -340,12 +342,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: a change of settings starts the process anew, never the conversation (conversation-keep-rule.fork.ts holds the
   // closed list and the reasons). The exact-match replays below are asked only when this rule does not keep the session.
   const account = { managed: managedAiRuntime !== undefined, routing: runtimeConfig.managedAiRouting, env: runtimeConfig.env, manifest: secretManifest };
-  if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
+  if (piSession || antigravity) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
   const sandboxChange = piSession && conversationKeepRuleIsOn() && taskSession?.lastRunId && issueRef && environmentSaved
     && environmentSaved !== comparedMetadata.categoryFingerprints.environment
     ? await savedSandboxChange(db, { companyId: agent.companyId, issueId: issueRef.id, lastRunId: taskSession.lastRunId,
       selection: sessionConfigMetadataInput.environment, saved: environmentSaved, secretManifest }) : null;
-  const keepRule = piSession && taskSession ? await decideConversationKeep(db, {
+  const keepRule = (piSession || antigravity) && taskSession ? await decideConversationKeep(db, {
+    antigravity,
     sandboxChange: sandboxChange !== null,
     companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer,
     storedModel: storedModel ?? null, configuredModel: configuredModel ?? null,
@@ -354,10 +357,24 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     credentialCompatible: taskSessionCredentialCompatible,
     savedIdentity: taskSession.sessionParamsJson?.[SESSION_CONVERSATION_IDENTITY_KEY],
     storedManagedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity != null,
-    movedByServer: movedByServer(taskSession.sessionParamsJson?.paperclipAiCredentialIdentity, input.config.movedFromGrants, input.config.responsibleUserId ?? null),
+    movedByServer: piSession && movedByServer(taskSession.sessionParamsJson?.paperclipAiCredentialIdentity, input.config.movedFromGrants, input.config.responsibleUserId ?? null),
     current: sessionConfigMetadata.conversationIdentity!, ...account, agentEnv: parseObjectValue(agent.adapterConfig).env,
   }) : null;
   const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, comparedMetadata) : [];
+  // Both the connection block and the selected versions are hashed inside adapterConfig.
+  // Rebuild it with just those old inputs. Never waive a model, mode, tool or other setting
+  // merely because its fingerprint shares a category with the text.
+  let antigravityRefresh = false;
+  if (settingsDiffer && keepRule?.canRefreshAntigravity && keepRule.lastRun && taskSession && changedSettings?.length
+      && changedSettings.every(key => key === "adapterConfig" || key === "runtimeSkills" || key === "instructions")) {
+    const versions = await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries);
+    const replay = await buildEffectiveRunSessionConfigMetadata({
+      ...primary,
+      effectiveAdapterConfig: { ...runtimeConfig, paperclipConnectionInstructions: keepRule.lastRun.connectionInstructions ?? null },
+      previousSkillVersions: versions ? Object.fromEntries(versions.map(v => [v.key, v.from])) : undefined,
+    });
+    antigravityRefresh = knownSessionConfigChanges(storedConfig, replay)?.every(key => key === "instructions") === true;
+  }
   const keptByRule = settingsDiffer && keepRule !== null && conversationKeepRuleIsOn() && changedSettings !== null && changedSettings.length > 0
     && changedSettings.every(category => (keepRule.keptCategories as readonly string[]).includes(category));
   const differsFromPrimary = settingsDiffer && !keptByRule;
@@ -537,7 +554,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // saved conversation at its next turn. The native layer resumes it cold: a warm
     // process holding the old text is never reattached (its config digest differs).
     // Fork: the same holds for the other settings on the keep rule's list.
-    compatibleChangedCategories: keepRule?.keptCategories,
+    compatibleChangedCategories: antigravityRefresh ? changedSettings! : keepRule?.keptCategories,
     // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
     // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
     candidateConfigMetadata: compatibleConfigMetadata,
@@ -583,7 +600,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
   // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
   const owedBefore = !resetTaskSession && piSession && taskSession ? readSessionNoticeOwed(taskSession.sessionParamsJson) : [];
-  const instructionsReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions")
+  const instructionsReplayed = !antigravity && !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions")
     || owedBefore.includes("instructions"));
   // Only a candidate, as for skills: the native layer resumes only this exact saved session under it.
   const connectionNoticeReplayed = !resetTaskSession && !availability && keptByPriorConnectionComposition ? [...omissions] : [];
@@ -661,7 +678,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: under the keep rule the native layer may take any change of settings for this saved session, also where the sums
   // show none: a run that failed can have saved the row under settings its conversation never saw. Not where only an
   // exact-match comparison kept it: that has its own, narrower authority there.
-  const settingsKept = keepRule !== null && conversationKeepRuleIsOn() && !resetTaskSession && taskSessionCredentialCompatible
+  const antigravitySourceRunId = antigravityRefresh && taskResumeSessionId && !explicitResume ? taskSession?.lastRunId ?? undefined : undefined;
+  const settingsKept = piSession && keepRule !== null && conversationKeepRuleIsOn() && !resetTaskSession && taskSessionCredentialCompatible
     && keepRule.samePerson && (keptByRule || !settingsDiffer)
     && sessionConfigMetadata.conversationIdentity?.trust === "standard";
   const settingsLines = settingsKept && taskSession ? boundedLines([
@@ -728,7 +746,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, personResetReason, taskSessionForRun,
-    settingsKept, settingsChanged: settingsKept && settingsDiffer, settingsNotice: settingsChangeNotice(settingsLines),
+    antigravitySourceRunId, settingsKept, settingsChanged: antigravitySourceRunId !== undefined || (settingsKept && settingsDiffer), settingsNotice: settingsChangeNotice(settingsLines),
     skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, credentialIdentityResetReason, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams,
     // Fork: after a change of workspace settings the folder is chosen as for a new conversation. The saved session's own
     // folder would otherwise answer for the changed setting; the native check then compares the two folders.
