@@ -89,7 +89,7 @@ jobs:
         PAPERCLIP_E2E_SKIP_LLM: 'true'
         PAPERCLIP_PLAYWRIGHT_CHANNEL: chrome
         PAPERCLIP_E2E_WORKERS: '1'
-      run: "set +e -uo pipefail\necho \"side $SIDE, commit $(git rev-parse HEAD)\"; git status --short\nmkdir -p out; git rev-parse HEAD > out/commit\n[ \"$SIDE\" = base ] && rounds=1 || rounds=3\nfor i in $(seq 1 $rounds); do\n  [ -f server/ui-dist/index.html ] && [ \"$i\" -gt 1 ] && export PAPERCLIP_E2E_SKIP_UI_BUILD=1\n  PLAYWRIGHT_JSON_OUTPUT_NAME=\"$PWD/out/$i.json\" npx playwright test profile-open-times --config tests/e2e/fork-journeys.playwright.config.ts --project=fork-parallel --retries=0 --reporter=list,json 2>&1 | grep -v '^\\[WebServer\\]'\ndone\nls -la server/ui-dist/index.html\nexit 0\n"
+      run: "set +e -uo pipefail\necho \"side $SIDE, commit $(git rev-parse HEAD)\"; git status --short\nmkdir -p out; git rev-parse HEAD > out/commit\n[ \"$SIDE\" = base ] && rounds=1 || rounds=3\nfor i in $(seq 1 $rounds); do\n  [ -f server/ui-dist/index.html ] && [ \"$i\" -gt 1 ] && export PAPERCLIP_E2E_SKIP_UI_BUILD=1\n  PLAYWRIGHT_JSON_OUTPUT_NAME=\"$PWD/out/$i.json\" npx playwright test profile-open-times --config tests/e2e/fork-journeys.playwright.config.ts --project=fork-parallel --retries=0 --reporter=list,json 2>&1 | grep -v '^\\[WebServer\\]'\ndone\nls -la server/ui-dist/index.html\n# Playwright's JSON report holds the test server's whole environment. Keep only the results.\nfor f in out/*.json; do node -e 'const fs=require(\"node:fs\"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,\"utf8\"));delete j.config;fs.writeFileSync(f,JSON.stringify(j))' \"$f\" || rm -f \"$f\"; done\nexit 0\n"
     - name: Keep the results
       if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
