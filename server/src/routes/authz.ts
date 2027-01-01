@@ -401,6 +401,7 @@ export function resolveBoardFormalApprovalAuthority(
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
  * new routes cannot accidentally reintroduce the existence oracle:
  *
+ *   - nobody signed in          → 401, whether or not the resource exists
  *   - missing resource          → 404 `{ error: notFoundMessage }`, returns null
  *   - exists but cross-tenant   → identical 404, returns null
  *   - accessible                → runs `assertCompanyAccess` (write-path
@@ -422,6 +423,8 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
+  // A signed-out caller gets one answer for every ID, so it still never says whether the resource exists.
+  assertAuthenticated(req);
   // Say why, rather than that the task is missing. Lists leave it out by the same rule.
   if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
   if (!resolved || !hasCompanyAccess(req, resolved.companyId) || (!dashboardConversationReadable(req.actor, resolved)

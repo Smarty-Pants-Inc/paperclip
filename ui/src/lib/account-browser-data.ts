@@ -1,4 +1,5 @@
 import { hashKey, type QueryClient } from "@tanstack/react-query";
+import { classifyError } from "@/api/errors";
 import { queryKeys } from "./queryKeys";
 import { legacyPinKey } from "./navigation-pin-keys";
 import { legacyReasoningKeyPrefix } from "./reasoning-display-keys";
@@ -28,6 +29,8 @@ import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./s
  */
 export const BROWSER_DATA_OWNER_KEY = "paperclip:browser-data-owner";
 export const SIGNED_OUT_OWNER = "signed-out";
+/** This tab's note for the sign-in page. Kept on sign-out: it starts with the owner key. */
+const SIGNED_OUT_NOTICE_KEY = `${BROWSER_DATA_OWNER_KEY}:notice`;
 
 /**
  * Keys that are kept: the device keys each owner module registers in
@@ -346,12 +349,35 @@ async function clearSharedAccountData(keepUserId: string | null, previousOwner: 
   await deleteStagedIssueFileStore();
 }
 
+/**
+ * Records that `owner`'s session ended without a sign-out in this tab, so the
+ * sign-in page can say what happened to their text. It says only whether an
+ * unconfirmed send is parked for them, never whose it is or what it says.
+ */
+function noteSignedOut(owner: string | null) {
+  const account = accountOwner(owner);
+  if (!account) return;
+  const kept = (["localStorage", "sessionStorage"] as const).some(name => {
+    try {
+      return Object.keys(storageArea(name) ?? {}).some(key => {
+        const parked = parkedEntry(key);
+        return parked?.[0] === account && parked[1].endsWith(SUBMISSION_SUFFIX);
+      });
+    } catch { return false; }
+  });
+  write("sessionStorage", SIGNED_OUT_NOTICE_KEY, kept ? "kept" : "cleared");
+}
+
+/** Why this tab shows the sign-in page: `null` unless a session ended without a sign-out here. */
+export const signedOutNotice = () => read("sessionStorage", SIGNED_OUT_NOTICE_KEY);
+
 /** Sign-out: clears the account's browser data and records that no account owns it. */
 export async function clearBrowserDataForSignOut(): Promise<void> {
   clearAccountKeys("sessionStorage", read("sessionStorage", BROWSER_DATA_OWNER_KEY), null);
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
   const deleting = clearSharedAccountData(null, read("localStorage", BROWSER_DATA_OWNER_KEY));
   write("localStorage", BROWSER_DATA_OWNER_KEY, SIGNED_OUT_OWNER);
+  write("sessionStorage", SIGNED_OUT_NOTICE_KEY, null);
   await deleting;
 }
 
@@ -372,9 +398,10 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
   if (tab !== next) clearAccountKeys("sessionStorage", tab, userId);
   write("sessionStorage", BROWSER_DATA_OWNER_KEY, next);
 
-  if (shared === next) return;
-  const deleting = clearSharedAccountData(userId, shared);
-  write("localStorage", BROWSER_DATA_OWNER_KEY, next);
+  const deleting = shared === next ? null : clearSharedAccountData(userId, shared);
+  if (deleting) write("localStorage", BROWSER_DATA_OWNER_KEY, next);
+  if (userId) write("sessionStorage", SIGNED_OUT_NOTICE_KEY, null);
+  else noteSignedOut(accountOwner(tab) ?? shared);
   await deleting;
 }
 
@@ -389,14 +416,24 @@ export function sessionUserId(session: unknown): string | null {
  * Watches the session the server reports. Restored or locally written session
  * data does not count: only a completed session read decides the owner. When
  * another tab records a different owner, this tab clears its own data at
- * once, because the other tab cannot reach it.
+ * once, because the other tab cannot reach it. A request refused because
+ * nobody is signed in has the session read again, so the page doesn't keep
+ * looking signed in.
  */
 export function startBrowserDataOwnerGuard(
   client: QueryClient,
   eventTarget: Window | null = typeof window === "undefined" ? null : window,
 ): () => void {
   const sessionHash = hashKey(queryKeys.auth.session);
+  const checkSession = (error: unknown) => {
+    if (classifyError(error) !== "auth" || !sessionUserId(client.getQueryData(queryKeys.auth.session))) return;
+    void client.refetchQueries({ queryKey: queryKeys.auth.session, type: "active" }, { cancelRefetch: false });
+  };
+  const unsubscribeMutations = client.getMutationCache().subscribe((event) => {
+    if (event.type === "updated" && event.action.type === "error") checkSession(event.action.error);
+  });
   const unsubscribe = client.getQueryCache().subscribe((event) => {
+    if (event.type === "updated" && event.action.type === "error") checkSession(event.action.error);
     if (event.type !== "updated" || event.action.type !== "success" || event.action.manual) return;
     if (hashKey(event.query.queryKey) !== sessionHash) return;
     void reconcileBrowserDataOwner(sessionUserId(event.query.state.data));
@@ -407,10 +444,13 @@ export function startBrowserDataOwnerGuard(
     if (tab === event.newValue) return;
     clearAccountKeys("sessionStorage", tab, event.newValue);
     write("sessionStorage", BROWSER_DATA_OWNER_KEY, event.newValue);
+    if (event.newValue === SIGNED_OUT_OWNER) noteSignedOut(tab);
+    else write("sessionStorage", SIGNED_OUT_NOTICE_KEY, null);
   };
   eventTarget?.addEventListener("storage", onStorage);
   return () => {
     unsubscribe();
+    unsubscribeMutations();
     eventTarget?.removeEventListener("storage", onStorage);
   };
 }

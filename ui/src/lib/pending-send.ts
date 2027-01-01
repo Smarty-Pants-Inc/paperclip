@@ -11,7 +11,7 @@
  *    key (`clientRequestId` for comments, `idempotencyKey` for issue create and
  *    board publishes), so a resend after a lost response cannot post twice.
  * 4. Clear the record only after a confirmed receipt.
- * 5. On a definitive rejection (a 4xx), clear the record and give the text
+ * 5. On a definitive rejection (a 4xx other than 401), clear the record and give the text
  *    back to the editor with `describeError` copy.
  *
  * Only writes the server dedupes, or that set absolute values, may resend on
@@ -34,8 +34,10 @@ export type SendOutcome = "sent" | SendFailure;
 /**
  * Classify a failed idempotent send. "Pending" covers outages (network drop,
  * proxy 5xx, gateway codes, 429) and lost receipts (any 5xx may have committed
- * before failing). Everything else, including a plain `Error` thrown by the
- * caller, is a definitive answer.
+ * before failing). A 401 says nobody is signed in, not that the request is
+ * wrong: it stays for its owner, and can succeed once they sign in again.
+ * Everything else, including a plain `Error` thrown by the caller, is a
+ * definitive answer.
  */
 export class PendingSendAccountChangedError extends Error {
   constructor() {
@@ -48,7 +50,7 @@ export function classifySendFailure(error: unknown): SendFailure {
   if (error instanceof PendingSendAccountChangedError) return "pending";
   if (error instanceof CommentSubmissionUnknownError) return "pending";
   const kind = classifyError(error);
-  if (kind === "transient") return "pending";
+  if (kind === "transient" || kind === "auth") return "pending";
   if (kind === "unknown" && (errorStatus(error) ?? 0) >= 500) return "pending";
   return "rejected";
 }
