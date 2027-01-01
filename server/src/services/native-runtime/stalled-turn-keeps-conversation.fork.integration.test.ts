@@ -1310,7 +1310,7 @@ child.on('exit', code => process.exit(code ?? 0));
 
   /** The task belongs to another agent: nothing holds it any more, nothing on it names the first agent's conversation, and that agent has it going, in
    * a conversation of its own, for Avery. A message that waited for the first agent isn't in that start. It has the next turn, once, for its writer. */
-  async function expectHandedOver(t: Task, other: string, before: number, waiting?: { id: string; authorUserId: string | null }) {
+  async function expectHandedOver(t: Task, other: string, before: number, waiting?: { id: string; body: string; authorUserId: string | null }) {
     expect(await activeHolds(t)).toEqual([]);
     const page = await request(t.app).get(`/api/issues/${t.issueId}`).set("x-person", t.blake);
     // A channel's task comes with its thread, and there the stall's notice stays, as what was said then.
@@ -1334,7 +1334,7 @@ child.on('exit', code => process.exit(code ?? 0));
     if (!waiting) return;
     expect(await t.delivered(waiting.id)).toEqual([]);
     expect(started.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot))).toEqual([[], [waiting.id]]);
-    expect(JSON.stringify(started[0]!.contextSnapshot)).not.toContain(waiting.id);
+    expect(JSON.stringify(started[0]!.contextSnapshot)).not.toContain(waiting.body); // Its id may stand there, as one that was left out.
   }
 
   /** The task goes on to a third agent, and he isn't given a message that somebody before him has heard. */
