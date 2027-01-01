@@ -1,0 +1,159 @@
+# A trial of line-reds.yml on two full runs that have ended. It comments nowhere. Not for landing.
+name: Line reds trial
+on:
+  push:
+    branches: [ci/line-reds-trial]
+
+permissions: {}
+
+# compare, narrow and tell run the line's own script with a token: code that has landed. The jobs that run tests get none.
+env:
+  LINE: future-line
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      machines: ${{ steps.compare.outputs.machines }}
+    steps:
+      - &node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - &line
+        name: Get the line with its history
+        run: |
+          git clone -q --filter=blob:none --single-branch --branch "$LINE" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" line
+          git -C line fetch -q origin "$GITHUB_SHA"
+          git -C line checkout -q FETCH_HEAD -- scripts/ci
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: '53077894067'
+          BEFORE: '53048120993'
+          ACTION: ${{ github.event.action }}
+        run: |
+          args=(--run "$RUN" --line "$LINE" --state state.json)
+          if [[ -n "$BEFORE" ]]; then args+=(--before "$BEFORE"); fi
+          if [[ "$ACTION" == requested ]]; then args+=(--age-only); fi
+          node line/scripts/ci/line-reds.mjs compare "${args[@]}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: line-reds-compared
+          path: state.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # The new reds once more, on the same commit. No token reaches the tests.
+  again:
+    name: again ${{ matrix.machine.id }}
+    needs: compare
+    if: needs.compare.outputs.machines != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        machine: ${{ fromJSON(needs.compare.outputs.machines) }}
+    steps: &alone
+      - run: echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: master
+          sparse-checkout: .github/scripts
+          path: control
+      - *node
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          cache: false
+      - env:
+          REQUEST: ${{ matrix.machine.request }}
+          SIDE: head
+        run: |
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          python3 -I control/.github/scripts/selected-vitest.py
+          echo "::$marker::"
+
+  narrow:
+    needs: [compare, again]
+    if: always() && needs.compare.result == 'success' && needs.compare.outputs.machines != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      machines: ${{ steps.narrow.outputs.machines }}
+    steps:
+      - *node
+      - *line
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: line-reds-compared
+      - id: narrow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node line/scripts/ci/line-reds.mjs narrow --watch "$GITHUB_RUN_ID" --line "$LINE" --state state.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: line-reds-narrowed
+          path: state.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # What is red again, on each landing between the two full runs.
+  alone:
+    name: alone ${{ matrix.machine.id }}
+    needs: narrow
+    if: always() && needs.narrow.result == 'success' && needs.narrow.outputs.machines != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        machine: ${{ fromJSON(needs.narrow.outputs.machines) }}
+    steps: *alone
+
+  tell:
+    needs: [compare, narrow, alone]
+    if: always() && needs.compare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write # the comment on the pull request
+    steps:
+      - *node
+      - *line
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ needs.narrow.result == 'success' && 'line-reds-narrowed' || 'line-reds-compared' }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: 'true'
+        run: |
+          args=(--watch "$GITHUB_RUN_ID" --line "$LINE" --state state.json --report report.json)
+          if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          node line/scripts/ci/line-reds.mjs tell "${args[@]}"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: line-reds
+          path: report.json
+          if-no-files-found: ignore
+          retention-days: 90
