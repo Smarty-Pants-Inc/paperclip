@@ -240,6 +240,11 @@ export const ISSUE_HARNESS_KINDS = ["skill_test"] as const;
  */
 export const SMARTS_HOME_HARNESS_KIND = "smarts_home";
 export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number] | typeof SMARTS_HOME_HARNESS_KIND;
+/**
+ * In live events only: a project has just closed to the person who gets it.
+ * The event names neither the project nor who did it.
+ */
+export const PROJECT_ACCESS_ENDED_ACTION = "project.access_ended";
 export const MAX_ISSUE_REQUEST_DEPTH = 1024;
 /**
  * Deepest task tree an agent (or automation acting for one) may create: a root

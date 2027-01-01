@@ -1,6 +1,6 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
 import { withLocalOperatorSocketToken } from "../lib/local-operator";
-import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
+import { PROJECT_ACCESS_ENDED_ACTION, RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type ActivityEvent, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
@@ -2593,7 +2593,7 @@ function invalidateActivityQueries(
   const decisionAudienceChanged = action?.startsWith("issue_access_grant.") ||
     action?.startsWith("resource_membership.") ||
     action?.startsWith("company_membership.") ||
-    action?.startsWith("membership.") || action?.includes("privacy");
+    action?.startsWith("membership.") || action?.includes("privacy") || action === PROJECT_ACCESS_ENDED_ACTION;
   if (decisionAudienceChanged) {
     void queryClient.resetQueries({ queryKey: queryKeys.issues.summaries(companyId) });
     // Drop old permission-filtered payloads immediately while the API resolves

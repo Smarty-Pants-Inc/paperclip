@@ -29,7 +29,7 @@ import {
 } from "@paperclipai/db";
 import { readCachedActiveMembership, withUncachedMembershipReads } from "../services/membership-read-cache.js";
 import { preparedStatement } from "../services/prepared-statements.js";
-import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
+import { PROJECT_ACCESS_ENDED_ACTION, issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
 import { createActivityToastIdentity } from "./activity-toast-identity.js";
@@ -729,8 +729,18 @@ export function setupLiveEventsWebSocketServer(
       if (payload.entityType === "project" && typeof payload.entityId === "string") {
         const [project] = await db.select({ id: projects.id }).from(projects)
           .where(and(eq(projects.id, payload.entityId), eq(projects.companyId, event.companyId))).limit(1);
-        if (!project || !(await access.decide({ actor: context!.actor, action: "project:read",
-          resource: { type: "project", companyId: event.companyId, projectId: project.id } })).allowed) return null;
+        if (!project) return null;
+        if (!(await access.decide({ actor: context!.actor, action: "project:read",
+          resource: { type: "project", companyId: event.companyId, projectId: project.id } })).allowed) {
+          // Whoever has just lost it still shows what was in it, and nothing else would tell that page to ask again.
+          const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+          const removed = payload.action === "project.access_member_removed"
+            && detailsRecord?.subjectType === "user" && detailsRecord.subjectId === viewerId;
+          const closed = payload.action === "project.updated"
+            && Array.isArray(detailsRecord?.changedKeys) && detailsRecord.changedKeys.includes("visibility");
+          return viewerId && (removed || closed)
+            ? { ...event, payload: { action: PROJECT_ACCESS_ENDED_ACTION, entityType: "project" } } : null;
+        }
       }
       if (event.type.startsWith("heartbeat.run.")) {
         if (!runId) return null;

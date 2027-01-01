@@ -75,6 +75,10 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
     await expect(page.locator(".smarts[data-ready]")).toBeVisible({ timeout: 45_000 });
     await expect(line(page)).toBeVisible();
   };
+  const database = async () => {
+    const { connectionString } = JSON.parse(await readFile(config, "utf8")).database;
+    return createRequire(path.resolve("packages/db/package.json"))("postgres")(connectionString, { max: 1 });
+  };
   const shot = (page: Page, name: string) => page.screenshot({ path: testInfo.outputPath(`${name}.png`) });
 
   try {
@@ -195,11 +199,15 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
       expect(loose.status, loose.text).toBe(200);
       expect(loose.text, "ordinary work is there").toContain(ordinary.id);
       expect(loose.text, "the quiet task isn't").not.toContain(smart.issueId);
+      // The organization has none yet. Three people press New at the same moment: one quiet task, not three.
+      const first = await Promise.all([ann, ben, cat].map((person, index) =>
+        send(person.request, "POST", `${scope}/smarts`, { title: `Tool list ${index}` })));
+      expect(new Set(first.map(item => item.issueId)).size).toBe(1);
+      const quiet = first[0]!;
       // A task that somebody calls "Smarts" is a new one, never the quiet task.
-      const quiet = await send(ann.request, "POST", `${scope}/smarts`, { title: "Tool list" });
       const sameName = await send(ann.request, "POST", `${scope}/issues`, { title: "Smarts", status: "backlog" });
       expect(sameName.id).not.toBe(quiet.issueId);
-      await send(ann.request, "DELETE", `issues/${quiet.issueId}/documents/${quiet.documentKey}`);
+      for (const item of first) await send(ann.request, "DELETE", `issues/${item.issueId}/documents/${item.documentKey}`);
       await send(ann.request, "DELETE", `issues/${sameName.id}`);
       await annPage.goto(`${board}/issues`);
       await expect(annPage.getByText("Order the seeds").first()).toBeVisible({ timeout: 30_000 });
@@ -337,7 +345,6 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
     });
 
     await test.step("one for the whole organization is there for everybody", async () => {
-      // Two people press New at the same moment: one home, not two.
       const [made, twin] = await Promise.all([ann, cat].map((person, index) =>
         send(person.request, "POST", `${scope}/smarts`, { title: ["House rules", "Opening hours"][index] })));
       expect(made).toMatchObject({ task: null, project: null });
@@ -364,8 +371,21 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
       await send(owner.request, "DELETE", `projects/${orchard.id}`);
     });
 
+    await test.step("the first New in a project and an ordinary task there at the same moment: both are made", async () => {
+      for (let round = 0; round < 6; round += 1) {
+        const shed = await send(owner.request, "POST", `${scope}/projects`, { name: `Shed ${round}`, status: "in_progress" });
+        const [made, ...tasks] = await Promise.all([
+          send(ann.request, "POST", `${scope}/smarts`, { title: `Shelf ${round}`, projectId: shed.id }),
+          ...[ben, cat, owner].map((person, index) => send(person.request, "POST", `${scope}/issues`, { title: `Sweep ${round} ${index}`, status: "backlog", projectId: shed.id })),
+        ]);
+        await send(ann.request, "DELETE", `issues/${made.issueId}/documents/${made.documentKey}`);
+        for (const item of tasks) await send(owner.request, "DELETE", `issues/${item.id}`);
+      }
+    });
+
     await test.step("New and the end of a project at the same moment: the Smart is there with its project, or neither is", async () => {
       const outcomes = new Set<string>();
+      const sql = await database();
       for (let round = 0; round < 12; round += 1) {
         const bed = await send(owner.request, "POST", `${scope}/projects`, { name: `Bed ${round}`, status: "in_progress" });
         const making = () => ann.request.post(`${origin}/api/${scope}/smarts`, { headers: { Origin: origin }, data: { title: `Row ${round}`, projectId: bed.id } });
@@ -374,12 +394,18 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
         const [made, ended] = await Promise.all([making(), wait(round * 6).then(ending)]);
         outcomes.add(`${made.status()} ${ended.status()}`);
         expect([[201, 409], [404, 200]], `New ${made.status()}, end ${ended.status()}`).toContainEqual([made.status(), ended.status()]);
-        if (made.status() !== 201) continue;
+        if (made.status() !== 201) {
+          // Nothing is left behind either, where nobody could see it.
+          expect(await sql`select id from documents where title = ${`Row ${round}`}`).toHaveLength(0);
+          expect(await sql`select id from issues where project_id = ${bed.id}`).toHaveLength(0);
+          continue;
+        }
         const item = await made.json();
         expect(await idsOf(ann, `?ids=${item.id}`)).toEqual([item.id]);
         await send(ann.request, "DELETE", `issues/${item.issueId}/documents/${item.documentKey}`);
         await send(owner.request, "DELETE", `projects/${bed.id}`);
       }
+      await sql.end();
       testInfo.annotations.push({ type: "New and end", description: [...outcomes].join(", ") });
     });
 
@@ -390,8 +416,7 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
         ids.push((await send(cat.request, "PUT", `issues/${many.id}/documents/bed-${index}`, { title: `Bed no. ${index}`, format: "markdown", body: "Peat" })).id);
       }
       // All in the same moment, or a thousandth of a thousandth of a second apart: that is where a page would lose one.
-      const { connectionString } = JSON.parse(await readFile(config, "utf8")).database;
-      const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(connectionString, { max: 1 });
+      const sql = await database();
       await sql`update documents set updated_at = timestamptz '2026-01-01 00:00:00.000001+00' + (case when id = any(${ids.slice(0, 60)}::uuid[]) then interval '0' else interval '1 microsecond' end)
         where id = any(${ids}::uuid[])`;
       await sql.end();
@@ -431,6 +456,37 @@ test("people find, open, make and pin Smarts, and nobody sees one of a project t
       await expect(page.getByText(/Watering/)).toHaveCount(0);
       await page.close();
       annIn.id = (await join(ann.userId)).id;
+    });
+
+    await test.step("whoever loses it with only the list open sees the titles go, without a reload", async () => {
+      const list = await annSecond.newPage();
+      const found = await annSecond.newPage();
+      await list.goto(`${board}/smarts`);
+      await found.goto(`${board}/smarts?q=tomatoes`);
+      for (const page of [list, found]) await expect(page.getByText(/Watering/).first()).toBeVisible({ timeout: 30_000 });
+      await expect((await pinnedOf(list)).getByText(/Watering/)).toBeVisible();
+      await send(owner.request, "DELETE", `projects/${project.id}/access-members/${annIn.id}`);
+      for (const page of [list, found]) await expect(page.getByText(/Watering/)).toHaveCount(0, { timeout: 20_000 });
+      await expect(list.getByText(/Shade cloth/)).toHaveCount(0);
+      await expect(list.getByRole("link", { name: /House rules/ })).toBeVisible();
+      await found.close();
+      annIn.id = (await join(ann.userId)).id;
+      // The same when an open project is made private: the signal names no project.
+      const shared = await send(owner.request, "POST", `${scope}/projects`, { name: "Compost", status: "in_progress" });
+      const heap = await send(owner.request, "POST", `${scope}/smarts`, { title: "Heap rota", projectId: shared.id });
+      const page = await cat.context.newPage();
+      const told: string[] = [];
+      page.on("websocket", socket => socket.on("framereceived", frame => { told.push(String(frame.payload)); }));
+      await page.goto(`${board}/smarts`);
+      await expect(page.getByText("Heap rota")).toBeVisible({ timeout: 30_000 });
+      told.length = 0;
+      await send(owner.request, "PATCH", `projects/${shared.id}`, { visibility: "private" });
+      await expect(page.getByText("Heap rota")).toHaveCount(0, { timeout: 20_000 });
+      expect(told.join("\n")).toContain("project.access_ended");
+      expect(told.join("\n")).not.toContain(shared.id);
+      await page.close();
+      await list.close();
+      await send(owner.request, "DELETE", `issues/${heap.issueId}/documents/${heap.documentKey}`);
     });
 
     await test.step("whoever leaves the project loses its Smarts, also the person who made the first one", async () => {

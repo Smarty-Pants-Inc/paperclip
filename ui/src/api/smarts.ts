@@ -1,6 +1,7 @@
 import { SMARTS_LIST_MAX_IDS, type CreateSmart, type Smart, type SmartsList } from "@paperclipai/shared";
 import { api } from "./client";
 
+/** `fresh`: an answer that was asked for before somebody lost access must not be the answer to what is asked afterwards. */
 export const smartsApi = {
   list: (companyId: string, params: { q?: string; ids?: readonly string[]; cursor?: string } = {}, options?: { signal?: AbortSignal }) => {
     const search = new URLSearchParams();
@@ -8,7 +9,7 @@ export const smartsApi = {
     if (params.ids) search.set("ids", params.ids.join(","));
     if (params.cursor) search.set("cursor", params.cursor);
     const query = search.toString();
-    return api.get<SmartsList>(`/companies/${companyId}/smarts${query ? `?${query}` : ""}`, options);
+    return api.get<SmartsList>(`/companies/${companyId}/smarts${query ? `?${query}` : ""}`, { ...options, fresh: true });
   },
   /** Any number of ids, in as many requests as it takes. */
   named: async (companyId: string, ids: readonly string[], params: { q?: string } = {}, options?: { signal?: AbortSignal }): Promise<Smart[]> => {
@@ -17,6 +18,6 @@ export const smartsApi = {
     return (await Promise.all(parts.map(part => smartsApi.list(companyId, { ...params, ids: part }, options)))).flatMap(answer => answer.smarts);
   },
   get: (companyId: string, documentId: string, options?: { signal?: AbortSignal }) =>
-    api.get<Smart>(`/companies/${companyId}/smarts/${encodeURIComponent(documentId)}`, options),
+    api.get<Smart>(`/companies/${companyId}/smarts/${encodeURIComponent(documentId)}`, { ...options, fresh: true }),
   create: (companyId: string, data: CreateSmart) => api.post<Smart>(`/companies/${companyId}/smarts`, data),
 };

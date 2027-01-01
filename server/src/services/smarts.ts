@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documents, issueDocuments, issues, projects, smartDocuments } from "@paperclipai/db";
+import { companies, documents, issueDocuments, issues, projects, smartDocuments } from "@paperclipai/db";
 import {
   ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX,
   SMARTS_HOME_HARNESS_KIND,
@@ -188,13 +188,14 @@ export function smartsService(db: Db, { people }: { people: boolean }) {
 
     /**
      * The caller has checked that this person may open the project. The quiet task and the Smart in it are made as one
-     * step under the project's own lock: whoever deletes the project meets both or neither, and two people who press New
-     * at the same moment get one quiet task.
+     * step under the locks of the company and the project: whoever deletes the project meets both or neither, and two
+     * people who press New at the same moment get one quiet task.
      */
     create: async (companyId: string, input: { title: string; projectId: string | null }, userId: string | null, readCondition: SQL) =>
       db.transaction(async (tx) => {
-        if (!input.projectId) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`smarts-home:${companyId}`}, 0))`);
-        else if (!await lockProjectRootMutation(tx, input.projectId)) throw notFound("Project not found");
+        // The company first, then the project: whoever makes an ordinary task takes them in this order too.
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        if (input.projectId && !await lockProjectRootMutation(tx, input.projectId)) throw notFound("Project not found");
         const issueId = await ensureHome(tx, companyId, input.projectId, readCondition);
         const { document } = await makeSmart(tx as unknown as Db, {
           issueId, companyId, title: input.title, key: `smart-${randomUUID()}`, userId });
