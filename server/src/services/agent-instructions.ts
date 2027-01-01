@@ -1,6 +1,7 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 import { backfillLegacyDurableBinaryFlags, createDurableGenerationCache, invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
@@ -963,6 +964,7 @@ export function agentInstructionsService(db?: Db) {
   async function withCurrentAgent<T>(agent: AgentLike, relativePath: string, operation: (current: AgentLike) => Promise<T>) {
     if (!db) return operation(agent);
     return db.transaction(async (tx) => {
+      await lockAgentChange(tx, agent.id);
       const [current] = await tx.select().from(agents)
         .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!current) throw notFound("Agent not found");
@@ -1158,6 +1160,7 @@ export function agentInstructionsService(db?: Db) {
     if (!db) throw unprocessable("Bundle initialization requires the database-backed instructions service");
     const result = await db.transaction(async (tx) => {
       const agent = args[0];
+      await lockAgentChange(tx, agent.id);
       const [owner] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!owner) throw notFound("Agent not found");
       await assertUnversionedEntry(agent, args[2]?.entryFile ? normalizeRelativeFilePath(args[2].entryFile) : ENTRY_FILE_DEFAULT, tx);
@@ -1196,6 +1199,7 @@ export function agentInstructionsService(db?: Db) {
   ) {
     if (!db) return operation(agent);
     const runExclusive = () => withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
+      await lockAgentChange(tx, agent.id);
       const [current] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!current) throw notFound("Agent not found");
       // Check the snapshot that will produce the patch, not just the final save:

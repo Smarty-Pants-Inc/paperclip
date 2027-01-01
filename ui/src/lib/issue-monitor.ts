@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type Issue } from "@paperclipai/shared";
+import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME, type Issue, type IssueComment } from "@paperclipai/shared";
 
 const SECOND_MS = 1_000;
 const MINUTE_MS = 60 * SECOND_MS;
@@ -13,12 +13,15 @@ type MonitorDetails = {
   nextCheckAt?: MonitorDate | null;
   attemptCount?: number | null;
   serviceName?: string | null;
+  notes?: string | null;
+  lastTriggeredAt?: MonitorDate | null;
   status?: "scheduled" | "triggered" | "cleared" | null;
 };
 
 type MonitorPolicy = {
   nextCheckAt?: MonitorDate | null;
   serviceName?: string | null;
+  notes?: string | null;
 };
 
 type ScheduledRetry = {
@@ -50,6 +53,9 @@ export interface DerivedMonitorState {
   nextCheckAt: MonitorDate | null;
   attemptCount: number;
   serviceName: string | null;
+  /** The note of the check, as it was written, and when the agent last checked back on this task, whatever for. */
+  note?: string;
+  lastCheckedAt?: MonitorDate | null;
 }
 
 export interface MonitorDateTimeFormatOptions {
@@ -208,32 +214,23 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
     (retryIsScheduled ? scheduledRetry?.scheduledRetryAttempt : null) ??
     0;
   const serviceName = runtimeMonitor?.serviceName ?? policyMonitor?.serviceName ?? null;
+  // The server writes the note of a provider's quota wait for itself. That isn't a check the agent booked.
+  const booked = serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+  const details = {
+    source, nextCheckAt, attemptCount, serviceName,
+    note: booked ? (policyMonitor?.notes ?? runtimeMonitor?.notes)?.trim() : undefined,
+    lastCheckedAt: booked ? runtimeMonitor?.lastTriggeredAt : undefined,
+  } as const;
 
-  if (runtimeMonitor?.status === "cleared") {
-    return { state: "cleared", source, nextCheckAt, attemptCount, serviceName };
-  }
-
+  if (runtimeMonitor?.status === "cleared") return { state: "cleared", ...details };
   if (!hasMonitor && !retryIsScheduled) {
     return { state: "none", source, nextCheckAt: null, attemptCount: 0, serviceName: null };
   }
-  if (!nextCheckAt) {
-    return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", source, nextCheckAt, attemptCount, serviceName };
-  }
 
-  const deltaMs = toTimestamp(nextCheckAt) - toTimestamp(now);
-  if (deltaMs <= -DUE_NOW_GRACE_MS) {
-    return { state: "overdue", source, nextCheckAt, attemptCount, serviceName };
-  }
-  if (deltaMs <= 0) {
-    return { state: "due-now", source, nextCheckAt, attemptCount, serviceName };
-  }
-  return {
-    state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled",
-    source,
-    nextCheckAt,
-    attemptCount,
-    serviceName,
-  };
+  const deltaMs = nextCheckAt ? toTimestamp(nextCheckAt) - toTimestamp(now) : null;
+  if (deltaMs !== null && deltaMs <= -DUE_NOW_GRACE_MS) return { state: "overdue", ...details };
+  if (deltaMs !== null && deltaMs <= 0) return { state: "due-now", ...details };
+  return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", ...details };
 }
 
 function countdownCadence(nextCheckAt: MonitorDate): number {
@@ -241,7 +238,7 @@ function countdownCadence(nextCheckAt: MonitorDate): number {
   return deltaMs > -DUE_NOW_GRACE_MS && deltaMs < DUE_NOW_GRACE_MS ? SECOND_MS : 30 * SECOND_MS;
 }
 
-export function useMonitorCountdown(nextCheckAt: MonitorDate | null | undefined): Date {
+export function useMonitorCountdown(nextCheckAt: MonitorDate | null | undefined, quietUntil?: number | null): Date {
   const [now, setNow] = useState(() => new Date(Date.now()));
   const nextCheckTimestamp = nextCheckAt == null ? null : toTimestamp(nextCheckAt);
 
@@ -252,11 +249,13 @@ export function useMonitorCountdown(nextCheckAt: MonitorDate | null | undefined)
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
     const scheduleNextTick = () => {
+      const cadence = countdownCadence(new Date(nextCheckTimestamp));
+      const remaining = quietUntil == null ? 0 : quietUntil - Date.now();
       timeoutId = setTimeout(() => {
         if (cancelled) return;
         setNow(new Date(Date.now()));
         scheduleNextTick();
-      }, countdownCadence(new Date(nextCheckTimestamp)));
+      }, remaining > 0 ? Math.min(remaining, cadence) : cadence);
     };
 
     scheduleNextTick();
@@ -264,7 +263,7 @@ export function useMonitorCountdown(nextCheckAt: MonitorDate | null | undefined)
       cancelled = true;
       if (timeoutId !== null) clearTimeout(timeoutId);
     };
-  }, [nextCheckTimestamp]);
+  }, [nextCheckTimestamp, quietUntil]);
 
   return now;
 }
@@ -290,11 +289,48 @@ export function isWaitingMonitorState(state: MonitorDisplayState): boolean {
   return WAITING_MONITOR_STATES.includes(state);
 }
 
-export function hasVisibleMonitorSurface(issue: Issue, hasActiveRun = false): boolean {
-  const derived = deriveMonitorState(issue);
+export function monitorQuietUntil(issue: Issue, comments?: readonly IssueComment[]): number | null {
+  if (!comments) return null;
+  const scheduledBy = issue.monitorScheduledBy ?? issue.executionPolicy?.monitor?.scheduledBy ?? issue.executionState?.monitor?.scheduledBy;
+  if (scheduledBy === "board") return null;
+
+  let latest: number | null = null;
+  for (const comment of comments) {
+    if (comment.authorType !== "user" || comment.deletedAt || comment.createdByRunId) continue;
+    const time = new Date(comment.createdAt).getTime();
+    if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
+  }
+  return latest === null ? null : latest + HOUR_MS;
+}
+
+export function monitorRequestsReview(derived: DerivedMonitorState, pendingPullRequestReviews: number): boolean {
+  return derived.source === "monitor" && derived.serviceName?.toLowerCase() === "github" && pendingPullRequestReviews > 0;
+}
+
+export function shouldQuietMonitor(
+  derived: DerivedMonitorState,
+  now: MonitorDate,
+  quietUntil: number | null,
+  issueStatus: string | undefined,
+  pendingPullRequestReviews: number,
+): boolean {
+  return derived.source === "monitor" && quietUntil !== null && toTimestamp(now) < quietUntil &&
+    derived.state !== "overdue" && derived.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
+    !areAutomaticMonitorChecksPaused({ status: issueStatus }) && !monitorRequestsReview(derived, pendingPullRequestReviews);
+}
+
+export function hasVisibleMonitorSurface(
+  issue: Issue,
+  hasActiveRun = false,
+  comments?: readonly IssueComment[],
+  pendingPullRequestReviews = 0,
+): boolean {
+  const now = new Date();
+  const derived = deriveMonitorState(issue, now);
   return (
     isWaitingMonitorState(derived.state) &&
     derived.nextCheckAt !== null &&
-    !(derived.source === "monitor" && hasActiveRun)
+    !(derived.source === "monitor" && hasActiveRun) &&
+    !shouldQuietMonitor(derived, now, monitorQuietUntil(issue, comments), issue.status, pendingPullRequestReviews)
   );
 }

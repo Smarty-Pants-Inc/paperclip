@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect } from "vitest";
 import {
@@ -14,6 +15,9 @@ import { defaultCapabilityRunnerdBinary as qualifiedCapabilityRunnerdBinary } fr
 export const defaultCapabilityRunnerdBinary = () =>
   process.env.PAPERCLIP_ATTACH_TRANSITION_RUNNER ??
   qualifiedCapabilityRunnerdBinary();
+
+/** Whether this Runner reads the controller's wait for a cold start. */
+export const runnerKnowsStartWait = () => readFileSync(defaultCapabilityRunnerdBinary()).includes("providerStartWaitMs");
 
 export async function expectTurnStarted(
   notifications: AsyncIterator<{ method: string }>,

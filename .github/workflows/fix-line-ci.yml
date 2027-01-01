@@ -13,7 +13,7 @@ name: Fix-line CI
 # minutes, and the memory settings of the server builds in Build and Canary Dry Run.
 on:
   push:
-    branches: [fix-line, future-line]
+    branches: [fix-line, future-line, daily]
   workflow_dispatch:
   # count-start.yml runs this suite on a pull request.
   workflow_call:
@@ -33,8 +33,9 @@ env:
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
 # On future-line as well: on January 1 each landing had its own run at once, six ran side by side, and with them the
 # counts of the pull requests waited up to 15 minutes for a machine.
+# On daily every landing is a version that may be installed, so each commit there has a group of its own.
 concurrency:
-  group: fix-line-ci-${{ github.ref }}
+  group: fix-line-ci-${{ github.ref }}${{ github.ref == 'refs/heads/daily' && format('-{0}', github.sha) || '' }}
   # No line cancels a run that has begun. A pull request runs only the tests near its change, so the whole suite after
   # the landing is what finds the rest, and it has to end.
   cancel-in-progress: false

@@ -1,8 +1,9 @@
 import { sql } from "drizzle-orm";
-import { pgTable, uuid, text, timestamp, jsonb, index } from "drizzle-orm/pg-core";
+import { pgTable, uuid, text, timestamp, index } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { agents } from "./agents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
+import { activityDetails } from "../activity-details.js";
 
 export const activityLog = pgTable(
   "activity_log",
@@ -17,7 +18,7 @@ export const activityLog = pgTable(
     agentId: uuid("agent_id").references(() => agents.id),
     runId: uuid("run_id").references(() => heartbeatRuns.id),
     responsibleUserId: text("responsible_user_id"),
-    details: jsonb("details").$type<Record<string, unknown>>(),
+    details: activityDetails("details"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({

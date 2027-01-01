@@ -11,6 +11,7 @@ import {
 import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-use.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { settledRunSql } from "./content-deletion.js";
+import { conversationCopyRemainsSql, forgetConversationCopies } from "../../native-runtime/conversation-copies.fork.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import { withoutFreeText } from "./content-cleaning.js";
 
@@ -77,6 +78,11 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
         inArray(documents.latestRevisionId, summaries.map((summary) => summary.id)),
       ));
   }
+  // Fork: the copy of an interrupted conversation, which the next one is given to read.
+  if (await forgetConversationCopies(tx, companyId, run.id)) {
+    run.changed = true;
+    scrubbed = true;
+  }
   if (!row.issueId) return;
   const handoffs = await tx
     .update(heartbeatRuns)
@@ -100,6 +106,7 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
 export function runCopiesRemainSql(run: { id: SQL; companyId: SQL; issueId: SQL; error: SQL }): SQL {
   const entry = sql`jsonb_build_array(jsonb_build_object('id', ${run.id}::text))`;
   return sql`(${run.error} is not null
+    or ${conversationCopyRemainsSql(run)}
     or exists (select 1 from native_run_results n where n.company_id = ${run.companyId} and n.run_id = ${run.id}
       and not n.result_json ? ${RUN_CONTENT_DELETED_MARKER})
     or exists (select 1 from document_revisions r join issue_documents d on d.document_id = r.document_id
