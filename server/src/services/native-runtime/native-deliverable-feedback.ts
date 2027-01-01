@@ -467,7 +467,7 @@ export async function validateNativeDeliverableEvidence(
       return accessible && [product.url, ...workProductReferenceForms(product.id)]
         .some(ref => typeof ref === "string" && refs.has(ref));
     });
-    if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. Continue publishing or report a concrete blocker; no human completion approval was created.");
+    if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. If the task asked for no file, register your result note, cite it, and say in the finish that no file was asked for. Continue publishing or report a concrete blocker; no human completion approval was created.");
   }
   const validatedResultSchemaBlock = await assertNativeResultSchemaSatisfied(
     db,
