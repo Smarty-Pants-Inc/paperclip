@@ -141,14 +141,17 @@ export function nearSuites(changed, { always, unitTests } = list()) {
   return { whole: null, run: run.sort(), held: held.sort() };
 }
 
-/** As many machines as the work needs, about 5 minutes of tests each with four files at a time, and never more than today. */
-export function laneCount(suites, minutes, most) {
+/** As many machines as the work needs, EACH minutes of test files on one of them (four run at a time), and never more than today. */
+export function laneCount(suites, minutes, most, each = 20) {
   const total = suites.reduce((sum, suite) => sum + (minutes[suite] ?? 0.1), 0);
-  return Math.min(most, Math.max(1, Math.ceil(total / 20)));
+  return Math.min(most, Math.max(1, Math.ceil(total / each)));
 }
 
-/** The same jobs as in the whole suite, only fewer of them. The Runner package's own tests run when the package changed. */
-export function matrices({ native, server }, runnerChanged) {
+/** What the packages of general-workspaces-b are made of, and the files outside them that their tests read. */
+export const PACKAGES = /^(?:packages\/(?!db\/|paperclip-runner\/)|skills\/|\.agents\/|doc\/connections\/|scripts\/(?:mcp-fixtures|app-definition-overrides)\/|\.gitignore$)/;
+
+/** The same jobs as in the whole suite, only fewer of them. The tests of a package run when the package changed. */
+export function matrices({ native, server }, runnerChanged, packagesChanged) {
   const shards = count => Array.from({ length: count }, (_, index) => index);
   const package_ = [
     { lane_label: 'static checks', command: 'check:static', release_crate: true, task: 'ci:runner-static' },
@@ -159,7 +162,7 @@ export function matrices({ native, server }, runnerChanged) {
     near_general: [
       ...shards(server).map(index => ({ group: 'general-server-without-chat', group_label: `server (${index + 1}/${server})`, shard_index: index, shard_count: server, task: 'ci:server' })),
       { group: 'general-chat', group_label: 'chat (1/1)', shard_index: 0, shard_count: 1, task: 'ci:chat' },
-      ...['a', 'b'].map(name => ({ group: `general-workspaces-${name}`, group_label: `workspaces-${name} (1/1)`, shard_index: 0, shard_count: 1, task: `ci:workspaces-${name}` })),
+      ...(packagesChanged ? ['a', 'b'] : ['a']).map(name => ({ group: `general-workspaces-${name}`, group_label: `workspaces-${name} (1/1)`, shard_index: 0, shard_count: 1, task: `ci:workspaces-${name}` })),
       { group: 'general-workspaces-c', group_label: 'workspaces-c', task: 'ci:db' },
     ],
     near_runner: [
@@ -187,8 +190,9 @@ function main() {
     const { minutes } = list();
     const own = new Set(JSON.parse(read('scripts/run-vitest-stable-fork-native-suites.json')));
     const native = result.run.filter(suite => own.has(suite)), server = result.run.filter(suite => !own.has(suite));
-    const lanes = matrices({ native: laneCount(native, minutes, 18), server: laneCount(server, minutes, 8) },
-      [...changed].some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file)));
+    // The Runner's suites start processes: 20 minutes of them took 8 to 9 on a machine, the server's 6.
+    const lanes = matrices({ native: laneCount(native, minutes, 18, 14), server: laneCount(server, minutes, 12) },
+      [...changed].some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file)), [...changed].some(file => PACKAGES.test(file)));
     for (const [name, include] of Object.entries(lanes)) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${JSON.stringify({ include })}\n`);
     console.log(`Machines: ${lanes.near_general.length} for the server and the workspaces, ${lanes.near_runner.length} for the Runner.`);
     // The count can read job logs but not the step summary. Emit the complement of the held list in short lines.

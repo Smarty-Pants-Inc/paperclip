@@ -275,6 +275,17 @@ test('changed files disabled by the trusted CI test rule or base lists do not ne
   assert.ok(result.server.omitted[0].includes(files[0]));
 });
 
+test('the journeys in two parts: every config ends in one of them', () => {
+  const shard = { name: 'e2e shard (1/1)', conclusion: 'success', log: ended('specs') + ended('journeys') + ended('serial-journeys') };
+  const part = (number, names, conclusion = 'success', log = '') => ({ name: `suite / ${native} (${number}/2)`, conclusion, log: log + names.map(name => ended(name)).join('') });
+  const first = part(1, [configs[1]]), second = part(2, [configs[3], configs[0], configs[2]]);
+  assert.equal(runFull([shard, first, second]).state, 'success');
+  assert.equal(runFull([shard, first]).state, 'pending');
+  assert.equal(runFull([shard, first, part(2, [configs[3], configs[0]])]).state, 'pending');
+  assert.equal(runFull([shard, first, { ...second, conclusion: 'skipped', log: '' }]).state, 'pending');
+  assert.equal(runFull([shard, first, part(2, [configs[3], configs[2]], 'failure', red)]).state, 'success');
+});
+
 test('full shards prove both configs only after every required command finished', () => {
   const files = ['tests/e2e/playwright.config.ts', 'tests/e2e/fork-journeys.playwright.config.ts'];
   const gate = planned('The whole suite runs: label full-ci.');
