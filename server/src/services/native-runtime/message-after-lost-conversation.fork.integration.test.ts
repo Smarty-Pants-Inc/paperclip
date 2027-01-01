@@ -279,6 +279,47 @@ describeEmbeddedPostgres("a person's message when the saved conversation can't g
     expect((await t.turns()).at(-1)!.before).toBe(0);
   }, 180_000);
 
+  // Another task works in the same folder, so the Retry has to wait. That wait is over before the server has looked at the saved conversation.
+  boxIt.each(["nothing else changed", "the agent's AI provider changed meanwhile", "another person wrote meanwhile"] as const)(
+    "answers a person's Retry that waited for its folder when %s", async what => {
+    const first = await firstTurn(), elsewhere = randomUUID(), holder = randomUUID();
+    await closeWarm();
+    const manager = provider(), call = manager.call;
+    manager.call = async (plugin, method, params, ...rest) => {
+      if (["environmentResumeLease", "environmentAcquireLease"].includes(method)) throw new JsonRpcCallError({ code: -32000, message: "Boat refused: the sandbox is not available" });
+      return call(plugin, method, params, ...rest);
+    };
+    await (await post(t.owner, "comments", { body: MORE })).started();
+    const failed = (await t.drain())[1]!;
+    expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    manager.call = call;
+    const [task] = await t.db.select().from(issues).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+    await t.db.insert(issues).values({ id: elsewhere, companyId: t.companyId, title: "Elsewhere", status: "in_progress", priority: "medium", assigneeAgentId: t.agentId,
+      responsibleUserId: t.owner, createdByUserId: t.owner, executionWorkspaceId: task!.executionWorkspaceId });
+    await t.db.insert(heartbeatRuns).values({ id: holder, companyId: t.companyId, agentId: t.agentId, issueId: elsewhere, status: "running", startedAt: new Date(),
+      lastOutputAt: new Date(), contextSnapshot: { issueId: elsewhere } });
+    const ofThisTask = async () => (await t.runs()).filter(run => run.id !== holder);
+    await (await post(t.owner, "retry", { observedRunId: failed.id, idempotencyKey: randomUUID() })).started();
+    await t.drain();
+    const [waited, next] = (await ofThisTask()).slice(2);
+    expect(waited).toMatchObject({ status: "cancelled", errorCode: "workspace_busy" });
+    expect(next).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "workspace_busy" });
+    if (what.includes("provider")) await setAgent(agent => ({ adapterConfig: { ...agent.adapterConfig, model: "other/second" } }));
+    if (what.includes("person")) {
+      const second = randomUUID();
+      await t.db.insert(authUsers).values({ id: second, name: "Second", email: `${second}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+      await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: second, body: "The cedar ledger is done." });
+    }
+    await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, holder)));
+    await t.heartbeat.promoteDueScheduledRetries(new Date(next!.scheduledRetryAt!.getTime() + 1));
+    await expect.poll(async () => { await t.drain(); return ["succeeded", "failed"].includes((await ofThisTask()).at(-1)!.status); }, { timeout: 60_000, interval: 1_000 }).toBe(true);
+    const answer = (await ofThisTask()).at(-1)!;
+    expect(answer, answer.error ?? "the answer").toMatchObject({ id: next!.id, status: "succeeded", responsibleUserId: t.owner });
+    expect(answer.nativeSessionId === first.nativeSessionId).toBe(what.startsWith("nothing"));
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, what.startsWith("nothing") ? 1 : 0]);
+    expect(await t.heard(MORE), "the message reaches the model once").toBe(1);
+  }, 180_000);
+
   boxIt("goes on in the same conversation when nothing changed", async () => {
     const { first, sweep, letGo } = await waitingMessage();
     await sweep();

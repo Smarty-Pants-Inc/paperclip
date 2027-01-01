@@ -397,8 +397,8 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     const id = await t.db.transaction(tx => materializeNativeProviderCapacityRetry({ tx: tx as unknown as Task["db"], ...binding, runId: failed.id }));
     const [{ retryOfRunId, contextSnapshot: context }] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id!)) as [typeof failed];
     expect(context).not.toHaveProperty("wakeCommentIds");
-    await carryReplacedSession(t.db, { ...binding, runId: id! }, retryOfRunId, context!);
-    expect(context!.replacesSavedSession).toMatchObject({ ...(await w.saved())[0], receivingRunId: id });
+    const saved = await carryReplacedSession(t.db, { ...binding, runId: id! }, { retryOfRunId, openedSessionId: null }, context!);
+    expect(saved).toMatchObject({ ...(await w.saved())[0], receivingRunId: failed.id });
     await w.workerReleases();
   }, 180_000);
 
