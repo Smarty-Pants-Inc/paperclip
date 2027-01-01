@@ -3736,6 +3736,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isLiveReconciledQuery });
       // The server dropped events and says to start over: the chat reads that are not on the page missed them too.
+      // Keep this order: the other way round, the reads that the recovery starts on the page count as under way for
+      // the chat reads, and each is made twice.
       const startOver = () => { readChatsAgainAfterOpen(queryClient); recoverQueries(); };
 
       nextSocket.onopen = () => {

@@ -3082,6 +3082,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       payload: {
         runId: claimed.id,
         agentId: claimed.agentId,
+        // As on the other run status events: a page that is still loading this task must know whose run started.
+        issueId: issueId ?? null,
         status: claimed.status,
         invocationSource: claimed.invocationSource,
         triggerDetail: claimed.triggerDetail,

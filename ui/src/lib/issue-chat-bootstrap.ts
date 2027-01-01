@@ -23,7 +23,7 @@ import {
   refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
-import { withoutEndedRuns } from "@/lib/chat-read-gap.fork";
+import { isOldAnswer, withoutEndedRuns } from "@/lib/chat-read-gap.fork";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -947,13 +947,16 @@ export async function readFromIssueChatBootstrap<T>(
   }
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
+    const wasIn = entry.settledAt !== undefined;
     const answer = await awaitBootstrapEntry(entry.promise, options?.signal);
     if (answer === "stalled") {
       // Later reads (and Retry) go to the server instead of the stuck request.
       forget(entry);
       return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
     }
-    const item = answer;
+    // One that was already in can be older than the line or the last change: the page has not seen it, so read anew.
+    // One still on its way is shared, and read again when it arrives (`readChatAgainIfOld`).
+    const item = answer && !(wasIn && isOldAnswer(queryClient, [answer.ref, answer.issue.id], entry.askedAt)) ? answer : undefined;
     const value = item ? withoutEndedRuns(queryClient, pick(item), entry.askedAt) : undefined;
     if (value !== undefined) return value;
   }
