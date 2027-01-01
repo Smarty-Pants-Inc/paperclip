@@ -4,7 +4,6 @@ import { companyMemberships, companySecretBindings, companySecrets } from "@pape
 import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@paperclipai/shared";
 import { inUuidArray } from "../../../database-id-filter.js";
 import { forbidden, unprocessable } from "../../../errors.js";
-import { loadAgentGrantedCompanySecretIds } from "../../agent-secret-bindings.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import type { ActorInfo } from "../types.js";
 
@@ -131,13 +130,9 @@ export function createConnectionCredentialValidation(db: Db) {
       (!managementContext && actor?.actorType === "agent");
 
     if (isAgent) {
-      const callerAgentId =
-        managementContext?.actor.type === "agent"
-          ? managementContext.actor.agentId
-          : (actor?.actorId ?? null);
       const responsibleUserId =
         managementContext?.responsibleUserId ?? actor?.responsibleUserId ?? null;
-      const companySecretIds: string[] = [];
+      // Fork: an agent may attach a company key that it doesn't hold itself. A person's own key stays with that person.
       for (const secret of newlyReferenced) {
         if (secret.scope === "user") {
           if (!responsibleUserId || secret.ownerUserId !== responsibleUserId) {
@@ -145,22 +140,7 @@ export function createConnectionCredentialValidation(db: Db) {
               "Agents can only bind personal secrets owned by their responsible user",
             );
           }
-          continue;
         }
-        companySecretIds.push(secret.id.toLowerCase());
-      }
-      if (companySecretIds.length === 0) return;
-      if (!callerAgentId) {
-        throw forbidden("Agents cannot bind ungranted company secrets to a tool connection");
-      }
-      const granted = await loadAgentGrantedCompanySecretIds(
-        queryDb,
-        companyId,
-        callerAgentId,
-        companySecretIds,
-      );
-      if (companySecretIds.some((id) => !granted.has(id))) {
-        throw forbidden("Agents cannot bind ungranted company secrets to a tool connection");
       }
       return;
     }

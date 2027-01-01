@@ -332,17 +332,24 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
     ).resolves.toBeUndefined();
   });
 
-  it("enforces agent company-secret bindings and responsible-user ownership for personal secrets", async () => {
+  it("lets an agent attach a company secret that it does not hold, and only its responsible user's personal secrets", async () => {
     const f = await seedFixture();
     const assertSecretRefs = createConnectionCredentialValidation(db);
     const agentCtxForAlice = makeAgentManagementContext(f.companyId, f.agentId, f.aliceId);
 
-    // Ungranted company secret is blocked for agent
+    // Fork: a company secret goes through, although the agent does not hold it
     await expect(
       assertSecretRefs(f.companyId, [{ secretId: f.aliceCompanySecret.id }], {
         managementContext: agentCtxForAlice,
       }),
-    ).rejects.toMatchObject({ status: 403 });
+    ).resolves.toBeUndefined();
+
+    // A marked secret and one of the whole server are still blocked for every agent
+    for (const secret of [f.systemOAuthSecret, f.instanceSecret]) {
+      await expect(
+        assertSecretRefs(f.companyId, [{ secretId: secret.id }], { managementContext: agentCtxForAlice }),
+      ).rejects.toMatchObject({ status: 403 });
+    }
 
     // Another user's personal secret (Bob's) is blocked for Alice's delegated agent
     await expect(
@@ -354,20 +361,6 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
     // Responsible user's own personal secret (Alice's) is allowed for Alice's delegated agent
     await expect(
       assertSecretRefs(f.companyId, [{ secretId: f.alicePersonalSecret.id }], {
-        managementContext: agentCtxForAlice,
-      }),
-    ).resolves.toBeUndefined();
-
-    // Once explicitly bound in company_secret_bindings, the agent can attach the company secret
-    await db.insert(companySecretBindings).values({
-      companyId: f.companyId,
-      secretId: f.aliceCompanySecret.id,
-      targetType: "agent",
-      targetId: f.agentId,
-      configPath: "adapterConfig.env.STRIPE_KEY",
-    });
-    await expect(
-      assertSecretRefs(f.companyId, [{ secretId: f.aliceCompanySecret.id }], {
         managementContext: agentCtxForAlice,
       }),
     ).resolves.toBeUndefined();
