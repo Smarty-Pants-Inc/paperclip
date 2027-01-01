@@ -95,6 +95,8 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
     await notifyScheduledRetryDispatch(tx, { companyId: original.companyId, runId: original.id });
     await tx.update(heartbeatRuns).set({ status: "scheduled_retry", errorCode: "configuration_superseded", error: null,
       scheduledRetryReason: "configuration_superseded", scheduledRetryAt: new Date(Date.now() + 30_000), finishedAt: null,
+      // Fork: the refused launch gave this run 60 seconds to end. It doesn't end, it starts again, and may wait in line for longer.
+      executionControlDeadlineAt: null,
       updatedAt: new Date(),
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ configurationSupersession: receipt })}::jsonb`,
     }).where(eq(heartbeatRuns.id, original.id));
