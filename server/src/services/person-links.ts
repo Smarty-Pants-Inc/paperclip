@@ -275,13 +275,35 @@ export async function confirm(db: Db, person: Person, cookie: string, id: string
   return view(await reconcile(db, row));
 }
 
+// Ended steps are cleared after a day. If the answer to an Unlink was lost before that, the other server asks again, for
+// good if it only gets refusals. So it is told "ended", in the same words whether the step has ended, was never there or
+// belongs to another server. Only an open link with this ID for the asking server gets no such answer.
+async function nothingToEnd(tx: Db, peer: string, id: string) {
+  const [half] = await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
+    .where(and(eq(primaryAgentLinks.id, id), eq(primaryAgentLinks.peerServer, peer), isNull(primaryAgentLinks.endedReason))).limit(1);
+  if (half) return null;
+  const theirs = () => tx.select({ step: links.step }).from(links).where(eq(links.id, id));
+  if ((await theirs()).length) {
+    // One entry for each asking server and link, however often it asks. It names no person: with the owner's ID, "ended"
+    // would tell him that his link is over, and "refused" would count toward his starts.
+    const entry = { id, peerHash: sha256Hex(peer), actor: "peer", state: "foreign_unlink" };
+    const noted = async () => (await tx.select({ event: personLinkAudit.event }).from(personLinkAudit).where(and(isNull(personLinkAudit.userId),
+      eq(personLinkAudit.id, id), eq(personLinkAudit.peerHash, entry.peerHash), eq(personLinkAudit.state, entry.state))).limit(1)).length > 0;
+    if (!await noted()) {
+      await theirs().for("update");
+      if (!await noted()) await tx.insert(personLinkAudit).values(entry);
+    }
+  }
+  return { id, state: "ended" };
+}
+
 export async function receive(db: Db, peer: string, request: LinkCall) {
   if (!approved(db, peer)) return null;
   if (request.kind === "approval") return { approved: await on(db), ...(request.next && { accepted: request.next.kid }) };
   return db.transaction(async raw => {
     const tx = raw as unknown as Db;
     const [row] = await tx.select().from(links).where(and(eq(links.id, request.id), eq(links.peer, peer))).for("update");
-    if (!row) return null;
+    if (!row) return request.kind === "unlink" ? nothingToEnd(tx, peer, request.id) : null;
     if (request.kind === "read") {
       if (!row.deciding || row.state !== "bound" || expired(row) || row.round !== request.round
         || sha256Hex(request.code) !== row.codeHash || sha256Hex(request.cookie) !== row.challenge || !await on(db)) return null;

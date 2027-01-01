@@ -1121,9 +1121,14 @@ it("P14: hourly admission and audit bounds; cleanup of a failed step never drops
     {...fields,id:dead,state:"failed",dueAt:old,createdAt:old,updatedAt:old},
     {...fields,id:kept,state:"ended",pending:"unlink",dueAt:old,createdAt:old,updatedAt:old},
   ]);
-  await first.restart();
-  await expect.poll(async () => !!await stored(first,dead),{timeout:45_000}).toBe(false);
-  expect((await stored(first,kept)).pending).toBe("unlink");
+  // The other server would answer, so it isn't on the list while this one works through what is due.
+  process.env.PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS = first.origin;
+  try {
+    await first.restart();
+    await expect.poll(async () => !!await stored(first,dead),{timeout:45_000}).toBe(false);
+    await expect.poll(async () => (await stored(first,kept)).dueAt!.getTime(),{timeout:15_000}).toBeGreaterThan(Date.now());
+    expect((await stored(first,kept)).pending).toBe("unlink");
+  } finally { delete process.env.PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS; }
 },120_000);
 
 it("P37: a refused address counts toward the 60 starts an hour of its login", async () => {
@@ -2375,6 +2380,107 @@ it("P43: a new sign-in needs the step's cookie for the later press, and a compan
   for (const [key,value] of pressed) b.jar.set(key,value);
   await b.call("person-links/claim",{ id:press.id, ...choice },201);
 },60_000);
+
+it("P47: an Unlink whose answer was lost is settled, and gives its place back, after the other server has cleared its ended step", async () => {
+  for (const [near,far] of [[first,second],[second,first]] as const) {
+    const a = await login(near), b = await login(far), id = await selected(a,b,[],[]);
+    // The other server ends its side, but the line breaks before its answer is through.
+    let lost = 0;
+    const cut = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+      if (req.url?.endsWith("/exchange/unlink")) res.end = () => { lost++; req.socket.destroy(); return res; };
+    };
+    far.http.prependListener("request",cut);
+    try {
+      await a.call("person-links/unlink",{ id });
+      await waitForUnlink(far,id);
+      await expect.poll(() => lost,{ timeout:15_000 }).toBeGreaterThan(0);
+    } finally { far.http.off("request",cut); }
+    expect((await stored(near,id)).pending).toBe("unlink");
+    const next = (status: number) => a.call("person-links/start",{ peer:far.origin,account:a.user.id,companies:[] },status);
+    for (let n = 0; n < 19; n++) await next(200);
+    await next(403);
+    // A day later the other server clears ended steps.
+    const old = new Date(Date.now()-2*86_400_000);
+    await far.db.update(personLinks).set({ dueAt:old,updatedAt:old }).where(eq(personLinks.id,id));
+    await far.restart();
+    await expect.poll(async () => !!await stored(far,id),{ timeout:45_000 }).toBe(false);
+    await near.db.update(personLinks).set({ dueAt:old }).where(eq(personLinks.id,id));
+    await near.restart();
+    await expect.poll(async () => (await stored(near,id)).pending,{ timeout:45_000 }).toBeNull();
+    await next(200);
+  }
+},240_000);
+
+it("P47: a link that can't be ended now is never called ended, and the Unlink stays open until it is", async () => {
+  const {a,b,id} = await linkedAccounts();
+  const mine = async () => [(await linksOf(b)).map(link => [link.id,link.state]),(await halves(b)).map(h => h.endedReason)];
+  const before = await mine(), [half] = await halves(b);
+  expect(before).toEqual([[[id,"linked"]],[null]]);
+  // The other server's database refuses to end this one, as it would in any failure there.
+  await second.db.execute(sql`create function keep_open() returns trigger language plpgsql as $$ begin raise exception 'kept open'; end $$`);
+  await second.db.execute(sql.raw(`create trigger keep_open before update on person_links for each row when (new.id = '${id}' and new.state = 'ended') execute function keep_open()`));
+  try {
+    await a.call("person-links/unlink",{ id });
+    expect(await (await makeRequest(first,second,{ kind:"unlink",id }))()).toEqual({ status:403,state:undefined,fields:["error"] });
+    // The ID of an open company link isn't answered with "ended" either.
+    expect((await (await makeRequest(first,second,{ kind:"unlink",id:half!.id }))()).status).toBe(403);
+    expect([await mine(),(await stored(first,id)).pending]).toEqual([before,"unlink"]);
+  } finally {
+    await second.db.execute(sql`drop trigger keep_open on person_links`);
+    await second.db.execute(sql`drop function keep_open()`);
+  }
+  await first.db.update(personLinks).set({ dueAt:new Date(Date.now()-1_000) }).where(eq(personLinks.id,id));
+  await first.restart();
+  await expect.poll(async () => (await stored(first,id)).pending,{ timeout:45_000 }).toBeNull();
+  expect(await mine()).toEqual([[],["account_unlinked"]]);
+},120_000);
+
+it("P47: a listed server gets the same words for a link that ended, was never there or is another server's; that one stays, with one entry that names nobody", async () => {
+  const other = await keyServer(), further = await keyServer();
+  other.reply = request => request.kind === "approval" ? { approved:true } : undefined;
+  listOf(first.origin,second.origin,other.origin,further.origin);
+  try {
+    const a = await login(first), b = await login(second), c = await login(first);
+    const theirs = await selected(a,b,[],[]), said = await saidBy(other,c);
+    expect((await said.finish()).body).toEqual({ id:said.id,state:"decided" });
+    const kept = async () => [await stored(first,theirs),await stored(second,theirs)], before = await kept();
+    const ask = async (id: string, kind = "unlink", more: object = {}) => {
+      const { answer } = await said.say({ kind,id,...more });
+      return answer.replaceAll(id,"ID");
+    };
+    const open = await ask(said.id);
+    expect((await stored(first,said.id)).state).toBe("ended");
+    const gone = randomUUID(), ended = await ask(said.id), never = await ask(gone);
+    const entries = async () => (await first.db.select({ id:personLinkAudit.id,peerHash:personLinkAudit.peerHash,actor:personLinkAudit.actor,state:personLinkAudit.state,
+      userId:personLinkAudit.userId,step:personLinkAudit.step,sessionHash:personLinkAudit.sessionHash }).from(personLinkAudit)
+      .where(eq(personLinkAudit.state,"foreign_unlink")).orderBy(personLinkAudit.at)).filter(entry => [theirs,said.id,gone].includes(entry.id!));
+    const notices = async () => Promise.all([a,b].map(async who => (await who.call("person-links/notices")).notice)), told = await notices();
+    expect([await entries(),told.map(notice => notice.state)]).toEqual([[],["linked","linked"]]);
+    // Several at once, then once more, and another listed server.
+    const [foreign,...more] = await Promise.all(Array.from({ length:5 },() => ask(theirs)));
+    expect([...more,await ask(theirs)]).toEqual(Array(5).fill(foreign));
+    expect((await signedCall(first,further.origin,{ signer:further.signer,request:{ kind:"unlink",id:theirs } })).body).toEqual({ id:theirs,state:"ended" });
+    expect(ended).toBe('200 ' + ended.split(" ")[1] + ' {"id":"ID","state":"ended"}');
+    expect([open,never,foreign]).toEqual([ended,ended,ended]);
+    expect(await kept()).toEqual(before);
+    // One entry for each asking server, without a person. So the two owners hear nothing of it.
+    expect(await entries()).toEqual([other,further].map(({ origin }) => ({ id:theirs,peerHash:sha256(origin),actor:"peer",state:"foreign_unlink",userId:null,step:null,sessionHash:null })));
+    expect(await notices()).toEqual(told);
+    // For anything but ending, an ID that isn't there stays refused, and so does a server without a place on the list or its own key.
+    for (const id of [gone,theirs]) for (const [kind,more] of [["status",{ state:"ended" }],["cancel",{}],
+      ["read",{ round:randomUUID(),code:secretText(),cookie:secretText() }],
+      ["finish",{ account:{ id:randomUUID(),name:"Made up",email:"made-up@example.test" },other:a.user.id,companies:[] }]] as const) {
+      expect((await ask(id,kind,more)).slice(0,3),kind).toBe("403");
+    }
+    expect((await signedCall(first,other.origin,{ request:{ kind:"unlink",id:gone } })).status).toBe(403);
+    listOf(first.origin,second.origin);
+    expect((await said.say({ kind:"unlink",id:gone })).status).toBe(403);
+    expect(await kept()).toEqual(before);
+  } finally {
+    delete process.env.PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS;
+    await Promise.all([other.close(),further.close()]);
+  }
+},120_000);
 
 it("delivers a message once when the answer that made its link was lost after the hello, and the agent sends it again", async () => {
   const a = await login(first), b = await login(second);
