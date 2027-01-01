@@ -68,7 +68,10 @@ export interface ExecutionContinuationEnvelope {
   };
   /** Ours: this agent, its last answer on the task from a turn that ended well (none while it has answered nothing), and the
    * others' messages before it that no turn showed the agent. Never part of a prompt. */
-  answeredBy?: { agentId: string; lastAnswerId?: string; notShownIds?: string[] };
+  answeredBy?: { agentId: string; lastAnswerId?: string; notShownIds?: string[];
+    /** The task's messages that this list leaves out, because they wait for a turn of their own: the last one before each
+     * message of the list, or before its end. A call that reads the task's messages returns them too. */
+    keptOut?: Array<{ id: string; before: string | null }> };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;
   /** Start a new turn from history; never replay prior tool calls automatically. */

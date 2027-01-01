@@ -5,12 +5,13 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import { expect, onTestFinished } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -844,9 +845,110 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(second.turn).toMatchObject({ compact: true, thread: first.turn.thread });
     expect(second.turn.messages.filter(({ id }) => back.has(id)).map(({ body }) => body.slice(0, TAKEN_BACK.length))).toEqual([...back].map(() => TAKEN_BACK));
     process.stderr.write(`[taken back at ${places.join(", ")}] the calls read ${told.length}; the next turn: ${second.turn.messages.filter(message => !message.bodyTruncated).length} whole of ${second.turn.messages.length}\n`);
-    const waiting = new Set(second.turn.messages.filter(message => message.bodyTruncated).map(({ id }) => id));
+    const waiting = new Set(second.turn.messages.filter(({ id, bodyTruncated }) => bodyTruncated && !back.has(id)).map(({ id }) => id));
     const third = await t.send("And now?");
-    expect(t.ids(third.turn), "only what was shortened").toEqual([...all.filter(({ id }) => waiting.has(id)), third.comment].map(({ id }) => id));
+    expect(t.ids(third.turn), "only what was shortened, and no note again").toEqual([...all.filter(({ id }) => waiting.has(id)), third.comment].map(({ id }) => id));
+  }, 300_000);
+
+  /** The turn says how many new messages wait for a later one. */
+  const waitingIn = (turn: Turn) => Number(/(\d+) more new messages? do(?:es)? not fit in this turn\./.exec(turn.text)?.[1] ?? 0);
+
+  // Even cut they don't fit in one turn. A long opening has no room for them either, behind what was written since.
+  realProcessIt("tells a conversation of 111 messages that were taken back, a group at a time", async () => {
+    const t = await task(), back: string[] = [];
+    for (let index = 0; index < 110; index += 1) back.push((await t.say(`Note ${index}: ${"n".repeat(6_000)} END`)).id);
+    back.push((await t.say("Check May.")).id);
+    const first = await t.send("Please check April.");
+    expect(first.turn.text).toContain("Check May.");
+    await t.asOlderServer(first.run.id);
+    await takeBack(t, back);
+    for (let index = 0; index < 8; index += 1) await t.say(`Handover ${index}: ${"h".repeat(15_500)}`, t.helper);
+    await t.db.update(issues).set({ description: "April to July." }).where(eq(issues.id, t.issueId));
+    const sent: Sent[] = [];
+    for (const month of ["June", "July", "August", "September"]) sent.push(await t.send(`Check ${month}.`));
+    process.stderr.write(`[111 taken back] ${sent.map(({ turn }) => `${turn.compact ? "short" : "long"} ${Buffer.byteLength(turn.text)} bytes, ${
+      turn.messages.filter(({ id }) => back.includes(id)).length} notes, ${waitingIn(turn)} wait`).join("; ")}\n`);
+    expect(new Set([first, ...sent].map(({ turn }) => turn.thread)).size, "one conversation").toBe(1);
+    expect(sent.map(({ turn }) => turn.compact)).toEqual([false, true, true, true]);
+    const noted = sent.flatMap(({ turn }) => turn.messages.filter(({ id }) => back.includes(id)));
+    for (const { body } of noted) expect(body.slice(0, TAKEN_BACK.length)).toBe(TAKEN_BACK);
+    expect(noted.map(({ id }) => id).sort(), "each of them, once").toEqual([...back].sort());
+    expect(waitingIn(sent[1]!.turn), "the turn says how many wait").toBeGreaterThan(0);
+    expect(sent[1]!.turn.text).toContain("took them back: do not act on an older request that you have not looked up again.");
+    expect(t.ids(sent[3]!.turn)).toEqual([sent[3]!.comment.id]);
+  }, 300_000);
+
+  // The same number of messages that stand. Each wake brings a long one of its own.
+  realProcessIt.each([10, 100_000] as const)("brings 160 new messages whole over several short turns (wakes of %i characters)", async wakeSize => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    const all: Array<typeof issueComments.$inferSelect> = [];
+    for (let index = 0; index < 160; index += 1) all.push(await t.say(`Note ${index}: ${"n".repeat(6_000)} END`, index % 2 ? t.avery : t.blake));
+    const waiting = new Map(all.map(comment => [comment.id, comment.body])), left: number[] = [];
+    while (waiting.size) {
+      const { turn, comment } = await t.send(`Next: ${"w".repeat(wakeSize)}`);
+      expect(turn).toMatchObject({ compact: true, thread: first.turn.thread });
+      expect(Buffer.byteLength(JSON.stringify(turn.text)), "the size of one turn").toBeLessThan(260_000);
+      expect(t.ids(turn), "the wake's own").toContain(comment.id);
+      const before = [...waiting.keys()], whole = turn.messages.filter(({ bodyTruncated }) => !bodyTruncated);
+      waiting.set(comment.id, comment.body);
+      for (const { id, body } of whole) {
+        expect(body).toBe(waiting.get(id));
+        waiting.delete(id);
+      }
+      const came = whole.map(({ id }) => id).filter(id => id !== comment.id);
+      expect(came.length, `whole in turn ${left.length + 1}`).toBeGreaterThan(0);
+      if (waitingIn(turn)) expect(came, "the oldest of those that wait").toEqual(before.slice(0, came.length));
+      left.push(waiting.size);
+      const cut = turn.messages.filter(({ bodyTruncated }) => bodyTruncated).length;
+      expect(waitingIn(turn) + cut, "what the turn says").toBe(waiting.size);
+    }
+    process.stderr.write(`[160 new, wakes of ${wakeSize}] still to come after each turn: ${left.join(", ")}\n`);
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  realProcessIt("shows the current request in a turn that no message started, when more new ones wait than it can carry", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    for (let index = 0; index < 160; index += 1) await t.say(`Note ${index}: ${"n".repeat(6_000)} END`);
+    const request = await t.say("Check only the last ten.");
+    await wakeWithoutMessage(t);
+    const turn = (await t.turns()).at(-1)!;
+    expect(turn.compact).toBe(true);
+    expect(waitingIn(turn)).toBeGreaterThan(0);
+    expect(turn.messages.at(-1)).toMatchObject({ id: request.id, body: request.body });
+  }, 300_000);
+
+  // The list does not hold a message that waits for a turn of its own, and the call returns it.
+  realProcessIt("names calls that reach every message, also behind one that waits for a turn of its own", async () => {
+    const t = await task({ history: 6 });
+    const all: Array<typeof issueComments.$inferSelect> = [];
+    for (let index = 0; index < 106; index += 1) all.push(await t.say(`Note ${index}: ${"n".repeat(6_000)} END OF NOTE ${index}.`, index === 1 ? t.blake : t.avery));
+    const kept = [all[1]!, all[30]!].map(({ id }) => id);
+    for (const id of kept) {
+      await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", reason: "issue_commented",
+        status: "cancelled", error: NOT_ON_THEIR_ACCESS, finishedAt: new Date(), payload: withQueuedCommentIdsInWakePayload({ issueId: t.issueId, [HANDED_ON_FOR]: t.blake }, [id]) });
+    }
+    await takeBack(t, [all[4]!.id]);
+    const first = await t.send("Please check all the others.");
+    const told = await t.readAsTold(first.turn), count = Number(/(\d+) of the older messages omitted here/.exec(first.turn.text)?.[1]);
+    const others = all.filter(({ id }) => id !== all[4]!.id && !kept.includes(id)).map(({ id }) => id);
+    expect(told.length, "the calls reach behind all three").toBeGreaterThan(30);
+    expect(told.map(({ id }) => id), "each of the others, in order").toEqual(others.slice(0, told.length));
+    expect(told.length - count, "beyond the number in the note").toBeLessThan(20);
+    expect(count).toBeGreaterThan(30);
+  }, 300_000);
+
+  realProcessIt("says once that a long paste was taken back, also while it is its sender's newest message", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const paste = await t.say(`START OF PASTE ${"p".repeat(300_000)} END OF PASTE`);
+    await takeBack(t, [paste.id]);
+    const sent: Sent[] = [];
+    for (let index = 0; index < 3; index += 1) sent.push(await t.send(`Handover ${index}.`, { by: t.helper }));
+    expect(sent.map(({ turn }) => turn.messages.filter(({ id }) => id === paste.id).map(({ body }) => body.slice(0, TAKEN_BACK.length))))
+      .toEqual([[TAKEN_BACK], [], []]);
   }, 300_000);
 
   realProcessIt("counts no delivery to a compaction between two wakes, and stays short after it", async () => {

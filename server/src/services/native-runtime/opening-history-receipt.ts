@@ -83,8 +83,8 @@ function unansweredMessages(history: readonly Message[], answeredBy: ExecutionCo
 
 /**
  * The others' messages that an opening of the whole history leaves out and that this agent has not answered: the newest
- * follow whole in later turns, those taken back first and then a person's, as many as short turns can bring (owing more
- * would bring the long form back at every wake).
+ * follow whole in later turns, a person's first, as many as one short turn can show, and so does each one that its sender
+ * took back: only a turn says that it is no request any more.
  * No later turn brings the older ones: the opening says how to read them (native-continuation.ts leftOutMessagesNote),
  * except those that are held back from this agent.
  */
@@ -92,15 +92,17 @@ export function leftOutUnanswered(continuation: Pick<ExecutionContinuationEnvelo
   shown: readonly Message[], newestInShortTurn: (messages: Message[]) => Message[]) {
   const shownIds = new Set(shown.map(message => message.id)), mustTell = mustTellIds(continuation);
   const leftOut = unansweredMessages(continuation.messages, continuation.answeredBy).filter(message => !shownIds.has(message.id));
-  const importance = (message: Message) => isTakenBack(message) ? 2 : isPersonMessage(message) ? 1 : 0;
-  const follow = newestInShortTurn(leftOut.toSorted((one, other) => importance(one) - importance(other)));
+  const others = leftOut.filter(message => !isTakenBack(message));
+  const follow = [...leftOut.filter(isTakenBack),
+    ...newestInShortTurn([...others.filter(message => !isPersonMessage(message)), ...others.filter(isPersonMessage)])];
   return { follow, toRead: leftOut.filter(message => !follow.includes(message) && !mustTell.has(message.id) && !isHeldBack(message)) };
 }
 
-/** The messages that go whole in a later turn when an opening carries them cut. */
+/** The messages that go whole in a later turn when an opening carries them cut. Not one that its sender took back: its note
+ * stands before the cut text, and nobody is to act on the rest. */
 export function messagesOwedWhole(continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) {
   const mustTell = mustTellIds(continuation);
-  return (message: Message) => isPersonMessage(message) || mustTell.has(message.id);
+  return (message: Message) => !isTakenBack(message) && (isPersonMessage(message) || mustTell.has(message.id));
 }
 
 /** The receipt of one form, or null when the form left out a message without saying so: then only what it carried whole counts. */
@@ -110,6 +112,8 @@ export function openingHistory(input: {
   shown: readonly Message[];
   /** The left-out messages the form's omission note counts. */
   noted: number;
+  /** The form says that every message it leaves out follows in a later turn. */
+  leftOutFollow?: boolean;
   continuation: Pick<ExecutionContinuationEnvelope, "messages" | "originCommentIds" | "resumeDelta" | "answeredBy">;
   /** Whether a short turn could carry this message whole. */
   fitsShortTurn: (message: Message) => boolean;
@@ -128,11 +132,12 @@ export function openingHistory(input: {
     const carried = shown.get(message.id);
     if (!carried) {
       leftOut += 1;
-      if (mustTell.has(message.id) && !message.deleted) owed[message.id] = message.updatedAt;
+      if (input.leftOutFollow || (mustTell.has(message.id) && !message.deleted)) owed[message.id] = message.updatedAt;
     } else if (carried.bodyTruncated === true) {
       // A person's cut message follows whole, and so does another's that is new and one the run was woken for. Only a
       // message that no short turn can hold stays cut once such a turn showed it.
-      const follows = (owedWhole(message) || unanswered.has(message.id)) && (input.of === "snapshot" || input.fitsShortTurn(message));
+      const follows = (owedWhole(message) || (unanswered.has(message.id) && !isTakenBack(message)))
+        && (input.of === "snapshot" || input.fitsShortTurn(message));
       cut[message.id] = message.updatedAt;
       if (follows) owed[message.id] = message.updatedAt;
     }
