@@ -39,10 +39,18 @@ node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-chec
 node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-check "$manifest" --servers-ended-before "$cutoff" --apply
 ```
 
-Use UTC, e.g. `2026-01-01T00:00:00Z` (up to six fractional digits).
-Never supply a future time or infer termination from a lease. The command
-prints the operator's confirmation and includes it in the summary. This
-offers an alternative only to the close receipts. There must be no
+Use the **start of the first new server**, not the time the last old
+server exited. Supply it only after confirming every older process has
+ended. Use UTC, e.g. `2026-01-01T00:00:00Z` (up to six fractional digits).
+
+The command refuses a future time. Before contacting storage and again
+before each swap it counts servers started strictly before the cutoff
+with an unexpired lease and neither a stop nor a fence. A nonzero count
+is reported and stops the batch. A swap already committed is not undone.
+An expired lease does not establish that a process exited.
+
+The command prints the operator's confirmation and includes it in the
+summary. This offers an alternative only to the close receipts. There must be no
 unfinished work. All recorded server starts for this run and later runs
 of the session, and every checkpoint row's last write, must be strictly
 before the cutoff. A missing server record contributes no start time.

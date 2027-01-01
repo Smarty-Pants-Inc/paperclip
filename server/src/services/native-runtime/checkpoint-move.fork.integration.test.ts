@@ -187,6 +187,54 @@ describe("manual checkpoint movement", () => {
     expect(await parts(id)).not.toContain("moved");
   }, 240_000);
 
+  it("refuses two live older servers before storage and stops a batch on renewal during upload", async () => {
+    t = await sandboxConversation(fixture);
+    const first = await t.startController(), second = await t.startController();
+    const a = await saved(first, t.issueId), b = await saved(second, await anotherTask());
+    // The test controllers run without the background lease worker. Give
+    // their actual boots live leases on the disposable database clock.
+    const boots = await t.db.execute<{ id: string }>(sql`
+      insert into controller_instances(boot_id, process_space, pid, started_at, lease_expires_at)
+      select controller_boot_id, 'test', controller_pid, now()-interval '1 minute', now()+interval '1 hour'
+      from native_run_finalizations where run_id in (${a.runId}::uuid,${b.runId}::uuid)
+      returning boot_id as id`);
+    expect(boots).toHaveLength(2);
+    const boundary = new Date().toISOString(), expired = randomUUID(), current = randomUUID();
+    const attempt = async (apply: boolean) => (await move([a, b], apply, "--servers-ended-before", boundary)).done;
+    try {
+      const requests = store.snapshot().requests.length;
+      for (const apply of [false, true]) {
+        const result = await attempt(apply);
+        expect(result.code, result.output).toBe(1);
+        expect(result.output).toContain("2 live server");
+      }
+      expect(store.snapshot().requests).toHaveLength(requests);
+      expect(await comparison(a.runId)).toEqual(a);
+      expect(await comparison(b.runId)).toEqual(b);
+      await first.kill();
+      await second.kill();
+      await t.db.execute(sql`update controller_instances set stopped_at=now() where boot_id=${boots[0]!.id}`);
+      await t.db.execute(sql`update controller_instances set fenced_at=now() where boot_id=${boots[1]!.id}`);
+      await t.db.execute(sql`insert into controller_instances(boot_id, process_space, pid, started_at, lease_expires_at)
+        values (${expired}, 'test', 1, ${boundary}::timestamptz-interval '1 microsecond', now()-interval '1 day'),
+               (${current}, 'test', 2, ${boundary}::timestamptz, now()+interval '1 hour')`);
+      const uploads = new Set<string>();
+      intercept = async (point, key) => {
+        if (point !== "upload") return;
+        uploads.add(key.split("/").at(-2)!);
+        await t.db.execute(sql`update controller_instances set lease_expires_at=now()+interval '1 hour' where boot_id=${expired}`);
+      };
+      const raced = await attempt(true);
+      expect(raced.code, raced.output).toBe(1);
+      expect(raced.output).toContain("1 live server");
+      expect([...uploads]).toEqual([a.runId]);
+      expect(await comparison(a.runId)).toEqual(a);
+      expect(await comparison(b.runId)).toEqual(b);
+    } finally {
+      await t.db.execute(sql`delete from controller_instances where boot_id in ${[...boots.map(row => row.id), expired, current]}`);
+    }
+  }, 240_000);
+
   it("checks the successor's server again after upload, including a newly recorded boot", async () => {
     const id = await endedWarmTurn();
     const flag = "--servers-ended-before", boundary = new Date().toISOString();

@@ -20,7 +20,23 @@ type Version = Pick<Row, "part" | "revision">;
 const revision = nativeRunnerCheckpointRevisionSql(sql`c`);
 const MiB = 1024 * 1024;
 export class Refused extends Error {}
+export class InvalidServerCutoff extends Refused {}
 const refuse = (reason: string): never => { throw new Refused(reason); };
+
+// A live lease contradicts the operator's statement for the whole batch.
+// Absence of one never establishes that a server has exited. The registry
+// covers every company; compare both times on the same database clock.
+export async function assertServerCutoff(tx: Tx, time: string) {
+  const [state] = await tx.execute<{ future: boolean; live: number }>(sql`
+    select ${time}::timestamptz > statement_timestamp() as future, count(*)::int as live
+    from controller_instances
+    where started_at < ${time}::timestamptz and stopped_at is null and fenced_at is null
+      and lease_expires_at > statement_timestamp()`);
+  if (!state || state.future) throw new InvalidServerCutoff("--servers-ended-before cannot be in the future");
+  if (state.live) {
+    throw new InvalidServerCutoff(`--servers-ended-before refused: ${state.live} live server${state.live === 1 ? "" : "s"} started before ${time}`);
+  }
+}
 
 // A completed attachment may be saved under a later run's authority.
 // Registration requires that run's own coordinator and boot. Check all
@@ -161,6 +177,7 @@ async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string
   const current = await candidate(tx, run.companyId, run.runId, days, run.serversEndedBefore);
   prove(current);
   if (JSON.stringify(current) !== JSON.stringify(run)) refuse("recovery changed");
+  if (run.serversEndedBefore) await assertServerCutoff(tx, run.serversEndedBefore);
   const wrapped = await local(tx, run, versions.get("header")!, seed, key => wrapCheckpointKey(run, index, key));
   const deleted = await tx.execute(sql`delete from native_runner_checkpoints c where ${owner(run)} and c.part<>'header' returning part`);
   if (deleted.length !== versions.size - 1) refuse("delete count changed");

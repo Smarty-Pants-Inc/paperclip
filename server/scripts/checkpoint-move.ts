@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { loadConfig } from "../src/config.js";
@@ -7,7 +7,7 @@ import { getStorageService } from "../src/storage/index.js";
 import { createStorageProviderFromConfig } from "../src/storage/provider-registry.js";
 import { bounded } from "../src/services/native-runtime/checkpoint-restore.fork.js";
 import { UnreadCheckpoint } from "../src/services/native-runtime/checkpoint-file.fork.js";
-import { candidate, moveCheckpoint, Refused, walk } from "../src/services/native-runtime/checkpoint-move.fork.js";
+import { assertServerCutoff, candidate, InvalidServerCutoff, moveCheckpoint, Refused, walk } from "../src/services/native-runtime/checkpoint-move.fork.js";
 import { reference, receiveObject } from "../src/services/native-runtime/native-harness-object.js";
 
 async function verifyStore(db: Db, companyId: string) {
@@ -52,9 +52,7 @@ async function confirmCutoff(db: Db, value: string | undefined) {
   if (!value || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?Z$/.test(value)) {
     throw new Refused("--servers-ended-before requires a UTC time like 2026-01-01T00:00:00Z");
   }
-  const [clock] = await bounded(db, tx => tx.execute<{ future: boolean }>(sql`
-    select ${value}::timestamptz > clock_timestamp() as future`));
-  if (!clock || clock.future) throw new Refused("--servers-ended-before cannot be in the future");
+  await bounded(db, tx => assertServerCutoff(tx, value));
   return value;
 }
 
@@ -105,7 +103,10 @@ export async function checkpointMove(db: Db, command: "dry" | "move", args: stri
         console.log(id, apply ? "moved" : "would move", rows);
         eligible++; records += rows;
         if (apply) moved++;
-      } catch (error) { report(id, error); }
+      } catch (error) {
+        report(id, error);
+        if (error instanceof InvalidServerCutoff) break;
+      }
     }
   }
   console.log(JSON.stringify({ command, apply, eligible, moved, records, refused, ...confirmation }));
