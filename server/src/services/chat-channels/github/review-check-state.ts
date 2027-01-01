@@ -384,9 +384,10 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     pullNumber: event.pullNumber,
     headSha: event.headSha,
   });
-  // A check is queued before its delivery makes a review. Until then the review
-  // it replaces is still the latest, and its ended run is not this check's.
-  const review = latest?.id === action.payload.replacesReviewId ? undefined : latest;
+  // Until the new delivery makes a review, ignore the ended run it replaces.
+  // A late assessment still owns the check unless its publication was superseded.
+  const replaced = latest && latest.id === action.payload.replacesReviewId;
+  const review = replaced && (!latest.assessment || latest.state === "superseded") ? undefined : latest;
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   const isDiscussionCorrection =
     review && (review.event.event === "mention" || review.event.event === "comment");
