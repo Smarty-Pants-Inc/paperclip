@@ -39,7 +39,7 @@ const firstCompany = test.extend({
       server.kill("SIGTERM");
       await exited;
     }
-  }, { timeout: 120_000 }],
+  }, { scope: "test", timeout: 120_000 }],
 });
 
 test.describe("Chat launch after onboarding wizard", () => {
