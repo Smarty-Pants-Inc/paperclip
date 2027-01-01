@@ -270,6 +270,16 @@ async function handleMcpGatewayProtocol(
       });
       return;
     }
+    if (err instanceof HttpError && req.body?.method === "tools/call") {
+      const id = (req.body as { id?: unknown }).id ?? null;
+      // Bad arguments are a failed tool result, which the caller's model can read and correct. The details stay here.
+      if (err.status === 400 || err.status === 422) {
+        res.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: err.message }], isError: true } });
+        return;
+      }
+      res.status(err.status).json({ jsonrpc: "2.0", id, error: { code: err.status >= 500 ? -32603 : -32000, message: err.message } });
+      return;
+    }
     sendGatewayError(res, err);
   }
 }
