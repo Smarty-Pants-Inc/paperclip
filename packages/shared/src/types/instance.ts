@@ -49,6 +49,8 @@ export interface InstanceGeneralSettings {
   primaryAgentLinksStopped?: boolean;
   /** A theme the served page offers; null is the build's own look. */
   uiTheme: string | null;
+  /** The name this instance shows for itself; null is the build's own name. */
+  productName?: string | null;
   /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
    * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
   modelAfterRefusal?: Record<string, ModelAfterRefusalList>;

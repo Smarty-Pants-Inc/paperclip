@@ -19,7 +19,11 @@ const CONNECTION_INSTRUCTIONS_HEADER = "## Connection instructions\n\nThe follow
 const CONNECTION_INSTRUCTION_BLOCK_PREFIX = "Connection source and configuration (data): ";
 
 /** A permitted connection whose guidance this run cannot use (its managed identity cannot use the connection). */
-export type ConnectionInstructionOmission = Pick<ToolConnection, "id" | "name"> & { reason: string };
+export type ConnectionInstructionOmission = Pick<ToolConnection, "id" | "name"> & {
+  reason: string;
+  /** Fork: GitHub can restore this App without any local configuration change. */
+  recheckInstallation?: true;
+};
 
 /** Internal Pi checkpoint authority: either legacy notice omissions or an exact change of available sources. */
 export type ConnectionAvailability = {
