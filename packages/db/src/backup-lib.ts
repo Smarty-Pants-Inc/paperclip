@@ -249,6 +249,14 @@ function tableKey(schemaName: string, tableName: string): string {
   return `${schemaName}.${tableName}`;
 }
 
+/**
+ * Tables that only repeat what another table holds, and that are read from there when a row is missing. This program reads
+ * each table at its own moment, so a repeated row could be older than its source in the same backup, and a restore would
+ * trust it. Their rows stay out. pg_dump reads all tables at one moment and keeps them.
+ * - heartbeat_run_secret_registries: an older copy would let a start send a registered secret unmasked.
+ */
+const REPEATING_TABLES: ReadonlySet<string> = new Set([tableKey("public", "heartbeat_run_secret_registries")]);
+
 function nonSystemSchemaPredicate(identifier: string): string {
   // PostgreSQL reserves pg_ prefixes for system schemas, including temp/toast variants.
   return `${identifier} <> 'information_schema'
@@ -960,6 +968,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     // Dump data for each table
     for (const { schema_name, tablename } of tables) {
       const currentTableKey = tableKey(schema_name, tablename);
+      if (REPEATING_TABLES.has(currentTableKey)) continue;
       const qualifiedTableName = quoteQualifiedName(schema_name, tablename);
       const overrideIdentity = identitySequences.some(seq => seq.owner_schema === schema_name && seq.owner_table === tablename);
       const count = await sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);

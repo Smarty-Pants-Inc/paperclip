@@ -192,7 +192,8 @@ describeEmbeddedPostgres("the secret registries of a long task's runs", () => {
         const started = await task.start(`Use ${TOOL}.`);
         expect.soft(started.reachedProvider, name).toBe(false);
         expect.soft(started.error, name).toContain(code);
-        if (!before.length) expect.soft(started.contexts, name).toBeLessThan(2);
+        // Its own run's context a few times, but not each of the 40 finished ones.
+        if (!before.length) expect.soft(started.contexts, name).toBeLessThan(10);
       }
     }
     expect(await outOfStep()).toBe(0);

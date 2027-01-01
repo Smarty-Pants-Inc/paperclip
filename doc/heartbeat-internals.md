@@ -632,7 +632,9 @@ write of a context, so a new writer needs no code for it. A run saved before the
 table existed has no row. Its registries are then read from its context, never
 taken as empty. The next start of its task brings such finished runs over in small
 batches (`keepIssueRunRegistries`). A failed batch is logged and does not stop the
-start.
+start. Our own JavaScript backup leaves the copies out, because it reads each table
+at its own moment and a copy could be older than its context. A later AFTER trigger
+that writes a run's context again must not sort before this one by name.
 
 Hidden browser tabs suspend the company live-events connection and transcript
 log reads. Returning to a visible tab refreshes active queries once and resumes
