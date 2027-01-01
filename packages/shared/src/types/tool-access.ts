@@ -1863,6 +1863,8 @@ export interface ToolAccessDecisionInput {
     toolName: string;
     arguments?: unknown;
     idempotencyKey?: string | null;
+    /** What the arguments only point at, such as the hash of a named file's bytes: part of which request this is. */
+    contentIdentity?: string | null;
     sideEffecting?: boolean;
   };
   consumeRateLimit?: boolean;

@@ -1168,7 +1168,7 @@ export class PaperclipRunnerToolAuthority {
     }
     if (this.binding.assignedMcpTools?.has(call.tool)) {
       const current = await this.#boundContext({ tool: call.tool });
-      this.binding.assignedMcpTools.useWorkspaceFiles?.((path, maxBytes) => this.#openAppToolFile(path, maxBytes));
+      this.binding.assignedMcpTools.useWorkspaceFiles?.((path, maxBytes, spoolLeaseToken) => this.#openAppToolFile(path, maxBytes, spoolLeaseToken));
       let result: unknown;
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
@@ -2933,11 +2933,12 @@ export class PaperclipRunnerToolAuthority {
    * A work-folder file that a connected app's action sends (MCP File Uploads), as a private temporary copy. It comes
    * from the run's own work folder only, with spool limits and constant memory.
    */
-  async #openAppToolFile(path: string, maxBytes: number) {
+  async #openAppToolFile(path: string, maxBytes: number, parentLeaseToken?: string) {
     assertRunnerWorkspacePathAllowed(path);
-    const file = await this.#openRecordUploadFile({ path }, Math.min(maxBytes, MAX_RECORD_ATTACHMENT_BYTES), true);
+    const file = await this.#openRecordUploadFile({ path }, Math.min(maxBytes, MAX_RECORD_ATTACHMENT_BYTES), true, parentLeaseToken);
     try {
-      return { filePath: file.filePath, filename: file.filename, contentType: file.contentType, byteSize: (await stat(file.filePath)).size, cleanup: file.cleanup };
+      return { filePath: file.filePath, filename: file.filename, contentType: file.contentType, byteSize: (await stat(file.filePath)).size,
+        spoolLeaseToken: file.spoolLeaseToken, cleanup: file.cleanup };
     } catch (error) {
       await file.cleanup();
       throw error;
@@ -2953,9 +2954,10 @@ export class PaperclipRunnerToolAuthority {
     file: RunnerApiFile,
     maxBytes = MAX_RECORD_ATTACHMENT_BYTES,
     runRootOnly = false,
+    parentLeaseToken?: string,
   ): Promise<{ filePath: string; filename: string; contentType: string; spoolLeaseToken: string; cleanup: () => Promise<void> }> {
     await this.#assertDotApiFileAccess("", { files: [file] });
-    const spoolLease = recordUploadSpoolLimiter.acquire(this.binding.companyId);
+    const spoolLease = recordUploadSpoolLimiter.acquire(this.binding.companyId, parentLeaseToken);
     let leaseOwnedByCaller = false;
 
     const wrapCleanup = (cleanup: () => Promise<void>) => async () => {

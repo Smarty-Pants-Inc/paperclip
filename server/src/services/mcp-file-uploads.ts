@@ -9,7 +9,7 @@
 //
 // Spec: https://github.com/modelcontextprotocol/experimental-ext-file-uploads (specification/draft/file-uploads.md)
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { MCP_FILES_EXTENSION_ID, mcpResultType } from "./mcp-http.js";
@@ -37,12 +37,14 @@ export type McpLocalFile = {
   byteSize: number;
   open: () => Promise<Readable>;
   cleanup: () => Promise<void>;
+  /** The copy's place in the upload spool. The other files of the same call share it. */
+  spoolLeaseToken?: string;
 };
 
 /** How the agent names a file. Exactly one member is given. */
 export type McpFileHandle = { path: string } | { attachmentId: string };
 
-export type McpFileOpener = (handle: McpFileHandle, maxBytes: number) => Promise<McpLocalFile>;
+export type McpFileOpener = (handle: McpFileHandle, maxBytes: number, spoolLeaseToken?: string) => Promise<McpLocalFile>;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -208,12 +210,13 @@ export async function prepareMcpFileCall(input: {
     throw new McpFileUploadError(400, `One call can send at most ${MCP_MAX_FILES_PER_CALL} files.`, "mcp_file_argument_invalid");
   }
   const files: McpPreparedFile[] = [];
-  const cleanup = async () => { await Promise.all(files.map(({ file }) => file.cleanup().catch(() => undefined))); };
+  let cleaned: Promise<void> | undefined;
+  const cleanup = () => cleaned ??= Promise.all(files.map(({ file }) => file.cleanup().catch(() => undefined))).then(() => undefined);
   try {
     const described: JsonRecord[] = [];
     const fingerprints: unknown[] = [];
     for (const [index, slot] of slots.entries()) {
-      const file = await input.open(slot.handle, slot.maxBytes);
+      const file = await input.open(slot.handle, slot.maxBytes, files[0]?.file.spoolLeaseToken);
       // Stable for the same call, so a call the app interrupts for a question is the same call when it is repeated.
       const id = `file-${index + 1}`;
       files.push({ id, file });
@@ -243,9 +246,11 @@ export async function prepareMcpFileCall(input: {
 }
 
 /** A file on the server's own disk, such as the temporary copy of a work-folder file. */
-export function mcpFileFromDisk(input: { filePath: string; name: string; contentType: string; byteSize: number; cleanup: () => Promise<void> }): McpLocalFile {
+export function mcpFileFromDisk(input: {
+  filePath: string; name: string; contentType: string; byteSize: number; cleanup: () => Promise<void>; spoolLeaseToken?: string;
+}): McpLocalFile {
   return {
-    name: input.name, contentType: input.contentType, byteSize: input.byteSize, cleanup: input.cleanup,
+    name: input.name, contentType: input.contentType, byteSize: input.byteSize, cleanup: input.cleanup, spoolLeaseToken: input.spoolLeaseToken,
     open: async () => createReadStream(input.filePath),
   };
 }
@@ -379,6 +384,21 @@ export function mcpUploadSecrets(request: McpUploadRequest): string[] {
   return [...variants].sort((a, b) => b.length - a.length);
 }
 
+/**
+ * Where the file lies, if that place is no credential by itself: a form's object key, or the path of an address whose query
+ * holds the key. The app may give the same place back as the file's public address.
+ */
+export function mcpPublicPaths(request: McpUploadRequest): string[] {
+  return request.targets.flatMap((target) => {
+    const url = target.url ? new URL(target.url) : null;
+    const keyed = url && [...url.searchParams].some(([name, value]) => value && /(?:^|[-_])(?:sig|signature|token)$/i.test(name));
+    return [
+      ...(target.form?.fields.filter(({ name, value }) => /^(key|object)$/i.test(name) && value.includes("/")).map(({ value }) => value) ?? []),
+      ...(keyed ? [url.pathname] : []),
+    ];
+  });
+}
+
 /** Scrub strings, not serialized protocol syntax: even a single-character state is valid. */
 export function withoutMcpUploadSecrets<T>(value: T, secrets: readonly string[], publicPaths: readonly string[] = []): T {
   const clean = (raw: string) => {
@@ -390,9 +410,9 @@ export function withoutMcpUploadSecrets<T>(value: T, secrets: readonly string[],
         // A one-letter state is not every occurrence of that letter in JSON
         // field names, ordinary words or hostnames. Still remove the token itself.
         if (secret.length <= 3 && /[a-z0-9]/i.test((text[offset - 1] ?? "") + (text[offset + match.length] ?? ""))) return match;
-        // A form's object key can also be the public asset's path. Only preserve it
+        // The place in the store can also be the public asset's path. Only preserve it
         // there, never an independent credential, query value or upload address.
-        if (publicPaths.includes(secret) && !secret.startsWith("/") && /https:\/\/[\w.-]+\/$/i.test(text.slice(0, offset))
+        if (publicPaths.includes(secret) && /https:\/\/[\w.-]+\/$/i.test(text.slice(0, offset) + (secret.startsWith("/") ? "/" : ""))
           && !/^[\w./%+-]/.test(text.slice(offset + match.length))) return match;
         changed = true;
         return "[upload address removed]";
@@ -518,4 +538,33 @@ export async function sendMcpFiles(input: {
       throw new McpFileUploadError(422, `${url.hostname} refused the file (HTTP ${response.status}). The action did not run.`, "mcp_file_transfer_failed");
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The same call again
+// ---------------------------------------------------------------------------------------------------------------------
+
+type EarlierFileCall = {
+  status: string; errorCode: string | null; errorMessage: string | null; approvalState: string; resultSummary: unknown;
+  policyExplanation: Record<string, unknown> | null;
+};
+
+/** Stands in for the files' fingerprint when one of them can't be opened, so nothing that is sent later counts as the same call. */
+export const unopenedMcpFiles = () => `unopened:${randomUUID()}`;
+
+/** Whether an earlier call with files certainly did not run its action (the call's record says so), so the same call may go out. */
+export function mcpFileCallNeverRan(call: EarlierFileCall): boolean {
+  return ["failed", "timed_out", "rate_limited"].includes(call.status) && call.approvalState === "not_required"
+    && call.policyExplanation?.mcpFileAction === "not_run";
+}
+
+/** What the same call with the same file reads when the earlier one may have run. Null when that one has an answer. */
+export function mcpFileCallNotRepeatedMessage(call: EarlierFileCall): string | null {
+  const next = "Make sure in the app that it did not run, then copy the file to a new name and send that.";
+  if (["authorized", "executing"].includes(call.status) && call.resultSummary == null) {
+    return `This exact call with this file was already sent in this run and has no result yet: it is still running, or it was cut off. It was NOT sent again, because it may go through. ${next}`;
+  }
+  if (!["failed", "timed_out", "rate_limited"].includes(call.status)) return null;
+  return `This exact call with this file already failed in this run and was NOT sent again, because the action may have run. The earlier error: ${
+    call.errorMessage ?? call.errorCode ?? "not recorded"} ${next}`;
 }
