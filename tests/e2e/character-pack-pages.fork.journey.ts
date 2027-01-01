@@ -17,6 +17,8 @@ test.setTimeout(600_000);
 const HERE = path.resolve("tests/e2e/character-pack-pages");
 const SET = "made-up-set";
 const LIST = JSON.stringify({ versions: [SET], defaultVersion: null });
+const DESKTOP = { width: 1280, height: 900 };
+const PHONE = { width: 390, height: 844 };
 const PACK_FILE = /\/assets\/character-pack-[^/]*\.js$/;
 const look = (characterVersion: string) => ({ schemaVersion: 1, characterVersion, paletteId: "deep-tide" });
 
@@ -88,7 +90,7 @@ test("a character pack's stills, live player and look control behave on the agen
     await answers(`${api}/api/health`, server, log);
     return log;
   };
-  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1280, height: 900 }, reducedMotion: "no-preference" });
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: DESKTOP, reducedMotion: "no-preference" });
   try {
     const pageLog = testInfo.outputPath("page.log");
     pages = run([path.join(HERE, "page.mjs"), path.join(home, "page"), String(pagePort), String(port)], { ...env, NODE_ENV: "production" }, pageLog);
@@ -110,7 +112,7 @@ test("a character pack's stills, live player and look control behave on the agen
     await startServer({ PAPERCLIP_CHARACTER_STILLS_DIR: HERE });
     const company = await call("POST", "companies", { name: "Faces" });
     const make = (name: string, characterVersion: string) =>
-      call("POST", `companies/${company.id}/agents`, { name, role: "general", adapterType: "claude_local", appearance: look(characterVersion) });
+      call("POST", `companies/${company.id}/agents`, { name, role: "general", adapterType: "claude_local", runner: "legacy", adapterConfig: { command: "true" }, appearance: look(characterVersion) });
     const packed = await make("Moss", SET);
     const plain = await make("Fern", "cap-v1");
     const page = await context.newPage();
@@ -120,21 +122,25 @@ test("a character pack's stills, live player and look control behave on the agen
     const below = page.locator("main button", { hasText: "Advanced management" });
 
     await test.step("what stands below the control is not seen to move when the control comes in", async () => {
-      for (const [agent, waits] of [[packed, true], [plain, false]] as const) {
-        let release!: () => void;
-        const held = new Promise<void>((done) => { release = done; });
-        let asked = false;
-        await context.route(PACK_FILE, async (route) => { asked = true; await held; await route.continue(); });
-        await page.goto(identity(agent));
-        await expect(below).toBeAttached({ timeout: 60_000 });
-        await expect.poll(() => asked, { message: "the pack's file is asked for" }).toBe(true);
-        await expect.soft(below, waits ? "kept out of sight until the control is in" : "an agent on cap-v1 waits for nothing")
-          .toBeVisible({ visible: !waits });
-        release();
-        if (waits) await expect(control).toBeVisible();
-        await expect(below).toBeVisible();
-        await context.unroute(PACK_FILE);
+      for (const size of [DESKTOP, PHONE]) {
+        await page.setViewportSize(size);
+        for (const [agent, waits] of [[packed, true], [plain, false]] as const) {
+          let release!: () => void;
+          const held = new Promise<void>((done) => { release = done; });
+          let asked = false;
+          await context.route(PACK_FILE, async (route) => { asked = true; await held; await route.continue(); });
+          await page.goto(identity(agent));
+          await expect(below).toBeAttached({ timeout: 60_000 });
+          await expect.poll(() => asked, { message: "the pack's file is asked for" }).toBe(true);
+          await expect.soft(below, waits ? "kept out of sight until the control is in" : "an agent on cap-v1 waits for nothing")
+            .toBeVisible({ visible: !waits });
+          release();
+          if (waits) await expect(control).toBeVisible();
+          await expect(below).toBeVisible();
+          await context.unroute(PACK_FILE);
+        }
       }
+      await page.setViewportSize(DESKTOP);
     });
 
     await test.step("an open page changes its live player with the agent's character set", async () => {
