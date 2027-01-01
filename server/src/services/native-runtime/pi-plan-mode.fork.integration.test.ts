@@ -7,7 +7,7 @@ import { expect, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues,
   issueRecoveryActions, issueThreadInteractions, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
+import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../issue-monitors.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
@@ -131,7 +131,12 @@ child.on('exit', code => process.exit(code ?? 0));
         turn += 1;
         if (input.ownTimer) {
           const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-          await db.update(issues).set(prepareIssueMonitorUpdate(task!, { nextCheckAt: new Date(Date.now() + 50).toISOString(), notes: "Look again" }, { type: "agent", agentId, companyId }))
+          const now = new Date();
+          const { monitor } = setTaskMonitorSchema.parse({
+            idempotencyKey: "look-again",
+            monitor: { nextCheckAt: new Date(now.getTime() + 50).toISOString(), notes: "Look again" },
+          });
+          await db.update(issues).set(prepareIssueMonitorUpdate(task!, monitor, { type: "agent", agentId }, now))
             .where(eq(issues.id, issueId));
         }
         if (input.toolTimer && turn === 1) await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({ tool: "set_task_monitor", callId: randomUUID(),
