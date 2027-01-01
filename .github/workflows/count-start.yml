@@ -17,7 +17,7 @@ on:
     # pr.yml sends a new head back to draft, and it is counted when it is ready again. Only an update by the merge queue
     # stays ready, so that one is counted at once.
     types: [ready_for_review, labeled, synchronize]
-    branches: [future-line]
+    branches: [future-line, ci/near-trial-base]
 
 permissions: {}
 
