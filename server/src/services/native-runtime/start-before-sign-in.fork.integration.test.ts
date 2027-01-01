@@ -4,9 +4,10 @@
 import { spawnSync } from "node:child_process";
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { agents, environmentLeases, heartbeatRunEvents, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRunEvents, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -58,6 +59,12 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     const later = new Date(Date.now() + n * 60 * 60_000);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 }); await t.heartbeat.drainActiveRunExecutions();
+    // The server waits ten minutes for the stop of a failed start's sandbox. That stop takes its own time here, so it ends before the hours pass.
+    const stopping = async () => (await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId)))
+      .some(hold => ["scheduled", "running"].includes(String((hold.evidence.systemRecovery as { state?: string } | undefined)?.state)));
+    for (const until = Date.now() + 20_000; await stopping() && Date.now() < until; await delay(200)) {
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 }); await settleUnrecoverableExecutions(t.db, new Date());
+    }
     await settleUnrecoverableExecutions(t.db, later);
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup); await t.heartbeat.promoteDueScheduledRetries(later);
     return t.drain();
@@ -146,6 +153,7 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     let uploads = fault.startsWith("seven") ? 7 : 0, reads = 2, once = true;
     t.provider.refuse = transfer => transfer.to.endsWith("runtime-context.json") && uploads > 0 ? uploads-- > 0
       : fault.startsWith("seven") && uploads === 0 && reads > 0 && transfer.from.endsWith("/codex-provider-state.json") ? (once = --reads > 0, true) : refuse(transfer);
+    if (fault.startsWith("seven")) t.provider.stop = () => delay(1_500);
     if (fault.startsWith("the server")) t.provider.handedOut = async copy => { if (once && copy.endsWith("provider-state.json")) { once = false; await chmod(copy, 0); } };
     if (fault.startsWith("the sandbox")) t.provider.answersCommand = args => once && args[0] === "-c" && /^test -f .*codex-provider-state\.json/s.test(args[1] ?? "") ? (once = false, { exitCode: 1 }) : undefined;
     await t.say(WORDS); await t.drain();
