@@ -26,6 +26,8 @@ export interface AgentActivitySummaryInput {
   readCondition?: SQL<boolean>;
   skillCondition?: SQL;
   dashboardUserId?: string | null;
+  /** Fork: the reader is a person's key or assistant connection, which reads no link thread. See `actsForThePerson`. */
+  actsForPerson?: boolean;
 }
 
 export interface AgentActivitySummaryResult {
@@ -57,7 +59,7 @@ export async function countAgentActivitySince(
   const skillCondition = input.skillCondition
     ?? await skillAccessService(db).activityCondition(input.companyId);
   const dashboardActivity = dashboardActivityCondition(input.dashboardUserId);
-  const conversationVisibility = dashboardAuditConversationCondition(input.dashboardUserId, { joinedIssues: true });
+  const conversationVisibility = dashboardAuditConversationCondition(input.dashboardUserId, { joinedIssues: true, actsForPerson: input.actsForPerson });
   const issueVisibility = and(
     visibleIssueCondition(),
     input.readCondition ?? sql<boolean>`true`,
