@@ -988,6 +988,18 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.runs()).toHaveLength(3);
   });
 
+  // A Pause that another server answers first leaves its request on the run, and pauseTurnStop only once it has sent the interrupt.
+  for (const mark of ["pauseTurnRequest", "pauseTurnStop"] as const) scenario(`a silent turn that a Pause is ending already is left to that Pause (${mark})`, async () => {
+    const t = await task(), run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object(${mark}::text,
+      jsonb_build_object('id', 'pause-1', 'requestedAt', clock_timestamp(), 'turnId', null, 'state', 'pending'))` }).where(t.ofRun(run));
+    await t.quiet(run, 31);
+    await t.workers();
+    const left = await t.read(run);
+    expect(left.status).toBe("running");
+    expect(left.resultJson).not.toHaveProperty("stallTurnStop");
+  });
+
   scenario("a person's Stop after the watchdog's own interrupt has its own time: a turn that never ends is cancelled for that person", async () => {
     const t = await task(), { endsWithinMs } = confirmedStop;
     confirmedStop.endsWithinMs = 1_500;

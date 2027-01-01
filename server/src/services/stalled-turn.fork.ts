@@ -111,7 +111,7 @@ function minutes(ms: number) {
 }
 
 // Another Stop, Pause or cancellation of this run: the stall is left to it.
-const OTHER_STOPS = ["personStop", "personStopHeld", "pauseTurnStop", "treeHoldTurnStop", "reassignmentStopRequested",
+const OTHER_STOPS = ["personStop", "personStopHeld", "pauseTurnStop", "pauseTurnRequest", "treeHoldTurnStop", "reassignmentStopRequested",
   "operatorInterrupted", "cancelledByActorType", "budgetAdmissionStop"] as const;
 function hasOtherStop(resultJson: unknown): boolean {
   const result = record(resultJson);
