@@ -17,6 +17,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { currentProcessStartedAtMs } from "../controller-process-identity.js";
 import { settleCommittedResultNativeTerminalHolds } from "../execution-recovery-resolution.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
 
 /** Stops the server in the middle of a transaction of its own: each write that matches waits in the database until `meanwhile` is over.
@@ -167,7 +168,8 @@ describeEmbeddedPostgres("a turn that its provider cuts off beside a person's St
         // lets the task go.
         const looks = nativeStatusReassessmentWork(t.db);
         for (const entry of await looks.load({ companyId: t.companyId, issueId: t.issueId })) await looks.check(entry);
-        await settleCommittedResultNativeTerminalHolds(t.db, new Date());
+        // Another server does the same work. Where the two lock each other out, the database breaks one off, and the queue runs it again.
+        await retryTransientLockContention(() => settleCommittedResultNativeTerminalHolds(t.db, new Date()), 3);
         expect({ source, holds: (await t.holds()).map(hold => hold.status) }).toEqual({ source, holds: source === "unknown" ? ["resolved"] : [] });
       }
       // Two later passes over this task must neither run it nor leave work queued.
