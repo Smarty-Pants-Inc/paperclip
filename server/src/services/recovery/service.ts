@@ -2235,6 +2235,7 @@ export function recoveryService(
           and(
             eq(heartbeatRuns.companyId, issue.companyId),
             sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+            notHeldBackSql(),
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))

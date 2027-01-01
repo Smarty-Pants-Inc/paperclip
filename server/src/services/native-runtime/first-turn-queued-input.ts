@@ -178,6 +178,8 @@ export function deferredWakeJoinsFirstTurn(
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
+    // Fork: held back because a person set the task aside. It goes out in a run of its own once the task is open, never in somebody else's.
+    payload.heldByPerson !== true &&
     // A /swarm request selects its own run (a different provider route).
     // (Lean projections carry an absent marker as JSON null.)
     context.antigravitySwarmCommentId == null &&
@@ -430,6 +432,10 @@ export async function claimFirstTurnQueuedInputInTransaction(
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const awaitingAdoption = usersWithStopHeldAnswers(wakes);
     const joining = !ownsIssue || !chatJoinHasOneMessage(issue, wakes) ? [] : wakes.filter(wake => joinsFirstTurn(wake, run, issue, awaitingAdoption));
+    // Fork: the person can also have set the task aside while this run was on its way, after they wrote. Nothing has marked the message then.
+    const { askPersonDecision } = await import("../person-set-aside.fork.js");
+    for (const wake of [...joining]) if (await askPersonDecision(tx, { ...binding, requestId: wake.id, context: wake.payload, readOnly: true }) === "holds")
+      joining.splice(joining.indexOf(wake), 1);
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -521,6 +527,7 @@ export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.p
   return sql`'interactionId', ${payload}->'interactionId',
     'preDispatchInputOnly', ${payload}->'preDispatchInputOnly',
     'queuedCommentInterrupt', ${payload}->'queuedCommentInterrupt'->'requestedAt',
+    'heldByPerson', ${payload}->'heldByPerson',
     'externalChatProvider', ${payload}->'externalChatProvider'`;
 }
 

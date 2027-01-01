@@ -70,9 +70,9 @@ async function turn(input) {
   record({ kind: 'input', threadId, text: raw });
   say('user', raw);
   readContract(input);
-  if (raw.includes('FAIL-TURN') && existsSync(root + '/fail')) return settle('failed', { message: 'The scripted Pi could not answer.' });
   if (raw.includes('HOLD-OTHER')) await gate('other');
   else if (raw.includes('HOLD-TURN')) { steerable = !raw.includes('NO-STEER'); await gate('turn'); }
+  if (raw.includes('FAIL-TURN') && existsSync(root + '/fail')) return settle('failed', { message: 'The scripted Pi could not answer.' });
   if (turnId !== mine) return; // Interrupted while it waited.
   // The sandbox loses its Runner and the provider together, in the middle of the turn.
   if (raw.includes('LOSE-RUNNER') && existsSync(root + '/lose')) { process.kill(process.ppid, 'SIGKILL'); return process.kill(process.pid, 'SIGKILL'); }

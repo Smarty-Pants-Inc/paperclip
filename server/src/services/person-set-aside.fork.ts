@@ -335,6 +335,14 @@ export async function queuedRunTakenBack(tx: Db, task: Task, runId: string, now:
   await serverGoesOnWithoutMessage(tx, task, now);
 }
 
+async function requestFor(tx: Db, run: Run, issueId: string, { id, author }: { id: string; author: string }) {
+  const context = { issueId, taskId: issueId, commentId: id, wakeCommentId: id, wakeCommentIds: [id], wakeReason: "issue_commented", source: "issue.comment" };
+  const [request] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId, source: "automation", triggerDetail: "system",
+    reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: author,
+    payload: { issueId, commentId: id, [DEFERRED_WAKE_CONTEXT_KEY]: context } }).returning();
+  return request;
+}
+
 /**
  * A run that must not start, because the task was set aside after it was asked for, gives every person's message back on
  * that person's own request. It waits there until the task is open again, and the pass over saved queues sends it. An
@@ -359,10 +367,14 @@ export async function returnHeldMessages(tx: Db, run: Run, issueId: string, now:
   for (const id of carried) {
     const author = authors.get(id);
     // What one person wrote in a row stays one queue on the page, where they can still change it or take it back.
+    const fits = (request: (typeof requests)[number]) => !author || request.requestedByActorType !== "user" || request.requestedByActorId === author;
     const request = last && last.author === author && !inbound(last.request) ? last.request
       : requests.find(request => parseObject(request.payload).commentId === id && (inbound(request) || request.requestedByActorId === author))
-        ?? requests.find(({ payload }) => queuedCommentIdsFromWakePayload(payload).includes(id)) ?? own;
+        ?? requests.find(request => fits(request) && queuedCommentIdsFromWakePayload(request.payload).includes(id)) ?? (own && fits(own) ? own : undefined)
+        // Nothing that this person asked for is left of it. It never waits under somebody else's name, so it gets a request of its own.
+        ?? (author ? await requestFor(tx, run, issueId, { id, author }) : undefined);
     if (!request) continue;
+    if (!requests.includes(request)) requests.push(request);
     back.set(request.id, [...back.get(request.id) ?? [], id]);
     last = { author, request };
   }

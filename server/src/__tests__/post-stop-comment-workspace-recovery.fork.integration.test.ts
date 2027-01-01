@@ -55,11 +55,12 @@ describe("a person's message after a startup Stop starts a run once the task's r
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let runLogs: string | undefined;
   // Object storage behind the real client, for logs that a native run left there. While it is away it refuses every request.
-  const storage = { ...createMaintenanceS3Boundary(), away: false };
+  const storage = { ...createMaintenanceS3Boundary(), away: false, asked: 0 };
   beforeAll(async () => {
     const [serve] = storage.server.listeners("request") as Array<(req: IncomingMessage, res: ServerResponse) => void>;
     storage.server.removeAllListeners("request").on("request", (req, res) => {
       if (!storage.away) return serve!(req, res);
+      storage.asked++;
       res.writeHead(403, { "content-type": "application/xml" }).end("<Error><Code>AccessDenied</Code></Error>");
     });
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
@@ -1827,11 +1828,15 @@ describe("a person's message after a startup Stop starts a run once the task's r
     const f = await stoppedPiStartup({ chat });
     await openLog(f);
     const { commentId } = await savedWhileRepairing(f);
-    // Failed repairs as native-run-log-recovery.ts records them, with no pause left.
-    const failed = (seq: number) => db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: f.runId, seq, eventType: "run_log.repair_deferred",
-      stream: "system", level: "warn", message: "Native run log repair is incomplete", payload: { reason: "native_log_repair_deferred", retryAfterMs: 0 } });
-    for (let i = 0; i < MAX_LOG_REPAIRS; i++) await failed(1_000 + i);
+    storage.away = true;
     await completeSave(f);
+    for (let i = 0; i < MAX_LOG_REPAIRS; i++) { await passes(f); await repairPauseEnds(f); }
+    const tries = async () => (await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, "run_log.repair_started")))).length;
+    expect(await tries()).toBe(MAX_LOG_REPAIRS);
+    storage.asked = 0;
+    for (let i = 0; i < 3; i++) { await passes(f); await repairPauseEnds(f); }
+    expect([await tries(), storage.asked]).toEqual([MAX_LOG_REPAIRS, 0]);
+    storage.away = false;
     await passes(f);
     expect([await logIsFinal(f), await laterRuns(f)]).toEqual([false, []]);
     const next = await comment(f, PERSON, "Hello again?");
@@ -1847,6 +1852,25 @@ describe("a person's message after a startup Stop starts a run once the task's r
     const started = (await laterRuns(f)).filter(run => run.status !== "cancelled");
     expect(started.map(run => run.contextSnapshot?.wakeCommentIds).flat()[0]).toBe(commentId);
     await expectRecordsKept(f, { [commentId]: "Only April, please.", [next]: "Hello again?" });
+  });
+
+  it("the storage is not asked for the stopped run's log when that try cannot be written down", async () => {
+    const f = await stoppedPiStartup();
+    await openLog(f);
+    const { commentId } = await savedWhileRepairing(f);
+    storage.away = true;
+    storage.asked = 0;
+    await db.execute(sql.raw(`create function refuse_repair_record() returns trigger language plpgsql as $$ begin raise exception 'not written'; end $$;
+      create trigger refuse_repair_record before insert on heartbeat_run_events for each row when (new.event_type like 'run_log.repair%') execute function refuse_repair_record()`));
+    try {
+      await completeSave(f);
+      for (let i = 0; i < 3; i++) await passes(f);
+      expect([storage.asked, await laterRuns(f)]).toEqual([0, []]);
+    } finally { await db.execute(sql.raw("drop trigger refuse_repair_record on heartbeat_run_events; drop function refuse_repair_record()")); }
+    storage.away = false;
+    await passes(f);
+    await passes(f);
+    expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]);
   });
 
   it("on a task, after a hand-back, a person's Retry takes the message along", async () => {

@@ -7,6 +7,7 @@ import { isConversation } from "../lib/conversation-wake-policy.js";
 import { logger } from "../middleware/logger.js";
 import { persistActivity } from "./activity-log.js";
 import { unnamedExecutionWait } from "./deferred-execution-wait.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "./acknowledged-native-stop.js";
 import { getExecutionBlocker, stoppedBeforeProviderTurnCondition } from "./execution-blocker.js";
 import { isUserCommentContinuationReason } from "./explicit-native-continuation.js";
@@ -165,20 +166,28 @@ async function lockDecidedHold(tx: Db, hold: Hold): Promise<Hold | undefined> {
 /** How often a saved message asks for a log whose repair fails, counted from the person's latest message: about three and a half hours with
  * the pauses that the repair makes. After that only the person's next message, or a read of the log, asks the storage again. */
 export const MAX_LOG_REPAIRS = 24;
+const REPAIR_STARTED = "run_log.repair_started";
 
-/** Rebuild a settled native log from the run's own events, as a read of the log does. Never under the task's lock. */
+/** Rebuild a settled native log from the run's own events, as a read of the log does. Never under the task's lock. Each try is written down
+ * under the run's lock before the storage is asked: two servers share the limit, and without the record there is no try. */
 export async function rebuildStoppedRunLog(db: Db, companyId: string, runId: string) {
-  const [run] = await db.select({ logStore: heartbeatRuns.logStore, logRef: heartbeatRuns.logRef, logBytes: heartbeatRuns.logBytes, issueId: heartbeatRuns.nativeIssueId })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  if (run?.logStore !== "s3_segments" || !run.logRef || run.logBytes !== null) return;
-  const [failed] = await db.select({ tries: sql<number>`count(*)::int` }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "run_log.repair_deferred"),
-    sql`${heartbeatRunEvents.createdAt} > coalesce((select max(sent.created_at) from issue_comments sent where sent.company_id = ${companyId}::uuid
-      and sent.issue_id = ${run.issueId}::uuid and sent.author_user_id is not null and sent.created_by_run_id is null and sent.deleted_at is null), '-infinity')`));
-  if (failed!.tries >= MAX_LOG_REPAIRS) return;
-  const [{ recoverSettledNativeRunLog }, { getRunLogStore }] = await Promise.all([
+  const [{ nativeRunLogRepairPaused, recoverSettledNativeRunLog }, { getRunLogStore }] = await Promise.all([
     import("./native-runtime/native-run-log-recovery.js"), import("./run-log-store.js")]);
-  await recoverSettledNativeRunLog(db, getRunLogStore(), run.logRef).catch(() => logger.warn({ runId,
+  const logRef = await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [run] = await tx.select({ agentId: heartbeatRuns.agentId, logStore: heartbeatRuns.logStore, logRef: heartbeatRuns.logRef, logBytes: heartbeatRuns.logBytes,
+      issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("no key update");
+    if (run?.logStore !== "s3_segments" || !run.logRef || run.logBytes !== null || await nativeRunLogRepairPaused(tx, companyId, runId)) return null;
+    const [started] = await tx.select({ tries: sql<number>`count(*)::int` }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, REPAIR_STARTED),
+      sql`${heartbeatRunEvents.createdAt} > coalesce((select max(sent.created_at) from issue_comments sent where sent.company_id = ${companyId}::uuid
+        and sent.issue_id = ${run.issueId}::uuid and sent.author_user_id is not null and sent.created_by_run_id is null and sent.deleted_at is null), '-infinity')`));
+    if (started!.tries >= MAX_LOG_REPAIRS) return null;
+    await appendHeartbeatRunEvent(tx, { companyId, agentId: run.agentId, runId, eventType: REPAIR_STARTED, stream: "system", level: "info",
+      message: "A waiting message asks for this run's log", payload: {} });
+    return run.logRef;
+  }).catch(() => { logger.warn({ runId, reason: "native_run_log_repair_not_recorded" }, "the repair of a stopped run's log could not be written down; its saved message waits"); return null; });
+  if (logRef) await recoverSettledNativeRunLog(db, getRunLogStore(), logRef).catch(() => logger.warn({ runId,
     reason: "native_run_log_recovery_incomplete" }, "stopped run log is not final yet; its saved message waits"));
 }
 

@@ -1987,6 +1987,17 @@ export async function continueAfterFinishedDependencies(tx: Db, input: { company
   if (due.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
 }
 
+/** Fork: a person's Blocked or backlog stood in the way of a failed run's continuation, and the task is open again. Look again now, not at the
+ * next hourly check: a message that the failed run was made for would wait that long. */
+export async function continueOnTaskOpenAgain(tx: Db, input: { companyId: string; issueId: string }, now = new Date()): Promise<void> {
+  const due = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+    '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'blocked_by_another_decision'`)).returning({ id: issueRecoveryActions.id });
+  if (due.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+}
+
 /** A person's saved message is not paced by the hourly back-off. Bring the
  * task's backed-off checks forward to now, and continue the held run in this
  * transaction so the saved input starts without waiting for a worker pass.

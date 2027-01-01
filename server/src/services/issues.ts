@@ -14957,8 +14957,11 @@ export function issueService(db: Db) {
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
         // Fork: a person's messages can wait for the task to be open again. They go out now, not at the next pass over saved requests.
-        if (["blocked", "backlog"].includes(receiptExisting.status) && !["blocked", "backlog"].includes(updated.status))
+        if (["blocked", "backlog"].includes(receiptExisting.status) && !["blocked", "backlog"].includes(updated.status)) {
+          const { continueOnTaskOpenAgain } = await import("./fresh-continuation-fallback.js");
+          await continueOnTaskOpenAgain(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id });
           await askForHeldRequests(tx, { companyId: updated.companyId, issueId: updated.id });
+        }
         // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place. A run that
         // waits in the queue reads it before it starts, also when the person said Blocked, or what the task waits for, once more.
         const newBlockAt = personBlockedAt ? updated.blockedTransitionAt : null;

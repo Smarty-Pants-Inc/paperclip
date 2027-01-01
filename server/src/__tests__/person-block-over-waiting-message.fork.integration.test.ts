@@ -115,6 +115,12 @@ describe("a person's block wins over their older message (fork)", () => {
     expect(await task.runs()).toHaveLength(runs);
     expect(await task.read()).toMatchObject(aside);
   }
+  /** This run has nothing of the message: not its wake, not what joined its first turn, and not a word of what the agent read as new. */
+  async function expectNotGiven(task: Task, run: Run, message: string, words: string) {
+    expect(task.carries(run, message)).toBe(false);
+    expect((run.contextSnapshot?.firstTurnQueuedInput as { commentIds?: string[] } | undefined)?.commentIds ?? []).not.toContain(message);
+    expect(JSON.stringify(await server.given(run.id))).not.toContain(words);
+  }
   /** The message reaches the agent in exactly one run, and nothing of it waits any more. */
   async function expectDeliveredOnce(task: Task, message: string) {
     const run = await until("the message to reach the agent", async () => (await task.deliveries(message))[0]);
@@ -386,8 +392,42 @@ describe("a person's block wins over their older message (fork)", () => {
       await task.change(BLOCK);
       await work.finish();
       await expectHeld(task, run);
-      const remark = await task.say("The drawings are in.", other);
-      expect(task.carries(await task.runFor(remark), message)).toBe(false);
+      const remark = await task.say("The drawings are in.", other), theirs = await task.end(await task.runFor(remark));
+      expect(theirs.status).toBe("succeeded");
+      await expectNotGiven(task, theirs, message, FIRST);
+    }, CASE_MS);
+
+    it("that comes while another agent's comment is on its way, and then a block, is not taken along either", async () => {
+      const c = await server.company(), other = await reviewer(c), task = await open(c), work = await busy(c);
+      await task.change({ status: "in_review" }); // On a closed task such a comment starts nothing.
+      const theirs = await task.runFor(await task.say("The drawings are in.", other)), start = await server.gate("launch");
+      await work.finish();
+      await start.reached();
+      const message = await task.say(FIRST);
+      await until("the message to wait", async () => (await task.waiting()).includes(message));
+      await task.change(BLOCK);
+      await start.open();
+      await expectNotGiven(task, await task.end(theirs), message, FIRST);
+    }, CASE_MS);
+
+    it.each(["on a task", "in a chat"])("%s, is answered as soon as the task is open again when its run failed behind the block", async place => {
+      const c = await server.company(), task = await open(c, undefined, place === "in a chat"), start = await server.gate("launch");
+      const message = await task.say(FIRST), run = await task.runFor(message);
+      await start.reached();
+      await task.change(BLOCK);
+      await server.mark.set("break");
+      await start.open();
+      await task.end(run);
+      // The server looks at each hold of the run that never began, finds the block, and would look again in an hour.
+      await until("the server to leave it to the person", async () => [...await server.db.execute<{ left: boolean }>(sql`select coalesce(bool_and(
+        evidence#>>'{freshContinuationCheck,reason}' = 'blocked_by_another_decision'), false) and count(*) > 1 "left" from issue_recovery_actions where source_issue_id = ${task.id}`)][0]!.left);
+      await server.mark.clear("break");
+      expect(await task.read()).toMatchObject(BLOCK);
+      await task.change({ status: "todo" });
+      const answer = await until("the answer", async () => (await task.runs()).find(row => row.status === "succeeded"));
+      expect(JSON.stringify(await server.given(answer.id))).toContain(FIRST);
+      await until("nothing more to run", async () => (await task.runs()).every(ended));
+      expect((await task.runs()).filter(row => row.status === "succeeded")).toHaveLength(1);
     }, CASE_MS);
 
     it("to a paused agent waits behind the block after Resume", async () => {
@@ -485,11 +525,16 @@ describe("a person's block wins over their older message (fork)", () => {
     async function expectWholeLog({ stoppedRun, holds }: Stopped) {
       const read = async () => (await server.api<{ content: string }>("GET", `/heartbeat-runs/${stoppedRun.id}/log?limitBytes=1000000`)).content;
       const content = await until("the stopped run's log to be final", async () => {
-        const now = await read(), [row] = await server.db.execute<{ bytes: string | null }>(sql`select log_bytes::text bytes from heartbeat_runs where id = ${stoppedRun.id}`);
-        return row!.bytes === String(Buffer.byteLength(now)) && { now };
+        const now = await read(), [row] = await server.db.execute<{ bytes: string | null; last: number }>(sql`select log_bytes::text bytes, last_output_seq::int last from heartbeat_runs where id = ${stoppedRun.id}`);
+        return row!.bytes === String(Buffer.byteLength(now)) && { now, last: row!.last };
       });
       const lines = content.now.split("\n").filter(Boolean).map(line => JSON.parse(line) as { seq: number; chunk: string });
       expect(lines.map(line => line.seq)).toEqual(lines.map((_line, index) => index + 1));
+      // Its end is there, too: the last line that the run wrote, and the last event that its Runner sent.
+      expect(lines.length).toBe(content.last);
+      const [sent] = await server.db.execute<{ id: string }>(sql`select source_event_id id from heartbeat_run_events where run_id = ${stoppedRun.id} and source_event_id is not null
+        and payload ? 'prpEvent' order by seq desc limit 1`);
+      if (sent) expect(content.now).toContain(sent.id);
       // With one hold the Stop came before the Runner was asked for, so there is nothing to tell.
       if (holds === 2) expect(lines.map(line => line.chunk).join("")).toContain("The connection to the sandbox was lost");
     }

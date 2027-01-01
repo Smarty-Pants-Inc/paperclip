@@ -377,6 +377,23 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
       expect(await queue(t, id)).toEqual({ messages: [], wait: null });
     }, 90_000);
 
+    it("waits under its own writer's name, also when nothing is left of that person's request", async () => {
+      const t = await setup(), id = (await t.task()).id, first = await say(t.person, id, WORDS);
+      await queued(id);
+      const second = await say(t.board(OTHER), id, "And May."), [run] = await runsOf(id);
+      await expect.poll(async () => carried((await runsOf(id))[0]!), { timeout: 15_000 }).toEqual([first, second]);
+      // No route leaves a run like that today. The run still has the message, and its request no longer says so.
+      await db.update(agentWakeupRequests).set({ runId: null }).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.requestedByActorId} = ${OTHER}`);
+      await block(t, id);
+      t.free(); await ended(run!.id); await look(id);
+      const waiting = await db.select({ by: agentWakeupRequests.requestedByActorId, message: sql<string>`${agentWakeupRequests.payload}->>'commentId'` }).from(agentWakeupRequests)
+        .where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+      expect(new Set(waiting.map(row => `${row.by} ${row.message}`))).toEqual(new Set([`${PERSON} ${first}`, `${OTHER} ${second}`]));
+      await patch(t.person, id, { status: "todo" });
+      await settled(t, id, async () => expect((await starts(t, id)).flatMap(carried)).toEqual([first, second]));
+      for (const row of await starts(t, id)) if (carried(row).length === 1) expect(row.responsibleUserId).toBe(carried(row)[0] === second ? OTHER : PERSON);
+    }, 90_000);
+
     it("is asked for by name as soon as the task is open again, not at the next look at everything that waits", async () => {
       const { t, id } = await held(), asked = new Set<string>();
       const waiting = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);

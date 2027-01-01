@@ -192,7 +192,8 @@ task lock:
   for the log again after each refusal for it, outside the task lock, and the next
   pass starts the message. A failed repair pauses first, for 30 seconds up to ten
   minutes, so the message can start that much later.
-  After 24 failed repairs since the person's latest message nobody asks by
+  Each try is written down before the storage is asked, and without that record
+  there is no try. After 24 tries since the person's latest message nobody asks by
   itself any more: their next message, or a read of the log, asks again.
 - A saved conversation that cannot be verified is not such a refusal. The message
   is handed back once, with one notice, and that stays also when the task did not
@@ -237,7 +238,10 @@ under the task lock:
 - The check before a queued run is claimed, the checkout, a chat's start, admission,
   the release drain and the adoption of saved messages all ask it. The server's own retry of a
   start that failed before any provider work repeats the words it was asked with.
-- A refused run gives each person's message back on that person's own request, and
+- A run that failed behind the block keeps its message. When the task is open again,
+  recovery looks at it at once, not at the next hourly check.
+- A refused run gives each person's message back on that person's own request, or on
+  a new one in that person's name, never on somebody else's, and
   records that no provider work began. What admission had given the run goes back
   with it: the permission to go on after an ended run, and the order to begin a new
   conversation. The next run that takes the message along gets both. The message
@@ -265,7 +269,9 @@ under the task lock:
 - A review or an issue that GitHub sends by itself is nobody's message. It keeps its
   own rules, and it does not open the task for an older message.
 - Another agent's comment, or the server's own wake on such a task, still starts a
-  run. That run does not take the held message along. In a chat, the move out of
+  run. That run does not take the held message along: not with its wake, not into
+  its first turn or a live one, and not as history either. It does take the task
+  out of Blocked, as before, so the held message then goes out in a run of its own. In a chat, the move out of
   Blocked or Backlog starts no run of its own while a held message waits: the
   message is what goes on.
 - When a run ends without a result on a task that a person moved to Backlog since

@@ -568,6 +568,8 @@ export async function findAutomaticSteeringHead(
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
+    // Fork: a message that a person's Blocked or backlog holds joins no live turn by itself either.
+    if (mode === "automatic" && !exempt && wake.payload?.heldByPerson === true) continue;
     for (const comment of ordered) {
       // Skip only this message, after checking the wake's reset, pause and interrupt barriers.
       if (files?.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
