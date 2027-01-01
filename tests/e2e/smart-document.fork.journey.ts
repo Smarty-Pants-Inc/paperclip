@@ -1030,25 +1030,28 @@ test("an older version opens from the history and comes back", async ({ world, s
   await saved(ada);
 });
 
+/** As if somebody had written it: line by line, through the editor. */
+const writeWeeks = (tab: Page, weeks: number, days: number) => tab.locator(".smarts .live editor-host").evaluate((host, [weeks, days]) => {
+  const { store } = host as unknown as { store: { addBlock: (kind: string, props: object, parent: string) => void; getBlocksByFlavour: (kind: string) => { id: string }[] } };
+  const note = store.getBlocksByFlavour("affine:note")[0]!.id;
+  const Text = (store as unknown as { root: { props: { title: { constructor: new (words: string) => object } } } }).root.props.title.constructor;
+  for (let week = 1; week <= weeks!; week += 1) {
+    store.addBlock("affine:paragraph", { type: "h2", text: new Text(`Week ${week}`) }, note);
+    for (let day = 1; day <= days!; day += 1) store.addBlock("affine:paragraph", { text: new Text(`Week ${week}, line ${day}`) }, note);
+  }
+}, [weeks, days]);
+const tooLong = (tab: Page) => tab.getByTestId("smart-long");
+/** Its lines with words in them, from the top to the end. */
+const withWords = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
+  (host as unknown as { store: { root: { children: { children: { text?: object }[] }[] } } }).store.root.children.flatMap(note => note.children.map(line => String(line.text ?? ""))).filter(Boolean));
+
 test("a long document says so and splits, while somebody writes in its second part: every line is there once, with its picture", async ({ world, smart, open }) => {
   const ada = await open(world.ada), ben = await open(world.ben), vera = await open(world.vera);
   await openSmart(ada, smart);
   const WEEKS = 42, DAYS = 24;
-  // As if they had written it: line by line, through the editor.
-  await ada.locator(".smarts .live editor-host").evaluate((host, [weeks, days]) => {
-    const { store } = host as unknown as { store: { addBlock: (kind: string, props: object, parent: string) => void; getBlocksByFlavour: (kind: string) => { id: string }[] } };
-    const note = store.getBlocksByFlavour("affine:note")[0]!.id;
-    const Text = (store as unknown as { root: { props: { title: { constructor: new (words: string) => object } } } }).root.props.title.constructor;
-    for (let week = 1; week <= weeks!; week += 1) {
-      store.addBlock("affine:paragraph", { type: "h2", text: new Text(`Week ${week}`) }, note);
-      for (let day = 1; day <= days!; day += 1) store.addBlock("affine:paragraph", { text: new Text(`Week ${week}, line ${day}`) }, note);
-    }
-  }, [WEEKS, DAYS]);
+  await writeWeeks(ada, WEEKS, DAYS);
   await saved(ada);
-  const notice = (tab: Page) => tab.getByTestId("smart-long");
-  /** Its lines with words in them, from the top to the end. */
-  const read = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
-    (host as unknown as { store: { root: { children: { children: { text?: object }[] }[] } } }).store.root.children.flatMap(note => note.children.map(line => String(line.text ?? ""))).filter(Boolean));
+  const notice = tooLong, read = withWords;
   await expect(notice(ada)).toContainText("This document is getting long, and long ones are slow. Split it at Week 22?");
   await openSmart(ben, smart);
   await openSmart(vera, smart);
@@ -1101,6 +1104,63 @@ test("a long document says so and splits, while somebody writes in its second pa
   await ada.reload();
   await ready(ada);
   await expect.poll(() => read(ada)).toEqual(first);
+});
+
+test("a long document isn't split while its page can't read what was typed there earlier, so those words find their place", async ({ world, smart, open }) => {
+  const ben = await open(world.ben), context = ben.context();
+  await openSmart(ben, smart);
+  await writeWeeks(ben, 42, 24);
+  await saved(ben);
+  await expect(tooLong(ben)).toBeVisible();
+  await typeOffline(ben, " On disk.");
+  await stored(ben);
+  await ben.close();
+
+  const again = await openTab(context);
+  const mend = await readsFail(again);
+  await openSmart(again, smart);
+  await expect(again.getByTestId("smart-save")).toHaveAttribute("data-state", "partly", { timeout: 20_000 });
+  await expect(again.getByTestId("smart-read-again")).toBeVisible();
+  await expect(tooLong(again), "first its words").toHaveCount(0);
+  await mend();
+  await again.getByTestId("smart-read-again").click();
+  await saved(again);
+  await tooLong(again).getByRole("button", { name: "Split" }).click();
+  await expect(again.locator(".smarts .toast")).toContainText("The second part is in “Launch week, part 2” now.", { timeout: 60_000 });
+  const second = await openTab(context);
+  await second.goto((await again.locator(".smarts .live affine-link a").last().getAttribute("href"))!);
+  await ready(second);
+  await expect.poll(async () => (await withWords(second)).at(-1)).toBe("Week 42, line 24 On disk.");
+});
+
+test("on a phone the notice about a long document leaves room for writing, and for what the page says", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await writeWeeks(ada, 42, 24);
+  await saved(ada);
+  const ben = await open(world.ben, android);
+  await ben.goto(`${smart.url}?smart=${smart.id}`);
+  await ready(ben);
+  const notice = tooLong(ben), toolbar = ben.locator("affine-keyboard-toolbar"), says = ben.locator(".smarts .toast");
+  await expect(notice).toBeVisible();
+  await expect(toolbar).toBeHidden();
+  await toEndOf(ben, lines(ben).last());
+  await expect(toolbar, "he writes").toBeVisible();
+  await expect(notice).toBeHidden();
+  await ben.evaluate(() => (document.activeElement as HTMLElement).blur());
+  await expect(toolbar).toBeHidden();
+  await expect(notice, "he has finished").toBeVisible();
+
+  await toEndOf(ben, lines(ben).last());
+  await ben.cut(true);
+  await ben.keyboard.type(" Ben.");
+  await ben.evaluate(() => (document.activeElement as HTMLElement).blur());
+  await expect(says).toContainText("Only in this browser");
+  await expect(notice, "one thing at a time").toBeHidden();
+  await ben.cut(false);
+  await saved(ben);
+  await expect(says).toHaveCount(0);
+  await expect(notice).toBeVisible();
 });
 
 test("somebody with forty documents open is told why the next one doesn't open, and it opens once they have closed one", async ({ world, smart, open }) => {
@@ -1251,3 +1311,53 @@ for (const [phone, options] of phones) {
     await expect(ada.getByRole("link", { name: `Open ${smart.key}.md` }).first()).toBeVisible();
   });
 }
+
+// The last one: afterwards Ben's share is used up for a while.
+test("somebody who has sent more than their share is told that their words wait, and they go in by themselves", async ({ world, smart, open }) => {
+  test.setTimeout(300_000);
+  const ben = await open(world.ben), ada = await open(world.ada);
+  await openSmart(ben, smart);
+  await openSmart(ada, smart);
+
+  // A program of his sends far too much into another document: the same edit again and again, stored once and counted each time.
+  const other = await makeSmart(world);
+  const from = createRequire(path.resolve("server/package.json"));
+  const Y = from("yjs") as { Doc: new () => { getText: (name: string) => { insert: (at: number, words: string) => void } }; encodeStateAsUpdate: (text: object) => Uint8Array };
+  const { WebSocket: Live } = from("ws") as typeof import("ws");
+  const live = new Live(`${world.origin.replace("http", "ws")}/api/smarts/${other.id}/live`, { headers: { origin: world.origin, cookie: world.ben.session.cookies.map(one => `${one.name}=${one.value}`).join("; ") } });
+  type Told = { t: string; id?: number; on?: boolean; error?: string };
+  const heard: Told[] = [];
+  live.on("message", raw => { const told = JSON.parse(String(raw)); heard.push(...(told.t === "packet" ? told.m : [told]) as Told[]); });
+  await once(live, "open");
+  let id = 0;
+  const edit = (kilobytes: number) => {
+    const text = new Y.Doc();
+    text.getText("words").insert(0, "x".repeat(kilobytes * 1024));
+    return Buffer.from(Y.encodeStateAsUpdate(text)).toString("base64");
+  };
+  const send = async (data: string) => {
+    const mine = ++id;
+    live.send(JSON.stringify({ t: "push", id: mine, doc: "page", op: `edit ${mine}`, data }));
+    await expect.poll(() => heard.some(one => one.id === mine), { timeout: 30_000, intervals: [5, 20, 100] }).toBe(true);
+    return heard.find(one => one.id === mine)!;
+  };
+  const large = edit(512);
+  let last: Told;
+  do last = await send(large); while (last.t === "ack");
+  expect(last.error).toBe("too-much");
+  await expect.poll(() => heard.filter(one => one.t === "editing").at(-1)?.on, { timeout: 60_000 }).toBe(true);
+  // From here on his share is a third of a megabyte short. That is there again after 15 to 20 seconds.
+  expect((await send(edit(320))).t).toBe("ack");
+  expect((await send(edit(1))).error).toBe("too-much");
+
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type("This waits.");
+  const state = ben.getByTestId("smart-save"), notice = ben.locator(".smarts .toast");
+  await expect(notice).toContainText("You've sent more than can be saved at once. Your last change is kept here");
+  await expect(state).toHaveAttribute("data-state", "saving");
+  expect(await written(ada)).toEqual([""]);
+  await expect(state, "nobody has to do anything").toHaveAttribute("data-state", "saved", { timeout: 60_000 });
+  await expect(notice).toHaveCount(0);
+  await expect.poll(() => written(ada)).toEqual(["This waits."]);
+  live.close();
+});
