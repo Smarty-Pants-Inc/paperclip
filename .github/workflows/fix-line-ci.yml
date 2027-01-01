@@ -379,7 +379,7 @@ jobs:
         run: node scripts/check-query-error-rendering.mjs --enforce --summary
 
       - name: Test query-error rendering check
-        run: node --test ./scripts/check-query-error-rendering.test.mjs
+        run: node "$CI_NODE_TEST" ./scripts/check-query-error-rendering.test.mjs
 
       - name: Test PR quality-gate scripts
         run: node "$CI_NODE_TEST" '.github/scripts/tests/*.test.mjs'

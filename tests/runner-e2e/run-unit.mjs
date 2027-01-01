@@ -106,12 +106,13 @@ const nodeTestFiles = shardCount !== null && shardCount > 1
 const vitestArgs = ["run", "--config", "tests/runner-e2e/vitest.config.ts", ...vitestShardArgs, ...passthrough];
 
 if (dryRun) {
+  const { nodeTestArgs } = await import("../../scripts/ci/unit-gate.mjs");
   console.log(JSON.stringify({
     shardIndex,
     shardCount,
     vitestShard: vitestShardArgs[0] ?? null,
     vitestArgs,
-    nodeTestFiles,
+    nodeTestFiles: nodeTestFiles.length ? nodeTestArgs(nodeTestFiles) : [],
   }, null, 2));
   process.exit(0);
 }
