@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../../middleware/logger.js";
@@ -260,27 +260,6 @@ describe("a free place goes to the most important waiting task", () => {
     expect(line([run("b", "busy"), run("i", "idle", { agentIdle: true }), run("r", "reader", { readsFinishedWork: true }),
       run("c", "cut", { cutOff: true })])).toEqual(["c", "r", "i", "b"]);
   });
-
-  it("puts a task that three open ones wait for right behind the critical ones, whatever its own priority", async () => {
-    const blocks = async (run: { issueId: string }, states: string[]) => {
-      for (const status of states) {
-        const [task] = await db.insert(issues).values({ companyId: company, title: "waits", status, priority: "low" }).returning();
-        await db.insert(issueRelations).values({ companyId: company, issueId: run.issueId, relatedIssueId: task!.id, type: "blocks" });
-      }
-    };
-    const high = await waits("high"), two = await waits("medium"), closed = await waits("medium");
-    const holder = await waits("low"), critical = await waits("critical"), asked = await waits("low", { asked: "issue_commented" });
-    await blocks(holder, ["blocked", "todo", "in_progress"]);
-    await blocks(two, ["blocked", "blocked"]);
-    await blocks(closed, ["blocked", "blocked", "done", "cancelled"]);
-    // One that is critical itself stays where it is, by its age.
-    const both = await waits("critical");
-    await blocks(both, ["blocked", "blocked", "blocked", "blocked"]);
-    const s = server(8);
-    expect((await readRunsWaitingForSlot(db, { cutoff: null })).filter(run => run.holdsMany).map(run => run.id)).toEqual([holder.runId, both.runId]);
-    await s.drain();
-    expect(s.started).toEqual([asked, critical, both, holder, high, two, closed].map(run => run.runId));
-  }, 120_000);
 
   const reading = async (priority: Priority) =>
     waits(priority, { agentId: await agent({ role: "designer", metadata: { readsFinishedWork: true } }) });
@@ -1082,22 +1061,6 @@ describe("a free place goes to the most important waiting task", () => {
     const [row] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, medium.runId));
     expect(row!.stalled).toBe(true);
-  }, 120_000);
-
-  it.each([[3, false], [2, true]])("asks whether lesser tasks of its agent that %i open ones wait for passed a run over (%s)", async (count, replaced) => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    const high = await waits("high");
-    for (let n = 0; n < 6; n++) {
-      const lesser = await waits("low", { agentId: high.agentId, run: { status: "succeeded", createdAt: new Date(), startedAt: new Date(), finishedAt: new Date() } });
-      for (let i = 0; i < count; i++) {
-        const [task] = await db.insert(issues).values({ companyId: company, title: "waits", status: "blocked", priority: "low" }).returning();
-        await db.insert(issueRelations).values({ companyId: company, issueId: lesser.issueId, relatedIssueId: task!.id, type: "blocks" });
-      }
-    }
-    const [row] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, high.runId));
-    expect(row!.stalled).toBe(replaced);
   }, 120_000);
 
   it("leaves a run in the line that its agent's more important ones go before, when only the server's own limit is set", async () => {

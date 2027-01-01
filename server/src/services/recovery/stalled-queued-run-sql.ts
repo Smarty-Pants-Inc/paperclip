@@ -1,7 +1,7 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { OLDEST_DISPATCH_SHARE, QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
 import { personOriginRunSql } from "../heartbeat/queued-run-line.js";
-import { holdsManySql, runSlotShare } from "../heartbeat/run-slot-priority.js";
+import { runSlotShare } from "../heartbeat/run-slot-priority.js";
 import { stalledRunServerLimitClause } from "../heartbeat/stalled-queued-run.js";
 
 /**
@@ -28,14 +28,12 @@ function personWaitingRunSql(alias: string) {
 }
 
 /** While places go by priority, a start of its agent that goes before a run by the order itself does not pass it over: one
- * of a higher priority, or of a task that many wait for. A new run in the place of such a one would lose the time it has waited. */
+ * of a higher priority. A new run in the place of such a one would lose the time it has waited. */
 function startedBeforeByOrderSql(run: StalledRunColumns) {
   if (runSlotShare() === null) return sql.empty();
   const task = (alias: string) => sql.raw(`coalesce(${alias}.issue_id, ${alias}.native_issue_id,
     case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
-  const rank = (alias: string) => sql`(case when ${sql.raw(alias)}.priority = 'critical' then 1
-    when ${holdsManySql(sql.raw(`${alias}.company_id`), sql.raw(`${alias}.id`))} then 1.5
-    when ${sql.raw(alias)}.priority = 'high' then 2 when ${sql.raw(alias)}.priority = 'low' then 4 else 3 end)`;
+  const rank = (alias: string) => sql.raw(`(case ${alias}.priority when 'critical' then 1 when 'high' then 2 when 'low' then 4 else 3 end)`);
   return sql`and not exists (select 1 from heartbeat_runs waits left join issues own on own.id = ${task("waits")}
     left join issues other on other.id = ${task("started")} where waits.id = ${run.id} and ${rank("other")} < ${rank("own")})`;
 }

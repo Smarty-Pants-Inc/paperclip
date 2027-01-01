@@ -1,5 +1,5 @@
-import { agents, companies, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
-import { and, eq, gte, or, sql, type SQLWrapper } from "drizzle-orm";
+import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, eq, gte, or, sql } from "drizzle-orm";
 import { RESTART_CLASS_FAILURE_CODES } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
@@ -75,14 +75,6 @@ const cutOffSql = () => sql<boolean | null>`(select (array_agg(last.cut order by
       and before.agent_id = ${heartbeatRuns.agentId} and before.started_at is not null and before.id <> ${heartbeatRuns.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
 
-/** From how many open tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
- * each hour it waits, all of them wait. */
-const HOLDS_MANY = 3;
-export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<boolean>`(select count(*) >= ${HOLDS_MANY}
-  from ${issueRelations} edge join ${issues} held on held.id = edge.related_issue_id
-    and held.company_id = edge.company_id and held.status not in ('done', 'cancelled')
-  where edge.company_id = ${companyId} and edge.issue_id = ${issueId} and edge.type = 'blocks')`;
-
 /** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
@@ -106,7 +98,6 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       - coalesce(${work.runs}, 0) else 0 end)::int`,
     agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
     cutOff: cutOffSql(),
-    holdsMany: holdsManySql(r.companyId, i.id),
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -123,14 +114,13 @@ type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[numb
 
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
-/** The line at a free place: what a person asked for, then by the task's priority; a task that three or more open ones wait
- * for comes right behind the critical ones. Within one priority, first what a lost
+/** The line at a free place: what a person asked for, then by the task's priority. Within one priority, first what a lost
  * machine or this server cut off, as it had its place already; then what a reader of finished work has to read; then one
  * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
  * longest wait. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
  * `waiting` comes longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
-  const line = waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : run.holdsMany ? Math.min(priorityRank(run.priority), 1.5) : priorityRank(run.priority),
+  const line = waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority),
     lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff ? 3 : run.readsFinishedWork ? 2 : 0 }))
     .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || b.lift - a.lift || a.age - b.age);
   // Only its best run, whatever the rest of its queue: with that one it is at work.
