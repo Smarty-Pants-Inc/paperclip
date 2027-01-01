@@ -5141,7 +5141,8 @@ export function environmentRuntimeService(
     if (!input.operatorDiscard && await peerWarmCloseHoldEnds(db, input.leaseRow) !== null) {
       await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
         || ${JSON.stringify({ [FINISHED_TASK_CLEANUP_OWED_KEY]: { leaseId: input.leaseRow.id } })}::jsonb` })
-        .where(and(eq(environmentLeases.id, input.leaseRow.id), eq(environmentLeases.status, "active"))),
+        // Its server can stop the sandbox while this write waits for the row. The cleanup is owed then, too.
+        .where(and(eq(environmentLeases.id, input.leaseRow.id), inArray(environmentLeases.status, ["active", "pending_cleanup", "released"]))),
       { companyId: input.leaseRow.companyId, leaseId: input.leaseRow.id });
       return null;
     }
@@ -5416,7 +5417,8 @@ export function environmentRuntimeService(
       onLeaseReleaseError?: (leaseId: string, error: unknown) => void,
       providerResourceDisposition?: ProviderResourceDisposition,
       cancelActiveWork?: boolean,
-      releaseOptions?: { respectCleanupDeadlines?: boolean },
+      // Fork: waitsForServer hears of each lease left to the run's own server, and until when.
+      releaseOptions?: { respectCleanupDeadlines?: boolean; waitsForServer?: (leaseId: string, until: number) => void },
     ): Promise<EnvironmentRuntimeLeaseRecord[]> {
       if (await stopWaitsOnEmergencyStop(db, heartbeatRunId)) return [];
       const leaseRows = await db
@@ -5453,7 +5455,11 @@ export function environmentRuntimeService(
             ? "stop_and_retain" : requestedDisposition;
           // A peer has no local session to inspect. Its empty registry is not proof the owner finished. Fork: that holds for
           // every release that stops or removes the sandbox; keep_running does neither.
-          if (providerResourceDisposition !== "keep_running" && await peerWarmCloseHoldEnds(db, leaseRow) !== null) continue;
+          const waitEnds = providerResourceDisposition === "keep_running" ? null : await peerWarmCloseHoldEnds(db, leaseRow);
+          if (waitEnds !== null) {
+            releaseOptions?.waitsForServer?.(leaseRow.id, waitEnds);
+            continue;
+          }
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
           if (!(await allowLegacyShutdownWorkspaceCleanup(db, leaseRow, new Date(), {

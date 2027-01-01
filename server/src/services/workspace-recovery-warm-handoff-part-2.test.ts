@@ -338,8 +338,15 @@ describe("automatic retained workspace recovery", () => {
     }
 
     const held = [["with its note", {}], ["before its note", { note: false }]] as const;
+    // Only a release leaves a word, and only if nobody had put it off yet: it has to come back. That is no try.
+    const expectOnlyAWait = (f: { now: number }, before: { metadata: Record<string, unknown> | null }, after: { metadata: Record<string, unknown> | null }) => {
+      if (before.metadata![LEASE_RELEASE_DEFERRAL_KEY]) return expect(after).toEqual(before);
+      const { [LEASE_RELEASE_DEFERRAL_KEY]: putOff, ...rest } = after.metadata!;
+      expect({ ...after, metadata: rest }).toEqual(before);
+      expect(putOff).toMatchObject({ attempts: 0, attemptedByBootIds: [], retryAt: new Date(f.now + WARM_CLOSE_HOLD_MS).toISOString() });
+    };
 
-    it.each(held)("1: leaves nothing behind when it comes eight times through the sweep and eight times through a release, %s", async (_name, options) => {
+    it.each(held)("1: counts no try when it comes eight times through the sweep and eight times through a release, %s", async (_name, options) => {
       const f = await endedTurn(options);
       const before = await f.leaseNow();
       for (let n = 0; n < 8; n++) {
@@ -348,7 +355,7 @@ describe("automatic retained workspace recovery", () => {
         expect(f.looks[0]).toBeLessThanOrEqual(Date.now() + 30_000);
       }
       for (let n = 0; n < 8; n++) await f.release();
-      expect(await f.leaseNow()).toEqual(before);
+      expectOnlyAWait(f, before, await f.leaseNow());
       await f.expectLeftAlone();
     });
 
@@ -422,7 +429,7 @@ describe("automatic retained workspace recovery", () => {
       const before = await f.leaseNow();
       await f.release();
       await f.sweep();
-      expect(await f.leaseNow()).toEqual(before);
+      expectOnlyAWait(f, before, await f.leaseNow());
       await f.expectLeftAlone();
     });
 
@@ -594,6 +601,22 @@ describe("automatic retained workspace recovery", () => {
       await f.expectStoppedAndKept();
     });
 
+    // The first server is up, holds nothing, and the lease still names it. So no proof about the first one frees the sandbox.
+    it.each((["stopped in good order", "fenced", "run out"] as const).flatMap(end => (["a release", "only the sweep"] as const).map(way => [end, way] as const)))(
+      "12: the server that had the turn last goes down (%s) before it left a word: the sandbox is stopped and kept all the same, after %s had waited for it", async (end, way) => {
+      const f = await endedTurn({ first: "up", ranLastBy: "a third", note: false, result: false, filesSaved: true, savedAt: -160 });
+      registerControllerInstanceDb(db);
+      await db.update(controllerInstances).set({ leaseExpiresAt: new Date(f.now + 7_200_000) }).where(eq(controllerInstances.bootId, f.first));
+      if (way === "a release") await f.release();
+      await f.sweep();
+      await f.expectLeftAlone();
+      await db.update(controllerInstances).set(end === "fenced" ? { fencedAt: new Date() } : end === "run out" ? { leaseExpiresAt: new Date(f.now - 1_000) } : { stoppedAt: new Date() })
+        .where(eq(controllerInstances.bootId, f.ranLast));
+      f.passTime(way === "a release" ? 31_000 : WARM_CLOSE_HOLD_MS);
+      await f.sweep();
+      await f.expectStoppedAndKept();
+    });
+
     it("12: before the third server's note, the first one's end is no reason to stop the sandbox under it", async () => {
       const f = await endedTurn({ first: "stopped in good order", ranLastBy: "a third", note: false, result: false, filesSaved: true });
       registerControllerInstanceDb(db);
@@ -615,6 +638,50 @@ describe("automatic retained workspace recovery", () => {
       f.passTime(WARM_CLOSE_HOLD_MS);
       await f.sweep();
       await f.expectStoppedAndKept();
+    });
+
+    it.each(["the five minutes are over", "its server goes down"] as const)("2: a release that waited and is put off just as %s is no try, and the next look stops the sandbox", async end => {
+      const f = await endedTurn({ result: false, filesSaved: true, endedMsAgo: end === "the five minutes are over" ? WARM_CLOSE_HOLD_MS - 1 : 0 });
+      f.passTime(0);
+      const releaseLeases = f.environmentRuntime.releaseRunLeases.bind(f.environmentRuntime);
+      f.environmentRuntime.releaseRunLeases = async (...args) => {
+        const released = await releaseLeases(...args);
+        if (end === "the five minutes are over") f.passTime(2);
+        else await db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, f.first));
+        return released;
+      };
+      await f.release();
+      expect((await f.leaseNow()).metadata).toMatchObject({ [LEASE_RELEASE_DEFERRAL_KEY]: { attempts: 1, attemptedByBootIds: [f.ranLast] } });
+      await f.expectLeftAlone();
+      f.passTime(31_000);
+      await f.sweep();
+      await f.expectStoppedAndKept();
+    });
+
+    it("8: a task finished while its server is just stopping the sandbox still gets it removed", async () => {
+      const f = await endedTurn({ filesSaved: true, savedAt: 10 });
+      const row = await f.leaseNow();
+      let finishing: Promise<void> | undefined;
+      const stopping = await db.transaction(async tx => {
+        const stopped = await prepareSandboxStopAndRetain(tx as never, row as never);
+        expect(stopped?.status).toBe("pending_cleanup");
+        finishing = f.finishTask();
+        await expect.poll(async () => {
+          await tx.execute(sql`select pg_stat_clear_snapshot()`);
+          const [blocked] = await tx.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+            where datname = current_database() and pg_backend_pid() = any(pg_blocking_pids(pid)) and query ilike '%update%environment_leases%'`);
+          return blocked!.waiting;
+        }, { timeout: 10_000 }).toBeGreaterThan(0);
+        return stopped!;
+      });
+      await finishing;
+      await settleStopOnlyCleanup(db, stopping as never, { attemptId: String(stopping.metadata!.pendingCleanupAttemptId), receipt: { providerLeaseId: f.providerLeaseId, state: "stopped" } } as never);
+      workers(coordinator => registerOwnershipReconciliationWork(db, coordinator, () => true));
+      await expect.poll(async () => {
+        await f.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        return (await f.leaseNow()).status;
+      }, { timeout: 20_000 }).toBe("expired");
+      expect(f.destroys).toHaveBeenCalledOnce();
     });
 
     // The session in a borrowed sandbox belongs to an earlier run, and only the server that holds it can save it.
