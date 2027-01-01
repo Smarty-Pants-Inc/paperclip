@@ -4,6 +4,11 @@ import type { StorageProvider } from "../../../storage/types.js";
 import { createObjectRunLogStore } from "../../object-run-log-store.js";
 
 export function objectLogFixture(beforeConditionalPut?: (input: Parameters<NonNullable<StorageProvider["putObjectConditional"]>>[0]) => Promise<void>) {
+  return createObjectRunLogStore({ provider: objectLogProvider(beforeConditionalPut), keyPrefix: "fixture", assertWriterAuthority: async () => undefined });
+}
+
+/** Share only the backing objects, not the writer, with a cold reader. */
+export function objectLogProvider(beforeConditionalPut?: Parameters<typeof objectLogFixture>[0]): StorageProvider {
   const objects = new Map<string, Buffer>();
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
   const provider: StorageProvider = {
@@ -29,6 +34,5 @@ export function objectLogFixture(beforeConditionalPut?: (input: Parameters<NonNu
     async deleteObject(input) { objects.delete(input.objectKey); },
     async listObjects(input) { return { keys: [...objects.keys()].filter(key => key.startsWith(input.prefix)) }; },
   };
-  const store = createObjectRunLogStore({ provider, keyPrefix: "fixture", assertWriterAuthority: async () => undefined });
-  return store;
+  return provider;
 }

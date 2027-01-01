@@ -593,7 +593,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     await assertSecretCatalogReadAllowed(req, companyId);
-    const secrets = await svc.list(companyId);
+    const secrets = await svc.listCatalog(companyId);
     res.json(secrets.map(({ id, name, key, status }) => ({ id, name, key, status })));
   });
 
@@ -608,7 +608,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.get("/companies/:companyId/user-secret-definitions", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertSecretDefinitionAdmin(req, companyId);
-    res.json(await svc.listUserSecretDefinitions(companyId));
+    const includeCoverage = req.query.includeCoverage === "true" && hasSecretDefinitionAdminAccess(req, companyId);
+    res.json(await (includeCoverage ? svc.listUserSecretDefinitions(companyId, { includeCoverage: true }) : svc.listUserSecretDefinitions(companyId)));
   });
 
   router.post(
@@ -725,9 +726,8 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
 
   router.get("/companies/:companyId/user-secret-definitions/:definitionId/coverage", async (req, res) => {
     const companyId = req.params.companyId as string;
-    const definitionId = req.params.definitionId as string;
     assertSecretDefinitionAdmin(req, companyId);
-    res.json(await svc.getUserSecretDefinitionCoverage(companyId, definitionId));
+    res.json(await svc.getUserSecretDefinitionCoverage(companyId, req.params.definitionId as string));
   });
 
   router.get("/companies/:companyId/me/user-secrets", async (req, res) => {
@@ -900,33 +900,51 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
+    const provider = req.body.provider ?? defaultProvider;
+    const actor = { userId: req.actor.userId ?? "board", agentId: null };
 
-    const created = await svc.create(
-      companyId,
-      {
+    // A 1Password link of a field this company already links returns that pointer; it is not a new creation.
+    const { secret: created, created: isNew } = provider === "onepassword"
+      ? await svc.linkOnePassword(companyId, {
         name: req.body.name,
-        key: req.body.key,
-        provider: req.body.provider ?? defaultProvider,
         providerConfigId: req.body.providerConfigId,
         managedMode: req.body.managedMode,
         value: req.body.value,
         description: req.body.description,
         externalRef: req.body.externalRef,
         providerVersionRef: req.body.providerVersionRef,
-        providerMetadata: req.body.providerMetadata,
-      },
-      { userId: req.actor.userId ?? "board", agentId: null },
-    );
+      }, actor)
+      : {
+        secret: await svc.create(
+          companyId,
+          {
+            name: req.body.name,
+            key: req.body.key,
+            provider,
+            providerConfigId: req.body.providerConfigId,
+            managedMode: req.body.managedMode,
+            value: req.body.value,
+            description: req.body.description,
+            externalRef: req.body.externalRef,
+            providerVersionRef: req.body.providerVersionRef,
+            providerMetadata: req.body.providerMetadata,
+          },
+          actor,
+        ),
+        created: true,
+      };
 
-    await logActivity(db, {
-      companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "secret.created",
-      entityType: "secret",
-      entityId: created.id,
-      details: { name: created.name, provider: created.provider },
-    });
+    if (isNew) {
+      await logActivity(db, {
+        companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret.created",
+        entityType: "secret",
+        entityId: created.id,
+        details: { name: created.name, provider: created.provider },
+      });
+    }
 
     res.status(201).json(created);
   });

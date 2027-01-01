@@ -48,18 +48,24 @@ interface RunStartupEntry {
    * and may name an earlier stage (a stopped machine starting during submit).
    */
   pluginStage: RunStartupStage | null;
+  /** Fork: the run waits until the turn before it is saved. Shown instead of every other stage until that wait is over. */
+  waitsForSave?: boolean;
+  /** Fork: the run waits for its sandbox, which alone has the last answer. Shown in the same way. */
+  waitsForComputer?: boolean;
   sessionResumed: boolean;
   updatedAt: Date;
 }
 
 const entriesByRunId = new Map<string, RunStartupEntry>();
+/** Fork: runs that wait until the turn before them is saved, across the attempts of one run. */
+const savesOwed = new Set<string>();
 
 /** Plugin task operations in flight, by plugin and task: the only time a plugin may report. */
 const pluginWindows = new Map<string, { runId: string; open: number }>();
 const windowKey = (pluginId: string, taskId: string) => `${pluginId}\u0000${taskId}`;
 
 function shownStage(entry: RunStartupEntry): RunStartupStage | null {
-  return entry.stage === null ? null : entry.pluginStage ?? entry.stage;
+  return entry.stage === null ? null : entry.waitsForSave ? "saving_last_turn" : entry.waitsForComputer ? "computer_not_responding" : entry.pluginStage ?? entry.stage;
 }
 
 export function runStartupStageForStep(stepName: string): RunStartupStage | "started" | null {
@@ -101,7 +107,7 @@ export function beginRunStartupStages(run: { id: string; companyId: string; agen
   entriesByRunId.delete(run.id);
   const entry: RunStartupEntry = {
     companyId: run.companyId, agentId: run.agentId, issueId: run.issueId,
-    stage: "getting_ready", pluginStage: null, sessionResumed: false, updatedAt: new Date(),
+    stage: "getting_ready", pluginStage: null, waitsForSave: savesOwed.has(run.id), sessionResumed: false, updatedAt: new Date(),
   };
   entriesByRunId.set(run.id, entry);
   publish(run.id, entry);
@@ -122,6 +128,27 @@ export function noteRunStartupStep(runId: string, stepName: string) {
   entry.stage = next;
   entry.updatedAt = new Date();
   if (shownStage(entry) !== shown) publish(runId, entry);
+}
+
+/** Fork: the page reads a run's own events only once the run is native, and this wait comes before that. The stage reaches it. */
+export function noteRunWaitsForSave(runId: string, waits: boolean) {
+  // A run that waits for another server is tried again every few seconds; each try begins its stages anew.
+  if (waits) { if (savesOwed.size >= MAX_TRACKED_RUN_STARTUPS) savesOwed.delete(savesOwed.values().next().value!); savesOwed.add(runId); }
+  else savesOwed.delete(runId);
+  showWait(runId, "waitsForSave", waits);
+}
+
+/** Fork: the same for the wait for a sandbox that doesn't respond. It lies within one attempt. */
+export function noteRunWaitsForComputer(runId: string, waits: boolean) {
+  showWait(runId, "waitsForComputer", waits);
+}
+
+function showWait(runId: string, wait: "waitsForSave" | "waitsForComputer", waits: boolean) {
+  const entry = entriesByRunId.get(runId);
+  if (!entry || entry.stage === null || (entry[wait] ?? false) === waits) return;
+  entry[wait] = waits;
+  entry.updatedAt = new Date();
+  publish(runId, entry);
 }
 
 /** The provider confirmed it resumed a saved session for this run. */
@@ -188,7 +215,7 @@ export function openPluginStartupWindow(pluginId: string, taskId: string, runId:
  * for that plugin and task, and only before the run's agent turn starts.
  */
 export function reportPluginStartupStage(pluginId: string, taskId: string, stage: RunStartupStage): boolean {
-  if (!STAGE_ORDER.has(stage)) return false;
+  if (!STAGE_ORDER.has(stage) || stage === "saving_last_turn" || stage === "computer_not_responding") return false; // Fork: only the server knows those waits
   const slot = pluginWindows.get(windowKey(pluginId, taskId));
   if (!slot) return false;
   const entry = entriesByRunId.get(slot.runId);
@@ -220,10 +247,12 @@ export function getRunStartupStage(
 
 /** Forgets a run without publishing, e.g. once a terminal status is observed. */
 export function clearRunStartupStage(runId: string) {
+  savesOwed.delete(runId);
   entriesByRunId.delete(runId);
 }
 
 export function clearAllRunStartupStages() {
+  savesOwed.clear();
   entriesByRunId.clear();
   pluginWindows.clear();
 }

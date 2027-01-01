@@ -11,10 +11,18 @@ import { parseIssueExecutionWorkspaceSettings } from "../execution-workspace-pol
 import { resolveFreshHeartbeatEnvironmentId, type HeartbeatEnvironmentSelectionSnapshot } from "./environment-selection.js";
 import { environmentService } from "../environments.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 
 /** A fresh preparation lost to a configuration write; no provider work is owed. */
 export class ConfigurationSupersededFailure extends Error {
-  constructor() { super("Configuration changed before launch; preparing the same wake again."); }
+  /** Refused after the dispatch handoff, before any Runner was spawned with the consumed environment. */
+  readonly beforeRunnerLaunch: boolean;
+  /** The executor's coordinator claim, still held: the heartbeat gives it back and parks in one owner-checked step. */
+  claim?: { leaseOwner: string; attempt: number };
+  constructor(options: { beforeRunnerLaunch?: boolean } = {}) {
+    super("Configuration changed before launch; preparing the same wake again.");
+    this.beforeRunnerLaunch = options.beforeRunnerLaunch === true;
+  }
 }
 
 export function configurationChangedBeforeLaunch(supersessions: number): Error {
@@ -70,6 +78,81 @@ export async function readExecutionConfigurationRows(db: Db, input: { companyId:
   };
 }
 
+export type RuntimeSecretManifestVerdict =
+  | { current: true }
+  | { current: false; reason: "missing_revision" | "secret_deleted" | "secret_inactive" | "version_inactive" | "version_changed" | "binding_changed" };
+
+// Stable parent -> version -> semantic binding target order. Binding row IDs
+// are storage identity only; an identical save may delete and reinsert them.
+function runtimeSecretManifestBindingKey(entry: RuntimeSecretManifestEntry) {
+  const binding = entry.dispatchRevision?.binding;
+  return binding ? JSON.stringify([binding.kind, binding.targetType, binding.targetId, binding.configPath]) : "";
+}
+
+/** The one secret/binding rule for a consumed manifest: every entry still names the active, unrevoked version and the
+ * semantic binding it was resolved from. The dispatch fence calls it with `lock` (SHARE rows in its transaction, in
+ * stable order); the warm-preparation re-check calls it read-only. Both use this function, so they cannot drift.
+ * Returns the first entry that is no longer current; old admitted executions without metadata are not current. */
+export async function runtimeSecretManifestVerdict(db: Db, companyId: string, manifest: RuntimeSecretManifestEntry[],
+  lock: boolean): Promise<RuntimeSecretManifestVerdict> {
+  const ordered = [...manifest].sort((a, b) => a.secretId.localeCompare(b.secretId) || a.version - b.version
+    || runtimeSecretManifestBindingKey(a).localeCompare(runtimeSecretManifestBindingKey(b)));
+  for (const entry of ordered) {
+    const revision = entry.dispatchRevision;
+    // Fresh resolutions must carry metadata; absence cannot certify a launch.
+    if (!revision) return { current: false, reason: "missing_revision" };
+    const secretQuery = db.select({ latestVersion: companySecrets.latestVersion, status: companySecrets.status,
+      deletedAt: companySecrets.deletedAt }).from(companySecrets)
+      .where(and(eq(companySecrets.id, entry.secretId), eq(companySecrets.companyId, companyId)));
+    const [secret] = await (lock ? secretQuery.for("share") : secretQuery);
+    if (!secret) return { current: false, reason: "secret_deleted" };
+    if (secret.deletedAt || secret.status !== "active") return { current: false, reason: "secret_inactive" };
+    const versionQuery = db.select({ id: companySecretVersions.id, status: companySecretVersions.status,
+      revokedAt: companySecretVersions.revokedAt }).from(companySecretVersions)
+      .where(and(eq(companySecretVersions.secretId, entry.secretId), eq(companySecretVersions.version, entry.version)));
+    const [version] = await (lock ? versionQuery.for("share") : versionQuery);
+    if (!version || version.revokedAt || ["disabled", "destroyed"].includes(version.status)) return { current: false, reason: "version_inactive" };
+    if (version.id !== revision.versionId || (revision.versionSelector === "latest" && secret.latestVersion !== entry.version)) {
+      return { current: false, reason: "version_changed" };
+    }
+    const admittedBinding = revision.binding;
+    if (admittedBinding) {
+      const table = admittedBinding.kind === "user" ? userSecretDeclarations : companySecretBindings;
+      const bindingQuery = db.select().from(table).where(and(eq(table.companyId, companyId),
+        eq(table.targetType, admittedBinding.targetType), eq(table.targetId, admittedBinding.targetId), eq(table.configPath, admittedBinding.configPath)));
+      const [binding] = await (lock ? bindingQuery.for("share") : bindingQuery);
+      if (!binding || runtimeSecretBindingConfiguration(binding).fingerprint !== admittedBinding.fingerprint) {
+        return { current: false, reason: "binding_changed" };
+      }
+    } else if (entry.bindingId) return { current: false, reason: "binding_changed" }; // Fresh bound values must have a semantic snapshot.
+  }
+  return { current: true };
+}
+
+/** Read-only: the consumed secret manifest still names the active, unrevoked versions and bindings it was
+ * resolved from (the dispatch fence's own predicate). A reused preparation that fails this resolves afresh. */
+export async function runtimeSecretManifestIsCurrent(db: Db, companyId: string, manifest: RuntimeSecretManifestEntry[]): Promise<boolean> {
+  return (await runtimeSecretManifestVerdict(db, companyId, manifest, false)).current;
+}
+
+/** Under the final dispatch locks (SHARE, stable order): the manifest this launch consumed is still current.
+ * Revocation/missing material is a real configuration blocker, not churn; a rotation or binding change
+ * supersedes the preparation. Used by fresh dispatch and by recovery launches that start a new Runner
+ * from their saved input (that input stays immutable; only the newly consumed manifest is checked). */
+export async function assertRuntimeSecretManifestCurrent(tx: Db, companyId: string, manifest: RuntimeSecretManifestEntry[],
+  supersessions: number) {
+  const secrets = await runtimeSecretManifestVerdict(tx, companyId, manifest, true);
+  if (secrets.current) return;
+  if (secrets.reason === "secret_deleted" || secrets.reason === "secret_inactive" || secrets.reason === "version_inactive") {
+    throw new ConfigurationIncompleteFailure(secrets.reason === "secret_deleted" ? "The required secret was removed before launch."
+      : secrets.reason === "secret_inactive" ? "The required secret is no longer active."
+        : "The required secret version is missing or revoked.", {
+      configurationIncomplete: { reason: secrets.reason },
+    });
+  }
+  throw configurationChangedBeforeLaunch(supersessions);
+}
+
 /** Called ONLY inside the dispatch transaction, before issue/run ownership
  * locks: saves own configuration -> issue -> run, rotations secret -> version
  * -> issue -> run. SHARE (not KEY SHARE) conflicts with non-key updates; the
@@ -82,7 +165,7 @@ export async function readExecutionConfigurationRows(db: Db, input: { companyId:
  * then compare its committed content. No secret is ever resolved a second time. */
 export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awaited<ReturnType<typeof readExecutionConfigurationRows>>,
   manifest: RuntimeSecretManifestEntry[], supersessions: number, ownershipIssueId: string | null = null,
-  lockIssue: () => Promise<void> = async () => {}) {
+  lockIssue: () => Promise<void> = async () => {}, options: { issueRowLock?: boolean } = {}) {
   const changed = () => { throw configurationChangedBeforeLaunch(supersessions); };
   if (snapshot.environmentId) {
     const [row] = await tx.select(environmentInputs).from(environments)
@@ -120,45 +203,14 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
       if (!routine || stableHash(routine.env ?? null) !== snapshot.routineFingerprint) changed();
     }
   }
-  // Stable parent -> version -> semantic binding target order. Binding row IDs
-  // are storage identity only; an identical save may delete and reinsert them.
-  const bindingKey = (entry: RuntimeSecretManifestEntry) => {
-    const binding = entry.dispatchRevision?.binding;
-    return binding ? JSON.stringify([binding.kind, binding.targetType, binding.targetId, binding.configPath]) : "";
-  };
-  for (const entry of [...manifest].sort((a, b) => a.secretId.localeCompare(b.secretId) || a.version - b.version || bindingKey(a).localeCompare(bindingKey(b)))) {
-    const revision = entry.dispatchRevision;
-    // Old admitted executions bypass this fresh-only guard. Fresh resolutions
-    // must carry metadata; absence cannot certify a launch.
-    if (!revision) changed();
-    const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion,
-      status: companySecrets.status, deletedAt: companySecrets.deletedAt }).from(companySecrets)
-      .where(and(eq(companySecrets.id, entry.secretId), eq(companySecrets.companyId, snapshot.companyId))).for("share");
-    const [version] = secret ? await tx.select({ id: companySecretVersions.id, status: companySecretVersions.status,
-      revokedAt: companySecretVersions.revokedAt }).from(companySecretVersions)
-      .where(and(eq(companySecretVersions.secretId, entry.secretId), eq(companySecretVersions.version, entry.version))).for("share") : [];
-    // Revocation/missing material is a real configuration blocker, not churn.
-    if (!secret || secret.deletedAt || secret.status !== "active" || !version || version.revokedAt || ["disabled", "destroyed"].includes(version.status)) {
-      throw new ConfigurationIncompleteFailure(!secret ? "The required secret was removed before launch."
-        : secret.status !== "active" || secret.deletedAt ? "The required secret is no longer active."
-          : "The required secret version is missing or revoked.", {
-        configurationIncomplete: { reason: !secret ? "secret_deleted" : secret.status !== "active" || secret.deletedAt ? "secret_inactive" : "version_inactive" },
-      });
-    }
-    if (version.id !== revision!.versionId ||
-      (revision!.versionSelector === "latest" && secret.latestVersion !== entry.version)) changed();
-    const admittedBinding = revision!.binding;
-    if (admittedBinding) {
-      const table = admittedBinding.kind === "user" ? userSecretDeclarations : companySecretBindings;
-      const [binding] = await tx.select().from(table).where(and(eq(table.companyId, snapshot.companyId),
-        eq(table.targetType, admittedBinding.targetType), eq(table.targetId, admittedBinding.targetId), eq(table.configPath, admittedBinding.configPath))).for("share");
-      if (!binding || runtimeSecretBindingConfiguration(binding).fingerprint !== admittedBinding.fingerprint) changed();
-    } else if (entry.bindingId) changed(); // Fresh bound values must have a semantic snapshot.
-  }
+  await assertRuntimeSecretManifestCurrent(tx, snapshot.companyId, manifest, supersessions);
   if (sources?.issue && ownershipIssueId && sources.issue.id !== ownershipIssueId) changed();
   // Even ordinary recovery may own a coordinator lease: coordinator -> issue.
   await lockIssue();
-  await assertExecutionIssueConfigurationCurrent(tx, snapshot, supersessions, sources?.issue?.id !== ownershipIssueId);
+  // Protected recovery takes no new issue lock (a chat-control gate may hold the row); it compares
+  // committed issue content unlocked, as the final agent read below does.
+  await assertExecutionIssueConfigurationCurrent(tx, snapshot, supersessions,
+    options.issueRowLock !== false && sources?.issue?.id !== ownershipIssueId);
   // The earlier agent SHARE was released before routine/secret/issue waits.
   // Re-read committed content here, unlocked, at the actual final boundary.
   if (sources) {
@@ -177,7 +229,8 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
     const settings = await instanceSettingsService(tx).getReadOnly();
     if (!settings || stableHash({ ...selection,
       executionMode: settings.general.executionMode ?? "any",
-      managedSandboxOnly: settings.experimental.enableManagedSandboxOnly === true,
+      // Preparation records the managed floor (Cloud OR flag); compare the same floor.
+      managedSandboxOnly: managedSandboxRequired(settings.experimental),
       ...(Object.hasOwn(selection, "instanceDefaultEnvironmentId")
         ? { instanceDefaultEnvironmentId: settings.defaultEnvironmentId ?? null } : {}),
     }) !== stableHash(selection)) changed();

@@ -23,17 +23,75 @@ use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
 
+pub(crate) const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
+
+pub(crate) fn validate_codex_launch_arg_bytes(args: &[String]) -> Result<(), LocalRunnerError> {
+    if args.iter().any(|argument| {
+        argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
+            || argument.chars().any(|character| character == '\0')
+    }) {
+        return Err(LocalRunnerError::invalid(
+            "Codex arguments exceed the bounded launch contract",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_codex_filesystem_grants(
+    args: &mut [String],
+    profile: &str,
+    grants: &[(&str, &str)],
+) -> bool {
+    let prefix = format!("permissions.{profile}.filesystem=");
+    let Some(index) = args.iter().rposition(|arg| arg.starts_with(&prefix)) else {
+        return false;
+    };
+    let value = &args[index][prefix.len()..];
+    let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
+        return false;
+    };
+    for &(path, mode) in grants {
+        let mut toml_value: toml_edit::Value = mode.into();
+        toml_value.decor_mut().set_prefix("");
+        toml_value.decor_mut().set_suffix("");
+        filesystem.insert(path, toml_value);
+    }
+    // Keep the serialized inline table compact (`"k"="v"`) so merging post-prepare
+    // grants never inflates a large skill-list arg with unnecessary whitespace.
+    // Note: in `toml_edit`, `clear()` resets decor to `None` (default spaces),
+    // whereas setting explicit empty strings suppresses spaces around `=` and `,`.
+    filesystem.decor_mut().set_prefix("");
+    filesystem.decor_mut().set_suffix("");
+    filesystem.set_preamble("");
+    for (mut key, value) in filesystem.iter_mut() {
+        key.leaf_decor_mut().set_prefix("");
+        key.leaf_decor_mut().set_suffix("");
+        key.dotted_decor_mut().set_prefix("");
+        key.dotted_decor_mut().set_suffix("");
+        value.decor_mut().set_prefix("");
+        value.decor_mut().set_suffix("");
+    }
+    args[index] = format!("{prefix}{filesystem}");
+    true
+}
+
 #[cfg(unix)]
-pub(crate) fn runtime_notification_codex_args(
-    args: &[String],
+pub(crate) fn merge_runtime_notification_codex_args(
+    args: &mut Vec<String>,
     profile: &str,
     paths: &[PathBuf; 4],
-) -> Vec<String> {
-    let prefix = "shell_environment_policy.include_only=";
-    let mut extra = Vec::new();
-    if let Some(keys) = args.iter().rev().find_map(|arg| arg.strip_prefix(prefix)) {
-        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(keys) else {
-            return vec![];
+) {
+    let include_only_prefix = "shell_environment_policy.include_only=";
+    if let Some(index) = args
+        .iter()
+        .rposition(|arg| arg.starts_with(include_only_prefix))
+    {
+        let raw = &args[index][include_only_prefix.len()..];
+        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(raw) else {
+            return;
         };
         for key in [
             crate::runtime_notifications::CONTEXT_ENV,
@@ -43,43 +101,53 @@ pub(crate) fn runtime_notification_codex_args(
                 keys.push(key.into());
             }
         }
-        extra.extend([
-            "-c".into(),
-            format!("{prefix}{}", serde_json::to_string(&keys).unwrap()),
-            "-c".into(),
-            "shell_environment_policy.inherit=\"all\"".into(),
-        ]);
-    }
-    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
-        let prefix = format!("permissions.{profile}.filesystem=");
-        let Some(value) = args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
-            continue;
-        };
-        let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some())
-        else {
-            continue;
-        };
-        filesystem.insert(channel_directory.to_string_lossy().as_ref(), "write".into());
-        for path in &paths[..3] {
-            filesystem.insert(path.to_string_lossy().as_ref(), "read".into());
+        args[index] = format!(
+            "{include_only_prefix}{}",
+            serde_json::to_string(&keys).unwrap()
+        );
+        let inherit_prefix = "shell_environment_policy.inherit=";
+        if let Some(inherit_index) = args.iter().rposition(|arg| arg.starts_with(inherit_prefix)) {
+            args[inherit_index] = "shell_environment_policy.inherit=\"all\"".into();
+        } else {
+            let position = args
+                .iter()
+                .position(|arg| arg == "app-server")
+                .unwrap_or(args.len());
+            args.splice(
+                position..position,
+                [
+                    "-c".into(),
+                    "shell_environment_policy.inherit=\"all\"".into(),
+                ],
+            );
         }
-        extra.extend(["-c".into(), format!("{prefix}{filesystem}")]);
     }
-    extra
+    let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some()) else {
+        return;
+    };
+    let channel = channel_directory.to_string_lossy();
+    let path0 = paths[0].to_string_lossy();
+    let path1 = paths[1].to_string_lossy();
+    let path2 = paths[2].to_string_lossy();
+    let grants = [
+        (channel.as_ref(), "write"),
+        (path0.as_ref(), "read"),
+        (path1.as_ref(), "read"),
+        (path2.as_ref(), "read"),
+    ];
+    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
+        merge_codex_filesystem_grants(args, profile, &grants);
+    }
 }
 
 pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const QUALIFIED_OPENCODE_VERSION: &str = "1.18.34";
 const CURSOR_CLOUD_PROXY_VERSION: &str = "cursor-cloud-v1";
 const DEFAULT_PROVIDER_TRACE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BUFFERED_MESSAGES: usize = 1_024;
 const MAX_BUFFERED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+// Fork: 1,024 upstream. While the controller takes no events a provider goes on writing until its own bound is reached, and the answer to a
+// person's Stop or message lies behind all of it. The Pi proxy's bound is 3 MiB: fewer than 21,000 lines, for none is under 150 bytes.
+const MAX_BUFFERED_MESSAGES: usize = 32 * 1024;
 const WARM_ATTACHMENT_TAIL_DRAIN_LIMIT: usize = 256;
 const WARM_ATTACHMENT_QUIET_WINDOW: Duration = Duration::from_millis(10);
 const WARM_ATTACHMENT_DRAIN_DEADLINE: Duration = Duration::from_millis(100);
@@ -133,6 +201,22 @@ const PI_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NORMALIZED_SESSION_ID",
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
+/// Fork: how long Pi's own driver may take for this one start, in whole milliseconds. The Runner sets it itself from the
+/// controller's wait. It is not in the list above on purpose: a value in the Runner's own environment must not reach Pi.
+const PI_START_LIMIT_ENVIRONMENT: &str = "PAPERCLIP_PI_START_LIMIT_MS";
+/// Fork: the driver ends first, so that its own report of a silent Pi still reaches the Runner inside the Runner's limit.
+const PI_START_LIMIT_MARGIN: Duration = Duration::from_secs(2);
+
+/// Fork: how often a waiting start looks for a stop, and how long an answer on its way still has once there is one.
+const START_STOP_GRACE: Duration = Duration::from_millis(50);
+
+fn pi_start_limit_ms(deadline: std::time::Instant) -> String {
+    let left = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .saturating_sub(PI_START_LIMIT_MARGIN);
+    left.as_millis().max(1).to_string()
+}
+
 const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "CURSOR_API_KEY",
     "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
@@ -149,6 +233,8 @@ const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
 const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-executable";
 const MAX_PROVIDER_STDERR_LINES: usize = 32;
 const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
+const MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS: usize = 16;
+const MAX_PROVIDER_RPC_FRAME_ID_BYTES: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
@@ -177,6 +263,24 @@ fn remember_spawned_descendants(
     params: &Value,
 ) -> Result<(), &'static str> {
     let item = &params["item"];
+    if matches!(method, "item/started" | "item/updated" | "item/completed")
+        && item["type"] == "subAgentActivity"
+    {
+        if params["threadId"] != root {
+            return Err("invalid_spawn_lineage");
+        }
+        let agent_thread_id = item["agentThreadId"]
+            .as_str()
+            .ok_or("invalid_spawn_lineage")?;
+        if agent_thread_id.is_empty() || agent_thread_id.len() > 240 || agent_thread_id == root {
+            return Err("invalid_spawn_lineage");
+        }
+        if item.get("displayOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        remember_descendant_thread(ids, agent_thread_id)?;
+        return Ok(());
+    }
     if method != "item/completed"
         || item["type"] != "collabAgentToolCall"
         || item["tool"] != "spawnAgent"
@@ -667,15 +771,12 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
-        if self.args.len() > 64
-            || self.args.iter().any(|argument| {
-                argument.len() > 4096 || argument.chars().any(|character| character == '\0')
-            })
-        {
+        if self.args.len() > 64 {
             return Err(LocalRunnerError::invalid(
                 "Codex arguments exceed the bounded launch contract",
             ));
         }
+        validate_codex_launch_arg_bytes(&self.args)?;
         if self
             .model
             .as_ref()
@@ -871,10 +972,20 @@ enum AmbiguousTurnMessage {
     ReconciledNeedsStart { provider_turn_id: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBootstrapTiming {
+    pub spawn_ms: u64,
+    pub initialize_ms: u64,
+    pub thread_open_ms: u64,
+    pub thread_read_ms: u64,
+    pub total_ms: u64,
+}
+
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
     stderr_tail: BoundedLogBuffer,
+    rpc_frame_tail: VecDeque<Value>,
     config: CodexProviderConfig,
     authorized_tools: Vec<AuthorizedTool>,
     next_request_id: u64,
@@ -882,6 +993,7 @@ pub struct CodexProvider {
     provider_session_id: Option<String>,
     observed_model: Option<String>,
     active_provider_turn_id: Option<String>,
+    restored_restart_lost_turn_id: Option<String>,
     pending_messages: VecDeque<BufferedProviderMessage>,
     deferred_ambiguous_messages: VecDeque<BufferedProviderMessage>,
     pending_message_bytes: usize,
@@ -907,6 +1019,7 @@ pub struct CodexProvider {
     settled_provider_turn_ids: SettledProviderTurnIds,
     descendant_thread_ids: BTreeSet<String>,
     notification_identity_diagnostics: usize,
+    unauthorized_tool_diagnostics: usize,
     rejected_accepted_turn: Option<RejectedAcceptedTurn>,
     quarantined: bool,
     trace: Option<ProviderTraceSink>,
@@ -930,6 +1043,13 @@ pub struct CodexProvider {
     last_receive_timed_out: bool,
     /// Diagnostic only: when the provider last wrote a stdout line.
     last_stdout_at: Option<std::time::Instant>,
+    bootstrap_timing: Option<CodexBootstrapTiming>,
+    /// Fork: the last read of a completed turn's late reports ended because they kept coming, not because one was unsafe.
+    completed_tail_not_quiet: bool,
+    /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
+    start_deadline: Option<std::time::Instant>,
+    /// Fork: raised when the controller asks for a stop during that command; cleared with it.
+    start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -1145,6 +1265,35 @@ impl CodexProvider {
         completion_contract: Option<(&str, &[String])>,
         observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
     ) -> Result<Self, LocalRunnerError> {
+        Self::start_with_tools_until(
+            config,
+            authorized_tools,
+            resume_thread_id,
+            process_generation,
+            opencode_launch_profile,
+            cursor_cloud_launch_profile,
+            completion_contract,
+            None,
+            None,
+            observe,
+        )
+    }
+
+    /// Fork: with `start_deadline` the whole start (initialize, opening the thread and reading it) ends by then.
+    /// Without it each provider keeps its own limits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_tools_until(
+        config: &CodexProviderConfig,
+        authorized_tools: impl IntoIterator<Item = AuthorizedTool>,
+        resume_thread_id: Option<&str>,
+        process_generation: u64,
+        opencode_launch_profile: Option<&OpenCodeLaunchProfile>,
+        cursor_cloud_launch_profile: Option<&CursorCloudLaunchProfile>,
+        completion_contract: Option<(&str, &[String])>,
+        start_deadline: Option<std::time::Instant>,
+        start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
+    ) -> Result<Self, LocalRunnerError> {
         config.validate()?;
         if config.provider == "codex"
             && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() != Ok("preconfigured")
@@ -1228,19 +1377,24 @@ impl CodexProvider {
         #[cfg(unix)]
         if config.provider == "codex" {
             if let Some(paths) = crate::runtime_notifications::access_paths() {
-                let extra =
-                    runtime_notification_codex_args(&launch_args, &permission_profile, &paths);
-                let position = launch_args
-                    .iter()
-                    .position(|arg| arg == "app-server")
-                    .unwrap_or(launch_args.len());
-                launch_args.splice(position..position, extra);
+                merge_runtime_notification_codex_args(
+                    &mut launch_args,
+                    &permission_profile,
+                    &paths,
+                );
             }
         }
         // Pi's checked startup (including thinking policy) gets 25s, below
         // the outer 30s request bound, not OpenCode's 10s health deadline.
-        let startup_deadline = (config.provider == "pi_rpc")
-            .then(|| std::time::Instant::now() + Duration::from_secs(25));
+        // Fork: the controller's own wait, when it said one, replaces that limit.
+        let startup_deadline = start_deadline.or_else(|| {
+            (config.provider == "pi_rpc")
+                .then(|| std::time::Instant::now() + Duration::from_secs(25))
+        });
+        if config.provider == "codex" {
+            validate_codex_launch_arg_bytes(&launch_args)?;
+        }
+        let bootstrap_started_at = std::time::Instant::now();
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
@@ -1288,12 +1442,17 @@ impl CodexProvider {
                 )
             } else {
                 observe(ProviderStartupObservation::SpawnStarting)?;
-                SupervisedProcess::spawn_in_directory_with_environment_keys(
+                // Fork: with the controller's wait known, Pi's own driver learns how long this start may take.
+                let start_limit = start_deadline
+                    .filter(|_| config.provider == "pi_rpc")
+                    .map(|deadline| (PI_START_LIMIT_ENVIRONMENT, pi_start_limit_ms(deadline)));
+                SupervisedProcess::spawn_in_directory_with_environment_values(
                     &config.command,
                     &launch_args,
                     Duration::from_secs(2),
                     CODEX_APP_SERVER_MAX_FRAME_BYTES,
                     &environment_keys,
+                    start_limit.as_slice(),
                     Path::new(&config.cwd),
                 )
             }
@@ -1319,6 +1478,7 @@ impl CodexProvider {
                 return Err(error);
             }
         };
+        let spawn_ms = bootstrap_started_at.elapsed().as_millis() as u64;
         if let Err(error) = observe(ProviderStartupObservation::Spawned {
             process_id: process.id(),
             process_group_id: process.process_group_id(),
@@ -1338,6 +1498,7 @@ impl CodexProvider {
                 MAX_PROVIDER_STDERR_LINES,
                 MAX_PROVIDER_STDERR_BYTES,
             ),
+            rpc_frame_tail: VecDeque::new(),
             config: config.clone(),
             authorized_tools,
             next_request_id: 1,
@@ -1345,6 +1506,7 @@ impl CodexProvider {
             provider_session_id: None,
             observed_model: None,
             active_provider_turn_id: None,
+            restored_restart_lost_turn_id: None,
             pending_messages: VecDeque::new(),
             deferred_ambiguous_messages: VecDeque::new(),
             pending_message_bytes: 0,
@@ -1370,6 +1532,7 @@ impl CodexProvider {
             settled_provider_turn_ids: SettledProviderTurnIds::default(),
             descendant_thread_ids: BTreeSet::new(),
             notification_identity_diagnostics: 0,
+            unauthorized_tool_diagnostics: 0,
             rejected_accepted_turn: None,
             quarantined: false,
             trace: ProviderTraceSink::from_environment(),
@@ -1393,9 +1556,14 @@ impl CodexProvider {
             last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            bootstrap_timing: None,
+            completed_tail_not_quiet: false,
+            start_deadline,
+            start_stop,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
+            let initialize_started_at = std::time::Instant::now();
             let initialized = provider
                 .request_classified_until(
                     "initialize",
@@ -1414,6 +1582,7 @@ impl CodexProvider {
                 )
                 .map_err(ProviderRequestError::into_inner)?;
             provider.send_frame(&json!({"method": "initialized"}))?;
+            let initialize_ms = initialize_started_at.elapsed().as_millis() as u64;
 
             let mut params = json!({
                 "cwd": config.cwd,
@@ -1478,9 +1647,11 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            let thread_open_started_at = std::time::Instant::now();
             let opened = provider
                 .request_classified_until(method, params, startup_deadline)
                 .map_err(ProviderRequestError::into_inner)?;
+            let thread_open_ms = thread_open_started_at.elapsed().as_millis() as u64;
             provider.thread_id = opened
                 .pointer("/thread/id")
                 .or_else(|| opened.get("threadId"))
@@ -1508,13 +1679,28 @@ impl CodexProvider {
                 .filter(|value| !value.is_empty() && value.len() <= 240)
                 .map(str::to_owned);
 
+            let mut thread_read_ms = 0u64;
             if resume_thread_id.is_some() {
                 stage = ProviderStartupStage::ThreadRead;
+                let thread_read_started_at = std::time::Instant::now();
                 let snapshot = provider.read_thread()?;
+                thread_read_ms = thread_read_started_at.elapsed().as_millis() as u64;
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
+                provider.restored_restart_lost_turn_id = if config.provider == "pi_rpc" {
+                    latest_recoverable_restored_lost_turn_id(&snapshot)
+                } else {
+                    None
+                };
             }
+            provider.bootstrap_timing = Some(CodexBootstrapTiming {
+                spawn_ms,
+                initialize_ms,
+                thread_open_ms,
+                thread_read_ms,
+                total_ms: bootstrap_started_at.elapsed().as_millis() as u64,
+            });
             Ok(())
         })();
         if let Err(error) = initialized_result {
@@ -1528,6 +1714,19 @@ impl CodexProvider {
             return Err(error);
         }
         Ok(provider)
+    }
+
+    /// Fork: the command that started this provider has ended.
+    pub(crate) fn end_start(&mut self) {
+        self.start_deadline = None;
+        self.start_stop = None;
+    }
+
+    /// Fork: the controller asked for a stop while this provider starts.
+    fn start_stopped(&self) -> bool {
+        self.start_stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn retire_failed_startup(&mut self) -> Option<ProcessExitFact> {
@@ -1556,6 +1755,10 @@ impl CodexProvider {
 
     pub fn observed_model(&self) -> Option<&str> {
         self.observed_model.as_deref()
+    }
+
+    pub(crate) fn take_bootstrap_timing(&mut self) -> Option<CodexBootstrapTiming> {
+        self.bootstrap_timing.take()
     }
 
     pub(crate) fn take_provider_trace_frame_id(&mut self) -> Option<u64> {
@@ -1593,6 +1796,10 @@ impl CodexProvider {
 
     pub fn active_provider_turn_id(&self) -> Option<&str> {
         self.active_provider_turn_id.as_deref()
+    }
+
+    pub(crate) fn restored_restart_lost_turn_id(&self) -> Option<&str> {
+        self.restored_restart_lost_turn_id.as_deref()
     }
 
     pub(crate) fn ambiguous_turn_start_pending(&self) -> bool {
@@ -1652,14 +1859,21 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.expected_shutdown = false;
+        self.unauthorized_tool_diagnostics = 0;
         self.completion_contract = completion_contract;
         Ok(true)
+    }
+
+    /// Fork: late reports of the completed turn kept coming during the last drain; nothing unsafe was among those read.
+    pub(crate) fn completed_tail_not_quiet(&self) -> bool {
+        self.completed_tail_not_quiet
     }
 
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
         &mut self,
     ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
         let mut accounting = Vec::new();
+        self.completed_tail_not_quiet = false; // Fork: set where the read ends only because reports kept coming.
         let result = (|| {
             let Some(completed_turn_id) = self
                 .completed_turn_authority
@@ -1685,21 +1899,30 @@ impl CodexProvider {
             let mut drained = 0usize;
             loop {
                 if std::time::Instant::now() >= deadline {
+                    self.completed_tail_not_quiet = true; // Fork: every frame read so far was history.
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
+                    ));
+                }
+                // Fork: checked before the next read, not after it: the caller may go on, so no frame may be read and dropped.
+                if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                    self.completed_tail_not_quiet = true;
+                    return Err(LocalRunnerError::invalid(
+                        "Codex warm run attachment tail exceeded its bounded frame limit",
                     ));
                 }
                 match self.poll()? {
                     Some(CodexProviderEvent::Notification { method, params }) => {
                         quiet_since = None;
                         drained = drained.saturating_add(1);
-                        if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
-                            return Err(LocalRunnerError::invalid(
-                                "Codex warm run attachment tail exceeded its bounded frame limit",
-                            ));
-                        }
-                        let names_other_turn = notification_turn_id(&params)
-                            .is_some_and(|turn_id| turn_id != completed_turn_id);
+                        // Fork: usage of an older turn this Runner has settled itself is history too: it can still be on its
+                        // way when the next turn ends.
+                        let names_other_turn =
+                            notification_turn_id(&params).is_some_and(|turn_id| {
+                                turn_id != completed_turn_id
+                                    && !(method == "paperclip/resumeUsageSnapshot"
+                                        && self.settled_provider_turn_ids.contains(turn_id))
+                            });
                         // A notification about the settled turn is history. Only
                         // a new turn means something is live; a provider request
                         // or process exit has its own fail-closed arm below.
@@ -2379,6 +2602,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.completed_tool_call_ids.clear();
+        self.unauthorized_tool_diagnostics = 0;
         // Retain the prior settled identity while the next turn runs. Besides
         // recognizing delayed prior-turn requests, this fails closed if a
         // provider ambiguously reuses the same turn id for fresh work.
@@ -2507,7 +2731,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line)?;
+            let message = self.parse_inbound_provider_message(&line)?;
             if self
                 .pending_messages
                 .len()
@@ -2844,6 +3068,41 @@ impl CodexProvider {
         }))
     }
 
+    fn reject_unauthorized_tool_request(
+        &mut self,
+        rpc_id: Value,
+        operation_id: &str,
+    ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
+        // A model may request a stale or unadvertised dynamic tool name (for
+        // example, a tool name remembered from earlier in a resumed thread's
+        // conversation history or omitted from the current run's authorized
+        // tool set). Reject the RPC with a structured tool error without
+        // executing anything or crashing runnerd so the model can recover.
+        let bounded_tool = bounded_method(operation_id);
+        let display_tool = if bounded_tool.is_empty() {
+            "unknown"
+        } else {
+            bounded_tool.as_str()
+        };
+        let message = format!("Paperclip did not authorize tool {display_tool} for this run");
+        self.send_courtesy_response(&json!({
+            "id": rpc_id,
+            "result": codex_tool_failure(&message),
+        }))?;
+        if self.unauthorized_tool_diagnostics >= 32 {
+            return Ok(None);
+        }
+        self.unauthorized_tool_diagnostics += 1;
+        Ok(Some(CodexProviderEvent::Notification {
+            method: "warning".to_owned(),
+            params: json!({
+                "message": format!("rejected unauthorized tool {display_tool}"),
+                "providerMethod": "item/tool/call",
+                "operationId": display_tool,
+            }),
+        }))
+    }
+
     fn reject_post_terminal_request(
         &mut self,
         rpc_id: Value,
@@ -2966,7 +3225,10 @@ impl CodexProvider {
         }
         message.get("id").is_none()
             && normalized_codex_terminal_event_type(method, params).is_none()
-            && params.pointer("/item/type").and_then(Value::as_str) != Some("collabAgentToolCall")
+            && !matches!(
+                params.pointer("/item/type").and_then(Value::as_str),
+                Some("collabAgentToolCall" | "subAgentActivity")
+            )
             && matches!(
                 classify_notification_thread(
                     method,
@@ -3091,19 +3353,21 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
-                }
-                error
-            })?;
+            let message = self
+                .parse_inbound_provider_message(&line)
+                .map_err(|error| {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    error
+                })?;
             (message, trace_frame_id)
         };
         if !allow_control && !self.disconnected_message_is_passive(&message) {
@@ -3282,14 +3546,7 @@ impl CodexProvider {
                     "Codex tool name",
                 )?;
                 if !self.authorized_tool_ids.contains(&operation_id) {
-                    self.send_courtesy_response(&json!({
-                        "id": rpc_id,
-                        "result": codex_tool_failure("Paperclip did not authorize this tool for the run"),
-                    }))?;
-                    return Err(LocalRunnerError::invalid(format!(
-                        "Codex requested unauthorized tool {}",
-                        bounded_method(&operation_id)
-                    )));
+                    return self.reject_unauthorized_tool_request(rpc_id, &operation_id);
                 }
                 let input = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let input_bytes = serde_json::to_vec(&input)
@@ -3584,29 +3841,18 @@ impl CodexProvider {
             if identity == NotificationThread::Descendant {
                 let id =
                     notification_thread_id(&params).expect("classified descendant has an identity");
-                let newly_known = match remember_descendant_thread(
-                    &mut self.descendant_thread_ids,
-                    id,
-                ) {
-                    Ok(newly_known) => newly_known,
-                    Err(code) => {
-                        return Ok(Some(CodexProviderEvent::ResourceLimit {
-                            diagnostic: json!({
-                                "code": code, "recoverable": false, "classification": "resource_capacity",
-                                "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
-                                "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
-                                "expectedThreadId": self.thread_id, "receivedThreadId": id,
-                            }),
-                        }))
-                    }
-                };
-                // Retain each discovered child's effect inventory independently of
-                // the informational diagnostic budget, then bound repeated progress.
-                if !newly_known && self.notification_identity_diagnostics >= 32 {
-                    return Ok(None);
+                if let Err(code) = remember_descendant_thread(&mut self.descendant_thread_ids, id) {
+                    return Ok(Some(CodexProviderEvent::ResourceLimit {
+                        diagnostic: json!({
+                            "code": code, "recoverable": false, "classification": "resource_capacity",
+                            "message": "Codex reached the child-thread inventory limit. Reconcile child work before continuing in a fresh provider session.",
+                            "method": bounded_method(method), "limit": MAX_DESCENDANT_THREAD_IDS,
+                            "expectedThreadId": self.thread_id, "receivedThreadId": id,
+                        }),
+                    }));
                 }
-                self.notification_identity_diagnostics += 1;
-                // Descendant terminals are progress only. They never settle root authority.
+                // Descendant notifications carry child tools, progress, and results only.
+                // They never settle root authority and must not consume the identity diagnostic budget.
                 return Ok(Some(CodexProviderEvent::DescendantNotification {
                     method: method.to_owned(),
                     params,
@@ -3871,9 +4117,9 @@ impl CodexProvider {
     pub(crate) fn fence_local_receipt_limit(
         &mut self,
     ) -> Result<FencedProviderOutput, LocalRunnerError> {
-        if self.config.provider != "codex" {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode") {
             return Err(LocalRunnerError::invalid(
-                "local receipt-limit fence requires Codex",
+                "local receipt-limit fence requires a local provider",
             ));
         }
         self.expected_shutdown = true;
@@ -3911,7 +4157,7 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line)?;
+            let message = self.parse_inbound_provider_message(&line)?;
             let bytes = json_size(&message, "buffered Codex provider message")?;
             self.pending_message_bytes =
                 retain_buffered_message_bytes(self.pending_message_bytes, bytes).ok_or_else(
@@ -4044,7 +4290,7 @@ impl CodexProvider {
         for request in pending.into_values() {
             if let Err(error) = self.send_courtesy_response(&json!({
                 "id": request.rpc_id,
-                "result": codex_tool_failure("Paperclip stopped the active provider turn"),
+                "result": stopped_tool_reply(&self.config.provider),
             })) {
                 first_error.get_or_insert(error);
             }
@@ -4112,7 +4358,62 @@ impl CodexProvider {
                 );
             }
         }
-        self.process.send(value)
+        self.process.send(value)?;
+        self.record_rpc_frame("outbound", value);
+        Ok(())
+    }
+
+    fn record_rpc_frame(&mut self, direction: &str, value: &Value) {
+        self.rpc_frame_tail
+            .push_back(rpc_frame_summary(direction, value));
+        while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
+            self.rpc_frame_tail.pop_front();
+        }
+    }
+
+    fn parse_inbound_provider_message(&mut self, line: &str) -> Result<Value, LocalRunnerError> {
+        match parse_provider_message(line) {
+            Ok(value) => {
+                self.record_rpc_frame("inbound", &value);
+                Ok(value)
+            }
+            Err(error) => {
+                self.rpc_frame_tail.push_back(json!({
+                    "direction": "inbound",
+                    "type": "unparseable",
+                    "id": Value::Null,
+                }));
+                while self.rpc_frame_tail.len() > MAX_PROVIDER_RPC_FRAME_DIAGNOSTICS {
+                    self.rpc_frame_tail.pop_front();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Diagnostic only: a bounded tail of the provider's last RPC frame types
+    /// and ids. Never frame params, results or message text.
+    pub(crate) fn recent_rpc_frames(&self) -> Vec<Value> {
+        self.rpc_frame_tail.iter().cloned().collect()
+    }
+
+    /// Diagnostic only: how the process exit reached the runner. Names the
+    /// exit code, signal and which stdout/stderr reader saw EOF.
+    pub(crate) fn exit_path_diagnostic(
+        &self,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Value {
+        json!({
+            "exitCode": exit_code,
+            "signal": signal,
+            "stdoutReaderEof": self.process.stdout_reader_saw_eof(),
+            "stderrReaderEof": self.process.stderr_reader_saw_eof(),
+            "stdoutReaderFailed": self.process.stdout_failed(),
+            "stdoutDrained": self.process.stdout_drained(),
+            "outputChannelDisconnected": self.process.output_channel_disconnected(),
+            "closeOrder": self.process.close_order(),
+        })
     }
 
     fn trace_inbound(&mut self, line: &str) -> Option<u64> {
@@ -4134,7 +4435,8 @@ impl CodexProvider {
         method: &str,
         params: Value,
     ) -> Result<Value, ProviderRequestError> {
-        self.request_classified_until(method, params, None)
+        // Fork: during a start with the controller's wait, that wait bounds this request too.
+        self.request_classified_until(method, params, self.start_deadline)
     }
 
     fn request_classified_until(
@@ -4150,19 +4452,46 @@ impl CodexProvider {
         self.last_request_got_no_reply = false;
         self.send_frame(&json!({"id": request_id, "method": method, "params": params}))
             .map_err(ProviderRequestError::Ambiguous)?;
+        let mut waiting_since = std::time::Instant::now();
+        let mut stop_until = None;
         loop {
-            let remaining = deadline.map_or(Duration::from_secs(30), |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
-            });
+            // Fork: while a start watches for a stop, the wait below runs in short parts, so its length counts from the last line.
+            let remaining = deadline.map_or(
+                Duration::from_secs(30)
+                    .saturating_sub(waiting_since.elapsed())
+                    .max(Duration::from_millis(1)),
+                |deadline| deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            // Fork: the controller asked for a stop. An answer that is already on its way is still read; then the start ends.
+            if self.start_stopped()
+                && *stop_until.get_or_insert_with(|| std::time::Instant::now() + START_STOP_GRACE)
+                    <= std::time::Instant::now()
+            {
+                self.last_request_got_no_reply = true;
+                return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
+                    format!(
+                        "Provider {method} was given up because the controller asked for a stop"
+                    ),
+                )));
+            }
             if remaining.is_zero() {
                 self.last_request_got_no_reply = true;
                 return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
                     format!("Provider {method} exceeded its bounded response deadline"),
                 )));
             }
+            let part = if self.start_stop.is_some() {
+                remaining.min(START_STOP_GRACE)
+            } else {
+                remaining
+            };
             let line = self
-                .receive_provider_stdout_line(remaining)
+                .receive_provider_stdout_line(part)
                 .map_err(ProviderRequestError::Ambiguous)?;
+            if line.is_none() && self.last_receive_timed_out && part < remaining {
+                continue; // Fork: only this part of the wait is over.
+            }
+            waiting_since = std::time::Instant::now();
             let Some(line) = line else {
                 let exit = self
                     .process
@@ -4188,19 +4517,21 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = parse_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
-                }
-                ProviderRequestError::Ambiguous(error)
-            })?;
+            let message = self
+                .parse_inbound_provider_message(&line)
+                .map_err(|error| {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    ProviderRequestError::Ambiguous(error)
+                })?;
             if message.get("id").and_then(Value::as_u64) == Some(request_id)
                 && message.get("method").is_none()
             {
@@ -4338,12 +4669,32 @@ impl CodexProvider {
 fn verified_opencode_launch(
     profile: &OpenCodeLaunchProfile,
 ) -> Result<VerifiedProcessLaunch, LocalRunnerError> {
-    let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let proxy = verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
-    let executable = verify_launch_artifact(&profile.executable, "OpenCode provider executable")
-        .map_err(|error| LocalRunnerError::invalid(error.to_string()))?;
+    let (command, proxy, executable) = std::thread::scope(|scope| {
+        let proxy_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.proxy_script, "OpenCode proxy script")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let executable_handle = scope.spawn(|| {
+            verify_launch_artifact(&profile.executable, "OpenCode provider executable")
+                .map_err(|error| LocalRunnerError::invalid(error.to_string()))
+        });
+        let command = verify_launch_artifact(&profile.command, "OpenCode proxy command")
+            .map_err(|error| LocalRunnerError::invalid(error.to_string()));
+        let proxy = proxy_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode proxy script verification panicked",
+            ))
+        });
+        let executable = executable_handle.join().unwrap_or_else(|_| {
+            Err(LocalRunnerError::invalid(
+                "OpenCode provider executable verification panicked",
+            ))
+        });
+        (command, proxy, executable)
+    });
+    let command = command?;
+    let proxy = proxy?;
+    let executable = executable?;
     let proxy = if is_node_interpreter(&profile.command.path) {
         VerifiedProcessArgument::CommonJsArtifact(proxy)
     } else {
@@ -4540,6 +4891,48 @@ fn codex_tool_failure(message: &str) -> Value {
     json!({
         "success": false,
         "contentItems": [{"type": "inputText", "text": message}],
+    })
+}
+
+fn stopped_tool_reply(provider: &str) -> Value {
+    let mut reply = codex_tool_failure("Paperclip stopped the active provider turn");
+    if provider == "opencode" {
+        reply["outcome"] = json!("cancelled");
+    }
+    reply
+}
+
+fn bounded_rpc_frame_id(value: &str) -> String {
+    let mut end = value.len().min(MAX_PROVIDER_RPC_FRAME_ID_BYTES);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end]
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+fn rpc_frame_summary(direction: &str, value: &Value) -> Value {
+    let id = value
+        .get("id")
+        .filter(|id| !id.is_null())
+        .and_then(|id| match id {
+            Value::String(text) => Some(Value::String(bounded_rpc_frame_id(text))),
+            Value::Number(number) => Some(Value::Number(number.clone())),
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+    let frame_type = match value.get("method").and_then(Value::as_str) {
+        Some(method) => bounded_method(method),
+        None if value.get("error").is_some() => "error".to_owned(),
+        None if value.get("result").is_some() => "response".to_owned(),
+        None => "unknown".to_owned(),
+    };
+    json!({
+        "direction": direction,
+        "type": frame_type,
+        "id": id,
     })
 }
 
@@ -4814,6 +5207,28 @@ fn latest_active_turn_id(snapshot: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Pi's own contract reports the in-progress turn a restored process no longer
+/// owns as failed with this typed, recoverable cause. Only that exact evidence
+/// can prove the turn was lost to a restart rather than rejected by the provider.
+fn latest_recoverable_restored_lost_turn_id(snapshot: &Value) -> Option<String> {
+    snapshot
+        .pointer("/thread/turns")
+        .and_then(Value::as_array)
+        // Never look past a newer provider verdict for a prior loss.
+        .and_then(|turns| turns.last())
+        .filter(|turn| {
+            turn.get("status").and_then(Value::as_str) == Some("failed")
+                && turn.pointer("/error/code").and_then(Value::as_str)
+                    == Some("provider_turn_lost_on_restore")
+                && turn.pointer("/error/recoverable").and_then(Value::as_bool) == Some(true)
+        })
+        .and_then(|turn| turn.get("id").and_then(Value::as_str))
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 240 && !value.chars().any(char::is_control)
+        })
+        .map(str::to_owned)
+}
+
 fn bounded_method(method: &str) -> String {
     method
         .chars()
@@ -5075,7 +5490,10 @@ fn codex_question_set(
             "answerMode": if canonical_options.is_empty() { "text" } else { "single_select" },
             "options": canonical_options,
         });
-        if question.get("isOther").and_then(Value::as_bool) == Some(true) {
+        if !options.is_empty()
+            && question.get("isOther").and_then(Value::as_bool) != Some(false)
+            && question.get("allowOther").and_then(Value::as_bool) != Some(false)
+        {
             canonical_question
                 .as_object_mut()
                 .expect("canonical question is an object")
@@ -5192,7 +5610,10 @@ fn codex_question_response(
         let custom = answer.get("customText");
         let values = if question.get("answerMode").and_then(Value::as_str) == Some("single_select")
         {
-            if text.is_some() || (selected.is_some() && custom.is_some()) {
+            if text.is_some()
+                || (custom.is_some()
+                    && selected.is_some_and(|ids| ids.as_array().is_none_or(|ids| !ids.is_empty())))
+            {
                 return Err(LocalRunnerError::invalid(format!(
                     "{id} must contain one selected option or one custom answer"
                 )));
@@ -5286,6 +5707,18 @@ fn newest_turn_page_proves_no_new_turn(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
+        let expected = json!({
+            "success": false,
+            "contentItems": [{ "type": "inputText", "text": "Paperclip stopped the active provider turn" }],
+        });
+        assert_eq!(super::stopped_tool_reply("codex"), expected);
+        let mut opencode = expected;
+        opencode["outcome"] = json!("cancelled");
+        assert_eq!(super::stopped_tool_reply("opencode"), opencode);
+    }
 
     #[test]
     fn read_only_codex_turns_use_native_plan_collaboration_mode() {
@@ -5445,7 +5878,7 @@ done
     #[cfg(unix)]
     fn runtime_notification_grants_file_access_without_an_environment_allowlist() {
         let profile = "paperclip-runner-workspace-read-only";
-        let args = vec![
+        let mut args = vec![
             "shell_environment_policy.inherit=\"all\"".to_string(),
             "shell_environment_policy.exclude=[\"OPENAI_API_KEY\"]".to_string(),
             format!("permissions.{profile}.filesystem={{\":root\"=\"none\"}}"),
@@ -5456,16 +5889,17 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra = runtime_notification_codex_args(&args, profile, &paths);
-        assert!(!extra
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+        assert!(!args
             .iter()
             .any(|arg| arg.starts_with("shell_environment_policy.include_only=")));
         let prefix = format!("permissions.{profile}.filesystem=");
-        let value = extra
+        let matching: Vec<&str> = args
             .iter()
-            .find_map(|arg| arg.strip_prefix(&prefix))
-            .unwrap();
-        let config = format!("filesystem={value}")
+            .filter_map(|arg| arg.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let config = format!("filesystem={}", matching[0])
             .parse::<toml_edit::DocumentMut>()
             .unwrap();
         let filesystem = config["filesystem"].as_inline_table().unwrap();
@@ -5481,6 +5915,103 @@ done
                 .and_then(toml_edit::Value::as_str),
             Some("read")
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn post_prepare_codex_filesystem_args_do_not_duplicate_or_overflow_launch_budget() {
+        let profile = "paperclip-runner-workspace-only";
+        let prefix = format!("permissions.{profile}.filesystem=");
+        let mut entries = vec![
+            "\":root\"=\"none\"".to_owned(),
+            "\":minimal\"=\"read\"".to_owned(),
+            "\":tmpdir\"=\"none\"".to_owned(),
+            "\"/state/private\"=\"none\"".to_owned(),
+        ];
+        let mut index = 0usize;
+        while format!("{prefix}{{{}}}", entries.join(",")).len() < 64_500 {
+            entries.push(format!(
+                "\"/var/lib/paperclip/runtime-assets/bundles/{index:064x}\"=\"read\""
+            ));
+            index += 1;
+        }
+        let initial_fs_arg = format!("{prefix}{{{}}}", entries.join(","));
+        let initial_len = initial_fs_arg.len();
+        assert!(
+            initial_len <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "initial filesystem arg should fit launch budget: {initial_len}"
+        );
+        let mut args = vec![
+            "-c".to_owned(),
+            initial_fs_arg,
+            "app-server".to_owned(),
+            "--stdio".to_owned(),
+        ];
+        let state_dir = Path::new("/tmp/paperclip-state");
+        crate::attachment_download::merge_codex_attachment_read_args(&mut args, state_dir);
+
+        let paths = [
+            PathBuf::from("/runtime/runnerd"),
+            PathBuf::from("/state/private/runtime-notifications.json"),
+            PathBuf::from("/tmp/prn-channel/activity.lock"),
+            PathBuf::from("/tmp/prn-channel/activity.fifo"),
+        ];
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+
+        let fs_args: Vec<&String> = args.iter().filter(|arg| arg.starts_with(&prefix)).collect();
+        assert_eq!(
+            fs_args.len(),
+            1,
+            "post-prepare Codex args must merge filesystem grants in-place instead of duplicating them"
+        );
+        assert!(
+            fs_args[0].len() <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "merged filesystem arg must stay within {MAX_CODEX_LAUNCH_ARG_BYTES} bytes, got {}",
+            fs_args[0].len()
+        );
+        assert!(
+            !fs_args[0].contains(" = ") && !fs_args[0].contains(", "),
+            "merged filesystem arg should preserve compact TOML inline-table formatting"
+        );
+        assert!(
+            fs_args[0].len() - initial_len < 300,
+            "merging 5 paths should only grow the filesystem arg by the added paths, grew by {} bytes",
+            fs_args[0].len() - initial_len
+        );
+        validate_codex_launch_arg_bytes(&args).unwrap();
+
+        let config = format!("filesystem={}", fs_args[0].strip_prefix(&prefix).unwrap())
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let filesystem = config["filesystem"].as_inline_table().unwrap();
+        for (path, mode) in [
+            (":root", "none"),
+            ("/state/private", "none"),
+            ("/tmp/paperclip-state/attachment-downloads", "read"),
+            ("/runtime/runnerd", "read"),
+            ("/state/private/runtime-notifications.json", "read"),
+            ("/tmp/prn-channel/activity.lock", "read"),
+            ("/tmp/prn-channel", "write"),
+        ] {
+            assert_eq!(
+                filesystem.get(path).and_then(toml_edit::Value::as_str),
+                Some(mode)
+            );
+        }
+
+        // When a merged filesystem arg genuinely exceeds MAX_CODEX_LAUNCH_ARG_BYTES,
+        // post-expansion validation rejects it cleanly.
+        let mut overflowing = vec![
+            "-c".to_owned(),
+            format!(
+                "{prefix}{{\":root\"=\"none\",\"/{}\"=\"read\"}}",
+                "a".repeat(MAX_CODEX_LAUNCH_ARG_BYTES - prefix.len() - 40)
+            ),
+            "app-server".to_owned(),
+        ];
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_ok());
+        merge_runtime_notification_codex_args(&mut overflowing, profile, &paths);
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_err());
     }
 
     #[test]
@@ -5504,11 +6035,10 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra =
-            runtime_notification_codex_args(&args, "paperclip-runner-workspace-only", &paths);
+        merge_runtime_notification_codex_args(&mut args, "paperclip-runner-workspace-only", &paths);
         let keys: Vec<String> = serde_json::from_str(
-            extra[1]
-                .strip_prefix("shell_environment_policy.include_only=")
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("shell_environment_policy.include_only="))
                 .unwrap(),
         )
         .unwrap();
@@ -5522,13 +6052,13 @@ done
                 crate::runtime_notifications::HELPER_ENV
             ]
         );
-        let serialized = extra.join("\n");
+        let serialized = args.join("\n");
         for profile in [
             "paperclip-runner-workspace-only",
             "paperclip-runner-workspace-read-only",
         ] {
             let prefix = format!("permissions.{profile}.filesystem=");
-            let value = extra
+            let value = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix(&prefix))
                 .unwrap();
@@ -5553,6 +6083,48 @@ done
         }
         assert!(!serialized.contains("network."));
         assert!(!serialized.contains("PAPERCLIP_RUN_ID"));
+    }
+
+    #[test]
+    fn codex_launch_validation_accepts_many_skill_roots_and_still_rejects_oversized_or_nul_args() {
+        let cwd = std::env::temp_dir();
+        let make_config = |args: Vec<String>| CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "codex-app-server-v1".to_owned(),
+            command: PathBuf::from("codex"),
+            args,
+            cwd: cwd.to_string_lossy().into_owned(),
+            model: Some("gpt-5.4".to_owned()),
+            provider_session_id: None,
+            instructions: "Follow instructions.".to_owned(),
+            approval_policy: "never".to_owned(),
+            read_only: false,
+            externally_sandboxed: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+
+        let rules = (0..40)
+            .map(|i| {
+                format!(
+                    "\"/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/{i:064x}\"=\"read\""
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let fs_arg = format!(
+            "permissions.paperclip-runner-workspace-only.filesystem={{\":root\"=\"none\",{rules}}}"
+        );
+        assert!(fs_arg.len() > 4096);
+        make_config(vec!["-c".to_owned(), fs_arg, "app-server".to_owned()])
+            .validate()
+            .expect("many local skill roots should stay within the bounded launch contract");
+
+        let oversized = "x".repeat(65_537);
+        assert!(make_config(vec![oversized]).validate().is_err());
+        assert!(make_config(vec!["bad\0arg".to_owned()]).validate().is_err());
+        assert!(make_config(vec!["a".to_owned(); 65]).validate().is_err());
     }
 
     #[cfg(unix)]
@@ -5738,6 +6310,172 @@ done
             assert_eq!(retained.trace_frame_id, Some(12));
             assert_eq!(provider.active_provider_turn_id(), Some("offline-turn"));
         }
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_returns_tool_error_and_keeps_session_alive() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        provider
+            .authorized_tool_ids
+            .insert("get_task_context".to_owned());
+        let sent_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let observed = std::sync::Arc::clone(&sent_frames);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            observed.lock().unwrap().push(frame.clone());
+        }));
+
+        let unauthorized = json!({
+            "id": "tool-req-unauth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-unauth-1",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        let authorized = json!({
+            "id": "tool-req-auth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-auth-1",
+                "tool": "get_task_context",
+                "arguments": {}
+            }
+        });
+        for message in [&unauthorized, &authorized] {
+            provider.pending_message_bytes += json_size(message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message.clone(),
+                    trace_frame_id: None,
+                });
+        }
+
+        let first = provider
+            .poll()
+            .expect("unauthorized dynamic tool call must not crash CodexProvider");
+        match first {
+            Some(CodexProviderEvent::Notification { method, params }) => {
+                assert_eq!(method, "warning");
+                assert_eq!(params["providerMethod"], "item/tool/call");
+                assert_eq!(params["operationId"], "app_mcp_example__stale_tool_0001");
+                assert!(params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool")));
+            }
+            other => panic!("expected warning notification, got {other:?}"),
+        }
+        assert!(provider.pending_tool_requests.is_empty());
+        assert_eq!(provider.active_provider_turn_id(), Some("turn-1"));
+
+        let frames = sent_frames.lock().unwrap().clone();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["id"], "tool-req-unauth-1");
+        assert_eq!(frames[0].pointer("/result/success"), Some(&json!(false)));
+        assert!(frames[0]
+            .pointer("/result/contentItems/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("did not authorize")));
+
+        // Subsequent authorized tool call in the same turn still dispatches normally.
+        let second = provider
+            .poll()
+            .expect("session stays alive for subsequent authorized tool call");
+        match second {
+            Some(CodexProviderEvent::ToolCall {
+                call_id,
+                operation_id,
+                ..
+            }) => {
+                assert_eq!(call_id, "call-auth-1");
+                assert_eq!(operation_id, "get_task_context");
+            }
+            other => panic!("expected authorized ToolCall, got {other:?}"),
+        }
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_diagnostics_are_bounded_per_turn() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        let sent_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let observed = std::sync::Arc::clone(&sent_frames);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            observed.lock().unwrap().push(frame.clone());
+        }));
+
+        for index in 0..35 {
+            let message = json!({
+                "id": format!("tool-req-unauth-{index}"),
+                "method": "item/tool/call",
+                "params": {
+                    "threadId": "reader-tail-thread",
+                    "turnId": "turn-1",
+                    "callId": format!("call-unauth-{index}"),
+                    "tool": "app_mcp_example__stale_tool_0001",
+                    "arguments": {}
+                }
+            });
+            provider.pending_message_bytes += json_size(&message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message,
+                    trace_frame_id: None,
+                });
+        }
+
+        let mut warning_count = 0;
+        for _ in 0..35 {
+            match provider
+                .poll()
+                .expect("repeated unauthorized tool calls must not crash provider")
+            {
+                Some(CodexProviderEvent::Notification { method, .. }) if method == "warning" => {
+                    warning_count += 1;
+                }
+                None => {}
+                other => panic!("unexpected event for unauthorized tool call: {other:?}"),
+            }
+        }
+        assert_eq!(warning_count, 32);
+        assert_eq!(sent_frames.lock().unwrap().len(), 35);
+        assert!(provider.pending_tool_requests.is_empty());
+
+        // Starting a replacement turn resets the per-turn diagnostic budget.
+        provider.accept_replacement_turn("turn-2".to_owned(), [7; 16]);
+        let next_turn_unauth = json!({
+            "id": "tool-req-unauth-next",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-2",
+                "callId": "call-unauth-next",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        provider.pending_message_bytes += json_size(&next_turn_unauth, "fixture").unwrap();
+        provider
+            .pending_messages
+            .push_back(BufferedProviderMessage {
+                value: next_turn_unauth,
+                trace_frame_id: None,
+            });
+        assert!(matches!(
+            provider.poll().expect("new turn unauthorized call stays alive"),
+            Some(CodexProviderEvent::Notification { method, .. }) if method == "warning"
+        ));
         provider.shutdown().unwrap();
     }
 
@@ -6729,6 +7467,22 @@ done
         )
         .unwrap();
         assert_eq!(native["answers"]["environment"]["answers"][0], "Staging");
+        let written = codex_question_response(
+            &pending,
+            &json!({
+                "schema": "paperclip.question_response.v1",
+                "answers": {"environment": {"selectedOptionIds": [], "customText": "Preview only"}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            written["answers"]["environment"]["answers"],
+            json!(["Preview only"])
+        );
+        let (_, closed, _) = codex_question_set(&json!(42), &json!({"questions":[{
+            "id": "where", "question": "Where?", "isOther": false, "options": [{"label": "Staging"}]
+        }]})).unwrap();
+        assert!(closed["questions"][0].get("customAnswer").is_none());
         assert!(codex_question_response(
             &pending,
             &json!({
@@ -7249,6 +8003,99 @@ mod notification_identity_tests {
             Err("provider_descendant_capacity_exhausted")
         );
         assert_eq!(full.len(), MAX_DESCENDANT_THREAD_IDS);
+    }
+
+    #[test]
+    fn sub_agent_activity_registers_descendant_thread_on_start_and_complete() {
+        let started = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": "gpt-5.6-sol",
+                "reasoningEffort": "high",
+                "id": "call_alpha",
+                "kind": "started",
+                "agentThreadId": "child-alpha",
+                "agentPath": "/root/read_alpha"
+            }
+        });
+        let mut ids = BTreeSet::new();
+        remember_spawned_descendants(&mut ids, "root", "item/started", &started).unwrap();
+        assert!(ids.contains("child-alpha"));
+        assert_eq!(
+            classify_notification_thread(
+                "turn/started",
+                "root",
+                &ids,
+                &json!({"threadId": "child-alpha", "turn": {"id": "child-turn"}})
+            )
+            .unwrap(),
+            NotificationThread::Descendant
+        );
+
+        let completed = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "model": null,
+                "reasoningEffort": null,
+                "id": "subagent-completed-1",
+                "kind": "completed",
+                "agentThreadId": "child-beta",
+                "agentPath": "/root/read_beta"
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/completed", &completed).unwrap();
+        assert!(ids.contains("child-beta"));
+
+        // Display-only delegations (e.g., OpenCode proxy) stay out of descendant thread
+        // tracking so finished sessions remain eligible for host parking.
+        let display_only = json!({
+            "threadId": "root",
+            "turnId": "turn-1",
+            "item": {
+                "type": "subAgentActivity",
+                "id": "prt_task_1",
+                "kind": "running",
+                "agentThreadId": "prt_task_1",
+                "displayOnly": true
+            }
+        });
+        remember_spawned_descendants(&mut ids, "root", "item/updated", &display_only).unwrap();
+        assert!(!ids.contains("prt_task_1"));
+
+        // Foreign root or invalid agentThreadId fails closed
+        let mut bad_root = started.clone();
+        bad_root["threadId"] = json!("foreign");
+        assert!(remember_spawned_descendants(
+            &mut BTreeSet::new(),
+            "root",
+            "item/started",
+            &bad_root
+        )
+        .is_err());
+
+        for bad_id in [json!(""), json!("root"), json!(42), json!(null)] {
+            let mut bad = started.clone();
+            bad["item"]["agentThreadId"] = bad_id;
+            assert!(remember_spawned_descendants(
+                &mut BTreeSet::new(),
+                "root",
+                "item/started",
+                &bad
+            )
+            .is_err());
+        }
+
+        let mut full: BTreeSet<String> = (0..MAX_DESCENDANT_THREAD_IDS)
+            .map(|n| format!("child-{n}"))
+            .collect();
+        assert_eq!(
+            remember_spawned_descendants(&mut full, "root", "item/started", &started),
+            Err("provider_descendant_capacity_exhausted")
+        );
     }
 
     #[test]

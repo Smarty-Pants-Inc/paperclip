@@ -1,11 +1,9 @@
 name: Docker fix-line
 
 on:
-  push:
-    branches: [fix-line]
-  # Build a CI image for a branch before it merges. Dispatch only works for a
-  # workflow file on the default branch, so this file lives there too. The push
-  # trigger above is read from the pushed branch's own copy and is unchanged.
+  # Images are built by hand only, for a named candidate or a dated test, never
+  # at every landing: each build stores another image. Dispatch only works for a
+  # workflow file on the default branch, so this file lives there too.
   workflow_dispatch:
     inputs:
       ref:
@@ -15,22 +13,27 @@ on:
 
 jobs:
   build-and-push:
-    if: github.repository == 'Smarty-Pants-Inc/paperclip' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix-line')
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Each dispatch keeps its own group.
+    concurrency:
+      group: docker-fix-line-dispatch-${{ github.run_id }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
+      packages: write
     steps:
       - name: Checkout event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          ref: ${{ inputs.ref }}
           fetch-depth: 2
           persist-credentials: false
 
-      # The full SHA of what was checked out: the pushed commit on a push, the
-      # resolved dispatch ref otherwise. Everything below tags and labels with it.
+      # The full SHA of what was checked out: the resolved dispatch ref.
+      # Everything below tags and labels with it.
       - name: Resolve source commit
         id: source
         run: |
@@ -38,6 +41,18 @@ jobs:
           sha="$(git rev-parse HEAD)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve a full commit SHA."; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Only a build of the current fix-line tip refreshes the shared cache, as
+      # the landing build did; a branch or older commit never writes it.
+      - name: Check for the fix-line tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/${GITHUB_REPOSITORY}/branches/fix-line" --jq .commit.sha)" || tip=
+          if [[ "$tip" == "$SOURCE_SHA" ]]; then echo 'fix_line_tip=true' >> "$GITHUB_OUTPUT"; fi
 
       - name: Compute tool cache epoch
         id: tools-epoch
@@ -96,10 +111,85 @@ jobs:
       - name: Login to private Amazon ECR
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
+      # The build cache holds the whole image, so it lives in a PRIVATE GitHub
+      # container package. A GitHub-hosted runner reads it without AWS data-out
+      # charges; reading the ECR cache pulled ~7.8 GB out of AWS per build. The
+      # cache is used only once the package reads back private. Until it holds a
+      # cache, the build reads ECR once and writes the GitHub cache (seed). If
+      # privacy cannot be shown, the build keeps the ECR cache as before.
+      - name: Log in to the GitHub container registry
+        id: ghcr-login
+        # Optional: if it fails, the next step keeps the ECR cache.
+        continue-on-error: true
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Choose the build cache
+        id: cache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ECR_CACHE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
+          PACKAGE: paperclip-fix-line-buildcache
+          LOGIN: ${{ steps.ghcr-login.outcome }}
+        run: |
+          # This step never stops the image build: every path ends in a cache
+          # choice, and any GitHub registry problem keeps the ECR cache.
+          set -uo pipefail
+          ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$PACKAGE"
+          from="$ECR_CACHE"; to="$ECR_CACHE"; seen=unchecked
+          # Prints private, public or internal (HTTP 200), absent (HTTP 404) or
+          # unreadable-<status>. An error body is never taken for a visibility.
+          package_visibility() {
+            local response status
+            response="$(gh api --include "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$PACKAGE" 2>/dev/null)"
+            status="$(printf '%s\n' "$response" | head -n 1 | awk '{print $2}')"
+            case "$status" in
+              200) printf '%s\n' "$response" | awk 'body { print } /^\r?$/ { body = 1 }' | jq -r '.visibility // "unreadable-200"' 2>/dev/null || echo unreadable-200 ;;
+              404) echo absent ;;
+              *) echo "unreadable-${status:-none}" ;;
+            esac
+          }
+          if [[ "$LOGIN" != success ]]; then
+            seen=login-failed
+          else
+            seen="$(package_visibility)"
+            if [[ "$seen" == absent ]]; then
+              # First use: create the package with a one-file image, so its
+              # visibility reads back before any cache layer is written to it.
+              probe="$(mktemp -d)"
+              echo 'visibility probe' > "$probe/probe"
+              printf 'FROM scratch\nCOPY probe /probe\nLABEL org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" > "$probe/Dockerfile"
+              if docker build -q -t "$ghcr:visibility-probe" "$probe" >/dev/null && docker push -q "$ghcr:visibility-probe" >/dev/null; then
+                seen="$(package_visibility)"
+              else
+                seen=probe-failed
+              fi
+            fi
+          fi
+          if [[ "$seen" == private ]]; then
+            if docker buildx imagetools inspect "$ghcr:buildcache" >/dev/null 2>&1; then
+              from="$ghcr"; to="$ghcr"
+            else
+              echo "::notice::Seeding the private GitHub build cache from ECR once."
+              to="$ghcr"
+            fi
+          else
+            echo "::warning::Build cache package $PACKAGE reads '$seen', not private; keeping the ECR cache."
+          fi
+          printf 'from=%s\nto=%s\n' "$from" "$to" >> "$GITHUB_OUTPUT"
+          printf 'Build cache: read %s, write %s (package %s)\n' "$from" "$to" "$seen"
+
       - name: Set up Docker Buildx
         id: builder
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
         with:
+          # The BuildKit image itself is pulled by the Docker daemon, outside the
+          # registry mirror below; pull it from the same mirror so Docker Hub's
+          # anonymous rate limit (429 on auth.docker.io) cannot stop the build.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [worker.oci]
               gc = false
@@ -107,13 +197,14 @@ jobs:
               mirrors = ["mirror.gcr.io"]
 
       # Even a cache-only export can unpack the compiler and Cargo layers.
-      # Limit that work to native changes, or an unavailable push base. This
-      # only selects the extra export; BuildKit checks all inputs on every build.
+      # Limit that work to native changes against the tip's first parent (the
+      # previous tip), or an unavailable parent. This only selects the extra
+      # export; BuildKit checks all inputs on every build.
       - name: Check native Runner inputs
         id: native
-        if: github.event_name == 'push'
+        if: steps.tip.outputs.fix_line_tip == 'true'
         env:
-          BASE: ${{ github.event.before }}
+          BASE: HEAD^
         run: |
           if ! git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore \
             packages/paperclip-runner/{runner,rust-toolchain.toml,acpx-profiles.json,antigravity-distributions.json} \
@@ -138,11 +229,11 @@ jobs:
           target: runner-artifacts-runnerd
           platforms: &build-platforms linux/amd64
           cache-from: &cache-import |
-            type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache-runnerd
-            type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache
+            type=registry,ref=${{ steps.cache.outputs.from }}:buildcache-runnerd
+            type=registry,ref=${{ steps.cache.outputs.from }}:buildcache
           outputs: type=cacheonly
           provenance: false
-          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache-runnerd,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+          cache-to: type=registry,ref=${{ steps.cache.outputs.to }}:buildcache-runnerd,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
 
       - name: Build and push
         id: build
@@ -184,9 +275,9 @@ jobs:
           printf '::notice title=Fix-line image verified::%s %s\n' "$SOURCE_SHA" "$DIGEST"
 
       # Reuse the same builder and inputs after verification; export no release image.
-      # Push builds only: a dispatched branch never writes the shared cache.
+      # Fix-line tip builds only: a branch or older commit never writes the shared cache.
       - name: Export build cache
-        if: github.event_name == 'push'
+        if: steps.tip.outputs.fix_line_tip == 'true'
         uses: *build-action
         continue-on-error: true
         env: *cache-env
@@ -200,4 +291,4 @@ jobs:
           cache-from: *cache-import
           outputs: type=cacheonly
           provenance: false
-          cache-to: type=registry,ref=${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+          cache-to: type=registry,ref=${{ steps.cache.outputs.to }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true

@@ -28,13 +28,21 @@ export function getIssueRecentCommentsQueryOptions(queryClient: QueryClient, iss
       // saved cursor instead of dropping messages between two invalidations.
       let cursor = previous.latestCommentId;
       const incoming: IssueComment[] = [];
+      // Fork: withdrawn messages are gone, and with them the saved cursor and any number of rows before it. In a chat, any
+      // known row that the fresh window still holds joins the two: every later message is in that window. Reading from the
+      // start instead put a long chat's whole history on every open page. Only a chat's window is one unbroken stretch, and
+      // it names its oldest row. A task's holds a person's last message too, however old, and says nothing of what lies between.
+      const fresh = new Set(snapshot.comments.map((comment) => comment.id));
+      if (cursor && snapshot.oldestCommentId !== undefined && !fresh.has(cursor) && previous.comments.some((comment) => fresh.has(comment.id))) {
+        cursor = snapshot.latestCommentId;
+      }
       // Canceling queued input deletes its comment, including a saved cursor.
-      // Retry from an earlier observed row, then from the start if that row
-      // was also deleted. Never advance to the preview past unread replies.
-      const recoveryAnchors = [
-        previous.comments.findLast((comment) => comment.id !== cursor)?.id ?? null,
-        null,
-      ];
+      // Retry from an earlier observed row, then from the oldest one, then from
+      // the start if those rows were also deleted. Never advance to the preview
+      // past unread replies.
+      const earlier = previous.comments.findLast((comment) => comment.id !== cursor)?.id ?? null;
+      const oldest = previous.comments[0]?.id ?? null;
+      const recoveryAnchors = [...new Set([earlier, oldest === cursor ? null : oldest, null])];
       while (cursor !== snapshot.latestCommentId) {
         const page = await issuesApi.listComments(issueRef, {
           order: "asc",

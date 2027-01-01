@@ -2,6 +2,7 @@
 // Extends issue-create-assigned-pool.test.ts with a project-primary-workspace arm.
 // Real postgres.js / embedded Postgres / issueService; no product modifications.
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -106,8 +107,10 @@ describe("cold project workspace create with a one-connection pool", () => {
     // Identical fixture for W0 and W1: only create's projectId differs.
     await db.insert(projects).values({ id: projectId, companyId,
       name: "Workspace project", status: "in_progress" });
+    // A configured source (a path): since upstream #25212 (40dd8a3e5a) a project
+    // source with no path and no repository leaves a new task unbound.
     await db.insert(projectWorkspaces).values({ id: sourceId, companyId, projectId,
-      name: "PRIMARY workspace", isPrimary: true });
+      name: "PRIMARY workspace", isPrimary: true, cwd: tmpdir() });
     await db.insert(executionWorkspaces).values({ id: randomUUID(), companyId,
       projectId, projectWorkspaceId: sourceId, name: "Primary execution workspace",
       mode: "shared_workspace", strategyType: "project_primary", status: "active",

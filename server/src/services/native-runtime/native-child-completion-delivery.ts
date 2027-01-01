@@ -38,11 +38,10 @@ export async function recordChildTaskReads(db: Db, input: {
   })));
 }
 
-/** New child results belong to a fresh parent turn, including across a Done claim. */
-export async function hasPendingNativeChildCompletion(db: Db, input: NativeChildCompletionRecipient) {
-  const completedChildId = sql`coalesce(${agentWakeupRequests.payload}->>'completedChildIssueId',
-    ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'completedChildIssueId')`;
-  const [pending] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+type ParentScope = Pick<NativeChildCompletionRecipient, "companyId" | "issueId" | "agentId">;
+
+function pendingChildReport(input: ParentScope) {
+  return and(
     eq(agentWakeupRequests.companyId, input.companyId),
     eq(agentWakeupRequests.agentId, input.agentId),
     or(eq(agentWakeupRequests.reason, "issue_children_completed"),
@@ -55,6 +54,27 @@ export async function hasPendingNativeChildCompletion(db: Db, input: NativeChild
     inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
     sql`nullif(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'nativeChildCompletionDecisionId', '') is not null`,
+  );
+}
+
+/** Before a turn starts, even a report older than the proposed removal run
+ * still needs its own delivery. Don't count the run already editing the task. */
+export async function hasUnstartedChildReport(db: Db, input: ParentScope) {
+  const [report] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    pendingChildReport(input),
+    or(isNull(agentWakeupRequests.runId), sql`exists (select 1 from ${heartbeatRuns}
+      where ${heartbeatRuns.id} = ${agentWakeupRequests.runId} and ${heartbeatRuns.companyId} = ${input.companyId}
+        and ${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null)`),
+  )).limit(1);
+  return Boolean(report);
+}
+
+/** New child results belong to a fresh parent turn, including across a Done claim. */
+export async function hasPendingNativeChildCompletion(db: Db, input: NativeChildCompletionRecipient) {
+  const completedChildId = sql`coalesce(${agentWakeupRequests.payload}->>'completedChildIssueId',
+    ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'completedChildIssueId')`;
+  const [pending] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    pendingChildReport(input),
     or(isNull(agentWakeupRequests.runId), ne(agentWakeupRequests.runId, input.runId)),
     sql`${agentWakeupRequests.createdAt} >= coalesce((select ${heartbeatRuns.startedAt} from ${heartbeatRuns}
       where ${heartbeatRuns.id} = ${input.runId} and ${heartbeatRuns.companyId} = ${input.companyId}), '-infinity'::timestamptz)`,

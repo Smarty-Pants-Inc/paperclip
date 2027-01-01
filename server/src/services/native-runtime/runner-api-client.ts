@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
-import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
+import { PRIVATE_THREAD_RESPONSE_HEADER, runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { runnerApiOperation, type RunnerApiOperation } from "./runner-api-catalog.js";
 import { captureRunnerApiResponse, type RunnerApiResponseBody } from "./runner-api-response.js";
+import type { RunnerApiSavedAnswers, SavedAnswerPage } from "./runner-api-saved-answers.fork.js";
 import { RUNNER_API_CAPTURE_BUSY, RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseCleanupError, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 
 /** Request/upload bound only. Response capture has a separate streamed limit. */
@@ -52,12 +53,18 @@ export interface RunnerApiIo {
   fetch?: typeof fetch;
   /** Server-owned page size for the dedicated saved-result reader. */
   responseTextPageBytes?: number;
+  /** This run is offered download_artifact, so a reply may name it for a saved response. */
+  downloadArtifactOffered?: boolean;
+  /** Fork: what this run has saved. `caller` names who the latest authority check found the run to act for. */
+  savedAnswers?: { answers: RunnerApiSavedAnswers; caller(): string };
   /** Revalidate server-owned authority after asynchronous file preparation. */
   beforeDispatch?(): Promise<void>;
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
-  reserveResponseCapture?(wait?: RunnerApiCaptureWait): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
+  // Fork: completedBytes is the size of a completed tool's result, which waits for its place within bounds of its own.
+  reserveResponseCapture?(wait?: RunnerApiCaptureWait, completedBytes?: number): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
   readFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }>;
-  saveResponse(bytes: RunnerApiResponseBody, contentType: string): Promise<Record<string, unknown>>;
+  /** Retain evidence of an action that already happened, even under storage pressure. */
+  saveResponse(bytes: RunnerApiResponseBody, contentType: string, options?: { retain?: boolean }): Promise<Record<string, unknown>>;
 }
 
 export function validateRunnerApiCall(value: unknown, context: RunnerApiContext): { input: RunnerApiCall; operation: RunnerApiOperation } {
@@ -280,6 +287,27 @@ export function runnerApiPagination(headers: Headers) {
   };
 }
 
+/**
+ * One download replaces hundreds of pages, and each page is a nested call that counts toward the run's call limit.
+ * Null when this run cannot make that call from this very reply.
+ */
+function downloadGuidance(artifact: Record<string, unknown>, downloadArtifactOffered: boolean | undefined): string | null {
+  const { byteSize, sha256 } = artifact;
+  if (!downloadArtifactOffered || typeof sha256 !== "string" || typeof byteSize !== "number" || byteSize > RUNNER_API_MAX_BYTES) return null;
+  return "To read all of it, make one download_artifact call with this artifact's artifactId, byteSize and sha256, then read the file in the workspace.";
+}
+
+/** How to read text that this reply only previews. */
+function savedTextGuidance(artifact: Record<string, unknown>, downloadArtifactOffered: boolean | undefined, pages: string): string {
+  const download = downloadGuidance(artifact, downloadArtifactOffered);
+  return download ? `${download} Read pages only for one short part, or if the download is refused: ${pages}` : pages;
+}
+
+/** Fork: an agent must never take a page of a saved answer for the current state. */
+function savedPageGuidance(savedAt: string): string {
+  return `This page is from the response that this run saved at ${savedAt}, not from a new read. For the current state, read again with responseText: { offsetBytes: 0 }.`;
+}
+
 export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiContext, io: RunnerApiIo) {
   const inlineBytes = RUNNER_API_INLINE_BYTES;
   const { operation, input: validated } = validateRunnerApiCall(input, context);
@@ -287,6 +315,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   assertRunnerApiDispatchable(operation, validated, input);
   input = validated;
   const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
+  let privateThread = false;
   const url = runnerApiUrl(operation, input, context, io.apiUrl);
   if (!io.token) throw new Error("Paperclip run authentication is unavailable");
   const headers = new Headers({ Authorization: `Bearer ${io.token}`, "X-Paperclip-Run-Id": context.runId });
@@ -339,8 +368,11 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const controller = new AbortController();
   const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response?.ok === true
     ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
+  // The transport's own error code (ECONNREFUSED, UND_ERR_SOCKET) tells a refused connection from a cut one.
   const failure = (error: unknown) => {
-    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded." };
+    const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+    if (mutation) return { outcome: "unknown", guidance: "Inspect current state before retrying a mutation; it may already have succeeded.",
+      ...(typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? { transportError: code } : {}) };
     if (error instanceof RunnerApiResponseLimitError && error.code === RUNNER_API_CAPTURE_BUSY) {
       return { outcome: "read_failed", retryAfter: RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS, guidance: "Retry this read after the indicated delay or narrow the request." };
     }
@@ -354,24 +386,59 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   const saveResponse = async (body: RunnerApiResponseBody, type: string) => {
     // Small binary responses also create assets and need storage admission.
     settleCapture ??= await reserveCapture();
-    return io.saveResponse(body, type);
+    const artifact = await io.saveResponse(body, type, operation.method === "GET" ? undefined : { retain: true });
+    // Fork: later pages of this read come from the file, unless the run began to act for someone else meanwhile.
+    if (answerKey && answerKey === savedAnswerKey() && response?.status === 200 && !response.headers.has("content-range")) {
+      io.savedAnswers!.answers.remember(answerKey, artifact, response.headers);
+    }
+    return artifact;
   };
   await io.beforeDispatch?.();
+  // Fork: a later page of a read that this run has saved is a range of that file, not a new answer. The asset route
+  // checks this run's access for each page. A first page, or a file that cannot be used, is always a fresh read.
+  const savedAnswerKey = () => io.savedAnswers && operation.method === "GET" && !sensitiveResponse && !assetTextRange
+    ? io.savedAnswers.answers.key(io.savedAnswers.caller(), operation.operationId, url) : undefined;
+  let answerKey = savedAnswerKey();
+  let savedPage: SavedAnswerPage | undefined;
+  if (answerKey && textOffset > 0 && io.savedAnswers!.answers.has(answerKey)) {
+    savedPage = await io.savedAnswers!.answers.readPage(answerKey, textOffset, textLimit, (path, range, signal) =>
+      (io.fetch ?? fetch)(new URL(path, url.origin), { redirect: "manual", signal, headers: { ...Object.fromEntries(headers), Range: range } }));
+    // The page's own request can be the one that lets the run act for someone else.
+    await io.beforeDispatch?.();
+    if (savedAnswerKey() !== answerKey) savedPage = undefined;
+  }
+  if (answerKey && !savedPage) {
+    answerKey = savedAnswerKey()!;
+    io.savedAnswers!.answers.forget(answerKey);
+  }
   // Bound connection setup and stalled body reads, not the total download time.
   let timeout = setTimeout(() => controller.abort(), RUNNER_API_TIMEOUT_MS);
   try {
-    response = await (io.fetch ?? fetch)(url, { method: operation.method, headers, body, redirect: "manual", signal: controller.signal });
+    // Fork: a saved page carries the headers of the answer it was cut from.
+    response = savedPage ? savedPage.response : await (io.fetch ?? fetch)(url, { method: operation.method, headers, body, redirect: "manual", signal: controller.signal });
     clearTimeout(timeout);
-    if (sensitiveResponse) {
+    // Fork: known only from the answer, after the route has let this agent read the thread. See PRIVATE_THREAD_RESPONSE_HEADER.
+    privateThread = response.headers.get(PRIVATE_THREAD_RESPONSE_HEADER) === "true";
+    if (privateThread && input.saveResponse) {
+      await response.body?.cancel();
+      return { ok: false, status: response.status, operationId: operation.operationId, error: "private_thread_response_not_savable",
+        guidance: "This answer belongs to a person's private thread, so no file is made of it. Repeat the read without saving; page a long text with responseText." };
+    }
+    if (sensitiveResponse || (privateThread && !(assetTextRange && response.ok))) {
       timeout = setTimeout(() => controller.abort(), RUNNER_API_TIMEOUT_MS);
       bytes = await readBoundedResponse(response);
       await io.beforeDispatch?.();
+    } else if (savedPage) { // Fork
+      bytes = savedPage.bytes;
     } else if (assetTextRange && response.ok) {
       timeout = setTimeout(() => controller.abort(), RUNNER_API_TIMEOUT_MS);
       bytes = await readBoundedResponse(response, textLimit + 2);
     } else {
       captured = await captureRunnerApiResponse(response, inlineBytes, controller, RUNNER_API_TIMEOUT_MS, io.beforeDispatch, {
-        beforeSpill: async () => { settleCapture = await reserveCapture(); },
+        beforeSpill: async () => {
+          await io.beforeDispatch?.();
+          settleCapture = await reserveCapture();
+        },
       });
       // Read only the requested window (+ one UTF-8 lookahead byte) into memory.
       bytes = await captured.read(input.responseText && response.ok ? textOffset : 0,
@@ -397,10 +464,15 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     const uncertainty = { outcome: "unknown", guidance: "Inspect current state before retrying this mutation; it may already have succeeded." };
     const etag = input.responseText && response.ok ? response.headers.get("etag") : null;
     const pagination = response.ok ? runnerApiPagination(response.headers) : undefined;
-    const base = { ok: response.ok, status: response.status, operationId: operation.operationId, contentType: type, retryAfter: response.headers.get("retry-after"), ...(etag ? { etag } : {}), ...(pagination ? { pagination } : {}), ...(uncertain ? uncertainty : {}) };
+    const base = { ok: response.ok, status: response.status, operationId: operation.operationId, contentType: type, retryAfter: response.headers.get("retry-after"), ...(etag ? { etag } : {}), ...(pagination ? { pagination } : {}), ...(uncertain ? uncertainty : {}),
+      ...(savedPage ? { savedAt: savedPage.savedAt, guidance: savedPageGuidance(savedPage.savedAt) } : {}) }; // Fork
     if (response.status >= 300 && response.status < 400) return { ...base, ok: false, error: "api_redirect_not_followed" };
     let totalBytes = captured?.byteSize ?? bytes.length;
     let baseOffset = captured && response.ok ? textOffset : 0;
+    if (savedPage) { // Fork
+      baseOffset = savedPage.start;
+      totalBytes = savedPage.artifact.byteSize;
+    }
     if (assetTextRange && response.ok) {
       const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") ?? "");
       if (response.status === 200 && bytes.length === 0 && textOffset === 0) {
@@ -450,23 +522,41 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
         return { ...base, ok: false, error: "response_text_invalid_utf8" };
       }
       const nextOffset = baseOffset + end;
-      const artifact = captured && captured.byteSize > inlineBytes
+      // Fork: a saved page names the file it came from, as the first page did.
+      const artifact = savedPage ? savedPage.artifact : captured && captured.byteSize > inlineBytes
         ? await saveResponse(captured.body, type) : undefined;
-      return { ...base, data, ...(artifact ? { artifact, guidance: "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot." } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
+      return { ...base, data, ...(artifact ? { artifact, guidance: (savedPage ? `${savedPageGuidance(savedPage.savedAt)} ` : "") + savedTextGuidance(artifact, io.downloadArtifactOffered,
+        "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot.") } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
     }
     if (assetTextRange && response.ok && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
       // This content is already an authorized, stable asset. Return its existing
       // reference after a bounded preview; never download and duplicate it.
       const assetId = input.pathParams!.assetId;
       const sha256 = /^"([a-f0-9]{64})"$/.exec(response.headers.get("etag") ?? "")?.[1];
-      return { ...base, artifact: { artifactId: assetId, url: `/api/assets/${assetId}/content`, contentType: type, byteSize: totalBytes, ...(sha256 ? { sha256 } : {}) },
-        byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
-        guidance: "Read this asset with responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null." };
+      const artifact = { artifactId: assetId, url: `/api/assets/${assetId}/content`, contentType: type, byteSize: totalBytes, ...(sha256 ? { sha256 } : {}) };
+      const text = /json|^text\//i.test(type);
+      return { ...base, artifact, byteSize: totalBytes, preview: text ? bytes.subarray(0, 2000).toString("utf8") : null,
+        guidance: text ? savedTextGuidance(artifact, io.downloadArtifactOffered,
+          "Read this asset with responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null.")
+          : downloadGuidance(artifact, io.downloadArtifactOffered) ?? "This asset is not text, so responseText cannot read it." };
     }
     if (!totalBytes) return { ...base, data: null };
-    if (!sensitiveResponse && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
-      return { ...base, artifact: await saveResponse(captured?.body ?? bytes, type), byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
-        ...(/json|^text\//i.test(type) ? { guidance: "Read the saved artifact with GET /api/assets/{assetId}/content and responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null. Do not repeat a mutation to read its response." } : {}) };
+    if (privateThread) {
+      if (!/json|^text\//i.test(type)) {
+        return { ...base, ok: false, error: "private_thread_response_requires_text_content", byteSize: totalBytes,
+          guidance: "This file belongs to a person's private thread and no copy is made of it. Read the file itself: GET /api/assets/{assetId}/content with the attachment's assetId." };
+      }
+      // A write is not repeated to read its answer, so that one comes whole.
+      if (!mutation && totalBytes > inlineBytes) {
+        return { ...base, byteSize: totalBytes, truncated: true, preview: bytes.subarray(0, 2000).toString("utf8"),
+          guidance: "This answer belongs to a person's private thread, so it is not saved as a file. Repeat the same call with responseText: { offsetBytes: 0 } and continue with responseText.nextOffsetBytes until null, or narrow the query." };
+      }
+    }
+    if (!sensitiveResponse && !privateThread && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
+      const artifact = await saveResponse(captured?.body ?? bytes, type);
+      return { ...base, artifact, byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
+        ...(/json|^text\//i.test(type) ? { guidance: savedTextGuidance(artifact, io.downloadArtifactOffered,
+          "Read the saved artifact with GET /api/assets/{assetId}/content and responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null. Do not repeat a mutation to read its response.") } : {}) };
     }
     if (sensitiveResponse && !/json|^text\//i.test(type)) return { ...base, ok: false, error: "credential_response_requires_text_content" };
     const text = bytes.toString("utf8");

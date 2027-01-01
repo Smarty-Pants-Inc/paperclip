@@ -25,6 +25,11 @@ function plural(count: number, one: string, many: string) {
 }
 
 export function storedContentSummary(content: ToolConnectionStoredContent, appName: string): string {
+  if (content.contentDeletionDisabled) {
+    return content.deletion?.status === "pending"
+      ? "Waiting; deletion is switched off on this server."
+      : "Deletion is switched off on this server; nothing was removed.";
+  }
   const { toolCalls, approvals, appViews, runs } = content.stored;
   const parts = [
     toolCalls > 0 ? plural(toolCalls, "tool call", "tool calls") : null,
@@ -38,6 +43,7 @@ export function storedContentSummary(content: ToolConnectionStoredContent, appNa
 }
 
 export function storedContentStatus(content: ToolConnectionStoredContent): string | null {
+  if (content.contentDeletionDisabled) return null;
   const deletion = content.deletion;
   if (deletion?.status === "pending" && deletion.reason !== "requested") {
     return "Access to this app ended, so Paperclip is deleting this data automatically. It waits for runs that are still working, and keeps trying until every step succeeds.";
@@ -97,14 +103,17 @@ export function StoredContentDeletionDialog({
     refetchOnWindowFocus: false,
   });
   const [tracking, setTracking] = useState(false);
-  const watching = tracking || query.data?.deletion?.status === "pending";
+  const watching = !query.data?.contentDeletionDisabled && (tracking || query.data?.deletion?.status === "pending");
   const statusQuery = useQuery({
     queryKey: statusKey,
     queryFn: () => toolsApi.getStoredContentDeletion(connectionId),
     enabled: watching,
-    refetchInterval: (current) => current.state.data?.deletion?.status === "completed" ? false : 2_000,
+    refetchInterval: (current) => current.state.data?.contentDeletionDisabled || current.state.data?.deletion?.status === "completed" ? false : 2_000,
   });
-  const latest = statusQuery.data?.deletion ?? query.data?.deletion ?? null;
+  // A cached completion from a previous request must not mask a newly parked job.
+  const snapshot = statusQuery.dataUpdatedAt > query.dataUpdatedAt ? statusQuery.data : query.data;
+  const latest = snapshot?.deletion ?? null;
+  const disabled = snapshot?.contentDeletionDisabled;
   const refreshedFor = useRef<string | null>(null);
   useEffect(() => {
     if (!watching || latest?.status !== "completed" || refreshedFor.current === latest.id) return;
@@ -120,7 +129,9 @@ export function StoredContentDeletionDialog({
     },
     onError: (error) => pushToast({ title: "Couldn't delete the data", body: describeError(error).body, tone: "error" }),
   });
-  const content = query.data ? { ...query.data, deletion: latest } : undefined;
+  const content = query.data && query.isFetchedAfterMount
+    ? { ...query.data, deletion: latest, contentDeletionDisabled: disabled }
+    : undefined;
   const pending = deletion.isPending || latest?.status === "pending";
   const inProgress = content?.stored.runsInProgress ?? 0;
   const status = content ? storedContentStatus(content) : null;
@@ -137,7 +148,7 @@ export function StoredContentDeletionDialog({
         {query.error ? (
           <p role="alert" className="text-sm text-destructive">{describeError(query.error).body}</p>
         ) : null}
-        {content ? (
+        {content && !disabled ? (
           <div className="space-y-2 text-sm text-muted-foreground">
             <p>Whole transcripts are deleted, including other steps of those runs. Call times, sizes and outcomes stay in the activity history.</p>
             <p className="font-medium text-foreground">This does not remove anything your agents wrote into tasks, such as comments, documents and files. Delete or edit those yourself.</p>
@@ -154,8 +165,8 @@ export function StoredContentDeletionDialog({
           </p>
         ) : null}
         <AlertDialogFooter>
-          <AlertDialogCancel autoFocus>{pending ? "Close" : "Cancel"}</AlertDialogCancel>
-          {content ? (
+          <AlertDialogCancel autoFocus>{disabled || pending ? "Close" : "Cancel"}</AlertDialogCancel>
+          {content && !disabled ? (
             <AlertDialogAction
               className={buttonVariants({ variant: "destructive" })}
               disabled={pending || !content || query.isFetching}

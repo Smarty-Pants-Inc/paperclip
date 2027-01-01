@@ -191,6 +191,19 @@ export interface NativeRunSpanScope {
 }
 
 type NativeRunTraceSink = (event: AdapterRuntimeEvent) => Promise<void>;
+type NativeRunTraceBatchSink = (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
+
+const SPAN_BATCH_MAX_SIZE = 32;
+const SPAN_BATCH_FLUSH_INTERVAL_MS = 250;
+const SPAN_BATCH_MILESTONE_NAMES = new Set([
+  "task.prepare",
+  "runner.session.startup",
+  "task.time_to_first_agent_activity",
+  "task.time_to_first_token",
+  "completion.result_committed",
+  "agent.turn",
+  "task.settle",
+]);
 
 type SpanHandle = ReturnType<StartupTraceContextHandle["tracer"]["startSpan"]>;
 
@@ -211,23 +224,38 @@ const NOOP_SPAN: SpanHandle = {
 const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
+  // tool.execute phase totals (native-tool-trace.ts): numbers only.
+  "authorizeMs", "handlerMs", "receiptMs",
   "bytesTransferred",
+  "cacheHit",
+  "changedFields",
   "check",
   "inputBytes", "toolSchemaBytes", "toolCount", "contextReused", "tokenDataAvailable",
   "connectionOwner",
+  "detail",
+  "digestEntriesForCompany",
   "driver",
   "duration_ms",
   "eventKind",
+  "fastPathHit",
+  "fastPathMissReason",
   "harness",
   "identityPresent",
+  "lastInvalidatedAgoMs",
+  "lastInvalidatedBy",
   "lifecycleMode",
+  "method",
+  "missReason",
   "mode",
+  "observabilityMode",
   "outcome",
   "operation",
   "provider",
   "reason",
   "runtime",
+  "skipReason",
   "stateSource",
+  "stored",
   "strategy",
   "target",
 ]);
@@ -277,8 +305,9 @@ export function createNativeRunTrace(input: {
   runId: string;
   startedAtMs?: number;
   onEvent?: NativeRunTraceSink;
-  /** Receives only spans explicitly marked deferRunLog, in completion order. */
-  onDeferredSpanEvents?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
+  /** Fork: the S3 run journal's sink for single completed spans (falls back to onEvent). */
+  onSpanEvent?: NativeRunTraceSink;
+  onEventBatch?: NativeRunTraceBatchSink;
   traceContext?: StartupTraceContextHandle;
   /** Called once when the trace finishes. */
   onFinish?: () => void;
@@ -297,7 +326,8 @@ export function createNativeRunTrace(input: {
   const asAttempt = captureRunAttemptScope();
   const inAttempt = <T,>(sink: ((value: T) => Promise<void>) | undefined) =>
     sink && ((value: T) => asAttempt(() => sink(value)));
-  input = { ...input, onEvent: inAttempt(input.onEvent), onDeferredSpanEvents: inAttempt(input.onDeferredSpanEvents) };
+  input = { ...input, onEvent: inAttempt(input.onEvent), onSpanEvent: inAttempt(input.onSpanEvent),
+    onEventBatch: inAttempt(input.onEventBatch) };
   const tracing =
     input.traceContext ?? getStartupTraceContext("paperclip.native-runner");
   const traceStartedAtMs = finiteMs(input.startedAtMs ?? Date.now());
@@ -428,7 +458,9 @@ export function createNativeRunTrace(input: {
     }
   };
 
-  const completedSpanEvent = (span: NativeRunHistoricalSpan): AdapterRuntimeEvent => {
+  const buildCompletedSpanEvent = (
+    span: NativeRunHistoricalSpan,
+  ): AdapterRuntimeEvent => {
     const startedAtMs = finiteMs(span.startedAtMs);
     const endedAtMs = Math.max(startedAtMs, finiteMs(span.endedAtMs));
     const durationMs = endedAtMs - startedAtMs;
@@ -457,11 +489,32 @@ export function createNativeRunTrace(input: {
     };
   };
 
-  const emitCompletedSpanEvent = async (span: NativeRunHistoricalSpan): Promise<void> => {
+  const emitCompletedSpanEvent = async (
+    span: NativeRunHistoricalSpan,
+  ): Promise<void> => {
     try {
-      await input.onEvent?.(completedSpanEvent(span));
+      await (input.onSpanEvent ?? input.onEvent)?.(buildCompletedSpanEvent(span));
     } catch {
-      // A diagnostic sink failure must not fail the task.
+    }
+  };
+
+  const emitCompletedSpanEvents = async (
+    spans: readonly NativeRunHistoricalSpan[],
+  ): Promise<void> => {
+    if (spans.length === 0) return;
+    if (spans.length === 1) {
+      await emitCompletedSpanEvent(spans[0]!);
+      return;
+    }
+    if (input.onEventBatch) {
+      try {
+        await input.onEventBatch(spans.map(buildCompletedSpanEvent));
+      } catch {
+      }
+      return;
+    }
+    for (const span of spans) {
+      await emitCompletedSpanEvent(span);
     }
   };
 
@@ -581,8 +634,23 @@ export function createNativeRunTrace(input: {
         outcome,
         attributes: state.attributes,
       };
-      if (options.deferRunLog) deferRunLogRow(completed);
-      else await emitCompletedSpanEvent(completed);
+      if (options.deferRunLog) {
+        deferRunLogRow(completed);
+      } else if (input.onEventBatch && !SPAN_BATCH_MILESTONE_NAMES.has(state.name)) {
+        if (!ended) deferRunLogRow(completed);
+        else await emitCompletedSpanEvent(completed);
+      } else if (input.onEventBatch && pendingRunLogSpans.length > 0) {
+        pendingRunLogSpans.push(completed);
+        drainRunLogSpans();
+        await runLogRows;
+      } else {
+        if (pendingRunLogSpans.length > 0) {
+          drainRunLogSpans();
+        }
+        const written = runLogRows.then(() => emitCompletedSpanEvent(completed));
+        runLogRows = written;
+        await written;
+      }
     }
     checkSpanBudget(state.name, state.startedAtMs, endedAtMs);
   };
@@ -593,9 +661,10 @@ export function createNativeRunTrace(input: {
     runtimeParentScope = state;
   };
 
-  const run = <T>(scope: NativeRunSpanScope, fn: () => T): T => {
-    const state = scopeState(scope);
-    const dynamicContext = new Proxy<Record<PropertyKey, unknown>>(
+  // A pooled socket can keep this proxy as its async parent after the run ends.
+  // Build the handler outside run so it cannot share a closure context with fn.
+  const makeDynamicContext = (state: NativeRunSpanScopeState) =>
+    new Proxy<Record<PropertyKey, unknown>>(
       {},
       {
         get(_target, property) {
@@ -617,6 +686,10 @@ export function createNativeRunTrace(input: {
         },
       },
     );
+
+  const run = <T>(scope: NativeRunSpanScope, fn: () => T): T => {
+    const state = scopeState(scope);
+    const dynamicContext = makeDynamicContext(state);
     return scopeStorage.run(state, () =>
       runWithRuntimeParent(dynamicContext, fn),
     );
@@ -678,53 +751,81 @@ export function createNativeRunTrace(input: {
     pendingDiagnostics.add(pending);
   };
 
-  const onDeferredSpanEvents = input.onDeferredSpanEvents;
-  let deferredSpans: NativeRunHistoricalSpan[] = [];
-  let deferredSpanDrainScheduled = false;
+  const pendingRunLogSpans: NativeRunHistoricalSpan[] = [];
   let runLogRows: Promise<void> = Promise.resolve();
-  const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
-    if (ended) return;
-    if (onDeferredSpanEvents) {
-      deferredSpans.push(span);
-      if (!deferredSpanDrainScheduled) {
-        deferredSpanDrainScheduled = true;
-        // Register the whole drain with finish. The first snapshot is taken
-        // in defer's microtask; later snapshots include rows queued during
-        // an in-flight append, including reentrant defers from the sink.
-        defer(async () => {
-          try {
-            while (deferredSpans.length > 0) {
-              const batch = deferredSpans;
-              deferredSpans = [];
-              try {
-                await onDeferredSpanEvents(batch.map(completedSpanEvent));
-              } catch {
-                // Do not retry a possibly committed batch or skip later rows.
-              }
-            }
-          } finally {
-            deferredSpanDrainScheduled = false;
-          }
-        });
-      }
+  let scheduledRunLogFlush: ReturnType<typeof setImmediate> | null = null;
+  let scheduledRunLogTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushDeferredPromise: Promise<void> | null = null;
+  let resolveFlushDeferred: (() => void) | null = null;
+
+  const clearScheduledRunLogFlush = (): void => {
+    if (scheduledRunLogFlush !== null) {
+      clearImmediate(scheduledRunLogFlush);
+      scheduledRunLogFlush = null;
+    }
+    if (scheduledRunLogTimer !== null) {
+      clearTimeout(scheduledRunLogTimer);
+      scheduledRunLogTimer = null;
+    }
+  };
+
+  const drainRunLogSpans = (): void => {
+    clearScheduledRunLogFlush();
+    const resolveWaiter = resolveFlushDeferred;
+    flushDeferredPromise = null;
+    resolveFlushDeferred = null;
+    if (pendingRunLogSpans.length === 0) {
+      resolveWaiter?.();
       return;
     }
-    // Without a batch sink, keep the original one-at-a-time emission order.
-    const written = runLogRows.then(() => emitCompletedSpanEvent(span));
+    const batch = pendingRunLogSpans.splice(0);
+    const written = runLogRows.then(() => emitCompletedSpanEvents(batch));
     runLogRows = written;
     defer(() => written);
+    void written.finally(() => resolveWaiter?.());
+  };
+
+  const deferRunLogRow = (span: NativeRunHistoricalSpan): void => {
+    if (ended) return;
+    pendingRunLogSpans.push(span);
+    if (pendingRunLogSpans.length >= SPAN_BATCH_MAX_SIZE) {
+      drainRunLogSpans();
+      return;
+    }
+    if (scheduledRunLogFlush === null && scheduledRunLogTimer === null) {
+      if (!flushDeferredPromise) {
+        flushDeferredPromise = new Promise<void>((resolve) => {
+          resolveFlushDeferred = resolve;
+        });
+        const waiter = flushDeferredPromise;
+        defer(() => waiter);
+      }
+      if (input.onEventBatch) {
+        scheduledRunLogTimer = setTimeout(drainRunLogSpans, SPAN_BATCH_FLUSH_INTERVAL_MS);
+        scheduledRunLogTimer.unref?.();
+      } else {
+        scheduledRunLogFlush = setImmediate(drainRunLogSpans);
+      }
+    }
   };
 
   const finish = async (outcome: NativeRunSpanOutcome): Promise<void> => {
     if (ended) return;
-    try { input.onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
-    // Settled diagnostics can defer more (a budget breach after a deferred
-    // measurement), so drain until none remain. Judge restart recovery after
-    // the first drain, so a deferred provider span is counted, then drain its
-    // breach report.
-    while (pendingDiagnostics.size > 0) await Promise.all([...pendingDiagnostics]);
+    // Long-lived handles can retain the trace. Detach the executor callback before calling it, including on reentry.
+    const onFinish = input.onFinish;
+    input = { ...input, onFinish: undefined };
+    try { onFinish?.(); } catch { /* Diagnostics cannot change runner control flow. */ }
+    drainRunLogSpans();
+    while (pendingDiagnostics.size > 0) {
+      await Promise.all([...pendingDiagnostics]);
+      drainRunLogSpans();
+    }
     judgeRestartRecovery();
-    while (pendingDiagnostics.size > 0) await Promise.all([...pendingDiagnostics]);
+    drainRunLogSpans();
+    while (pendingDiagnostics.size > 0) {
+      await Promise.all([...pendingDiagnostics]);
+      drainRunLogSpans();
+    }
     if (ended) return;
     ended = true;
     const endedAtMs = Date.now();
@@ -796,7 +897,10 @@ export function createNativeRunTrace(input: {
     checkRestartRecovery,
     /** Judge a pending restart-recovery check now (the controller is detaching
      * this run for another restart and will not finish the trace). */
-    flushRestartRecovery: () => judgeRestartRecovery(),
+    flushRestartRecovery: () => {
+      judgeRestartRecovery();
+      drainRunLogSpans();
+    },
     start,
     annotate,
     activate,
@@ -806,6 +910,8 @@ export function createNativeRunTrace(input: {
     measure,
     defer,
     finish,
+    /** Deferred timing rows are closed. Finishing open spans can still use the regular sinks. */
+    get finished(): boolean { return ended; },
   };
 }
 

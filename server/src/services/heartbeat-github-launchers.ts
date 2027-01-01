@@ -4,6 +4,11 @@ import { cleanupGitHubOperationLaunchers, prepareGitHubOperationLaunchers } from
 
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
 
+// Anonymous launchers are reused only through the launcher receipt, which the guest verifies for the
+// current live Runner on each turn (prepareGitHubOperationLaunchers' warmProcess check). An unverified
+// controller-side copy could hand a restarted Runner or changed workspace paths that no longer hold them.
+export function clearAnonymousSandboxGitHubLauncherCacheForTests(): void {}
+
 export async function prepareHeartbeatGitHubLaunchers(
   input: LauncherInput & {
     native: boolean;
@@ -45,8 +50,10 @@ export async function prepareHeartbeatGitHubLaunchers(
     token: anonymous ? "" : input.createBrokerToken(),
   });
   try {
+    // Fork (c7762140): a live warm Runner process verifies its launcher receipt in the guest; anything else stages.
+    const stagedEnv = await prepareLaunchers({ ...location, cwd: input.cwd, env, ...(anonymous ? { anonymous: true, warmProcess: input.warmProcess } : {}) });
     return {
-      env: await prepareLaunchers({ ...location, cwd: input.cwd, env, ...(anonymous ? { anonymous: true, warmProcess: input.warmProcess } : {}) }),
+      env: stagedEnv,
       cleanupLocation: anonymous ? null : location,
     };
   } catch (error) {
