@@ -1,3 +1,5 @@
+import { canonicalJson, nativeSessionKey, nativeSessionScopeKey, nativeSessionWorkspaceScope, runnerStateScopeDigest } from "./native-session-scope.js";
+export { nativeSessionScopeDigest, nativeSessionWorkspaceScope } from "./native-session-scope.js";
 import { endRunSandboxUse } from "../run-sandbox-use.fork.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier, appliedRunnerEventIds, recordRunnerJournalGap } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
@@ -4659,92 +4661,6 @@ export function nativeSessionScopeDigestIsBusy(digest: string): boolean {
   );
 }
 
-function nativeSessionKey(execution: NativeExecutionInput): string {
-  return (
-    execution.session.normalizedSessionId ??
-    `session-${execution.binding.runId}`
-  );
-}
-
-export function nativeSessionWorkspaceScope(execution: { binding: Pick<NativeExecutionInput["binding"], "runId" | "executionWorkspaceId">; workspace: NativeExecutionInput["workspace"] }) {
-  if ("access" in execution.workspace) return { kind: "none" as const };
-  // Projectless local runs use the heartbeat run id as a durable placeholder
-  // rather than fabricating an execution_workspaces row. Do not let that
-  // per-run placeholder break continuity for the same provider session; the
-  // immutable workspace descriptor is the stable identity in that case.
-  const transientWorkspace =
-    execution.binding.executionWorkspaceId === execution.binding.runId;
-  return transientWorkspace
-    ? {
-        kind: "transient" as const,
-        cwd: execution.workspace.cwd,
-        repoUrl: execution.workspace.repoUrl,
-        repoRef: execution.workspace.repoRef,
-        branchName: execution.workspace.branchName,
-      }
-    : {
-        kind: "managed" as const,
-        executionWorkspaceId: execution.binding.executionWorkspaceId,
-      };
-}
-
-function nativeProviderSessionScope(execution: NativeExecutionInput) {
-  switch (execution.provider.kind) {
-    case "muse":
-    case "grok_bot":
-    case "openai_dot": return { kind: execution.provider.kind, bindingId: execution.provider.binding.bindingId, generation: execution.provider.binding.bindingGeneration };
-    case "claude_managed":
-      return {
-        kind: execution.provider.kind,
-        profileId: execution.provider.managedProfile.profileId,
-      };
-    case "aws_agentcore":
-      return {
-        kind: execution.provider.kind,
-        profileId: execution.provider.agentCoreProfile.profileId,
-      };
-    case "azure_foundry":
-      return {
-        kind: execution.provider.kind,
-        profileId: execution.provider.azureFoundryProfile.profileId,
-        protocol: execution.provider.azureFoundryProfile.protocol,
-      };
-    case "acpx":
-      return {
-        kind: execution.provider.kind,
-        agent: execution.provider.agent,
-        profile: execution.provider.profile,
-      };
-    case "codex":
-    case "pi_rpc":
-    case "opencode":
-      // These local providers have no separate persisted profile id. Company,
-      // agent, and workspace bind their credential/session context; mutable
-      // model and permission settings remain in nativeSessionConfigDigest so
-      // they rotate an incompatible warm session within the same scope.
-      return { kind: execution.provider.kind };
-  }
-}
-
-function nativeSessionScopeKey(execution: NativeExecutionInput): string {
-  return canonicalJson({
-    schema: "paperclip.native-session-scope.v2",
-    companyId: execution.binding.companyId,
-    agentId: execution.binding.agentId,
-    workspace: nativeSessionWorkspaceScope(execution),
-    provider: {
-      driverKind: execution.session.driverKind,
-      identity: nativeProviderSessionScope(execution),
-    },
-    normalizedSessionId: nativeSessionKey(execution),
-  });
-}
-
-/** Fork: under this digest the store keeps the saves of this conversation. */
-export function nativeSessionScopeDigest(execution: NativeExecutionInput): string {
-  return createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
-}
-
 function nativeGitHubLauncherKey(execution: NativeExecutionInput): string {
   return canonicalJson({
     schema: "paperclip.native-github-launcher.v1",
@@ -4964,13 +4880,7 @@ export function scopedRunnerdStateRoot(execution: NativeExecutionInput): string 
   // The pending Antigravity candidate owns a fresh per-turn daemon. Its native
   // conversation is stored separately and may load under each new run's grant.
   // A qualified release keeps the ordinary per-session scope.
-  const scope = antigravityUsesRunScopedState(execution)
-    ? JSON.stringify([nativeSessionScopeKey(execution), execution.binding.runId])
-    : nativeSessionScopeKey(execution);
-  return resolve(
-    runnerdStateBase(),
-    createHash("sha256").update(scope).digest("hex"),
-  );
+  return resolve(runnerdStateBase(), runnerStateScopeDigest(execution, antigravityUsesRunScopedState(execution)));
 }
 
 function scrubRunnerdQuarantineLaunchState(root: string): void {
@@ -12340,36 +12250,6 @@ export function remoteHarnessBackupExcludeEntries(
     ];
   }
   return directory.excludeEntries;
-}
-
-function canonicalJson(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    let out = "[";
-    for (let index = 0; index < value.length; index += 1) {
-      if (index > 0) out += ",";
-      if (index in value) out += canonicalJson(value[index]);
-    }
-    return `${out}]`;
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record);
-    for (let index = 1; index < keys.length; index += 1) {
-      if (keys[index - 1]!.localeCompare(keys[index]!) > 0) {
-        keys.sort((left, right) => left.localeCompare(right));
-        break;
-      }
-    }
-    let out = "{";
-    for (let index = 0; index < keys.length; index += 1) {
-      const key = keys[index]!;
-      if (index > 0) out += ",";
-      out += `${JSON.stringify(key)}:${canonicalJson(record[key])}`;
-    }
-    return `${out}}`;
-  }
-  return JSON.stringify(value) ?? "null";
 }
 
 export const nativeSessionCanonicalJson = canonicalJson;
