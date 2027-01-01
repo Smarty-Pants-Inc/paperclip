@@ -62,6 +62,7 @@ import {
   findUnreachableManagedGitHubTarget,
   githubAccessError,
   githubAccessErrorInstructions,
+  githubRateLimitInstructions,
   isGitHubAccessErrorCode,
   suspendedManagedGitHubOwner,
   type GitHubAccessSnapshot,
@@ -11150,7 +11151,7 @@ export function createToolGatewayService(
                 : undefined,
               suspendedOwner ? { suspendedOwner } : undefined,
             )
-          : undefined;
+          : result.data.isError ? githubRateLimitInstructions(sourceTemplateKey, result.content) : undefined;
         await markCallHealth(
           "ok",
           "Remote MCP server responded to tools/call.",

@@ -244,6 +244,27 @@ export function githubAccessError(
   return { errorCode: GITHUB_ACCESS_DENIED_ERROR_CODE };
 }
 
+/** Trusted, server-authored next steps after GitHub refused a call because of a
+ * rate limit. GitHub's hosted tool server passes on the refusal without the
+ * time of the reset, so an agent repeats the call at once or drops it. The
+ * limits are GitHub's documented ones: searches count per minute, everything
+ * else per hour. Returns undefined when GitHub named the reset itself. Never
+ * echoes provider text. */
+export function githubRateLimitInstructions(sourceTemplateKey: unknown, message: unknown): string | undefined {
+  if (sourceTemplateKey !== "github" || typeof message !== "string") return undefined;
+  const text = message.slice(0, 4000);
+  if (/\b(?:403|429)\s+You have exceeded a secondary rate limit\b/i.test(text)) {
+    return "GitHub refused this call because too many calls came at once through this connection. Make no GitHub calls for a few minutes, then send the refused ones again, one after the other. A refused call says nothing about what is on GitHub.";
+  }
+  if (!/\b(?:403|429)\s+API rate limit (?:already )?exceeded\b/i.test(text) || /\brate reset in \d/i.test(text)) return undefined;
+  const search = /\bhttps:\/\/api\.github\.com\/search\/([a-z]+)(\?\S*)?/i.exec(text);
+  if (search) {
+    const perMinute = search[1]!.toLowerCase() === "code" || /[?&]search_type=(?:semantic|hybrid)\b/i.test(search[2] ?? "") ? 10 : 30;
+    return `GitHub refused this search because the limit for this minute is used up. It allows ${perMinute} searches of this kind a minute, shared by everyone who uses this connection. Wait one minute, then send the refused searches again, at most ${perMinute} a minute. A refused search does not mean that nothing was found.`;
+  }
+  return "GitHub refused this call because the limit for this hour is used up. Everyone who uses this connection shares it, and it starts anew within the hour. Do not repeat the call before then. A refused call says nothing about what is on GitHub.";
+}
+
 /** Upgrade already saved tool errors using verified connection identity. Retain
  * the stored error and decision, including both legacy invocation error codes. */
 export function projectGitHubActionResult(sourceTemplateKey: unknown, result: RequestConfirmationResult | null | undefined): RequestConfirmationResult | null | undefined {
