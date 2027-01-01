@@ -33,6 +33,7 @@ import { pendingFailedWriterCapture } from "./native-runtime/native-failed-works
 import { readFreshContinuationReadiness, runRefusedBackup } from "./fresh-continuation-fallback.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
+import { failedRunWorkspaceHoldRefusesStart } from "./remote-workspace-writer-hold.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -499,11 +500,14 @@ export async function canSelectFreshWorkspace(input: {
 
 /** Fork: a start that ended before the task's saved folder was its own: the store or the sandbox provider refused, say. A start records
  * the folder and marks it dirty in one step, before anything can change it. Without that record nothing of it is in the folder, and
- * there is nothing to keep apart from it. */
+ * there is nothing to keep apart from it.
+ * Not a start that was refused because another run holds the folder, as long as that is so: its Retry would be refused there as well, at
+ * every press. Once the hold is over, the saved files are the right ones again. */
 async function endedBeforeItsFolder(db: Db, source: typeof heartbeatRuns.$inferSelect, issueId: string) {
   const recovery = source.resultJson?.executionRecovery as Record<string, unknown> | undefined, profile = source.runnerProfileJson;
   if (source.runtimeMode !== "legacy" || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false
-    || profile?.adapterDispatch == null || profile.remoteWorkspace != null || profile.nativeWorkspaceSync != null) return false;
+    || profile?.adapterDispatch == null || profile.remoteWorkspace != null || profile.nativeWorkspaceSync != null
+    || await failedRunWorkspaceHoldRefusesStart(db, source)) return false;
   const [bound] = await db.select({ metadata: executionWorkspaces.metadata }).from(issues).innerJoin(executionWorkspaces, and(
     eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
     .where(and(eq(issues.companyId, source.companyId), eq(issues.id, issueId)));
@@ -975,7 +979,9 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
           source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false)) return false;
       const [old, other] = await tx.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, previous))).limit(2);
-      if (!old || other || old.issueId !== issueId || (!setup && old.providerLeaseId === lease.providerLeaseId) || !hasRemoteTerminationReceipt(old)) return false;
+      // Setup that was refused before it got a box, because its folder was held say, has none to prove stopped.
+      const neverHadBox = !old && setup && source.mode === "legacy";
+      if (!neverHadBox && (!old || other || old.issueId !== issueId || (!setup && old.providerLeaseId === lease.providerLeaseId) || !hasRemoteTerminationReceipt(old))) return false;
     } else if (retired.length !== 1) return false;
     const writer = await preTurnRetrySession(tx, binding, true);
     if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;
