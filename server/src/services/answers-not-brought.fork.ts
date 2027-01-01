@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
-import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { HANDED_ON_FOR, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
@@ -44,9 +44,9 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
       and(inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation"]),
         inArray(issueThreadInteractions.status, ["accepted", "rejected"]))),
     sql`${issueThreadInteractions.payload}->'toolAction' is null`,
-    // One whose second start waits in line comes with that (fallen-card-answer.fork.ts, answersOnTheWay).
+    // One whose second start waits in line comes with that, and so does one that came along with the task (fallen-card-answer.fork.ts, answersOnTheWay).
     sql`not exists (select 1 from ${agentWakeupRequests} again where again.company_id = ${input.companyId} and again.idempotency_key = 'question-response:' || ${issueThreadInteractions.id}::text
-      and again.status = 'deferred_issue_execution' and again.run_id is null and again.payload ? 'answerRetryOfRunId')`,
+      and again.status = 'deferred_issue_execution' and again.run_id is null and (again.payload ? 'answerRetryOfRunId' or again.payload ? ${HANDED_ON_FOR}::text))`,
     sql`not exists (select 1 from issue_comments boundary where boundary.company_id = ${issues.companyId} and boundary.id = ${issues.conversationBoundaryCommentId}
       and boundary.created_at >= ${issueThreadInteractions.createdAt})`)).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id);
   return { cardIds: cards.map(card => card.id), messageIds: messages.size ? await unansweredHandedInputs(db, input.companyId, input.issueId, [...messages]) : [] };

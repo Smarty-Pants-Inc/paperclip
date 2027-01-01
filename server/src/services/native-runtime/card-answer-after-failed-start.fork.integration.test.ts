@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companyMemberships, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -41,11 +41,11 @@ describeEmbeddedPostgres("a card answer whose own start failed", () => {
         if (deliver) await questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat }).deliver(card.id);
         return card.id;
       },
-      say: async (person: string, body: string) => {
+      say: async (person: string, body: string, agentId = t.agentId) => {
         // As the board's own route: a person's words open a finished task again.
         await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.id, t.issueId), eq(issues.status, "done")));
         const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body }).returning();
-        await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+        await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
           requestedByActorId: person, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
           contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
       },
@@ -61,6 +61,14 @@ describeEmbeddedPostgres("a card answer whose own start failed", () => {
       },
       /** The runs after the one that asked: how each ended, and for whom. */
       later: async () => (await t.runs()).slice(1).map(run => [run.status, run.responsibleUserId === ben ? "Ben" : "Ada"]),
+      /** Each turn after the one that asked, whichever agent had it: for whom it worked, and whether the model read the answer in it. */
+      turns: async () => {
+        const runs = await t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.status, "succeeded"),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${t.issueId}`)).orderBy(asc(heartbeatRuns.startedAt));
+        const texts = (await t.inputs()).slice(1), later = runs.filter(run => run.id !== t.first.id);
+        expect(texts).toHaveLength(later.length);
+        return later.map((run, i) => `${run.responsibleUserId === ben ? "Ben" : "Ada"}${texts[i]!.includes(word) ? ": answer" : ""}`);
+      },
       /** For each turn after the one that asked: did the model read the answer in it? */
       heard: async () => (await t.inputs()).slice(1).map(text => text.includes(word)),
       delivery: async () => (await t.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id)))[0]!,
@@ -264,5 +272,116 @@ describeEmbeddedPostgres("a card answer whose own start failed", () => {
     await change(t, { assigneeAgentId: t.agentId, assigneeUserId: null });
     await t.settle();
     expect((await t.heard()).filter(Boolean)).toHaveLength(1);
+  }, 240_000);
+
+  // Parked first, and then given to another agent: the answer goes along, and stays hers.
+  async function parked(falls: number) {
+    const t = await inLine(falls), second = await anotherAgent(t);
+    await change(t, { status: "backlog" });
+    t.free();
+    await t.settle();
+    return { ...t, second };
+  }
+
+  realProcessIt.each([0, 1])("parked after %i failed starts, and a colleague gives it to another agent with a message: her answer has a turn of its own, in her name", async falls => {
+    const t = await parked(falls);
+    await change(t, { assigneeAgentId: t.second, status: "in_progress", comment: "Ben asks something else" }, t.ben);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ben", "Ada: answer"]);
+    expect((await t.delivery()).status).toBe("delivered");
+    await t.say(t.ada, "And one more thing", t.second);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ben", "Ada: answer", "Ada"]);
+  }, 240_000);
+
+  realProcessIt("parked, given to another agent by her, and a colleague takes it up with a message: the same", async () => {
+    const t = await parked(0);
+    await change(t, { assigneeAgentId: t.second });
+    await t.settle();
+    expect(await t.turns(), "a parked task rests").toEqual([]);
+    await change(t, { status: "in_progress", comment: "Ben asks something else" }, t.ben);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ben", "Ada: answer"]);
+  }, 240_000);
+
+  realProcessIt.each([0, 1])("parked after %i failed starts, given to another agent and taken up by her: he gets the answer without another word, once", async falls => {
+    const t = await parked(falls);
+    await change(t, { assigneeAgentId: t.second });
+    await t.settle();
+    await change(t, { status: "in_progress" });
+    await t.settle();
+    expect((await t.turns()).filter(turn => turn.endsWith("answer"))).toEqual(["Ada: answer"]);
+  }, 240_000);
+
+  realProcessIt.each([0, 1])("parked after %i failed starts, taken over by her and given back: the agent gets the answer without another word, once", async falls => {
+    const t = await parked(falls);
+    await change(t, { assigneeAgentId: null, assigneeUserId: t.ada, status: "in_progress" });
+    await t.settle();
+    expect(await t.turns(), "it's hers").toEqual([]);
+    await change(t, { assigneeAgentId: t.agentId, assigneeUserId: null });
+    await t.settle();
+    expect((await t.turns()).filter(turn => turn.endsWith("answer"))).toEqual(["Ada: answer"]);
+  }, 240_000);
+
+  realProcessIt("parked, and given on twice before a colleague takes it up: the answer is still hers, and comes once", async () => {
+    const t = await parked(0), third = await anotherAgent(t);
+    await change(t, { assigneeAgentId: t.second });
+    await t.settle();
+    await change(t, { assigneeAgentId: third });
+    await t.settle();
+    await change(t, { status: "in_progress", comment: "Ben asks something else" }, t.ben);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ben", "Ada: answer"]);
+  }, 240_000);
+
+  /** The answer went along to another agent. His first turn is over, and the answer's start waits in line there when she parks the task. */
+  async function parkedAtTheSecond() {
+    const t = await inLine(0), second = await anotherAgent(t);
+    await change(t, { assigneeAgentId: second });
+    t.edits.holdClaim = false;
+    t.edits.beforeDispatch = async () => { t.edits.holdClaim = true; };
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ada"]);
+    await change(t, { status: "backlog" });
+    t.free();
+    await t.settle();
+    expect(await t.turns(), "a parked task rests").toEqual(["Ada"]);
+    return { ...t, second };
+  }
+
+  realProcessIt("given to another agent and parked there: her next turn has the answer, once", async () => {
+    const t = await parkedAtTheSecond();
+    await change(t, { status: "in_progress" });
+    await t.settle();
+    expect((await t.turns()).filter(turn => turn.endsWith("answer"))).toEqual(["Ada: answer"]);
+    expect((await t.delivery()).status).toBe("delivered");
+  }, 240_000);
+
+  realProcessIt("given to another agent and parked there, and a colleague takes it up with a message: his turn isn't given the answer, and her next message brings it", async () => {
+    const t = await parkedAtTheSecond();
+    await change(t, { status: "in_progress", comment: "Ben asks something else" }, t.ben);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ada", "Ben"]);
+    await t.say(t.ada, "Go on, please", t.second);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ada", "Ben", "Ada: answer"]);
+  }, 240_000);
+
+  realProcessIt("given to another agent and parked there, and a colleague gives it to a third: her answer has a turn of its own, in her name", async () => {
+    const t = await parkedAtTheSecond(), third = await anotherAgent(t);
+    await change(t, { assigneeAgentId: third, status: "in_progress", comment: "Ben asks something else" }, t.ben);
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ada", "Ben", "Ada: answer"]);
+  }, 240_000);
+
+  realProcessIt("parked, taken up, and given to another agent after the turn that had the answer: nothing goes along a second time", async () => {
+    const t = await parked(0);
+    await change(t, { status: "in_progress" });
+    await t.settle();
+    expect(await t.turns()).toEqual(["Ada: answer"]);
+    await change(t, { assigneeAgentId: t.second, status: "in_progress" });
+    await t.settle();
+    expect(await t.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, t.second),
+      sql`${heartbeatRuns.contextSnapshot} ? 'interactionId'`))).toEqual([]);
   }, 240_000);
 });
