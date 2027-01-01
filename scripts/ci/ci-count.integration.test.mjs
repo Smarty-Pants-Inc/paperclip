@@ -268,7 +268,7 @@ probe('one shard twice cannot replace the other', [...fullLanes, own, ...Array(2
 probe('suite failure before any case ran', [planned(list([one])), lane(` ❯ ${one} (15 tests | 15 skipped)`), own, shard], []);
 test('changed files disabled by the trusted CI test rule or base lists do not need results', () => {
   const files = ['server/src/modules/wake-queue/application/fresh-issue-run.test.ts',
-    'packages/adapter-utils/src/execution-target.fork.test.ts', 'ui/src/App.deep-link-routing.test.tsx'];
+    'packages/adapter-utils/src/execution-phase.test.ts', 'ui/src/App.deep-link-routing.test.tsx'];
   const result = run([planned(list([files[0]])), own, shard], {}, files);
   assert.equal(result.state, 'success');
   assert.equal(result.server.chosen, 0);
