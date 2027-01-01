@@ -1,6 +1,9 @@
 import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, type Db } from "@paperclipai/db";
 
+/** Ours: in a turn's text, this leaves the answer to the turn after it. Such a turn has read the answer, but doesn't act on it. */
+export const ANSWER_COMES_NEXT = "The answer comes to you by itself in the next turn.";
+
 /**
  * Ours: said to a turn that starts while a person's answer to a card waits behind it for a turn of its own. Without it the agent only knows that it has
  * asked, and can write that nobody has answered. The answer itself stays with its own turn, so it is told once.
@@ -16,7 +19,7 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
   if (!cards.length) return null;
   const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
   return `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
-    + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
+    + `${ANSWER_COMES_NEXT} ` + "Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
 }
 
 /**
