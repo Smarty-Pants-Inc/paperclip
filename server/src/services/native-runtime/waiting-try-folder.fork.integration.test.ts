@@ -7,7 +7,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeHarnessBackups } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeHarnessBackups, runIdentityContexts } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -149,7 +149,13 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
 
   async function expectTaskFolder(last: Run, saved: Run, his: string, conversation: "his own" | "any" = "his own") {
     const report = await seen();
-    expect.soft(last, report).toMatchObject({ status: "succeeded", responsibleUserId: him });
+    expect.soft(last, report).toMatchObject({ status: "succeeded" });
+    // His words run on his access. Her saved message can join his turn after that, and then the turn goes on for her.
+    const people = await t.db.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.runId, last.id), eq(runIdentityContexts.status, "accepted"))).orderBy(runIdentityContexts.revision);
+    const at = people.findIndex(one => one.messageId === his), later = people.slice(at + 1);
+    expect.soft(people[at]?.responsibleUserId, report).toBe(him);
+    expect.soft(later.map(one => [one.cause, one.responsibleUserId]), report).toEqual(later.map(() => ["steering", t.owner]));
+    expect.soft(last.responsibleUserId, report).toBe(later.length ? t.owner : him);
     expect.soft(ids(last), report).toEqual([his]);
     expect.soft(folder(last).workspaceId, report).toBe(folder(saved).workspaceId);
     expect.soft(await readFile(join(outside(last), "month.txt"), "utf8").catch(() => "missing"), "the file of the first turn").toBe("march 41");
