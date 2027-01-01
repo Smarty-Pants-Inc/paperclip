@@ -136,7 +136,8 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
         return received;
       }, channel);
       return async (scenario: string, timeout = 15_000) => {
-        await tab.goBack({ waitUntil: "commit" });
+        // A restore can immediately navigate again. Wait for the document's report, not a navigation commit.
+        await tab.evaluate(() => history.back());
         await expect.poll(() => reports.jsonValue(), {
           timeout, message: `${scenario}: no visibility report from the restored task`,
         }).not.toHaveLength(0);
