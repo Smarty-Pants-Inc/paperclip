@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAppAggregator, aggregatorManagementUrl } from "@paperclipai/shared/aggregator-apps";
 import { REMOTE_MCP_CONNECTOR_METHODS, type ConnectionIntentSetupOptions, type ToolConnection } from "@paperclipai/shared";
 import { askFirstCatalogEntryIdsFor } from "../connection-defaults";
+import { saveDraftInstalls } from "../saveDraftInstalls";
 import { RemoteMcpAccountChoice } from "./RemoteMcpAccountChoice";
 import { readConnectionIntentOAuthOutcome, type ConnectionSetupFlowProps } from "../ConnectionSetupFlow";
 import { agentsApi } from "@/api/agents";
@@ -239,9 +240,7 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
       }
       // Persist the Access step before leaving for OAuth. Reconnect retains its existing installs.
       if (!interactionId && !requestedAgentId && (!prior || prior.status === "draft")) {
-        await toolsApi.putConnectionInstalls(result.connectionId, state.allAgents
-          ? [{ targetType: "company", targetId: selectedCompanyId }]
-          : state.agentIds.map((targetId) => ({ targetType: "agent", targetId })));
+        await saveDraftInstalls(selectedCompanyId, result.connectionId, { onAll: state.allAgents, agentIds: new Set(state.agentIds) });
       }
       if (interactionId && (!connection || connection.status === "draft") && (saveDraft || result.auth?.kind === "oauth")) {
         const interaction = await connectionIntentsApi.setPhase(interactionId, saveDraft ? "requested" : "authorizing", {

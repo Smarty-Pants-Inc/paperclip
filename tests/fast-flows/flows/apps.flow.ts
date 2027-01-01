@@ -1,12 +1,15 @@
 // The apps that a company's agents may use.
 import { expect } from 'e2e';
-import { ACTIONS, PRESS, button, connectApp, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { ACTIONS, CLUB, PRESS, button, connectApp, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = {
   app: /Leaflet press$/, agents: 'Which agents can use this connection', some: /^Just agents I pick/, all: /^Any agent/, choose: 'Choose agents', allow: (agent: string) => `Allow ${agent}`, done: 'Done', notYours: /^You cannot edit agent /, anyAgent: 'Any agent can use this connection.',
   set: (action: string, to: 'Off' | 'Ask first' | 'Allowed') => `${action}: ${to}`, find: 'Find an action', read: /^Read 2$/, write: /^Write 2$/, everything: /^All 4$/, refresh: 'Refresh actions',
   rename: 'Rename app', appName: 'App name', save: 'Save', readOnly: 'Viewer access is read-only', review: /^Review/, waiting: 'Waiting for your OK', once: 'Allow once', decline: 'Decline', nothing: 'Nothing is waiting for your OK right now.',
   reconnect: 'Reconnect', notConnected: 'Not connected', mayNot: "You don't have permission to reconnect this identity.", connect: 'Connect your own MCP server', display: 'Display name', check: 'Check link', ready: 'Leaflet press is ready.', gone: /This app doesn.t exist anymore/, installed: 'Installed',
+  add: 'Add', byAddress: /MCP server URL/, address: 'https://example.com/actions', next: 'Continue', forAll: /available to all agents/, clientId: /^Client ID/, secret: /client secret/i, waits: /Waiting for/,
+  advanced: /Advanced/, ownApp: /Use your own LinkedIn OAuth app/, go: 'Continue to sign in',
+  url: 'MCP server URL', later: 'Save & exit', connectIt: 'Connect Executor',
 };
 const permissions = async (x: X) => { await x.go(`/apps/${x.extra.id}/permissions`); };
 const choice = (x: X, name: string | RegExp) => x.main.getByRole('radio', { name });
@@ -103,6 +106,46 @@ const reconnect: Steps = async (x) => {
   await x.step('ready', async () => { await button(x.main, NAME.check).click(); await expect(x.main.getByRole('heading', { name: NAME.ready })).toBeVisible(); });
   expect(await state(x)).toEqual([[x.extra.id, 'active']]);
 };
+// ---- an app that wants a sign-in, for all agents
+const kept = async (x: X, is: (app: any) => boolean) => {
+  const apps = (await x.stored(`/api/companies/${x.company.id}/tools/connections`)).connections.filter(is);
+  expect(apps.length).toBe(1);
+  expect((await x.stored(`/api/tool-connections/${apps[0].id}/installs`)).installs.map((i: any) => [i.targetType, i.targetId])).toEqual([['company', x.company.id]]);
+};
+// the club knows nobody yet, so the page asks for the name under which Paperclip is registered there
+const registered: Steps = async (x) => {
+  await x.go('/apps');
+  await x.step('its address', async () => { await button(x.main, NAME.add).click(); await x.screen.getByRole('menuitem', { name: NAME.byAddress }).click(); await x.main.getByPlaceholder(NAME.address).fill(CLUB); await button(x.main, NAME.next).click(); await x.see(NAME.forAll); });
+  await x.step('asks for a name', async () => { await button(x.main, NAME.check).click(); await expect(x.main.getByRole('textbox', { name: NAME.clientId })).toBeVisible(); });
+  await x.step('on to the sign-in', async () => { await x.main.getByRole('textbox', { name: NAME.clientId }).fill('leaflet-office'); await button(x.main, NAME.check).click(); await x.see(NAME.waits); });
+  await kept(x, (app) => app.config?.url === CLUB);
+};
+// LinkedIn opens in a window of its own. The real one is never reached: a made-up page answers, and counts how often it was opened.
+const leftAndBack: Steps = async (x) => {
+  let opened = 0;
+  await x.browser.route(/^https:\/\/www\.linkedin\.com\/oauth\//, async (route) => { opened += 1; await route.fulfill({ status: 200, contentType: 'text/html', body: '<h1>LinkedIn</h1>' }); });
+  const signIn = async (times: number) => {
+    await x.go('/apps/connect?source=linkedin');
+    await button(x.main, NAME.advanced).click(); await button(x.main, NAME.ownApp).click();
+    await x.main.getByRole('textbox', { name: NAME.clientId }).fill('leaflet-office'); await x.main.getByLabel(NAME.secret).fill('made-up');
+    await button(x.main, NAME.go).click(); await expect.poll(() => opened).toBe(times);
+  };
+  await x.step('the sign-in opens', () => signIn(1));
+  await x.step('left', async () => { await x.go('/apps'); await expect(button(x.main, NAME.add)).toBeVisible(); });
+  await x.step('back, and it opens again', () => signIn(2));
+  await kept(x, (app) => app.config?.sourceTemplateKey === 'linkedin');
+};
+// an app with a setup page of its own: saved for later, then taken up again where it was left
+const later: Steps = async (x) => {
+  const saved = async () => (await x.stored(`/api/companies/${x.company.id}/tools/connections`)).connections.filter((c: any) => c.config?.sourceTemplateKey === 'executor');
+  await x.go('/apps/connect?source=executor');
+  await x.step('saved for later', async () => { await x.main.getByLabel(NAME.url, { exact: true }).fill(PRESS); await x.see(NAME.forAll); await button(x.main, NAME.later).click(); await expect(button(x.main, NAME.add)).toBeVisible(); });
+  const [draft] = await saved();
+  expect(draft.status).toBe('draft');
+  await x.go(`/apps/connect?source=executor&resume=${draft.id}`);
+  await x.step('connected', async () => { await button(x.main, NAME.connectIt).click(); await expect.poll(async () => (await saved()).map((c: any) => [c.id, c.status])).toEqual([[draft.id, 'active']]); await expect(button(x.main, NAME.add)).toBeVisible(); });
+  await kept(x, (app) => app.id === draft.id);
+};
 const mayNotReconnect: Steps = async (x) => {
   await lost(x);
   await x.step('no button, and says why', async () => { await x.see(NAME.notConnected); await x.see(NAME.mayNot); await expect(button(x.main, NAME.reconnect)).toHaveCount(0); });
@@ -122,9 +165,14 @@ const asked = async ({ maker, world }: Make) => {
   const app = await connectApp(maker, world.company.id, { askFirst: [ACTIONS.print] });
   return { ...app, asked: (await maker.post(`/api/tool-connections/${app.id}/test-calls`, { agentId: world.agent.id, toolName: 'print_leaflet', parameters: {} })).actionRequestId };
 };
-const disconnected = async (m: Make) => { const app = await connected(m); await m.maker.json('DELETE', `/api/tool-connections/${app.id}`); await m.maker.patch(`/api/tool-applications/${app.applicationId}`, { status: 'active' }); return app; };
+// The owner of a company doesn't administer the server, and somebody else there has an agent of their own, too.
+const colleague = async ({ admin, world }: Make) => {
+  await admin.post(`/api/companies/${world.company.id}/agents`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false } } });
+  return {};
+};
+const disconnected = async (m: Make) => { await colleague(m); const app = await connected(m); await m.maker.json('DELETE', `/api/tool-connections/${app.id}`); await m.maker.patch(`/api/tool-applications/${app.applicationId}`, { status: 'active' }); return app; };
 
-const DETAIL = ['pages/apps/AppDetail.tsx'], ACTION = [...DETAIL, 'pages/apps/app-detail/PermissionsPanel.tsx'], LOST = ['pages/apps/AppNotConnected.tsx'];
+const DETAIL = ['pages/apps/AppDetail.tsx'], ACTION = [...DETAIL, 'pages/apps/app-detail/PermissionsPanel.tsx'], LOST = ['pages/apps/AppNotConnected.tsx'], SETUP = ['pages/apps/AppsConnect.tsx', 'features/connections/ConnectionSetupFlow.tsx'];
 export default [
   { name: 'app: only one agent may use it', covers: ACTION, roles: { owner: oneAgent, operator: oneAgent }, prepare: twoAgents(false) },
   { name: 'app: any agent may use it', covers: ACTION, roles: { owner: anyAgent, operator: anyAgent }, prepare: twoAgents(true) },
@@ -135,6 +183,9 @@ export default [
   { name: 'app: rename it', covers: [...DETAIL, 'pages/apps/Browse.tsx'], roles: { owner: newName, operator: newName }, prepare: connected },
   { name: 'app: allow once what waits', covers: [...DETAIL, 'pages/apps/app-detail/ReviewPanel.tsx', 'pages/apps/ReviewQueueCard.tsx'], roles: { owner: allowOnce, operator: allowOnce }, prepare: asked },
   { name: 'app: decline what waits', covers: [...DETAIL, 'pages/apps/app-detail/ReviewPanel.tsx', 'pages/apps/ReviewQueueCard.tsx'], roles: { owner: decline, operator: decline }, prepare: asked },
-  { name: 'app: connect it again', covers: [...LOST, 'pages/apps/AppsConnect.tsx'], roles: { owner: reconnect, operator: toConnect, viewer: mayNotReconnect }, prepare: disconnected },
+  { name: 'app: connect it again', covers: [...LOST, ...SETUP], roles: { owner: reconnect, operator: reconnect, viewer: mayNotReconnect }, prepare: disconnected },
+  { name: 'app: one that wants a registered name', covers: SETUP, roles: { owner: registered, operator: registered }, prepare: colleague },
+  { name: 'app: back to a sign-in that was left', covers: SETUP, roles: { owner: leftAndBack, operator: leftAndBack }, prepare: colleague },
+  { name: 'app: saved for later, then connected', covers: [SETUP[0], 'features/connections/remote-mcp/RemoteMcpProductionSetup.tsx'], roles: { owner: later, operator: later }, prepare: colleague },
   { name: "app: it doesn't exist", covers: LOST, roles: { owner: gone } },
 ] satisfies PaperclipFlow[];

@@ -62,6 +62,7 @@ vi.mock("@/api/tools", () => ({
     listConnections: (...args: unknown[]) => fixture.listConnections(...args),
     connectApp: (...args: unknown[]) => fixture.connectApp(...args),
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
+    getConnectionInstalls: async (connectionId: string) => ({ connectionId, installs: [] }),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
     getConnection: (...args: unknown[]) => fixture.getConnection(...args),
     getCloudConnectorEnrollment: vi.fn(),
