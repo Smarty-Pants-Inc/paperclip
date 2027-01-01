@@ -31,6 +31,17 @@ type World = {
 
 const PASSWORD = randomUUID();
 
+/** What a test's error may say: no invite, and no cookie, which Playwright's own error lists for a request without an answer. */
+const withoutInvite = (route: string) => route.replace(/invites\/[^/]+\//, "invites/…/");
+const quiet = (request: APIRequestContext) => new Proxy(request, {
+  get(target, name) {
+    const method = Reflect.get(target, name);
+    return typeof method !== "function" ? method : async (...sent: unknown[]) => {
+      try { return await method.apply(target, sent); } catch { throw new Error(`No answer: ${String(name)} ${withoutInvite(String(sent[0]))}`); }
+    };
+  },
+});
+
 const test = base.extend<object, { world: World }>({
   world: [async ({ browser }, use) => {
     const home = await mkdtemp(path.join(tmpdir(), "last-screen-"));
@@ -76,15 +87,15 @@ const test = base.extend<object, { world: World }>({
     try {
       const beside: World["beside"] = (setting, port) => start("server/src/index.ts", setting, port, { DATABASE_URL: connectionString });
       const post: World["post"] = async (request, route, data, method = "POST", at = origin) => {
-        const response = await request.fetch(`${at}/api/${route}`, { method, headers: { Origin: at }, data });
-        expect(response.ok(), `${method} ${route}: ${response.status()}`).toBe(true);
+        const response = await quiet(request).fetch(`${at}/api/${route}`, { method, headers: { Origin: at }, data });
+        expect(response.ok(), `${method} ${withoutInvite(route)}: ${response.status()}`).toBe(true);
         return response.json();
       };
       const signUp = async () => {
         const context = await browser.newContext({ serviceWorkers: "block" });
         const email = `${randomUUID()}@example.invalid`;
         await post(context.request, "auth/sign-up/email", { name: "Example person", email, password: PASSWORD });
-        return { context, request: context.request, email, password: PASSWORD };
+        return { context, request: quiet(context.request), email, password: PASSWORD };
       };
       const accept = (request: APIRequestContext, url: string) =>
         post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
