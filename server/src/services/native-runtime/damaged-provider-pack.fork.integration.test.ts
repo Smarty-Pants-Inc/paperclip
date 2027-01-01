@@ -1,6 +1,6 @@
 // Fork: the server has a later provider pack for a sleeping conversation, and its copy of that pack is damaged. Real server process, queue,
 // PostgreSQL, executor and Runner; only the sandbox provider and the model are stand-ins.
-import { cp } from "node:fs/promises";
+import { cp, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect } from "vitest";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -14,6 +14,7 @@ describeEmbeddedPostgres("a damaged provider pack on the server", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const succeeded = { status: "succeeded", errorCode: null }, INVALID = "runner_remote_provider_archive_invalid";
+  type Server = Awaited<ReturnType<typeof t.startController>>;
   /** A conversation sleeps on the first pack. Then the link that the setting names is turned to a later one, without a restart. */
   async function asleepOnTheOlderPack(damage: (pack: string) => Promise<void>) {
     t = await sandboxConversation(fixture);
@@ -29,6 +30,8 @@ describeEmbeddedPostgres("a damaged provider pack on the server", () => {
     t.uploads.length = 0;
     return { ...starts, pack, archive: `${pack}.archives/overlay.tar.zst`, server };
   }
+  const packHealth = async (server: Server) => (await (await fetch(`${await server.serve()}/api/health`)).json() as
+    { providerPacks?: { digest: string; state: string }[] }).providerPacks;
   const sentPacks = () => t.uploads.filter(path => path.includes("/provider-pack.upload-")).length;
 
   boxIt("waits while the archive is damaged, and answers the message once in the same conversation when it is whole again", async () => {
@@ -59,4 +62,26 @@ describeEmbeddedPostgres("a damaged provider pack on the server", () => {
     expect([await given("Check April."), await given("Check May.")]).toEqual([1, 1]);
     await oneConversation(2);
   }, 900_000);
+
+  boxIt("goes on with the older pack while only the later one's folder is damaged, says so once, and takes the later one when it is whole", async () => {
+    const { server, pack, sleep, given, oneConversation } = await asleepOnTheOlderPack(pack => changeOneByte(`${pack}/pi-resources/addon.js`));
+    const { digest } = JSON.parse(await readFile(`${pack}/provider-pack.json`, "utf8")) as { digest: string };
+    const damage = () => server.log().filter(line => /ERROR:.*provider pack's folder on the server is damaged/.test(line));
+    for (const words of ["Check April.", "Check May."]) {
+      expect(await server.say(words)).toMatchObject(succeeded);
+      expect(sentPacks()).toBe(0);
+      await sleep(server);
+    }
+    expect(damage()).toHaveLength(1);
+    for (const part of [digest, "Pi resources digest mismatch"]) expect(damage()[0]).toContain(part);
+    expect(await packHealth(server)).toEqual([{ digest, state: "mismatch" }]);
+
+    await changeOneByte(`${pack}/pi-resources/addon.js`);
+    expect(await server.say("Check June.")).toMatchObject(succeeded);
+    expect(sentPacks()).toBe(1);
+    expect(await packHealth(server)).toEqual([{ digest, state: "ok" }]);
+    expect(server.log().filter(line => /INFO:.*provider pack's folder on the server is whole again/.test(line))).toHaveLength(1);
+    expect(await given("Check April.")).toBe(1);
+    await oneConversation(4);
+  }, 300_000);
 });

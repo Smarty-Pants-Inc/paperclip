@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { packFolderDamaged, packFolderWhole } from "./damaged-pack-folder.fork.js";
 import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity } from "./provider-pack-compatibility.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
@@ -88,8 +89,9 @@ export async function readColdPiLaunch<T extends ProviderPackIdentity>(input: {
     if (!prior) return;
     const receipt = verifiedProviderPackAdmissionReceipt({ ...binding, runId: sourceRunId, ...prior });
     if (!receipt || !declaresPiPredecessor(candidate, receipt.providerPackDigest)) return;
-    const verified = await input.verify(mapped);
-    if (verified.digest !== candidate.digest) return;
+    const verified = await input.verify(mapped).catch((error: unknown) => { packFolderDamaged(candidate.digest, mapped, error); });
+    if (!verified || verified.digest !== candidate.digest) return;
+    packFolderWhole(verified.digest);
     return { runId, sourceRunId, receipt, candidate: verified };
   } catch {
     // This is an optional successor, not an alternative to the retained launch's own verification.
