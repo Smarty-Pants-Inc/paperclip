@@ -42,17 +42,21 @@ function finalize(current) {
   const read = [...new Set([...(part === 1 ? current.opening : []), ...entered.flatMap((steer) => words(steer.text))])];
   for (const word of read) current.taken.add(word);
   const text = `Reply ${current.id.slice(0, 6)}${part > 1 ? `/${part}` : ""}: ${read.length ? read.join(" + ") : "(nothing named)"}`;
-  // Pi keeps the run going while its steering queue can still take input: two finals wait for the second message.
-  const last = current.mode !== "two-finals" || part === 2;
-  if (last) current.working = false;
-  else { current.part = 2; current.timer = setTimeout(() => complete(current), holdMs); }
   current.written = current.written.then(async () => {
     const ids = await Promise.all(entered.map((steer) => steer.commentId));
     if (turn !== current) return;
     for (const id of ids) heard(current.id, `${current.id}:input:${id}`);
     message(current.id, `${current.id}:m${part}:b0`, text, "final_answer", { answers: ids });
-    if (last) complete(current);
   });
+  // Pi keeps the run going while its steering queue can still take input: two finals wait for the second message.
+  if (current.mode !== "two-finals" || part === 2) return close(current);
+  current.part = 2;
+  current.timer = setTimeout(() => close(current), holdMs);
+}
+// The turn takes nothing in any more, and it ends only when every final is written.
+function close(current) {
+  current.working = false;
+  current.written = current.written.then(() => complete(current));
 }
 function complete(current) {
   if (turn !== current) return;
