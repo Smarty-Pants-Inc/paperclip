@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { PerformanceObserver, performance, type PerformanceEntry } from "node:perf_hooks";
+import { startMainThreadWaitProbe, type MainThreadWait } from "./main-thread-wait-probe.js";
 
 // Records a long event-loop block as one local log line. Nothing leaves the
 // process: this is neither the Telemetry nor the Observability path.
@@ -12,7 +13,8 @@ import { PerformanceObserver, performance, type PerformanceEntry } from "node:pe
 // - memory paging: many major page faults
 // - host suspend: wall clock advanced far more than the monotonic clock
 // - CPU throttling by the container: cgroup throttled time grows
-// - sync file I/O or a sync child process: little CPU, none of the above
+// - sync file I/O or a sync child process: little CPU, none of the above. `waits`
+//   then names what the main thread slept in, and on which file (main-thread-wait-probe.ts)
 //
 // The timer reads only process counters (and, every ten seconds, the cgroup's
 // cpu.stat). It never queries the database or the network, so it does not keep
@@ -32,6 +34,8 @@ export type EventLoopStall = {
   stallStartedAt: string;
   stallEndedAt: string;
   likelyCause: EventLoopStallCause;
+  /** What a second thread saw the main thread wait for meanwhile, the most frequent first. */
+  waits: MainThreadWait[];
   cpuUserMs: number;
   cpuSystemMs: number;
   gcPauseMs: number;
@@ -149,6 +153,7 @@ export function startEventLoopStallMonitor(options: EventLoopStallMonitorOptions
     gcEntries = () => observedGc;
   }
 
+  const waitProbe = startMainThreadWaitProbe({ beatIntervalMs: intervalMs });
   let lastMonotonic = probes.monotonicNow();
   let lastWall = probes.wallNow();
   let lastCpu = probes.cpuUsage();
@@ -175,6 +180,7 @@ export function startEventLoopStallMonitor(options: EventLoopStallMonitorOptions
     // A host suspend may stop the monotonic clock, so use the larger of the two.
     const stallMs = Math.max(monotonicElapsedMs, wallElapsedMs) - intervalMs;
     if (stallMs >= thresholdMs) {
+      const waits = waitProbe?.take() ?? [];
       const cpu = probes.cpuUsage();
       const resources = probes.resourceUsage();
       const memory = probes.memoryUsage();
@@ -218,6 +224,7 @@ export function startEventLoopStallMonitor(options: EventLoopStallMonitorOptions
             majorPageFaults,
             cgroupThrottledMs,
           }),
+          waits,
           cpuUserMs: Math.round(cpuUserMs),
           cpuSystemMs: Math.round(cpuSystemMs),
           gcPauseMs: Math.round(gcPauseMs),
@@ -254,6 +261,7 @@ export function startEventLoopStallMonitor(options: EventLoopStallMonitorOptions
       lastCpu = probes.cpuUsage();
       lastResources = probes.resourceUsage();
     }
+    waitProbe?.beat();
     lastMonotonic = monotonic;
     lastWall = wall;
     if (monotonic - cgroupSampledAt >= CGROUP_SAMPLE_INTERVAL_MS) {
@@ -282,6 +290,7 @@ export function startEventLoopStallMonitor(options: EventLoopStallMonitorOptions
     stop: () => {
       stopped = true;
       if (timer) clearTimeout(timer);
+      waitProbe?.stop();
       gcObserver?.disconnect();
     },
   };
