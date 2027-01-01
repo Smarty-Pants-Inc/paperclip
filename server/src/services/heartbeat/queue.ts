@@ -3858,7 +3858,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Fork: refused for something else by now, such as a question that is open, it has other words of its own.
           if (!pending || inSilence && !WAITS_FOR_ITS_END.includes(String(parseObject(pending.payload?.executionWait).reason))) return;
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
-            body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
+            body: "Your message couldn’t be answered yet, because this task is on hold after a problem on our side. It’s saved.",
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
             ...current.evidence, savedPersonWakeNoticeCommentId: notice!.id,

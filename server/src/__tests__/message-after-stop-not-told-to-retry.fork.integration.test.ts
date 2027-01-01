@@ -99,7 +99,7 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
         .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
       await pass();
     };
-    const told = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), sql`${issueComments.body} like '%press Retry%'`))).length;
+    const told = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), sql`${issueComments.body} like '%couldn’t be answered yet%'`))).length;
     const next = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId))))
       .filter(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(wordsId)).map(run => run.status);
     /** What the person's open page reads of the waiting message. */

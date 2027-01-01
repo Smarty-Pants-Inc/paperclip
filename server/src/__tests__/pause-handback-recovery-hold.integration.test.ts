@@ -150,9 +150,9 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, event => { events.push(event); });
     return { events, stop };
   };
-  /** "Couldn't answer your message ... press Retry" notices in the chat. */
+  /** "Your message couldn’t be answered yet" notices in the chat. */
   const retryNotices = async (f: Chat) => (await db.select().from(issueComments).where(and(
-    eq(issueComments.companyId, f.companyId), sql`${issueComments.body} like '%press Retry%'`))).map(comment => comment.body);
+    eq(issueComments.companyId, f.companyId), sql`${issueComments.body} like '%couldn’t be answered yet%'`))).map(comment => comment.body);
   const resume = async (f: Chat) => {
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
