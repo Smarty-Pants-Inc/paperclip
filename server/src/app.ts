@@ -91,6 +91,8 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { boardKeyActivity } from "./middleware/board-key-activity.js";
+import { callActivityQueue } from "./services/call-activity-queue.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
@@ -792,6 +794,9 @@ export async function createApp(
       resolveSession: opts.resolveSession,
     }),
   );
+  const callActivity = callActivityQueue(db);
+  app.locals.drainCallActivity = callActivity.drain;
+  app.use(boardKeyActivity(callActivity));
   // After the actor middleware on purpose: a valid Cloud control assertion
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).

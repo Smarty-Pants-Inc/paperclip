@@ -250,10 +250,10 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection admission", () =>
       expect(budget.privatePools).toBe(pools.reduce((sum, client) => sum + poolMax(client), 0));
       expect(budget.privatePools).toBe(Object.values(PRIVATE_POOL_MAX_CONNECTIONS).reduce((sum, value) => sum + value, 0));
       expect(budget.dedicated).toBe(2 * 5 + DEDICATED_CONNECTION_IDLE_MAX);
-      expect(budget.total).toBe(7 + budget.privatePools + budget.listeners + budget.dedicated);
-      expect(databaseConnectionBudget()).toEqual({ main: DEFAULT_DATABASE_POOL_MAX, privatePools: 18, listeners: 2,
+      expect(budget.total).toBe(7 + budget.privatePools + budget.listeners + budget.callActivity + budget.dedicated);
+      expect(databaseConnectionBudget()).toEqual({ main: DEFAULT_DATABASE_POOL_MAX, privatePools: 18, listeners: 2, callActivity: 1,
         dedicatedLimit: DEFAULT_DEDICATED_CONNECTION_MAX, dedicated: 2 * DEFAULT_DEDICATED_CONNECTION_MAX + DEDICATED_CONNECTION_IDLE_MAX,
-        total: DEFAULT_DATABASE_POOL_MAX + 18 + 2 + 2 * DEFAULT_DEDICATED_CONNECTION_MAX + DEDICATED_CONNECTION_IDLE_MAX });
+        total: DEFAULT_DATABASE_POOL_MAX + 18 + 2 + 1 + 2 * DEFAULT_DEDICATED_CONNECTION_MAX + DEDICATED_CONNECTION_IDLE_MAX });
     } finally {
       await closeLivenessDb(db, 1);
       await closeCheckpointDb(db, 1);

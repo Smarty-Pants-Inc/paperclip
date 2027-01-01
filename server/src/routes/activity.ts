@@ -17,7 +17,7 @@ import { redactQuarantinedActivityRowsForAgent } from "../services/source-trust.
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
-import { logActivity } from "../services/activity-log.js";
+import { CALL_ACTIVITY_ACTIONS, logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -410,6 +410,9 @@ export function activityRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const normalizedEntityType = typeof req.body.entityType === "string" ? req.body.entityType.trim().toLowerCase() : "";
     const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
+    if (CALL_ACTIVITY_ACTIONS.includes(normalizedAction)) {
+      throw forbidden("Call activity cannot be submitted directly");
+    }
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
       throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
     }

@@ -234,6 +234,9 @@ export function assertMaySetReservedRuns(req: Request, next: unknown, saved?: un
 }
 
 export function assertCompanyAccess(req: Request, companyId: string) {
+  // The stronger check supersedes a preliminary hasCompanyAccess lookup.
+  // A viewer can pass that lookup but fail the write check below.
+  req.noteBoardCallCompany?.(companyId, false);
   assertAuthenticated(req);
   if (req.actor.type === "agent" && req.actor.companyId !== companyId) {
     throw forbidden("Agent key cannot access another company");
@@ -297,6 +300,7 @@ export function assertCompanyAccess(req: Request, companyId: string) {
         throw forbidden("Viewer access is read-only");
       }
     }
+    req.noteBoardCallCompany?.(companyId);
   }
 }
 
@@ -338,7 +342,9 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
   if (req.actor.type === "none") return false;
   if (req.actor.type === "agent") return req.actor.companyId === companyId;
   if (req.actor.source === "local_implicit") return true;
-  return (req.actor.companyIds ?? []).includes(companyId);
+  const allowed = (req.actor.companyIds ?? []).includes(companyId);
+  if (allowed) req.noteBoardCallCompany?.(companyId);
+  return allowed;
 }
 
 /** Active members, including viewers, may change their own navigation, not company data. */
@@ -364,7 +370,11 @@ export function assertPersonalCompanyAccess(req: Request, companyId: string) {
 export function personalCompanyReadScope(req: Request): readonly string[] | "local_implicit" {
   if (req.actor.type === "board" && req.actor.source === "local_implicit") return "local_implicit";
   // Judge a read whatever the request's own method, so a write's answer shows what a read shows.
-  const read = Object.create(req, { method: { value: "GET" } }) as Request;
+  // Filtering the response tests every membership, not the target of the write.
+  const read = Object.create(req, {
+    method: { value: "GET" },
+    noteBoardCallCompany: { value: undefined },
+  }) as Request;
   return (req.actor.companyIds ?? []).filter((companyId) => {
     try {
       assertPersonalCompanyAccess(read, companyId);

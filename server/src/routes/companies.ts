@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
@@ -686,6 +687,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
           ...(maySetReservedRuns(req) ? {} : { dropReservedRuns: true }), // Fork
+          noteJoining: req.noteBoardCallJoining,
           // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
           // rule could refuse this actor; the rule always lets the others through.)
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
@@ -754,10 +756,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         signature,
       );
       importJobs.set(job.id, job);
+      const work = nextTurn().then(() => runImportJob(job, operation));
+      req.holdBoardCall?.(work);
       res.status(202).json(importJobAcceptedResponse(job));
-      setImmediate(() => {
-        void runImportJob(job, operation);
-      });
       return;
     }
 
@@ -1249,6 +1250,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       actorAgentCompanyId: req.actor.type === "agent" ? req.actor.companyId : null,
       sourceCompanyId: companyId,
       pauseAutomations: body.pauseAutomations === true,
+      noteJoining: req.noteBoardCallJoining,
       // An agent importing new agents is hiring, so it needs agents:create
       // like the hire routes: the CEO role does not override a denial.
       ...(req.actor.type === "agent" ? { assertCanCreateAgents: async () => {
@@ -1302,7 +1304,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       ...req.body,
       defaultResponsibleUserId: req.body.defaultResponsibleUserId ?? ownerPrincipalId,
     });
-    await access.ensureMembership(company.id, "user", ownerPrincipalId, "owner", "active");
+    await access.ensureMembership(company.id, "user", ownerPrincipalId, "owner", "active",
+      ...(req.noteBoardCallJoining ? [req.noteBoardCallJoining] as const : []));
     await access.ensureRoleDefaultGrants(
       company.id,
       ownerPrincipalId,

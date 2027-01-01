@@ -16,6 +16,7 @@ export {
   databaseConnectionBudget,
   PRIVATE_POOL_MAX_CONNECTIONS,
   createOwnedDatabaseListener,
+  callActivityConnection,
   type OwnedDatabaseListener,
   livenessDb,
   controllerLeaseDb,

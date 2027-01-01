@@ -1,4 +1,4 @@
-import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, type CallJoining } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -790,6 +790,8 @@ type ImportBehaviorOptions = {
   pauseAutomations?: boolean;
   /** Fork: the caller may not set reserved places (maySetReservedRuns), so leave out those in the package. "agent_safe" always does. */
   dropReservedRuns?: boolean;
+  /** Gets the transaction of each person's membership of a new company, before it is saved. */
+  noteJoining?: (joining: CallJoining, principalId: string) => void;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
@@ -5707,11 +5709,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           ? (sourceManifest.company?.feedbackDataSharingTermsVersion ?? null)
           : null,
       });
+      const noteJoining = options?.noteJoining ? [options.noteJoining] as const : [];
       if (mode === "agent_safe" && options?.sourceCompanyId) {
-        await access.copyActiveUserMemberships(options.sourceCompanyId, created.id);
+        await access.copyActiveUserMemberships(options.sourceCompanyId, created.id, ...noteJoining);
       } else {
         const ownerPrincipalId = actorUserId ?? "board";
-        await access.ensureMembership(created.id, "user", ownerPrincipalId, "owner", "active");
+        await access.ensureMembership(created.id, "user", ownerPrincipalId, "owner", "active", ...noteJoining);
         await access.ensureRoleDefaultGrants(
           created.id,
           ownerPrincipalId,

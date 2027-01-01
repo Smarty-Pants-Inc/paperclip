@@ -22,7 +22,7 @@ import { assertMuseCurrentAuthority, revokeMuseOAuthGrant } from "../muse-identi
 import { boardAuthService } from "../board-auth.js";
 import { isDatabaseTransaction } from "../membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, logActivityAfterCommit } from "../activity-log.js";
 import { createClientMetadataResolver, mcpRedirectMatches, validMcpRedirect as validRedirect, type MetadataFetch } from "./client-metadata.js";
 import { beginMuseCodeExchange, decideMuseCodeExchange, observeMuseCodeBinding, publishMuseCodeActivities, recordMuseCodeRejection, recordMuseCodeSuccess, type MuseCodeExchangeCheck, type MuseCodeExchangeObservation } from "./muse-oauth-diagnostics.js";
 
@@ -68,7 +68,9 @@ export function livePublicMcpConfig(origin: () => string, resourcePath: string, 
   };
 }
 export type McpPrincipal = {
-  grant: typeof mcpOauthGrants.$inferSelect;
+  // Agent principals can also be built without a registered client lookup.
+  clientName?: string;
+  grant: Omit<typeof mcpOauthGrants.$inferSelect, "name"> & { name?: string | null };
   actor: Request["actor"];
   company: { id: string; name: string; issuePrefix: string; status: string };
 };
@@ -445,13 +447,14 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
 
   async function authenticateToken(token: string, museStopControl = false): Promise<McpPrincipal & { accessTokenId: string }> {
       if(!museAgentConnection||!museStopControl)await assertEnabled();
-      const [row] = await db.select({ token: mcpOauthTokens, grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
+      const [row] = await db.select({ token: mcpOauthTokens, grant: mcpOauthGrants, clientName: mcpOauthClients.name, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
         .from(mcpOauthTokens).innerJoin(mcpOauthGrants, eq(mcpOauthTokens.grantId, mcpOauthGrants.id))
         .innerJoin(companies, eq(companies.id, mcpOauthGrants.companyId))
+        .innerJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthGrants.clientId))
         .where(and(eq(mcpOauthTokens.tokenHash, hashMcpSecret(token)), eq(mcpOauthTokens.kind, "access"),
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
-      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
+      try { return { grant: row.grant, clientName: row.clientName, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
       catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
   }
 
@@ -770,8 +773,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     },
     async authorizeGrant(grantId: string, queryDb: Db = db): Promise<McpPrincipal> {
       await assertEnabled(queryDb);
-      const [row] = await queryDb.select({ grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
+      const [row] = await queryDb.select({ grant: mcpOauthGrants, clientName: mcpOauthClients.name, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
         .from(mcpOauthGrants).innerJoin(companies, eq(mcpOauthGrants.companyId, companies.id))
+        .innerJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthGrants.clientId))
         .where(eq(mcpOauthGrants.id, grantId));
       if (!row || !row.grant.scopes.includes(requiredScope)) throw invalidGrant();
       return { ...row, actor: await actorForGrant(row.grant, queryDb) };
@@ -785,7 +789,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     },
     async authenticate(token: string): Promise<McpPrincipal> {
       const principal = await authenticateAccess(token);
-      return { grant: principal.grant, company: principal.company, actor: principal.actor };
+      return { grant: principal.grant, clientName: principal.clientName, company: principal.company, actor: principal.actor };
     },
     async revokeToken(token: string, clientId: string) {
       const [candidate]=await db.select({grant:mcpOauthGrants}).from(mcpOauthTokens).innerJoin(mcpOauthGrants,eq(mcpOauthGrants.id,mcpOauthTokens.grantId))
@@ -809,11 +813,24 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         .leftJoin(agents, and(eq(agents.id, mcpOauthGrants.agentId), eq(agents.companyId, mcpOauthGrants.companyId)))
         .where(eq(mcpOauthGrants.userId, userId));
       return rows.map(({ grant, clientName, companyName, companyPrefix, userName, userImage, agent }) => ({
-        id: grant.id, companyId: grant.companyId, clientName, companyName, companyPrefix,
+        id: grant.id, companyId: grant.companyId, name: grant.name, clientName, companyName, companyPrefix,
         agent: agent ? { id: agent.id, name: agent.name, provider: String(agent.config.provider ?? "") } : null,
         user: userName === null ? null : { name: userName, image: userImage }, scopes: grant.scopes,
         createdAt: grant.createdAt.toISOString(), revokedAt: grant.revokedAt?.toISOString() ?? null,
       }));
+    },
+    async renameConnection(id: string, userId: string, name: string | null) {
+      return db.transaction(async tx => {
+        const [grant] = await tx.update(mcpOauthGrants).set({ name }).where(and(
+          eq(mcpOauthGrants.id, id), eq(mcpOauthGrants.userId, userId), isNull(mcpOauthGrants.revokedAt),
+        )).returning({ companyId: mcpOauthGrants.companyId });
+        if (!grant) throw new McpOAuthError("invalid_request", "Connection not found.", 404);
+        await logActivityAfterCommit(tx, {
+          companyId: grant.companyId, actorType: "user", actorId: userId,
+          action: "mcp.connection_renamed", entityType: "mcp_connection", entityId: id,
+        });
+        return grant;
+      });
     },
     async revokeConnection(id: string, userId: string) {
       const [candidate]=await db.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,id),eq(mcpOauthGrants.userId,userId)));

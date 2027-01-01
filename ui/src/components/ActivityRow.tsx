@@ -6,7 +6,7 @@ import { deriveInitials } from "./Identity";
 import { IssueReferenceActivitySummary } from "./IssueReferenceActivitySummary";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
-import { formatActivityVerb } from "../lib/activity-format";
+import { formatActivityVerb, isCallActivity } from "../lib/activity-format";
 import { deriveProjectUrlKey, type ActivityEvent, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "../lib/company-members";
 import { useState, type ReactNode } from "react";
@@ -95,7 +95,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
         <div className="flex min-w-0 flex-1 flex-col gap-1 @xl:contents">
           <div className="flex min-w-0 items-baseline gap-2 @xl:contents">
             <p className="flex h-6 min-w-0 flex-1 items-center gap-1.5">
-              <span className="max-w-1/2 shrink-0 truncate" title={`${actorName} ${verb}`}>
+              <span className={isCallActivity(event.action) ? "truncate" : "max-w-1/2 shrink-0 truncate"} title={`${actorName} ${verb}`}>
                 <span>{actorName}</span>{" "}
                 <span className="text-muted-foreground">{verb}</span>
               </span>

@@ -19,9 +19,12 @@ describe("server database client options", () => {
   });
 
   it("partitions PAPERCLIP_CONTAINER_DB_POOL_MAX strictly across primary, nested dedicated, private, and listener pools", () => {
-    const { privatePools, listeners } = databaseConnectionBudget();
-    const fixedReserve = privatePools + listeners;
-    const minimumProcessBudget = fixedReserve + 3;
+    const { privatePools, listeners, callActivity } = databaseConnectionBudget();
+    const minimumProcessBudget = privatePools + listeners + 3;
+    const fixedReserve = privatePools + listeners + callActivity;
+    // One primary and two dedicated connections beside these. A cap may leave no room for the last one,
+    // which saves rows about calls. It then comes on top, so that such a cap keeps working.
+    const least = 1 + 2 + fixedReserve;
 
     for (const containerCap of [5 * minimumProcessBudget, 5 * minimumProcessBudget + 10, 5 * minimumProcessBudget + 25]) {
       // Split 1 web + 4 workers: aggregate worst-case connections across all 5 processes <= containerCap
@@ -43,10 +46,10 @@ describe("server database client options", () => {
       expect(worker.dedicatedConnectionMax).toBeGreaterThanOrEqual(1);
       const webWorstCase = web.maxConnections! + 2 * web.dedicatedConnectionMax! + fixedReserve;
       const workerWorstCase = worker.maxConnections! + 2 * worker.dedicatedConnectionMax! + fixedReserve;
-      expect(webWorstCase + 4 * workerWorstCase).toBeLessThanOrEqual(containerCap);
+      expect(webWorstCase + 4 * workerWorstCase).toBeLessThanOrEqual(Math.max(containerCap, 5 * least));
     }
 
-    // Single-process all-in-one with container cap (including minimum budget and 24): primary + 2*dedicated + privatePools + listeners <= cap
+    // Single-process all-in-one with container cap (including minimum budget and 24): primary + 2*dedicated + privatePools + listeners + callActivity <= cap
     for (const containerCap of [minimumProcessBudget, 24, 48]) {
       const all = serverDatabaseClientOptions({
         PAPERCLIP_PROCESS_ROLE: "all",
@@ -54,7 +57,7 @@ describe("server database client options", () => {
       });
       expect(all.maxConnections).toBeGreaterThanOrEqual(1);
       expect(all.dedicatedConnectionMax).toBeGreaterThanOrEqual(1);
-      expect(all.maxConnections! + 2 * all.dedicatedConnectionMax! + fixedReserve).toBeLessThanOrEqual(containerCap);
+      expect(all.maxConnections! + 2 * all.dedicatedConnectionMax! + fixedReserve).toBeLessThanOrEqual(Math.max(containerCap, least));
     }
   });
 

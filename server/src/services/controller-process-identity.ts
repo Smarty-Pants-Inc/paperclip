@@ -145,7 +145,7 @@ export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env
   const hasDedicatedOverride = Boolean(env.DATABASE_DEDICATED_CONNECTION_MAX?.trim());
   if (hasContainerCap && !hasProcessOverride && !hasDedicatedOverride && typeof options.maxConnections === "number") {
     const processBudget = options.maxConnections;
-    const { privatePools, listeners } = databaseConnectionBudget();
+    const { privatePools, listeners, callActivity } = databaseConnectionBudget();
     const fixedPoolReserve = privatePools + listeners;
     // Need at least 1 primary connection + 2 dedicated slots (1 outer + 1 nested)
     // on top of every reachable private pool and listener connection.
@@ -162,7 +162,9 @@ export function serverDatabaseClientOptions(env: NodeJS.ProcessEnv = process.env
       ? 1
       : Math.max(1, Math.min(6, Math.floor((remaining - 1) / 6)));
     options.dedicatedConnectionMax = dedicatedMax;
-    options.maxConnections = remaining - 2 * dedicatedMax;
+    // The smallest budget has no room for the connection that saves rows about
+    // calls, so there it can exceed the budget by one while it is open.
+    options.maxConnections = Math.max(1, remaining - 2 * dedicatedMax - callActivity);
   }
 
   return options;

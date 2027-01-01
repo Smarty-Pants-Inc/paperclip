@@ -4,6 +4,7 @@ import { Globe, Paperclip } from "lucide-react";
 import { Link, useParams } from "@/lib/router";
 import type { McpConnection, McpConnectionRequest, McpDotPairingPreview } from "@paperclipai/shared";
 import { deriveInitials, Identity } from "@/components/Identity";
+import { AssistantConnectionName } from "./apps/AssistantConnectionName";
 import { assistantConnectionDisplayName } from "./apps/connection-owner";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -191,6 +192,7 @@ export function AssistantConnectionsPage() {
       {connection.agent && <p className="text-sm">Works as <Link className="underline" to={`/${connection.companyPrefix ?? connection.companyId}/agents/${connection.agent.id}/runtime`}>{connection.agent.name}</Link>{connection.user ? ` · Authorized by ${connection.user.name}` : ""}</p>}
       <p className="text-sm">{connection.scopes.includes("paperclip:agent") ? "Agent connection" : connection.scopes.includes("paperclip:write") ? "Read and edit work" : "Read only"}</p>
       {connection.scopes.includes("paperclip:configure") && <p className="text-sm">Configure agents, projects and skills</p>}
+      <AssistantConnectionName connection={connection} />
       <Button variant="outline" disabled={revoke.isPending} onClick={() => revoke.mutate(connection.id)}>Revoke connection</Button>
     </Card>)}
     <Link className="text-sm underline" to="/">Back to Paperclip</Link>
