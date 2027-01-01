@@ -20971,7 +20971,9 @@ describe("runnerd provider runtime wiring", () => {
         runnerInstanceId: "runner", useRunnerd: true,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: "lease-b",
           remoteCwd: "/home/daytona/workspace",
-          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          // Fork setup (ruling C): answer the list of Runner holders as a sandbox without one does.
+          runner: { execute: vi.fn(async (request: { args?: string[] }) => ({ exitCode: 0, stderr: "", timedOut: false,
+            stdout: request.args?.[2] === "paperclip-runner-port-holders" ? `END\t0\t${createHash("sha256").update("").digest("hex")}\n` : "" })) },
           sandboxLeaseAcquisition: { outcome: nextOutcome, providerLeaseId: "sandbox-b" } } as never });
       if (settles) {
         await expect(continuation).resolves.toMatchObject({ exitCode: 0 });
@@ -24385,7 +24387,14 @@ describe("runnerd provider runtime wiring", () => {
         environmentId: "environment",
         leaseId: sourceIdentity.environmentLeaseId,
         providerKey: "daytona",
-        runner: { execute, syncIn: vi.fn(async () => undefined) },
+        // Fork setup (ruling C): our product copies saved state out as files; upstream reads it with a shell command.
+        runner: { execute, syncIn: vi.fn(async () => undefined), syncOut: vi.fn(async (operations: Array<{ files: Array<{ kind: string; sourcePath: string; targetPath: string }> }>) => {
+          for (const operation of operations) for (const file of operation.files) {
+            if (file.kind === "directory") { await mkdir(file.targetPath, { recursive: true }); continue; }
+            await mkdir(dirname(file.targetPath), { recursive: true });
+            await writeFile(file.targetPath, JSON.stringify(file.sourcePath.endsWith("runner-state.json") ? sourceRunnerState : providerState));
+          }
+        }) },
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" },
       } as never,
@@ -31535,6 +31544,17 @@ describe("runnerd provider runtime wiring", () => {
     });
     const onLog = vi.fn(async () => undefined);
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    // Fork setup (ruling C): our stamp is merged into the lease row in SQL. Record exactly that write as the whole
+    // record upstream writes, and any other write of the record as an overwrite, which the check below refuses.
+    const recordUpdate = updates.push.bind(updates);
+    updates.push = (...entries) => recordUpdate(...entries.map(entry => {
+      const { metadata } = entry.values;
+      if (entry.table !== environmentLeases || metadata === undefined) return entry;
+      const stamp = Object.hasOwn(metadata ?? {}, "queryChunks") ? new PgDialect().sqlToQuery(metadata as SQL) : null;
+      return { ...entry, values: { ...entry.values,
+        metadata: stamp?.sql === `coalesce("environment_leases"."metadata", '{}'::jsonb) || $1::jsonb`
+          ? JSON.parse(stamp.params[0] as string) : { overwritten: metadata } } };
+    }));
     const db = leaseDb(current, {}, {}, updates), ordinarySelect = db.select.bind(db);
     db.select = ((fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
       if (table !== environmentLeases) return ordinarySelect(fields as never).from(table as never);
@@ -31550,7 +31570,15 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured: false,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
-        runner: { execute: remoteExecute, syncIn },
+        // Fork setup (ruling C): our product copies saved state out as files, from inside the workspace only, links resolved.
+        runner: { execute: remoteExecute, syncIn, syncOut: async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+          for (const operation of operations) for (const file of operation.files) {
+            confined(file.sourcePath);
+            const source = await realpath(file.sourcePath);
+            if (!source.startsWith(`${await realpath(remoteCwd)}/`)) throw new Error(`Daytona path escapes the workspace remote dir: ${file.sourcePath}`);
+            await cp(source, file.targetPath);
+          }
+        } },
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
