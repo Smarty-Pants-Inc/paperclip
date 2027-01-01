@@ -1,5 +1,5 @@
 import { dehydrate, hashKey, hydrate, type DehydratedState, type Query, type QueryClient } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import type { Issue, IssueComment } from "@paperclipai/shared";
 import { ApiError } from "@/api/api-error";
 import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
@@ -111,12 +111,12 @@ export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
 function boundedChatData(key: readonly unknown[], data: unknown, maxCommentsBytes = SAVED_TASK_CHAT_MAX_COMMENTS_BYTES): unknown {
   const recent = object(data);
   if (key[1] !== "comments" || !Array.isArray(recent?.comments) || recent.comments.length === 0) return data;
-  // The window is chronological; keep its newest comments within both the
-  // count and byte budgets so verbose conversations still persist their tail
-  // for frame-0 paint instead of being dropped wholesale by the per-task cap.
-  const capped = recent.comments.length > SAVED_TASK_CHAT_MAX_COMMENTS
-    ? recent.comments.slice(-SAVED_TASK_CHAT_MAX_COMMENTS)
-    : recent.comments;
+  // Keep the newest comments within both the count and byte budgets so verbose
+  // conversations still persist their tail for frame-0 paint instead of being
+  // dropped wholesale by the per-task cap. The server sends them newest first.
+  const capped = [...recent.comments as IssueComment[]]
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    .slice(-SAVED_TASK_CHAT_MAX_COMMENTS);
   let start = capped.length - 1;
   let usedBytes = JSON.stringify(capped[start]).length;
   for (let i = capped.length - 2; i >= 0; i -= 1) {
@@ -652,13 +652,24 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const task = chatTaskOf(query);
       if (task) chatReads.set(task, [...(chatReads.get(task) ?? []), query]);
     }
+    // A company's chats share one record with its other reads: they get the room those leave,
+    // so that an older large chat never pushes every saved chat out of the record.
+    const room = new Map<string | null | undefined, number>();
+    const roomOf = (company: string | null | undefined) => room.get(company) ?? MAX_RECORD_BYTES - 16 * 1024;
+    for (const query of projected) {
+      if (chatTaskOf(query) !== null) continue;
+      const company = persistedQueryScope(query.queryKey, query.state.data, userId, companies, taskCompanies);
+      room.set(company, roomOf(company) - savedBytes(query));
+    }
     const savedChat = new Map<string, SavedQuery>();
     let chatTotal = 0;
     for (const task of issueIds) {
       const reads = chatReads.get(task);
-      const fitted = reads && fitTaskChat(reads, Math.min(SAVED_TASK_CHAT_MAX_TASK_BYTES, SAVED_TASK_CHAT_MAX_BYTES - chatTotal));
+      const company = taskCompanies.get(task);
+      const fitted = reads && fitTaskChat(reads, Math.min(SAVED_TASK_CHAT_MAX_TASK_BYTES, SAVED_TASK_CHAT_MAX_BYTES - chatTotal, roomOf(company)));
       if (!fitted) continue;
       chatTotal += fitted.bytes;
+      room.set(company, roomOf(company) - fitted.bytes);
       for (const query of fitted.reads) savedChat.set(query.queryHash, query);
     }
     const queries = projected.flatMap(query => {
