@@ -156,10 +156,11 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { answeredCancelledTask, boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
 import { hasYieldedSemanticResult, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { nativeRunTurnStopRequested } from "../native-runtime/status-decision-committer.js";
+import { findLatestFinalAgentMessage } from "../latest-final-agent-message.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
@@ -1317,6 +1318,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
           }));
         }
+        const cancelledTask = issueId && !isConversation(issueContext) && !externalChatPresentationContext &&
+            persistedResultJson?.finalizationReasonCode === "terminal_status_preserved"
+          ? await measureRunPhase("response.resolve", () => answeredCancelledTask({
+              db, companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) : null;
+        if (cancelledTask) {
+          finalAgentMessage = await measureRunPhase("response.resolve", () => findLatestFinalAgentMessage(db, {
+            companyId: livenessRun.companyId, runId: livenessRun.id, ...cancelledTask }));
+        }
         const existingRunComment = issueId
           ? await measureRunPhase("response.resolve", () => findRunIssueComment(
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
@@ -1356,7 +1365,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
               (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          runComments: issueId && (existingRunComment || waitingTurnFinished) && finalAgentMessage && livenessRun.runtimeMode === "native"
+          taskCancelled: cancelledTask !== null,
+          runComments: issueId && (existingRunComment || waitingTurnFinished) && (finalAgentMessage || cancelledTask) && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),

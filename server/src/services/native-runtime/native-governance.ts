@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
@@ -239,6 +239,35 @@ export async function conversationTurnAnswered(input: {
   return !(await pendingNativeInteraction({ ...input, createdByRun: true }));
 }
 
+/** The task was already cancelled when this run's accepted result was committed. Returns the turn of that result. */
+async function committedOnCancelledTask(input: { db: Db; companyId: string; issueId: string; runId: string }): Promise<{ acceptedTurnId: string | null } | null> {
+  const [accepted] = await input.db.select({ acceptedTurnId: nativeRunResults.turnId })
+    .from(nativeRunFinalizations)
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId)))
+    .innerJoin(statusDecisions, and(eq(statusDecisions.id, nativeRunFinalizations.decisionId),
+      eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.runId, nativeRunFinalizations.runId),
+      eq(statusDecisions.reasonCode, "terminal_status_preserved"), eq(statusDecisions.toStatus, "cancelled")))
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+      eq(nativeRunFinalizations.runId, input.runId))).limit(1);
+  return accepted ?? null;
+}
+
+/**
+ * Nothing waits on a cancelled task any more, so a yielded answer is saved there like a finished one. A turn that put up
+ * its own card is the exception: `waitingTurnPresentsAnswer` decides it, as on a live task.
+ * Live run completion and background presentation recovery both use this rule, and take the answer from the returned turn.
+ */
+export async function answeredCancelledTask(input: {
+  db: Db;
+  companyId: string;
+  issueId: string;
+  runId: string;
+}): Promise<{ acceptedTurnId: string | null } | null> {
+  const accepted = await committedOnCancelledTask(input);
+  return accepted && !(await pendingNativeInteraction({ ...input, createdByRun: true })) ? accepted : null;
+}
+
 /**
  * The one rule for whether a successful conversation turn's prose is its
  * answer. Live run completion and background presentation recovery both use
@@ -267,6 +296,10 @@ export async function conversationTurnPresentsAnswer(input: {
 export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentsAnswer>[0]): Promise<boolean> {
   if (input.finalizationPhase !== "committed") return false;
   if (["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound"].includes(String(input.finalizationReasonCode))) return true;
+  // On a cancelled task only the turn's own card is left to decide; without one, `answeredCancelledTask` holds.
+  if (input.finalizationReasonCode === "terminal_status_preserved") {
+    return Boolean(await committedOnCancelledTask(input)) && Boolean(await pendingNativeInteraction({ ...input, createdByRun: true })) && !(await personAsked(input));
+  }
   // The second one is a turn whose own card was answered before the turn had ended.
   return ["governed_response_waiting", "governance_response_continuation_queued"].includes(String(input.finalizationReasonCode))
     && !(await personAsked(input));

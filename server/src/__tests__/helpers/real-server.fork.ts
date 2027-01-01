@@ -74,6 +74,14 @@ child.on("exit", (code) => process.exit(code ?? 0));
   return command;
 }
 
+/** The Runner starts the provider with few variables of its own, so the launcher names the folder it may write to. */
+function writeProviderLauncher(dir: string, program: string): string {
+  const command = path.join(dir, "codex");
+  writeFileSync(command, `#!/bin/sh\nPAPERCLIP_YIELDING_CODEX_DIR='${dir}' exec '${process.execPath}' '${program}' "$@"\n`);
+  chmodSync(command, 0o755);
+  return command;
+}
+
 /** A signed-in person's own cookies. Each call names a fixed label; a failure reports only that label and the HTTP
  * status, never the path (which can hold an invite token), a cookie or the answer's body. */
 function client(base: string, name: string) {
@@ -111,8 +119,9 @@ function inviteToken(link: string | undefined, base: string): string {
   }
 }
 
-/** One server, with its own home, database and provider; Avery's company, Blake as a member, and two agents. */
-export async function startServer() {
+/** One server, with its own home, database and provider; Avery's company, Blake as a member, and two agents.
+ * `provider`: another stand-in for the model, a program that speaks the Codex app-server protocol. */
+export async function startServer({ provider }: { provider?: string } = {}) {
   const work = mkdtempSync(path.join(os.tmpdir(), "paperclip-startup-stop-server-"));
   const providerDir = path.join(work, "provider"), tmp = path.join(work, "tmp");
   const home = path.join(work, "home"), instanceId = "startup-stop-server", codexHome = path.join(work, "codex-home");
@@ -127,7 +136,7 @@ export async function startServer() {
     PAPERCLIP_API_URL: base, PAPERCLIP_DEPLOYMENT_MODE: "authenticated", PAPERCLIP_DEPLOYMENT_EXPOSURE: "private",
     PAPERCLIP_BIND: "loopback", BETTER_AUTH_SECRET: secret(), PAPERCLIP_AGENT_JWT_SECRET: secret(),
     PAPERCLIP_DECISION_SIGNING_SECRET: secret(), PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1",
-    HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir), CODEX_HOME: codexHome,
+    HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", PAPERCLIP_STOP_CODEX_COMMAND: provider ? writeProviderLauncher(providerDir, provider) : writeProviderCommand(providerDir), CODEX_HOME: codexHome,
     OPENAI_API_KEY: "made-up-fixture-key", PAPERCLIP_RUNNER_BINARY: defaultCapabilityRunnerdBinary(),
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}` };
   const serverLog = path.join(work, "server.log");
@@ -202,7 +211,7 @@ export async function startServer() {
     };
     const agents = { warm: await agent("Worker", "warm"), perTurn: await agent("Worker per turn", "per_turn") };
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
-    return { avery, blake, db, companyId, agents, providerDir, providerLog, stop };
+    return { avery, blake, db, base, connectionString, companyId, agents, providerDir, providerLog, stop };
   } catch (error) {
     await stop();
     throw error;

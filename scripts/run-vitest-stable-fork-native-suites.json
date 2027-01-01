@@ -273,5 +273,6 @@
   "server/src/__tests__/message-after-queued-stop.fork.integration.test.ts",
   "server/src/services/native-runtime/second-start-on-another-server.fork.integration.test.ts",
   "server/src/services/native-runtime/unreadable-file-in-home.fork.integration.test.ts",
-  "server/src/services/native-runtime/start-without-runner-keeps-conversation.fork.integration.test.ts"
+  "server/src/services/native-runtime/start-without-runner-keeps-conversation.fork.integration.test.ts",
+  "server/src/__tests__/cancelled-task-answer.fork.integration.test.ts"
 ]
