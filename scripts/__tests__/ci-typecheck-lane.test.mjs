@@ -430,6 +430,8 @@ test("the PR typecheck job runs the lane after the Runner release crate restore"
 
 test("PR mode skips Runner Rust typecheck when only shared TypeScript packages changed", () => {
   assert.equal(shouldRunRunnerRustTypecheck(null), true);
+  assert.equal(shouldRunRunnerRustTypecheck(null, { PAPERCLIP_RUNNER_CRATE_RESTORED: "true" }), false);
+  assert.equal(shouldRunRunnerRustTypecheck(null, { PAPERCLIP_RUNNER_CRATE_RESTORED: "" }), true);
   assert.equal(shouldRunRunnerRustTypecheck(["packages/shared/src/customer-success.ts"]), false);
   assert.equal(shouldRunRunnerRustTypecheck(["packages/adapter-utils/src/types.ts"]), false);
   assert.equal(shouldRunRunnerRustTypecheck(["packages/paperclip-runner/runner/crates/runner-core/src/lib.rs"]), true);

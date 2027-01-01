@@ -6,6 +6,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, expect, vi } from "vitest";
 import { agents, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import type { RunStartupStage } from "@paperclipai/shared";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
@@ -20,7 +21,7 @@ const FORGOTTEN = "You don't remember";
 describeEmbeddedPostgres("a message after an answered turn that was never saved", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   // The next message waits for the refused save before it starts. Here two repeats are enough.
   const { delaysMs } = warmRetirementSaveWait;
   warmRetirementSaveWait.delaysMs = [100, 100];
