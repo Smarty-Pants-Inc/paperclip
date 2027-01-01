@@ -1,0 +1,171 @@
+name: Line reds
+# A pull request runs only the tests near its change; the whole suite runs after each landing. When such a run has ended,
+# this compares it with the one before, runs each new red again alone, finds the landing that brought it and comments on
+# that landing's pull request. scripts/ci/line-reds.mjs says how. It is read from the line itself, with its list of known
+# reds; this file has to be on the default branch, because GitHub starts workflow_run from nowhere else.
+#
+# A run that only starts, or that a newer landing cut off, is looked at for one thing: the age of the last full run that
+# finished. Older than six hours although something has landed since makes this workflow red.
+on:
+  workflow_run:
+    workflows: [Fix-line CI]
+    types: [requested, completed]
+    branches: [future-line]
+  workflow_dispatch:
+    inputs:
+      run: { description: A full run of the line that has finished, type: string, required: true }
+      before: { description: The full run to compare it with. Empty takes the last one that finished before it, type: string, default: '' }
+      comment: { description: Also comment on the pull requests, type: boolean, default: false }
+
+run-name: Line reds / ${{ github.event.workflow_run.id || inputs.run }}
+
+permissions: {}
+
+# compare, narrow and tell run the line's own script with a token: code that has landed. The jobs that run tests get none.
+env:
+  LINE: future-line
+
+jobs:
+  compare:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      machines: ${{ steps.compare.outputs.machines }}
+    steps:
+      - &node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - &line
+        name: Get the line with its history
+        run: git clone -q --filter=blob:none --single-branch --branch "$LINE" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" line
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id || inputs.run }}
+          BEFORE: ${{ inputs.before }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          args=(--run "$RUN" --line "$LINE" --state state.json)
+          if [[ -n "$BEFORE" ]]; then args+=(--before "$BEFORE"); fi
+          if [[ "$ACTION" == requested ]]; then args+=(--age-only); fi
+          node line/scripts/ci/line-reds.mjs compare "${args[@]}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: line-reds-compared
+          path: state.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # The new reds once more, on the same commit. No token reaches the tests.
+  again:
+    name: again ${{ matrix.machine.id }}
+    needs: compare
+    if: needs.compare.outputs.machines != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        machine: ${{ fromJSON(needs.compare.outputs.machines) }}
+    steps: &alone
+      - run: echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          path: control
+      - *node
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          cache: false
+      - env:
+          REQUEST: ${{ matrix.machine.request }}
+          SIDE: head
+        run: |
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          python3 -I control/.github/scripts/selected-vitest.py
+          echo "::$marker::"
+
+  narrow:
+    needs: [compare, again]
+    if: always() && needs.compare.result == 'success' && needs.compare.outputs.machines != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      machines: ${{ steps.narrow.outputs.machines }}
+    steps:
+      - *node
+      - *line
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: line-reds-compared
+      - id: narrow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node line/scripts/ci/line-reds.mjs narrow --watch "$GITHUB_RUN_ID" --line "$LINE" --state state.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: line-reds-narrowed
+          path: state.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # What is red again, on each landing between the two full runs.
+  alone:
+    name: alone ${{ matrix.machine.id }}
+    needs: narrow
+    if: always() && needs.narrow.result == 'success' && needs.narrow.outputs.machines != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        machine: ${{ fromJSON(needs.narrow.outputs.machines) }}
+    steps: *alone
+
+  tell:
+    needs: [compare, narrow, alone]
+    if: always() && needs.compare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write # the comment on the pull request
+    steps:
+      - *node
+      - *line
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ needs.narrow.result == 'success' && 'line-reds-narrowed' || 'line-reds-compared' }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && !inputs.comment }}
+        run: |
+          args=(--watch "$GITHUB_RUN_ID" --line "$LINE" --state state.json --report report.json)
+          if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          node line/scripts/ci/line-reds.mjs tell "${args[@]}"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: line-reds
+          path: report.json
+          if-no-files-found: ignore
+          retention-days: 90
