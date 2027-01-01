@@ -248,6 +248,7 @@ export type IssueListFilters = {
   includeAgentCreatedTasks?: boolean;
   includeParticipatedTasks?: boolean;
   includeRoutineExecutions?: boolean;
+  includeNextMove?: boolean;
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
@@ -301,6 +302,7 @@ function issueListSearchParams(filters?: IssueListFilters) {
     params.set("includeAgentCreatedTasks", String(filters.includeAgentCreatedTasks));
   if (filters?.includeRoutineExecutions)
     params.set("includeRoutineExecutions", "true");
+  if (filters?.includeNextMove) params.set("includeNextMove", "true");
   if (filters?.includeBlockedBy) params.set("includeBlockedBy", "true");
   if (filters?.includeBlockedInboxAttention)
     params.set("includeBlockedInboxAttention", "true");
@@ -321,8 +323,8 @@ function issueListSearchParams(filters?: IssueListFilters) {
 }
 
 export const issuesApi = {
-  inboxMine: (companyId: string, options?: RequestOptions) => {
-    const path = `/companies/${companyId}/inbox/mine`;
+  inboxMine: (companyId: string, { includeNextMove, ...options }: RequestOptions & { includeNextMove?: boolean } = {}) => {
+    const path = `/companies/${companyId}/inbox/mine${includeNextMove ? "?includeNextMove=true" : ""}`;
     detachInflightGet(path);
     return api.get<InboxMineSnapshot>(path, { ...options, cache: "no-store" });
   },

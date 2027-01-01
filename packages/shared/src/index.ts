@@ -1255,6 +1255,7 @@ export type {
   ExternalObjectSummary,
   ExternalObjectSummaryItem,
   CompactIssue,
+  IssueNextMove,
   IssueInboxArchiveFilter,
   IssueSummary,
   Issue,

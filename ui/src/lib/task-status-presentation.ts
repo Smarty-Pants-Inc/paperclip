@@ -1,4 +1,4 @@
-import type { Issue, IssueBlockerAttention } from "@paperclipai/shared";
+import type { Issue, IssueBlockerAttention, IssueNextMove } from "@paperclipai/shared";
 
 /** Read-only task evidence. Never use this presentation to admit or stop work. */
 export interface TaskStatusPresentationInput {
@@ -131,6 +131,30 @@ export function resolveTaskStatusPresentation(input: TaskStatusPresentationInput
     ? "idle"
     : projectedStatus;
   return { glyphStatus: visibleStatus, label: taskStatusLabel(visibleStatus), ariaLabel: taskStatusLabel(visibleStatus) };
+}
+
+const localWeekday = new Intl.DateTimeFormat("en-US", { weekday: "long" });
+
+/** Plain card copy. Existing status glyphs and hints keep their own wording. */
+export function formatTaskNextMove(move: IssueNextMove, timeZone?: string): string {
+  const day = (at: string) => (timeZone
+    ? new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone })
+    : localWeekday).format(new Date(at));
+  switch (move.kind) {
+    case "answer": return move.name ? `Needs ${move.name}’s answer` : "Needs an answer";
+    case "review": return move.name ? `Needs ${move.name}’s review` : "Needs review";
+    case "action": return move.name ? `Needs ${move.name} to act` : "Needs someone to act";
+    case "working": return move.name ? `${move.name} is on it` : "Work is underway";
+    case "assigned": return move.name ? `${move.name} has it` : "Assigned";
+    case "queued": return move.name ? `${move.name} is waiting for a turn` : "Waiting for a turn";
+    case "dependency": return `Waits for ${move.title || "another task"}`;
+    case "monitor": return `Looks again on ${day(move.at)}`;
+    case "done": return move.at ? `Done on ${day(move.at)}` : "Done";
+    case "cancelled": return "Cancelled";
+    case "paused": return "Paused";
+    case "waiting": return "Waiting";
+    case "unassigned": return "Nobody has it yet";
+  }
 }
 
 function hasAssigneeId(value: unknown): boolean {

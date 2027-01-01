@@ -11,6 +11,7 @@ import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
 import { withholdHeldAnswers } from "../services/held-answer-reads.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { prepareTaskNextMoves } from "../services/issue-list-next-move.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import {
   isCloudSupportSession,
@@ -3344,9 +3345,11 @@ function toCompactIssue(
     interruption?: unknown;
     successfulRunHandoff?: unknown;
     listProjection?: "index" | "rows" | "compact";
+    nextMove?: CompactIssue["nextMove"];
   },
 ): CompactIssue {
   return {
+    nextMove: overrides?.nextMove,
     externalConversationState: issue.externalConversationState ?? null,
     id: issue.id,
     companyId: issue.companyId,
@@ -9999,6 +10002,7 @@ export function issueRoutes(
       listOptions?: IssueListOptions;
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
+      includeNextMove?: boolean;
       deferAttention?: boolean;
       skipEtag?: boolean;
       /** Fork: a read on someone's behalf only projects stale recovery actions away; it never cancels one. */
@@ -10084,6 +10088,8 @@ export function issueRoutes(
     };
 
     const overlappedDownstream: { promise: Promise<DownstreamEnrichment> | null } = { promise: null };
+    const moves: { promise?: ReturnType<typeof prepareTaskNextMoves> } = {};
+    const includeMoves = options.includeNextMove && !isCloudSupportSession(req.actor);
     // Probe one row past the page so a capped response can say more exist.
     const baseListOptions: IssueListOptions = {
       ...options.listOptions,
@@ -10091,13 +10097,18 @@ export function issueRoutes(
       // When company scope is already enforced in SQL (`readCondition`), overlap
       // independent Wave 4 reads (interruptions/handoff/recovery/channels) with
       // `svc.list`'s Wave 3 enrichment queries as soon as the page rows arrive.
-      ...(canReadCompanyScope && view !== "index"
+      ...(canReadCompanyScope && (includeMoves || view !== "index")
         ? {
             onPageRows: (probedPageRows) => {
               const targetRows =
                 pageLimit !== null && probedPageRows.length > pageLimit
                   ? probedPageRows.slice(0, pageLimit)
                   : probedPageRows;
+              if (includeMoves) {
+                moves.promise = prepareTaskNextMoves(db, companyId, targetRows, view === "index");
+                moves.promise.catch(() => {});
+              }
+              if (view === "index") return;
               const promise = startDownstreamEnrichment(targetRows);
               promise.catch(() => {});
               overlappedDownstream.promise = promise;
@@ -10143,6 +10154,10 @@ export function issueRoutes(
       throw error;
     }
     let result: typeof visibleRows;
+    if (includeMoves && !moves.promise) {
+      moves.promise = prepareTaskNextMoves(db, companyId, visibleRows, view === "index");
+      moves.promise.catch(() => {});
+    }
     try {
       // The composite Mine response batches its primary and context rows together below.
       const safeAttentionRows = options.deferAttention ? visibleRows
@@ -10152,9 +10167,16 @@ export function issueRoutes(
       overlappedDownstream.promise?.catch(() => {});
       throw error;
     }
+    const project = moves.promise && await moves.promise;
+    function nextMove(issue: typeof result[number], interruption?: CompactIssue["interruption"]) {
+      const move = project?.(issue, interruption);
+      return move?.kind === "dependency" && !options.deferAttention
+        ? { ...move, title: issue.blockerAttention?.terminalBlocker?.title ?? null }
+        : move;
+    }
     if (view === "index") {
       const body = (await withoutLinkThreadsLostMeanwhile(req, companyId, result)).map((issue) =>
-        toCompactIssue(issue, { listProjection: "index" }),
+        toCompactIssue(issue, { listProjection: "index", nextMove: nextMove(issue) }),
       );
       const serialized = options.skipEtag || options.deferAttention ? null : serializeCompactIssueList(body);
       return {
@@ -10200,6 +10222,7 @@ export function issueRoutes(
       // never mistakes it for the task detail (smarty-dev#22761).
       const compactResult = answered.map((issue) =>
         toCompactIssue(issue, {
+          nextMove: nextMove(issue, interruptions.get(issue.id)),
           activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
@@ -10222,6 +10245,7 @@ export function issueRoutes(
       kind: "full",
       body: answered.map((issue) => ({
         ...stripIssueClaimTokenHash(issue),
+        nextMove: nextMove(issue, interruptions.get(issue.id)),
         channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
         activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
@@ -10237,6 +10261,14 @@ export function issueRoutes(
    * authorized the reading agent (action inbox:read). Request coordination, throttling and logging
    * stay on the real request; every read, filter and redaction runs as the person.
    */
+  function mineNextMoveOption(req: Request) {
+    const include = parseOptionalBooleanQuery(req.query.includeNextMove);
+    if (include === null || Object.keys(req.query).some(key => key !== "includeNextMove")) {
+      throw new HttpError(400, "The Mine snapshot accepts only the boolean includeNextMove option");
+    }
+    return include === true;
+  }
+
   async function handleInboxMineSnapshot(
     req: Request,
     res: Response,
@@ -10247,10 +10279,7 @@ export function issueRoutes(
     const timing = createInboxMineTiming();
     if (!viewAs) assertBoard(req);
     assertCompanyAccess(req, companyId);
-    if (Object.keys(req.query).length > 0) {
-      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
-      return;
-    }
+    const includeNextMove = mineNextMoveOption(req);
     const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
     const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
@@ -10268,6 +10297,7 @@ export function issueRoutes(
       const prepared = await prepareIssueListForActor(readerReq, companyId, filters, projection, {
         listOptions,
         canReadCompanyScope,
+        includeNextMove,
         deferAttention: true,
         skipEtag: true,
         projectRecoveryOnly: Boolean(viewAs),
@@ -10275,7 +10305,11 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, ownerGeneration: generation, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({
+      req, companyId, ownerGeneration: generation,
+      normalizedQuery: { view: "mine-snapshot", includeNextMove, ...(viewAs ? { viewAsUserId: userId } : {}) },
+      route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine",
+    });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -10327,6 +10361,13 @@ export function issueRoutes(
         // One attention authorization batch for the entire response, including failed-run context.
         // No ETag or response cache is built from the deferred, unredacted projections.
         const safeRows = await attentionVisibility.redactRows(readerReq.actor, companyId, [...body.issues, ...body.contextIssues]);
+        if (includeNextMove) {
+          for (const row of safeRows) {
+            if (row.nextMove?.kind === "dependency") {
+              row.nextMove = { kind: "dependency", title: row.blockerAttention?.terminalBlocker?.title ?? null };
+            }
+          }
+        }
         const safeBody = {
           ...body,
           issues: safeRows.slice(0, body.issues.length),
@@ -10358,10 +10399,7 @@ export function issueRoutes(
     assertAuthenticated(req);
     assertBoard(req);
     if (!req.actor.userId) throw new HttpError(401, "A signed-in user is required");
-    if (Object.keys(req.query).length > 0) {
-      res.status(400).json({ error: "The Mine snapshot does not accept query parameters" });
-      return;
-    }
+    mineNextMoveOption(req);
     const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
     if (!normalizedPrefix) {
       res.status(404).json({ error: "Company not found" });
@@ -10760,12 +10798,15 @@ export function issueRoutes(
     // readCondition is a Drizzle SQL object with cyclic internal references;
     // use its matching owner generation in the response and in-flight key instead.
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
+    const includeNextMove = parseOptionalBooleanQuery(req.query.includeNextMove);
+    if (includeNextMove === null) throw new HttpError(400, "includeNextMove must be true or false");
     const requestKey = issueListRequestKey({
       req,
       companyId,
       ownerGeneration: generation,
       normalizedQuery: {
         ...requestKeyFilters,
+        ...(includeNextMove ? { includeNextMove } : {}),
         view,
       },
     });
@@ -10775,11 +10816,12 @@ export function issueRoutes(
       requestKey,
       // The new collection projections must reflect read/archive/undo mutations
       // immediately. Keep in-flight coalescing and ETags, without a stale TTL body.
-      allowTtlCache: view === "compact" && !inboxArchive,
+      allowTtlCache: view === "compact" && !inboxArchive && !includeNextMove,
       diagnostics: opts.issueListDiagnostics,
       compute: async () => {
         return prepareIssueListForActor(req, companyId, listFilters, view, {
           reportPagination: true,
+          includeNextMove,
           canReadCompanyScope,
           timing,
         });

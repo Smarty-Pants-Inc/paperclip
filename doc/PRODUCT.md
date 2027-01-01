@@ -126,6 +126,13 @@ labels, exclude approval, failed-run, and join-request rows because those record
 do not have the task fields. Company alerts are hidden while task or date filters
 are active. Old unanswered decisions remain visible without a date filter.
 
+Set `includeNextMove=true` on a company task list or Mine snapshot to get a
+read-only `nextMove` on every task outside support sessions. It describes
+the current action or wait with a display name, a visible dependency title, or
+an ISO timestamp. A hidden dependency has a null title and no identifier in
+`nextMove`. Clients format the weekday in the reader's time zone and refresh
+with normal list events. This projection never assigns work or grants access.
+
 Task lists load additional pages as you scroll, with a **Load more tasks** button
 available as well. This applies to personal views, including Mine, Recent, Unread,
 Everything, and Blocked, and to organization views and their board layouts.
