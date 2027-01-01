@@ -65,7 +65,7 @@ import {
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
-import { legacyPreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { legacyPreTurnWriter, preTurnFailure } from "./native-runtime/pre-turn-session.js";
 import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
@@ -823,6 +823,10 @@ export async function deliverReconciledExecutions(
           });
           if (!upgraded) continue;
         }
+        // Only the recovery owner can certify this edge. Do not infer an
+        // unused turn from an error code, an empty result, or a caller's ids.
+        const beforeTurn = retried && await preTurnFailure(db, { companyId: action.companyId, issueId: task.id,
+          runId: retried.id, agentId: action.returnOwnerAgentId }, "admission");
         const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
           && !await personInputAwaitsContinuation(db, { companyId: action.companyId, issueId: task.id,
             agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })
@@ -836,7 +840,8 @@ export async function deliverReconciledExecutions(
           triggerDetail: "system",
           reason: "issue_recovery_action_restored",
           idempotencyKey: `execution-reconciliation:${action.id}`,
-          payload: withQueuedCommentIdsInWakePayload({ issueId: task.id, recoveryActionId: action.id }, inputIds),
+          payload: withQueuedCommentIdsInWakePayload({ issueId: task.id, recoveryActionId: action.id,
+            ...(beforeTurn ? { recoveredBeforeTurn: retried.id } : {}) }, inputIds),
           requestedByActorType: "system",
           requestedByActorId: "execution-recovery",
           contextSnapshot: withQueuedCommentIdsInRunContext({

@@ -7,12 +7,13 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
+  heartbeatRuns, heartbeatRunEvents, issueRecoveryActions, nativeRunFinalizations, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { boardAuthService } from "../services/board-auth.js";
+import { deliverReconciledExecutions, markExecutionReconciliation } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
 
 // Each case writes only its own company, board accounts and work. Real signed board requests,
@@ -28,6 +29,49 @@ describe("a person writes on a task", () => {
     vi.unstubAllEnvs();
   });
   afterAll(async () => { await db?.$client.end(); await pg?.cleanup(); });
+
+  // Admission is closed only while arranging the predecessor. The board, the
+  // recovery pass, both slot checks and the receiving process are real.
+  it.each(["before turn", "attach failed", "provider started", "unknown", "turn event"])(
+    "a restored execution inherits the person's place only before a turn: %s", async proof => {
+      const t = await setup();
+      await t.fill();
+      const { id } = await t.issue("in_progress");
+      const { companyId, agentId, responsibleUserId } = t.work;
+      const heartbeat = heartbeatService(db);
+      closeProcessRunAdmission();
+      try {
+        await t.comment(id);
+        await expect.poll(async () => (await t.runs(id)).length).toBe(1);
+        await heartbeat.drainActiveRunExecutions();
+        const [source] = await t.runs(id);
+        expect(source?.status).toBe("queued");
+        const runId = source!.id;
+        await db.update(heartbeatRuns).set({ status: "failed", startedAt: new Date(), finishedAt: new Date(), errorCode: "setup_failed",
+          resultJson: proof === "unknown" ? {} : { executionRecovery: { kind: "bootstrap", providerWorkStarted: proof === "provider started" } } })
+          .where(eq(heartbeatRuns.id, runId));
+        if (proof === "attach failed") {
+          await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: id, errorCode: "runner_ingress_startup_failed",
+            resultJson: {} }).where(eq(heartbeatRuns.id, runId));
+          await db.insert(nativeRunFinalizations).values({ companyId, issueId: id, runId, phase: "terminal_failure",
+            failureCode: "runner_ingress_startup_failed", failureDetail: { beforeFirstTurn: true, providerEventsExist: false } });
+        }
+        if (proof === "turn event") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.started" });
+        const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: id, kind: "active_run_watchdog",
+          status: "resolved", outcome: "restored", resolvedAt: new Date(), ownerType: "board", returnOwnerAgentId: agentId,
+          cause: "legacy_execution_requires_reconciliation", fingerprint: "legacy-execution:" + runId, nextAction: "Continue", evidence: { runId } }).returning();
+        await markExecutionReconciliation(db, hold!, { runId, providerStopped: true, actionOutcome: "not_performed",
+          outcomeEvidence: "The server can continue the interrupted task." }, responsibleUserId);
+      } finally {
+        resetProcessRunAdmissionForTests();
+      }
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await heartbeat.resumeQueuedRunsAfterDrain();
+      await heartbeat.drainActiveRunExecutions();
+      const replacements = (await t.runs(id)).filter(r => r.retryOfRunId);
+      expect(replacements.map(r => r.contextSnapshot?.wakeReason)).toEqual(["issue_recovery_action_restored"]);
+      expect(replacements[0]!.startedAt !== null).toBe(proof === "before turn" || proof === "attach failed");
+    }, 30_000);
 
   it("lets a person restart a blocked task after a Claude Code version failure", async () => {
     const t = await setup();

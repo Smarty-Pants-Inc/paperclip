@@ -23,7 +23,7 @@ type Reader = Pick<Db, "select">;
 // The startup proof also reads distinct execution events on the caller's transaction.
 type AttemptReader = Pick<Db, "select" | "selectDistinct">;
 type Source = { companyId: string; runId: string; issueId?: string; agentId?: string };
-type Purpose = "resume" | "legacy" | "publish";
+type Purpose = "resume" | "legacy" | "publish" | "admission";
 type Opening = Required<Source> & { retry?: "task" | "detail" };
 
 function providerWork(input: Source) {
@@ -90,6 +90,13 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
   if (checkpoint.activeTurnId != null || checkpoint.terminal != null || checkpoint.semanticResult != null
     || [checkpoint.terminalTurns, checkpoint.pendingRuntimeRequests].some(value => value != null && (!Array.isArray(value) || value.length))) return null;
   if (await readProviderAttemptOutcome(db, { companyId: row.companyId, runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return null;
+  // Slot priority does not reopen a session. The server's own startup
+  // receipt is enough here, but never over contrary turn or work evidence.
+  if (purpose === "admission" && (
+    (row.mode === "legacy" && bootstrap.kind === "bootstrap" && bootstrap.providerWorkStarted === false)
+    || (row.mode === "native" && row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false)
+    || readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })
+  )) return row;
   // Before selection even a Runner has runtimeMode=legacy. Trust the adapter at claim,
   // not the agent's mutable settings. A bootstrap alone is not a session reference.
   if (row.mode === "legacy") {

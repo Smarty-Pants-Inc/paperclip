@@ -74,12 +74,18 @@ export async function pendingTaskNote(db: Pick<Db, "select">, companyId: string,
 // terminates for a broken cycle. Joined comments have their own receipts.
 export function personTaskRunSql() {
   const r = heartbeatRuns;
-  return sql<boolean>`exists (with recursive attempts(id, wake, previous) as (
-    select ${r.id}, ${r.wakeupRequestId}, case when ${r.scheduledRetryReason} is not null then ${r.retryOfRunId} end
+  return sql<boolean>`exists (with recursive attempts(id, wake, previous, scheduled) as (
+    select ${r.id}, ${r.wakeupRequestId}, ${r.retryOfRunId}, ${r.scheduledRetryReason} is not null
     union
-    select parent.id, parent.wakeup_request_id, case when parent.scheduled_retry_reason is not null then parent.retry_of_run_id end
+    select parent.id, parent.wakeup_request_id, parent.retry_of_run_id, parent.scheduled_retry_reason is not null
     from attempts a join heartbeat_runs parent on parent.id = a.previous and parent.company_id = ${r.companyId}
-      and parent.agent_id = ${r.agentId} and parent.issue_id = ${r.issueId})
+      and parent.agent_id = ${r.agentId} and parent.issue_id = ${r.issueId}
+    where a.scheduled or exists (
+      select 1 from agent_wakeup_requests recovery where recovery.id = a.wake and recovery.run_id = a.id
+        and recovery.company_id = parent.company_id and recovery.agent_id = parent.agent_id
+        and recovery.requested_by_actor_type = 'system' and recovery.requested_by_actor_id = 'execution-recovery'
+        and recovery.reason = 'issue_recovery_action_restored' and recovery.payload->>'issueId' = parent.issue_id::text
+        and recovery.payload->>'recoveredBeforeTurn' = parent.id::text))
     select 1 from attempts a cross join lateral (
       select * from agent_wakeup_requests own where own.id = a.wake
       union all select * from agent_wakeup_requests joined where joined.company_id = ${r.companyId} and joined.run_id = a.id
