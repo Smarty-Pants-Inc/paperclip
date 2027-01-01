@@ -30,32 +30,36 @@ function terminalRunStatusList() {
 /** Every byte that counts against the company's limit: saved responses, open reservations and pending deletes. A value for use inside another query. */
 export function runnerApiCaptureUsageSql(companyId: string) {
   const prefix = `${companyId}/runner-api/%`;
+  // Sum the usual prefix directly. Only links to other keys need deduplication by asset id.
+  // Drop unmatched links so the null group sums only open reservations and pending deletes.
+  // Look up sizes by primary key only for the remaining distinct assets.
   return sql`(
-    with company_reservations as materialized (
-      select ${runnerApiResponseReservations.assetId} as asset_id,
-        ${runnerApiResponseReservations.reservedBytes} as reserved_bytes
-      from ${runnerApiResponseReservations}
-      where ${runnerApiResponseReservations.companyId} = ${companyId}
+    with extra_reservations as (
+      select a.id as asset_id, sum(r.reserved_bytes) as reserved_bytes
+      from ${runnerApiResponseReservations} r
+      left join ${assets} a
+        on a.id = r.asset_id
+       and a.company_id = ${companyId}
+       and a.object_key not like ${prefix}
+      where r.company_id = ${companyId}
+        and (r.asset_id is null or a.id is not null)
+      group by a.id
     ),
     captured_assets as (
-      select a.id, a.byte_size
+      select sum(a.byte_size) as bytes
       from ${assets} a
       where a.company_id = ${companyId}
         and a.object_key like ${prefix}
-      union
-      select a.id, a.byte_size
-      from (
-        select distinct asset_id
-        from company_reservations
-        where asset_id is not null
-      ) r
-      inner join ${assets} a
-        on a.id = r.asset_id
-       and a.company_id = ${companyId}
+      union all
+      select coalesce(a.byte_size, r.reserved_bytes) as bytes
+      from extra_reservations r
+      left join lateral (
+        select byte_size from ${assets}
+        where id = r.asset_id and company_id = ${companyId}
+        limit 1
+      ) a on true
     )
-    select
-      coalesce((select sum(byte_size) from captured_assets), 0)
-      + coalesce((select sum(reserved_bytes) from company_reservations where asset_id is null), 0))`;
+    select coalesce(sum(bytes), 0) as bytes from captured_assets)`;
 }
 
 export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Promise<number> {
