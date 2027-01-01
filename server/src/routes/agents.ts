@@ -214,6 +214,7 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
+import { openTasksWithModelMismatch } from "../services/task-model-protocol.fork.js";
 import { agentPeerAccess, authorizationDeniedDetails, authorizationService, canManagePrimaryPeer, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
@@ -7164,6 +7165,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
 
+    if (agent.adapterConfig.model !== existing.adapterConfig.model ||
+        !isDeepStrictEqual(agent.runtimeConfig.aiConnection, existing.runtimeConfig.aiConnection)) {
+      const names = await openTasksWithModelMismatch(db, req.actor, agent).catch(() => {
+        logger.warn({ agentId: agent.id }, "Could not check open task models after the agent update");
+        return [];
+      });
+      if (names.length) configurationWarnings.push({
+        code: "open_tasks_model_not_on_connection", field: "runtimeConfig.aiConnection",
+        message: `${names.length} open ${names.length === 1 ? "task uses" : "tasks use"} a model this connection can't run: `
+          + names.slice(0, 20).join(", ") + (names.length > 20 ? `, and ${names.length - 20} more.` : "."),
+      });
+    }
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
 

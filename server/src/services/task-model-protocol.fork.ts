@@ -1,4 +1,4 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, notInArray } from "drizzle-orm";
 import { agents, issues, type Db } from "@paperclipai/db";
 import { isAgentStatusInvokable } from "@paperclipai/shared";
 import { models as claudeModels } from "@paperclipai/adapter-claude-local";
@@ -9,8 +9,10 @@ import { HttpError, unprocessable } from "../errors.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { agentInteractionDenial } from "./agent-interaction-policy.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "./assignee-trust-boundary.js";
-import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { listGatewayModels, peekGatewayModels } from "./gateway-models.js";
+import { createHeartbeatRunPreparation } from "./heartbeat/run-preparation.js";
+import { resolveResponsibleUserIdForIssueCreate } from "./issues.js";
 import { assertTaskReassignmentStorageCompatible, evaluateAssigneeProjectStorageCompatibility } from "./task-assignee-storage-compatibility.js";
 import { readPinnedPiChatModels } from "./native-runtime/remote-provider-pack.js";
 
@@ -29,7 +31,12 @@ export function taskModel(overrides: unknown, agent?: Agent) {
 async function selection(db: Db, agent: Agent, userId: string | null, overrides: unknown, task: TaskModelPlacement) {
   const model = taskModel(overrides, agent);
   if (!model?.startsWith("paperclip/") || !isNativePiAgent(agent)) return;
-  const route = await getPiGatewaySelection(db, agent, userId, { adapterConfig: { model } });
+  // A task made by a plugin can have no person of its own. Resolve the same parent or company default as its first run.
+  const responsible = userId ?? await resolveResponsibleUserIdForIssueCreate(db, agent.companyId, { parentId: task.parentId })
+    ?? await createHeartbeatRunPreparation(db).resolveResponsibleUserIdForRunSeed({
+      companyId: agent.companyId, contextSnapshot: {}, issueContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
+    });
+  const route = await getPiGatewaySelection(db, agent, responsible, { adapterConfig: { model } });
   const provider = route?.protocol === "responses" ? "openai" : route?.protocol === "messages" ? "anthropic" : null;
   if (!route || !provider) return;
   const environmentId = typeof task.environmentId === "string" ? task.environmentId : agent.defaultEnvironmentId;
@@ -48,20 +55,46 @@ export async function reportTaskModelMismatch(error: unknown): Promise<never> {
   throw error;
 }
 
-export async function assertTaskModelConnection(db: Db, actor: AuthorizationActor | null, agent: Agent,
-  userId: string | null, overrides: unknown, task: TaskModelPlacement, toolDb?: Db) {
+async function modelMismatch(db: Db, agent: Agent, userId: string | null, overrides: unknown, task: TaskModelPlacement, cachedOnly = false) {
   const selected = await selection(db, agent, userId, overrides, task);
   if (!selected || selected.catalog.has(selected.id)) return;
   const { provider, environmentId, route, id, model } = selected;
   // Absence alone proves nothing. Refuse only an id pinned exclusively to the other protocol.
   const other = await readPinnedPiChatModels(provider === "openai" ? "anthropic" : "openai", environmentId);
   if (!other?.has(id)) return;
-  const offered = toolDb ? peekGatewayModels(route.url, route.connectionId)
+  const offered = cachedOnly ? peekGatewayModels(route.url, route.connectionId)
     : await listGatewayModels(route.url, route.headers, route.connectionId);
-  if (!offered) return;
-  const refusal = () => explainMismatch(toolDb ?? db, actor, agent, userId, overrides, task, model, id);
+  return offered ? { id, model } : undefined;
+}
+
+export async function assertTaskModelConnection(db: Db, actor: AuthorizationActor | null, agent: Agent,
+  userId: string | null, overrides: unknown, task: TaskModelPlacement, toolDb?: Db) {
+  const mismatch = await modelMismatch(db, agent, userId, overrides, task, !!toolDb);
+  if (!mismatch) return;
+  const refusal = () => explainMismatch(toolDb ?? db, actor, agent, userId, overrides, task, mismatch.model, mismatch.id);
   if (toolDb) throw new TaskModelMismatch(refusal);
   throw await refusal();
+}
+
+// Filter before counting: even the number of private tasks is not part of the agent edit response.
+export async function openTasksWithModelMismatch(db: Db, actor: AuthorizationActor, agent: Agent) {
+  if (!isNativePiAgent(agent)) return [];
+  const rows = await db.select({ id: issues.id, identifier: issues.identifier, parentId: issues.parentId, userId: issues.responsibleUserId,
+    overrides: issues.assigneeAdapterOverrides, settings: issues.executionWorkspaceSettings }).from(issues).where(and(
+    eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id), isNull(issues.conversationAgentId),
+    isNull(issues.hiddenAt), notInArray(issues.status, ["done", "cancelled"]), isNotNull(issues.assigneeAdapterOverrides),
+    await issueReadSqlCondition(db, actor))).orderBy(issues.identifier, issues.id);
+  const checked = new Map<string, boolean>(), names: string[] = [];
+  for (const row of rows) {
+    const model = taskModel(row.overrides, agent);
+    if (!model) continue;
+    const environmentId = row.settings?.environmentId;
+    const key = JSON.stringify([model, row.userId, row.userId ? null : row.parentId, environmentId]);
+    if (!checked.has(key)) checked.set(key, !!await modelMismatch(db, agent, row.userId, row.overrides,
+      { projectId: null, parentId: row.parentId, environmentId }));
+    if (checked.get(key)) names.push(row.identifier ?? row.id);
+  }
+  return names;
 }
 
 async function explainMismatch(db: Db, actor: AuthorizationActor | null, agent: Agent, userId: string | null,

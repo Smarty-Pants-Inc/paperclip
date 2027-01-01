@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, environments, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, environments, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
@@ -66,7 +67,7 @@ describeEmbeddedPostgres("task model on the assignee's Pi connection", () => {
       runs: await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.id),
       starts: await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)),
     });
-    return { db, companyId, userId, issueId, targetId, holder, alternative, right, wrong, authority, api, asAgent, patch, snapshot };
+    return { db, actor, companyId, userId, issueId, targetId, holder, alternative, right, wrong, authority, api, asAgent, patch, snapshot };
   }
 
   for (const provider of ["openai", "anthropic"] as const) {
@@ -218,6 +219,42 @@ describeEmbeddedPostgres("task model on the assignee's Pi connection", () => {
     expect(response.body.error).toMatch(/no .*agent/i);
     expect(response.body.details.compatibleAgentIds).toEqual([]);
   });
+
+  for (const change of ["model", "connection"] as const) {
+    it(`an agent ${change} edit warns only about visible open tasks, without changing them`, async () => {
+      const f = await fixture("openai");
+      vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+      const prefix = change.toUpperCase();
+      const stale = change === "model" ? f.wrong : f.right;
+      const fits = change === "model" ? f.right : f.wrong;
+      const secret = randomUUID(), colleague = randomUUID();
+      await f.db.insert(authUsers).values({ id: colleague, name: "Colleague", email: `${colleague}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await f.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: colleague, status: "active", membershipRole: "member" });
+      const task = { companyId: f.companyId, assigneeAgentId: f.holder.id, title: "Task", status: "backlog",
+        responsibleUserId: f.userId, assigneeAdapterOverrides: stale };
+      await f.db.update(issues).set({ ...task, identifier: `${prefix}-1` }).where(eq(issues.id, f.targetId));
+      await f.db.insert(issues).values([
+        { ...task, identifier: `${prefix}-2`, assigneeAdapterOverrides: fits },
+        { ...task, identifier: `${prefix}-3`, status: "done" },
+        { ...task, identifier: `${prefix}-4`, status: "cancelled" },
+        { ...task, identifier: `${prefix}-5`, id: secret, responsibleUserId: colleague, createdByUserId: colleague, visibility: "private", privacyRootIssueId: secret },
+        { ...task, identifier: `${prefix}-6`, assigneeAdapterOverrides: null },
+        { ...task, identifier: `${prefix}-7`, responsibleUserId: null },
+      ]);
+      expect([403, 404]).toContain((await f.api.get(`/api/issues/${secret}`)).status);
+      await f.api.get(`/api/issues/${f.targetId}`).expect(200);
+      const before = await f.snapshot();
+      const result = await request(routeApp(f.db, f.actor, agentRoutes)).patch(`/api/agents/${f.holder.id}`).send(
+        change === "model" ? { adapterConfig: { model: "paperclip/gpt-5.2" } }
+          : { runtimeConfig: f.alternative.runtimeConfig });
+      expect(result.status, result.body.error).toBe(200);
+      const warnings = result.body.configurationWarnings ?? [];
+      expect(warnings).toContainEqual(expect.objectContaining({ code: "open_tasks_model_not_on_connection",
+        message: expect.stringMatching(new RegExp(`2 open tasks.*${prefix}-1, ${prefix}-7`)) }));
+      expect(JSON.stringify(warnings)).not.toMatch(new RegExp(`${prefix}-[2-6]`));
+      expect(await f.snapshot()).toEqual(before);
+    });
+  }
 
   it("excludes a recipient who cannot receive the required handoff comment", async () => {
     const f = await fixture("openai");

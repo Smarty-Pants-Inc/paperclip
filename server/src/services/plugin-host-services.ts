@@ -46,8 +46,7 @@ import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { notFound } from "../errors.js";
-import { issueService, resolveResponsibleUserIdForIssueCreate } from "./issues.js";
-import { createHeartbeatRunPreparation } from "./heartbeat/run-preparation.js";
+import { issueService } from "./issues.js";
 import { assertTaskModelConnection, taskModel } from "./task-model-protocol.fork.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
@@ -882,12 +881,7 @@ export function buildHostServices(
     try {
       const model = taskModel(overrides, assignee);
       if (model && (assignee.id !== task.existing?.assigneeAgentId || model !== taskModel(task.existing.assigneeAdapterOverrides, assignee))) {
-        // A plugin can create a task without naming a person. Use the same fallback as its first run.
-        const userId = task.userId ?? await resolveResponsibleUserIdForIssueCreate(db, companyId, { parentId: task.parentId })
-          ?? await createHeartbeatRunPreparation(db).resolveResponsibleUserIdForRunSeed({
-            companyId, contextSnapshot: {}, issueContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
-          });
-        await assertTaskModelConnection(db, null, assignee, userId, overrides,
+        await assertTaskModelConnection(db, null, assignee, task.userId ?? null, overrides,
           { parentId: task.parentId ?? null, projectId: null, environmentId: task.environmentId });
       }
       assertAgentTaskModelPolicy(assignee, overrides, point);
