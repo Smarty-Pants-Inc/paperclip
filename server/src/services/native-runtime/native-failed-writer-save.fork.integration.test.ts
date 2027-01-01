@@ -54,7 +54,7 @@ describe("an ended native writer whose save was not recorded still gets a system
   /**
    * A native run that resumed a reused warm sandbox, as the executor leaves it when it throws before any
    * provider work: its coordinator claim keeps its owner (renewal stopped), its prepared epoch is the
-   * workspace's dirty one, and its setup refreshed the workspace configuration.
+   * workspace's dirty one, and its setup ran a command there.
    */
   async function resumedWriter(options: { endedAgoMs: number; claim: "spent" | "live"; lockHeldBy?: "none" | "other_run" }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();

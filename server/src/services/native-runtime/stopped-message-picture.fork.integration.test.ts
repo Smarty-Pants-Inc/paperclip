@@ -29,7 +29,7 @@ import { registerOwnershipReconciliationWork } from "./native-finalization-recon
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 const april = "Check April in the picture.", may = "Check May too.";
-const pathsIn = (text: string) => text.match(/\.paperclip-inbound\/remote-[\da-f-]+\/content\.png/g) ?? [];
+const pathsIn = (text: string) => text.match(/\.paperclip-runtime\/inbound\/remote-[\da-f-]+\/content\.png/g) ?? [];
 
 async function stagedFile(t: Task, path: string) {
   const run = (await t.runs()).at(-1)!;

@@ -51,7 +51,7 @@ describe("a fresh continuation never hands on a failed native writer's workspace
   /**
    * A native run that resumed a reused warm sandbox, as the executor leaves it when it throws before any provider
    * work: its coordinator claim keeps its owner, its prepared epoch is the workspace's dirty one (the files the
-   * previous turn left past its last save are on the sandbox), and its setup refreshed the workspace configuration.
+   * previous turn left past its last save are on the sandbox), and its setup ran a command there.
    */
   async function resumedWriter(endedAgoMs: number) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();

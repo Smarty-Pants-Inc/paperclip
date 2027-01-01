@@ -4,6 +4,10 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import type { NativeRunnerAttachmentStager } from "./native-runner-file-handoff.js";
 
+// Fork: a server that dies before it takes a file away leaves it behind. No save of the task's folder contains this one, so the
+// file never becomes part of the task's files, and the emptied ones don't pile up there either.
+const INBOUND = [".paperclip-runtime", "inbound"];
+
 const STAGE = String.raw`
 const fs = require('node:fs/promises');
 const { constants: C } = require('node:fs');
@@ -21,7 +25,7 @@ const fail = () => { throw new Error('attachment_staging_failed'); };
       dir = await fs.open('/proc/self/fd/' + dir.fd + '/' + part, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW);
       dirs.push(dir);
     }
-    for (const part of ['.paperclip-inbound', i.slot]) {
+    for (const part of [...i.inbound, i.slot]) {
       const name = '/proc/self/fd/' + dir.fd + '/' + part;
       if (i.phase === 'stage') await fs.mkdir(name, { mode: 0o700 }).catch(e => { if (e.code !== 'EEXIST') throw e; });
       try { dir = await fs.open(name, C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW); }
@@ -29,7 +33,7 @@ const fail = () => { throw new Error('attachment_staging_failed'); };
       dirs.push(dir);
     }
     const parent = '/proc/self/fd/' + dir.fd;
-    const expected = path.join(i.root, '.paperclip-inbound', i.slot);
+    const expected = path.join(i.root, ...i.inbound, i.slot);
     const checkParent = async () => { if (await fs.realpath(parent) !== expected) fail(); };
     await checkParent();
     const target = parent + '/' + i.filename;
@@ -96,7 +100,7 @@ export function createRemoteAttachmentStager(
     const run = async (phase: "stage" | "cleanup") => {
       const result = await runner.execute({
         command: "node", args: ["--input-type=commonjs", "-e", STAGE,
-          JSON.stringify({ root: workspaceRoot, slot, filename, size: body.length, sha256, phase, identity })],
+          JSON.stringify({ root: workspaceRoot, inbound: INBOUND, slot, filename, size: body.length, sha256, phase, identity })],
         cwd: workspaceRoot, env: { NODE_OPTIONS: "", NODE_PATH: "" },
         stdin: phase === "stage" ? body.toString("base64") : undefined,
         timeoutMs: 30_000, bypassSession: true,
@@ -119,7 +123,7 @@ export function createRemoteAttachmentStager(
         || !/^\d+$/.test(result.dev) || !/^\d+$/.test(result.ino)) throw new Error("paperclip_runner_attachment_staging_failed");
       identity = { dev: result.dev, ino: result.ino };
       if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
-      return { workspaceRelativePath: `.paperclip-inbound/${slot}/${filename}`, cleanup };
+      return { workspaceRelativePath: posix.join(...INBOUND, slot, filename), cleanup };
     } catch {
       await cleanup();
       throw new Error("paperclip_runner_attachment_staging_failed");

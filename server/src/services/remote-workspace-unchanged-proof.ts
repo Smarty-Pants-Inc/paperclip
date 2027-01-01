@@ -174,8 +174,11 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     initial ? ne(workspaceOperations.id, initial.id)
       : sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // Fork: a finished workspace_config_freshness records a comparison only (heartbeat/workspaces.ts). It is written before
-    // the files are laid out and the baseline above is published; what touches them afterwards has a record of its own.
-    sql`not (${workspaceOperations.phase} = 'workspace_config_freshness' and ${workspaceOperations.status} = 'succeeded')`,
+    // the files are laid out and the baseline above is published. What a Runner's start does to them afterwards has a record of
+    // its own, and a run whose runtime was not chosen yet was given to nobody. A direct adapter can write into the folder before
+    // its launch is recorded (Grok's skills over SSH), so there the comparison still holds the folder.
+    ...(input.retiredAttachmentOnly || run.runtimeMode === "native" || run.runtimeModeResolvedAt === null
+      ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness' and ${workspaceOperations.status} = 'succeeded')`] : []),
     // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
     // Only an explicit false says so. Without it the comparison is null, and the record would drop out of the search.
     ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_recovery_quarantine'
