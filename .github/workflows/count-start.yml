@@ -72,8 +72,12 @@ jobs:
               if [[ "$result" != success && "$result" != failure ]]; then break; fi
               ran="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq '
                 def ran: .status == "completed" and (.conclusion == "success" or .conclusion == "failure");
-                [.[].jobs[] | select(ran and (.name | startswith("suite / "))) | .steps[]? | select(ran) | .name]
-                | any(startswith("Run grouped general test suites")) and any(. == "Run e2e tests")')"
+                [.[].jobs[] | select(.name | startswith("suite / "))] as $jobs
+                | [$jobs[] | select(ran) | .steps[]? | select(ran) | .name]
+                | any(startswith("Run grouped general test suites")) and
+                  (any(. == "Run e2e tests") or
+                  (($jobs | any(.name == "suite / e2e" and .conclusion == "success")) and
+                   ($jobs | any((.name | startswith("suite / fork journeys (own server)")) and (ran or .conclusion == "skipped")))))')"
               if [[ "$ran" == true ]]; then
                 echo 'This head has had its run. The label count-again starts another.'
                 exit 0

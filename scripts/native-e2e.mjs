@@ -19,7 +19,8 @@
 // child inherits and cannot run under. Native configs need
 // PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY (doc/composer-stop.md).
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -79,10 +80,43 @@ function stopGroup(child) {
   try { process.kill(-child.pid, "SIGTERM"); } catch {}
 }
 
+// Route the files in the base plan through the configs that own them. A config change selects that entire config.
+function changedConfigs(configs, files) {
+  const owners = new Map();
+  for (const entry of configs) {
+    // All the dedicated configs name their files as literals, either one string or a list.
+    const source = readFileSync(path.join(E2E, entry.config), "utf8");
+    const match = /^\s*testMatch:\s*(.+?),?\s*$/m.exec(source);
+    if (!match) throw new Error(`Cannot read testMatch in ${entry.config}`);
+    for (const file of [JSON.parse(match[1])].flat()) owners.set(file, entry.config);
+  }
+  const byConfig = new Map();
+  for (const file of files) {
+    if (!file.startsWith("tests/e2e/") || file.split("/").includes("..")) throw new Error("Invalid browser file");
+    const name = file.slice("tests/e2e/".length);
+    const local = path.join(path.dirname(name), SHARD_CONFIG);
+    const config = name.endsWith(".config.ts") ? name : owners.get(name)
+      ?? (name.endsWith(".fork.journey.ts") ? "fork-journeys.playwright.config.ts"
+        : existsSync(path.join(E2E, local)) ? local : SHARD_CONFIG);
+    if (!byConfig.has(config)) byConfig.set(config, []);
+    if (name !== config) byConfig.get(config).push(file);
+  }
+  if (!byConfig.size) throw new Error("No changed browser files to run");
+  return [...byConfig].map(([config, tests]) => ({
+    ...configs.find(entry => entry.config === config), config, mode: "strict",
+    tests: files.includes("tests/e2e/" + config) ? [] : tests,
+  }));
+}
+
 async function runConfig(entry) {
   const name = entry.config.replace(/^playwright-|\.config\.ts$/g, "");
-  if (entry.server === "authenticated") return { name, outcome: "not run", detail: entry.reason };
+  if (entry.server === "authenticated" && !entry.tests) return { name, outcome: "not run", detail: entry.reason };
   const env = { ...process.env, PAPERCLIP_E2E_SKIP_LLM: "true" };
+  if (entry.server === "authenticated") {
+    env.PAPERCLIP_HOME = mkdtempSync(path.join(tmpdir(), "browser-auth-"));
+    env.PAPERCLIP_CONFIG = env.PAPERCLIP_E2E_CONFIG_PATH = path.join(env.PAPERCLIP_HOME, "config.json");
+    env.PAPERCLIP_DEPLOYMENT_MODE = "authenticated";
+  }
   if (entry.native) {
     for (const key of ["PAPERCLIP_STOP_FAKE_CODEX", "PAPERCLIP_RUNNER_BINARY"]) {
       if (!env[key] || !existsSync(env[key])) return { name, outcome: "failed", detail: `${key} must name a built binary` };
@@ -103,7 +137,10 @@ async function runConfig(entry) {
   // every finish, and the configs share tests/e2e/playwright-report. The
   // environment value wins over a config's outputFolder.
   const reportEnv = { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(ROOT, "tests/e2e/playwright-report", `native-${name}`) };
-  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
+  // Playwright treats positional paths as regular expressions. Match only complete paths, never a similarly named spec.
+  const filters = entry.tests ? ["--workers=1", ...entry.tests.map(file => file.replace(/[.*+?^${}()[\]\\]/g, "\\$&") + "$")] : [];
+  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config),
+    "--output", path.join("tests/e2e/test-results", `native-${name}`), ...filters], reportEnv);
   console.log("::endgroup::");
   if (server) stopGroup(server);
   return { name, code: result.code, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
@@ -127,7 +164,9 @@ function partOf(entries, [part, parts]) {
   return shares[part - 1].entries;
 }
 
-const wanted = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : configs;
+const changed = process.env.CHANGED_BROWSER_FILES;
+const wanted = changed ? changedConfigs(configs, JSON.parse(changed))
+  : process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : configs;
 const [, part = "1", parts = "1"] = /^--part=([1-9])\/([1-9])$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
 if (!Number(part) || Number(part) > Number(parts)) throw new Error("--part=N/M required, with N up to M");
 const due = partOf(wanted, [Number(part), Number(parts)]);

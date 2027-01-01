@@ -35,6 +35,7 @@ jobs:
         env:
           DUE: >-
             ${{ github.event_name != 'pull_request' || (
+            (github.base_ref != 'future-line' || contains(github.event.pull_request.labels.*.name, 'full-ci')) &&
             !startsWith(github.head_ref, 'mergify/merge-queue/') &&
             (((startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
             startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
