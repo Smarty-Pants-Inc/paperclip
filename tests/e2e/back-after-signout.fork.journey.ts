@@ -86,20 +86,39 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       const channel = crypto.randomUUID();
       // A highlight can split the comment across text nodes. Map each occurrence
       // back to its text runs, skipping display:contents wrappers that own no box.
+      const overlaps = (a: DOMRectReadOnly, b: DOMRectReadOnly) =>
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const textRun = (node: Node, from: number, to: number) => {
+        let box = node.parentElement;
+        // Visibility belongs to the run. A boxless span can override a hidden ancestor.
+        if (!box || getComputedStyle(box).visibility !== "visible") return null;
+        while (box && getComputedStyle(box).display === "contents") box = box.parentElement;
+        if (!box?.checkVisibility({ opacityProperty: true })) return null;
+        const range = document.createRange();
+        range.setStart(node, from);
+        range.setEnd(node, to);
+        const rects = [...range.getClientRects()].filter(rect => rect.width && rect.height);
+        if (!rects.length) return null;
+        // The browser can consider the box unobscured even when its own child
+        // paints over the text. Hit testing alone misses pointer-events:none covers.
+        const covered = [...box.querySelectorAll("*")].some(child =>
+          !child.contains(node) && child.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+          [...child.getClientRects()].some(area => rects.some(rect => overlaps(area, rect))));
+        return { box, rects, covered };
+      };
+      type Run = ReturnType<typeof textRun>;
       const markers = () => {
         const text = document.body.textContent ?? "";
-        const matches: (Element | null)[][] = [];
+        const matches: Run[][] = [];
         for (let at = text.indexOf(body); at !== -1; at = text.indexOf(body, at + body.length)) {
           const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          const parts: (Element | null)[] = [];
+          const parts: Run[] = [];
           let offset = 0;
           for (let node = nodes.nextNode(); node && offset < at + body.length; node = nodes.nextNode()) {
+            const start = offset;
             offset += node.textContent?.length ?? 0;
             if (offset <= at || !node.textContent) continue;
-            let box = node.parentElement;
-            if (box && getComputedStyle(box).visibility !== "visible") box = null;
-            while (box && getComputedStyle(box).display === "contents") box = box.parentElement;
-            parts.push(box?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ? box : null);
+            parts.push(textRun(node, Math.max(at - start, 0), Math.min(at + body.length, offset) - start));
           }
           if (parts.length) matches.push(parts);
         }
@@ -126,14 +145,25 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
         let pending: IntersectionObserver | undefined;
         let observed: ReturnType<typeof markers> = [];
         const record = (entries: IntersectionObserverEntry[], matches: ReturnType<typeof markers>) => {
-          const inView = entries.filter(entry => entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0);
-          if (!inView.length) return;
-          // A partly covered or translucent run is enough to fail the hidden check.
-          // Only an unobscured, complete comment proves the signed-in case.
-          result.stayedHidden = false;
-          const clear = new Set(inView.filter(entry => "isVisible" in entry && entry.isVisible).map(entry => entry.target));
-          if (result.textAfterMs === null && matches.some(parts => parts.every(box => box && clear.has(box)))) {
-            result.textAfterMs = Math.round(inView[0]!.time - start);
+          const boxes = new Map(entries.map(entry => [entry.target, entry]));
+          const clear = (run: Run) => {
+            if (!run) return false;
+            const entry = boxes.get(run.box);
+            if (!entry) return false;
+            const area = entry.intersectionRect;
+            if (!area.width || !area.height || !run.rects.some(rect => overlaps(area, rect))) return false;
+            // Any rendered fragment counts against hiding. Only the complete
+            // unobscured comment in the viewport proves the signed-in frame.
+            result.stayedHidden = false;
+            return !run.covered && "isVisible" in entry && entry.isVisible &&
+              run.rects.every(rect => Math.floor(area.left) <= rect.left && Math.ceil(area.right) >= rect.right &&
+                Math.floor(area.top) <= rect.top && Math.ceil(area.bottom) >= rect.bottom);
+          };
+          for (const parts of matches) {
+            const readable = parts.map(clear);
+            if (result.textAfterMs === null && readable.every(Boolean)) {
+              result.textAfterMs = Math.round(entries[0]!.time - start);
+            }
           }
         };
         const drain = () => {
@@ -159,7 +189,7 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
           pending = new IntersectionObserver(entries => record(entries, observed),
             { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
           for (const parts of observed) {
-            for (const box of parts) if (box) pending.observe(box);
+            for (const run of parts) if (run) pending.observe(run.box);
           }
         };
         // Re-arm on edits, including an ancestor hiding the marker before paint.
