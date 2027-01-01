@@ -111,6 +111,27 @@ setInterval(() => {
   process.stdout.write(JSON.stringify({ id, method: "item/tool/call", params: { threadId: thread, turnId, callId: id, ...call } }) + "\\n");
 }, 25).unref();
 setInterval(() => { for (const entry of waiting.splice(0)) unless(entry.name, entry.go); }, 25).unref();
+// The provider cuts the endless turn off by itself: it ends as an interrupted one, and not by a person's Stop.
+// Or our Pi driver does, because the conversation's history was not saved in time: it says so and ends the turn as cancelled.
+let guard;
+const cutOff = frame => {
+  frame.params.turn.status = guard ? "cancelled" : "interrupted";
+  if (guard) process.stdout.write(JSON.stringify({ method: "warning", params: { threadId: thread, code: "pi_history_failure", historyCode: "boundary",
+    message: "pi_history_boundary:seal_tool_call:deadline_7500ms", why: "seal_tool_call:deadline_7500ms", detail: {} } }) + "\\n");
+};
+setInterval(() => {
+  if (!turn || !existsSync(shared + "/cut-turn")) return;
+  guard = readFileSync(shared + "/cut-turn", "utf8") === "guard";
+  renameSync(shared + "/cut-turn", shared + "/turn-cut-off");
+  if (!unsaid) {
+    stopping = "cut";
+    child.stdin.write(JSON.stringify({ id: "cut-off", method: "turn/interrupt", params: { threadId: "codex-thread-1", turnId: turn } }) + "\\n");
+    return;
+  }
+  cutOff(unsaid);
+  process.stdout.write(JSON.stringify(unsaid).replaceAll("codex-thread-1", thread) + "\\n");
+  endless = false; stopping = undefined; unsaid = undefined;
+}, 25).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "turn/started") turnId = frame.params.turn.id;
@@ -128,11 +149,12 @@ function told(line) {
     appendFileSync(shared + "/ends-held", frame.method + "\\n");
     return;
   }
+  if (frame.id === "cut-off") return;
   // An endless turn has begun and written its files, and never says that it ended.
   if (stopping && frame.method === "turn/completed") {
     // As our Pi driver: a person's Stop completes the turn, any other interrupt breaks it off.
     const byPerson = stopping === "person_stop", stoppedTurn = frame.params.turn.id;
-    frame.params.turn.status = byPerson ? "completed" : "interrupted";
+    if (byPerson) frame.params.turn.status = "completed"; else cutOff(frame);
     // With a word of its own.
     if (byPerson) process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: thread, turnId: stoppedTurn, item: {
       id: stoppedTurn + ":stopped", type: "agentMessage", status: "completed", phase: "final_answer", text: "Stopped." } } }) + "\\n");
@@ -909,6 +931,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The next turn runs into the tool-call limit. */
     limitNextTurn: () => writeFile(join(shared, "limit-next-turn"), ""),
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** The provider ends the endless turn by itself, as cut off. Or our own guard does, for a history that was not saved in time. */
+    cutTurn: async (by: "provider" | "guard" = "provider") => { await writeFile(join(shared, "cut-next"), by); await rename(join(shared, "cut-next"), join(shared, "cut-turn")); },
     /** From now on each turn writes a line into the task's folder. */
     worksInFolder: () => writeFile(join(shared, "works"), ""),
     /** While on, a turn begins, writes its files and then goes on without an end. */

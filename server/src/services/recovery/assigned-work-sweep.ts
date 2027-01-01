@@ -55,7 +55,7 @@ import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitText } from "../setup-wait.fork.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, stoppedAtCutSql } from "../person-stop-result.js";
 import { runStopPresentationJson } from "../run-cancellation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
@@ -139,6 +139,7 @@ function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "ass
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & {
   issueId: string;
+  stoppedAtCut?: boolean;
   workspaceHolderId?: string | null;
   workspaceWaiterId?: string | null;
   startedAt?: Date | null;
@@ -399,6 +400,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               and r.result_json#>>'{configurationIncomplete,reason}' = 'shared_realization_unsupported'
               and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
               then r.result_json#>>'{configurationIncomplete,holderRunId}' end as "workspaceHolderId",
+            r.status = 'cancelled' and ${stoppedAtCutSql(sql`r.id`, sql`r.result_json`)} as "stoppedAtCut",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
               'executionRecovery', r.result_json->'executionRecovery',
               'providerFailure', r.result_json->'providerFailure',
@@ -717,6 +719,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           operatorStopped: workspace?.stopped || (latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
+            || latest.stoppedAtCut === true
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
             || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed"))),
         } : null,
@@ -1170,6 +1173,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       issueStateGuard: {
         companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
         ...(facts.latestRun?.workspaceWait ? { withoutSuccessorOfRunId: facts.latestRun.id } : {}),
+        // Fork: and a person may press Stop after this pass has looked for one.
+        ...(facts.latestRun?.status === "cancelled" ? { unlessStoppedRunId: facts.latestRun.id } : {}),
       },
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",

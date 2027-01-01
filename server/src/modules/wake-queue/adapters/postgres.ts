@@ -1,3 +1,4 @@
+import { stoppedAtCutSql } from "../../../services/person-stop-result.js";
 import { wakeOfNoUnknownAnswer } from "../../../services/answer-delivery-states.fork.js";
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
@@ -2560,6 +2561,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
+        // The initial run read can predate a Stop that committed while we waited for the
+        // task lock. Recheck only automatic recovery; new input still drains first.
+        if (run.status === "cancelled" && !runSnapshot.operatorStopped) {
+          const [current] = await tx.select({ stopped: stoppedAtCutSql(heartbeatRuns.id, heartbeatRuns.resultJson) })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+          runSnapshot.operatorStopped = current?.stopped === true;
+        }
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
           recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps),

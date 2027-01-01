@@ -265,7 +265,7 @@ import {
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
-import { admitPersonStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
+import { admitPersonStop, keepReceiptOfLateStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
 import { renderOrgChartSvg, renderOrgChartPng, type OrgNode, type OrgChartStyle, ORG_CHART_STYLES } from "./org-chart-svg.js";
 import {
   instanceSettingsService,
@@ -8746,16 +8746,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }));
   });
 
-  router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
+  router.post("/heartbeat-runs/:runId/cancel", async function stopRun(req, res) {
     assertBoard(req);
-    const runId = readHeartbeatRunId(req);
-    const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
-    if (!existing) return;
-    if (!(await assertRunReadAllowed(req, res, existing))) return;
+    const asked = await getAccessibleResource(req, res, heartbeat.getRun(readHeartbeatRunId(req)), "Heartbeat run not found");
+    if (!asked) return;
+    if (!(await assertRunReadAllowed(req, res, asked))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
-    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+    await assertMayControlPrimaryAgent(req, { id: asked.agentId, companyId: asked.companyId });
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
-    const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
+    const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS;
+    const pressedAt: string = res.locals.stopPressedAt ??= new Date().toISOString();
+    // Fork: the run is over, and nobody may have stopped it. The server takes such work up again by itself, and this Stop is meant for that too. It
+    // leaves its receipt, and a restart that a server has begun meanwhile is stopped in the run's place.
+    const existing = !requestId && asked.status === "cancelled" && await keepReceiptOfLateStop(db, asked)
+      && await heartbeat.stopTakesRestart(asked, { pressedAt, userId: req.actor.userId ?? null }) || asked;
+    const runId = existing.id;
     // The mark keeps the first press. Keep each effective local press beside it, in the same form as a routed Stop.
     const recordPress = (target: "turn" | "hold" | "startup" | "finalization") => sql`jsonb_build_object('personStopPresses',
       coalesce(${heartbeatRuns.resultJson}->'personStopPresses', '[]'::jsonb) || ${JSON.stringify([{ pressId: randomUUID(),
@@ -8802,11 +8807,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // A mark with no `pending` is a confirmed Stop (or one written before claims): a later press adds no claim to it.
       const claimId = randomUUID(), stopIssueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
       const pendingOf = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)`;
-      const claim = () => db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
+      const claim = () => db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
             ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
-        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
+            sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+        // Keep the claim visible before settlement waits for the task. If the run
+        // already ended, keep its receipt instead. An error rolls back both.
+        return keepReceiptOfLateStop(tx, existing);
+      });
       const settle = async (settlement: "turn" | "hold" | "startup" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement !== "missed" && settlement !== "release";
         // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.
@@ -8849,11 +8859,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
+        if (admitted.kind === "no_op" && current.status === "cancelled" && !requestId) { await stopRun(req, res); return; }
         if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
-      await claim(); await announceStop(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      // Fork: it ended meanwhile, by itself. Stop what the server has made of that.
+      if (await claim() && !requestId) { await stopRun(req, res); return; }
+      await announceStop(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
@@ -8975,6 +8988,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         cancelledByUserId: req.actor.userId ?? null,
       },
     });
+    // Fork: it ended by itself before this Stop could end it.
+    if (run?.status === "cancelled" && existing.status === "running" && !requestId && !run.resultJson?.cancelledByActorType && !res.headersSent) { await stopRun(req, res); return; }
     if (run?.status === "cancelled" && existing.status === "scheduled_retry") {
       run = await confirmNeverStartedStop(db, run);
       // Its message goes back only now, with the accepted Stop: a refused Stop hands nothing back.

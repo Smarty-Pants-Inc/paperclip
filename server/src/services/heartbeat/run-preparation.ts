@@ -955,6 +955,8 @@ export interface WakeupOptions {
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
+    /** Fork: skip when a person has pressed Stop on this cancelled run. */
+    unlessStoppedRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;

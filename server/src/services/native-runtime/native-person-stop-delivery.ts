@@ -158,6 +158,15 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
   return true;
 }
 
+/** Fork: the run ended as cancelled while the person's Stop was still on its way. Nothing is left to stop, but the receipt says that a person
+ * pressed Stop here, so the server doesn't take the work up again by itself. Says whether the run had ended so. */
+export async function keepReceiptOfLateStop(db: Pick<Db, "execute">, run: { companyId: string; id: string }) {
+  const ended = await db.execute(sql`with ended as (select id from heartbeat_runs where id = ${run.id} and company_id = ${run.companyId}
+      and status = 'cancelled'), kept as (insert into person_stop_receipts (run_id) select id from ended on conflict do nothing)
+    select id from ended`);
+  return ended.length > 0;
+}
+
 export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt: string; userId: string | null; requestId: string | null }) {
   const issueId = existing.nativeIssueId ?? existing.issueId ?? object(existing.contextSnapshot).issueId;
   return db.transaction(async (tx): Promise<PersonStopAdmission> => {
@@ -167,6 +176,7 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const lockedWakeIds = typeof issueId === "string" ? await lockQueuedStopWakes(tx, { companyId: existing.companyId, agentId: existing.agentId, issueId }) : [];
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
     if (!run || run.status !== "running") {
+      if (run?.status === "cancelled") await keepReceiptOfLateStop(tx, run);
       const stoppedRetry = run && !input.requestId ? await recordRetirementRetryStop(tx, task, run, input) : null;
       return stoppedRetry ? { kind: "retirement_retry_stopped", run: stoppedRetry } : { kind: "no_op" };
     }
