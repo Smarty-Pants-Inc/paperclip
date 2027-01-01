@@ -805,7 +805,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     async isHeldAfterRefusal(input) {
       if (!task || !await refusedTaskAwaitsPerson(tx, task, input.wake)) return false;
       if (input.wake.payload.mutation === "interaction" || input.wake.deferredContextSeed.interactionId) {
-        await holdAnsweredReview(tx, task);
+        await holdAnsweredReview(tx, task, input.wake.id);
       }
       return true;
     },

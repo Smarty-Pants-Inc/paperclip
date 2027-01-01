@@ -119,8 +119,8 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     await t.run();
     t.gate.refuses = undefined;
     await issueService(t.db).update(t.issueId, { assigneeAdapterOverrides: { adapterConfig: { model: SOL, piRpcThinkingLevel: "low" } }, actorUserId: t.owner });
-    const next = await t.run();
-    expect(next.turn).toMatchObject({ how: "opened", value: openai.key });
+    const next = await t.message("Please continue with my choice.");
+    expect(next?.turn).toMatchObject({ how: "opened", value: openai.key });
     expect(models(t).at(-1)).toBe(SOL);
     expect(await conversation(t)).toHaveLength(2);
   }, 120_000);

@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { models as claudeModels } from "@paperclipai/adapter-claude-local";
 import { models as codexModels } from "@paperclipai/adapter-codex-local";
 import { activityLog, agents, agentWakeupRequests, chatConversations, connectionGrants, type Db, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
@@ -41,8 +41,8 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * do not lead back to a model that has refused: the choice stays, and where the agent cannot run on it, nothing starts and the task is
  * held (modelAfterRefusalForRun). A person who begins a fresh session begins it on the agent's own model.
  *
- * After one refusal the text may go once to another model, of the same provider or of another one, and never back to a model that
- * refused it. So the server changes a task's model once, however many turns have worked since and in whatever conversation, also when
+ * A later successful turn on a model clears its refusal, not the list's one-change record. The server changes a task's
+ * model once, however many turns have worked since and in whatever conversation, also when
  * the new name was answered by the model that had refused. The next refusal holds the task, whichever model it comes from, and an entry
  * that leads to a model which has refused on this task does not act.
  *
@@ -209,16 +209,29 @@ export async function changesOfEntry(db: Pick<Db, "select">, companyId: string, 
   return row!.count;
 }
 
-/** Every model that refused a turn of this task, whoever ran it and in whatever conversation. */
+/** A successful turn ends the refusal of that model, not the others. The list's one change is recorded separately. */
 async function refusedOnTask(db: Db, issue: Pick<Issue, "id" | "companyId">): Promise<Asked[]> {
   const failure = sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`;
-  const runs = await db.select({ asked: launchedModel, name: answeringModel, failure }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
-    eq(heartbeatRuns.nativeIssueId, issue.id), sql`${failure} is not null`)).orderBy(heartbeatRuns.createdAt, heartbeatRuns.id);
+  const runs = await db.select({ asked: launchedModel, name: answeringModel, failure, status: heartbeatRuns.status })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
+      or(eq(heartbeatRuns.status, "succeeded"), sql`${failure} is not null`))).orderBy(heartbeatRuns.createdAt, heartbeatRuns.id);
   // A missing profile is not evidence that the next name is different.
   const models = new Map<string, Asked>();
   for (const row of runs) {
-    if (!isPiPolicyRefusal(readProviderFailure(row.failure))) continue;
     const asked = row.asked?.trim() ?? "";
+    if (row.status === "succeeded" && asked) {
+      const worked = answeredBy(asked, row.name);
+      for (const [key, previous] of models) {
+        // A gateway may have changed the model behind an alias. Known, different answers override a matching request.
+        if (!previous.asked) continue;
+        const cleared = previous.answered && worked.answered
+          ? idOf(previous.answered) === idOf(worked.answered)
+          : same(previous, worked);
+        if (cleared) models.delete(key);
+      }
+      continue;
+    }
+    if (!isPiPolicyRefusal(readProviderFailure(row.failure))) continue;
     models.set(`${asked} ${row.name}`, { asked, answered: row.name });
   }
   return Promise.all([...models.values()].map(async ({ asked, answered }) =>
@@ -749,7 +762,11 @@ export async function goesToAnotherModel(db: Db, issue: Pick<Issue, "id" | "comp
   if (!agent) return false;
   const overrides = issue.assigneeAdapterOverrides !== undefined ? issue.assigneeAdapterOverrides
     : (await db.select({ overrides: issues.assigneeAdapterOverrides }).from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))))[0]?.overrides ?? null;
-  const model = await modelWith(db, agent, overrides);
+  const task = { ...issue, assigneeAdapterOverrides: overrides };
+  const { chosen, below } = await belowServersChoice(db, task);
+  const unchanged = chosen && conversationOf(chosen).agentId === agent.id && chosen.details?.agentChoice === agentChoiceOf(agent);
+  // Dispatch drops a stale server override when the recipient can use a different model of its own.
+  const model = await modelWith(db, agent, unchanged ? overrides : below);
   const history = await refusedOnTask(db, issue);
   if (!history.length || history.some(one => !one.asked || same(one, model))) return false;
   const [change] = await changeOf(db, issue);

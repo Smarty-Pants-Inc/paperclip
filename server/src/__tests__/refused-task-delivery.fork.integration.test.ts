@@ -253,7 +253,13 @@ describe.skipIf(!support.supported)("starts and delivery after a provider refusa
     expect(who(t, names)).toHaveLength(2);
     await t.message("Here is another text.");
     await settles(t);
-    expect(heard(t, card).slice(2).filter(Boolean)).toHaveLength(1);
+    // The plug-in has its own turn after the person's successful one. An answer can appear in that
+    // turn's history too, but it must not cause an additional turn of its own.
+    expect(heard(t, card)[2]).toBeGreaterThan(0);
+    expect(who(t, names)).toHaveLength(4);
+    const later = (await t.runs()).filter(run => t.turns.slice(2).some(turn => turn.runId === run.id));
+    expect(later.map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+    expect(later[1]!.contextSnapshot?.wakeReason).toBe("plugin_issue_wakeup_requested");
   }, 120_000);
 
   const ctx = (t: Seeded, more: Record<string, unknown>) => ({ issueId: t.issueId, taskId: t.issueId, ...more });

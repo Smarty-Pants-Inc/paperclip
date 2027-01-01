@@ -29,8 +29,9 @@ export async function refusedTaskAwaitsPerson(db: Pick<Db, "select">, task: Task
 export async function isPersonsStart(db: Pick<Db, "select">, task: Pick<Task, "id" | "companyId">,
   actorType: string | null | undefined, actorId: string | null | undefined, payload: Record<string, unknown> | null | undefined, ...reasons: unknown[]): Promise<boolean> {
   const automatic: unknown[] = [ISSUE_CHILDREN_COMPLETED_WAKE_REASON, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
-    ISSUE_BLOCKER_STALLED_WAKE_REASON, "scheduled_monitor", "issue_monitor_due"];
+    ISSUE_BLOCKER_STALLED_WAKE_REASON, "scheduled_monitor"];
   if (reasons.some(reason => automatic.includes(reason))) return false;
+  if (reasons.includes("issue_monitor_due")) return actorType === "user" && payload?.source === "manual";
   if (actorType === "user") return true;
   if (actorType !== "system") return false;
   if (reasons.includes("decision_decided") || (actorId === "agentmail" && reasons.includes("email_received"))) return true;
@@ -45,10 +46,10 @@ export async function isPersonsStart(db: Pick<Db, "select">, task: Pick<Task, "i
 /** An answered card can remove the last review path. The saved wake itself isn't a reviewer.
  * Called under the task lock, both at admission and when the refused turn releases its queue. */
 export async function holdAnsweredReview(db: Db, task: Pick<typeof issues.$inferSelect,
-  "id" | "companyId" | "status" | "conversationAgentId" | "assigneeAgentId" | "blockedTransitionAt">) {
+  "id" | "companyId" | "status" | "conversationAgentId" | "assigneeAgentId" | "blockedTransitionAt">, heldWakeId?: string) {
   if (task.status !== "in_review" || task.conversationAgentId) return;
   const { listIssueReviewAttentionMap } = await import("./issue-review-attention.js");
-  const review = await listIssueReviewAttentionMap(db, task.companyId, [task], { preloaded: { activeWakes: [] } });
+  const review = await listIssueReviewAttentionMap(db, task.companyId, [task], { heldWakeId });
   if (review.get(task.id)?.state !== "stalled") return;
   const { holdRefusedTaskAgain } = await import("./native-runtime/refused-conversation.fork.js");
   await holdRefusedTaskAgain(db, task, "A card of this task is answered");

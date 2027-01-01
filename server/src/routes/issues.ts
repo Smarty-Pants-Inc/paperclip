@@ -7986,8 +7986,9 @@ export function issueRoutes(
     startsOtherwise = false,
   ) {
     if (req.actor.type !== "agent" || issue.status !== "blocked" || isClosedIssueStatus(nextStatus)) return true;
-    // Fork: only a person continues a task the provider refused. The turn a person started may still move its own task.
-    if ((nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
+    // Check starts under the issue lock with the proposed agent and model, not the pre-update snapshot.
+    const checkedUnderLock = nextStatus === "todo" || nextStatus === "in_progress";
+    if (!checkedUnderLock && (nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
         await refusedTaskAwaitsPerson(db, issue)) {
       res.status(409).json({
         error: "The AI provider refused this task, so only a person can continue it. Leave a comment: it is in the task's next turn.",

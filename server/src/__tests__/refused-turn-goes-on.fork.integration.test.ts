@@ -501,7 +501,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       const mine = { adapterConfig: { model: OPUS, piRpcThinkingLevel: "low" } };
       await issueService(t.db).update(t.issueId, { assigneeAdapterOverrides: mine, actorUserId: t.owner });
-      await t.run();
+      await t.message("Please continue with my choice.");
       expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT, OPUS]);
       expect(await choice(t)).toEqual(mine);
       expect((await task(t)).status).toBe("blocked");

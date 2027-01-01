@@ -196,7 +196,8 @@ async function runReleaseDrain(
         await ports.transaction.isHeldAfterRefusal?.({ companyId: run.companyId, issueId: issue.id, wake: candidate })) {
       const seed = candidate.deferredContextSeed, reasons = [candidate.wakeReason ?? candidate.reason, ...(Array.isArray(seed.wakeReasons) ? seed.wakeReasons : [])];
       // Messages and reports that waited together are one wake.
-      const onlyMessages = candidate.queuedCommentIds.length > 0 && !candidate.preservesIndependentContinuation && !readNonEmptyString(seed.nativeChildCompletionDecisionId)
+      const onlyMessages = candidate.requestedByActorType !== "agent" &&
+        candidate.queuedCommentIds.length > 0 && !candidate.preservesIndependentContinuation && !readNonEmptyString(seed.nativeChildCompletionDecisionId)
         && reasons.every(reason => ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(String(reason)));
       if (!onlyMessages) {
         preservedWakeIds.push(candidate.id);

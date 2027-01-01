@@ -208,13 +208,13 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
       await t.passes();
     };
 
-    it("another agent gets the task, in the same request", async () => {
+    it("another agent on a different model gets the task, in the same request", async () => {
       const t = await held(), next = randomUUID();
       const [worker] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
-      await t.db.insert(agents).values({ ...worker!, id: next, name: "Second worker" });
+      await t.db.insert(agents).values({ ...worker!, id: next, name: "Second worker", adapterConfig: { ...worker!.adapterConfig, model: OPUS } });
       await t.writes(next, null);
       await startsBy(t, { assigneeAgentId: next });
-      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL, OPUS]);
       expect(t.turns.at(-1)!.how).toBe("opened");
     }, 180_000);
 
@@ -261,6 +261,22 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     }, 180_000);
   });
 
+  it("after the same model succeeds, later agent comments start normally", async () => {
+    const t = await held();
+    t.gate.refuses = undefined;
+    expect((await t.patch("a person", { status: "todo" })).status).toBe(200);
+    await t.passes();
+    expect(models(t)).toEqual([SOL, SOL, SOL]);
+    const lastProviderRun = async () => (await t.runs()).find(run => run.id === t.turns.at(-1)?.runId);
+    expect((await lastProviderRun())?.status).toBe("succeeded");
+    for (let n = 0; n < 2; n++) {
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      await t.says({ agentId: t.lead });
+      expect(models(t)).toHaveLength(4 + n);
+      expect((await lastProviderRun())?.status).toBe("succeeded");
+    }
+  }, 180_000);
+
   describe("the server had changed the model, and that one refused too", () => {
     const LIST = [{ from: OPUS, to: SECOND_GPT }];
     it("the choice of the server stands: the text would go to the same model again", async () => {
@@ -273,6 +289,10 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
 
     it("the agent's settings name a third one, which ends that choice: To do starts the task there", async () => {
       const t = await held(LIST, [OPUS, SECOND_GPT], OPUS);
+      // Another task has already established which model answers this name.
+      const known = await seed({ bindAgent: false, model: GEMINI });
+      known.gate.answers = () => GEMINI.split("/")[1]!;
+      expectStarted(await known.run(), null);
       await t.saveSettings({ model: GEMINI });
       expect(await t.patch("another agent", { status: "todo" })).toMatchObject({ status: 200 });
       await t.passes();

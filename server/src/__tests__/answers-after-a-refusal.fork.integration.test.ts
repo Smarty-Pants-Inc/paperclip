@@ -210,6 +210,21 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
       expect(turns(t)).toHaveLength(count);
     }, 120_000);
 
+    it.each(WHEN)("an independent review wake still covers the task when a card is answered %s", async when => {
+      let card = "";
+      const { t } = await refused({ status: "in_review", before: async task => {
+        card = await asks(task, "a confirmation");
+      }, during: async task => {
+        await task.db.insert(agentWakeupRequests).values({ companyId: task.companyId, agentId: task.agentId,
+          source: "automation", reason: "issue_review_path_lost", status: "queued",
+          payload: { issueId: task.issueId }, idempotencyKey: `review:${randomUUID()}` });
+        if (when !== "after it") await answers(task, card, "a confirmation");
+      } });
+      if (when === "after it") await answers(t, card, "a confirmation");
+      expect(await task(t)).toMatchObject({ status: "in_review", unblockDescriptor: null });
+      expect(models(t)).toEqual([SOL, SOL]);
+    }, 120_000);
+
     it("somebody else still has its review: it stays there", async () => {
       const { t } = await answered("a confirmation", "after it", { status: "in_review", before: async t => { await asks(t, "a question", "Is the report good?"); } });
       await settles(t);
@@ -237,15 +252,17 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
     }, 120_000);
 
     /** An open card, and a person's yes to it that is saved without its wake. */
-    const agrees = async (t: Seeded, card: string) => (await t.db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: t.owner, resolvedAt: LONG_AGO(), result: { version: 1, outcome: "accepted" } as never })
+    const agrees = async (t: Seeded, card: string, outcome: "accepted" | "connected" = "accepted") => (await t.db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: t.owner, resolvedAt: LONG_AGO(), result: outcome === "connected" ? { version: 1, outcome, connectionId: randomUUID() } : { version: 1, outcome } })
       .where(eq(issueThreadInteractions.id, card)).returning())[0]!;
     it.each(["the approval of a tool", "a new connection"])("%s", async what => {
       let open = "";
       const { t } = await refused({ status: "in_review", before: async t => {
         open = await asks(t, "a confirmation", "Send it?");
-        if (what === "a new connection") await t.db.update(issueThreadInteractions).set({ kind: "connection_intent", addresseeUserId: t.owner }).where(eq(issueThreadInteractions.id, open));
+        if (what === "a new connection") await t.db.update(issueThreadInteractions).set({ kind: "connection_intent", addresseeUserId: t.owner,
+          payload: { version: 1, serviceSlug: "calendar", serviceName: "Calendar", requestingAgentId: t.agentId,
+            requestingAgentName: "Worker", phase: "requested" } }).where(eq(issueThreadInteractions.id, open));
       } });
-      const card = await agrees(t, open);
+      const card = await agrees(t, open, what === "a new connection" ? "connected" : "accepted");
       if (what === "a new connection") await wakeConnectionIntentAfterResolution(t.heartbeat as never, { loaded: { issue: await task(t), interaction: card }, status: "accepted", actorId: t.owner });
       else {
         // The wake that the delivery of an approved tool call asks for.

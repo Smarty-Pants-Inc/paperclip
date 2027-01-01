@@ -43,7 +43,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
   const task = async (t: Seeded) => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
   const choice = async (t: Seeded) => (await task(t)).assigneeAdapterOverrides;
   const lines = async (t: Seeded) => (await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system"))))
-    .map(comment => comment.body).filter(body => body.includes("refused this text"));
+    .map(comment => comment.body).filter(body => body.includes("refused this turn"));
   const refusing = (t: Seeded, words = FLAGGED, ...which: string[]) => { t.gate.refuses = launch => (which.length ? which : [FIRST]).includes(model(launch)) ? words : null; };
   /** One turn that works, with the list set, then the provider refuses the first model. */
   const begin = async (options: Parameters<typeof seed>[0] = {}, entries?: Parameters<typeof listed>[1]) => {

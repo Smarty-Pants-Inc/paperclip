@@ -171,14 +171,17 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect(await t.drain()).toHaveLength(2);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(await t.status()).toBe("blocked");
-    expect(await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `late:${t.issueId}`)))
-      .toMatchObject([{ status: "deferred_issue_execution", runId: null, reason }]);
+    const asked = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `late:${t.issueId}`));
+    // The end of a blocker is settled at once: the task is held again for the person, and says so.
+    if (reason === "issue_blockers_resolved") {
+      expect(new Set(asked.map(wake => [wake.status, wake.runId, wake.reason].join()))).toEqual(new Set(["skipped,,issue_refused_text_stands"]));
+    } else expect(asked).toMatchObject([{ status: "deferred_issue_execution", runId: null, reason }]);
   }, 60_000);
 
   realProcessIt("does not let the agent reopen the task", async () => {
     const { t, issue, held, actorRun, key, app, url } = await heldTask("assignee");
     const refused = await request(app).patch(url).set("Authorization", `Bearer ${key}`).set("X-Paperclip-Run-Id", actorRun).send({ status: "todo" }).expect(409);
-    expect(refused.body.details).toMatchObject({ code: "provider_refused_awaits_person" });
+    expect(refused.body.details).toMatchObject({ code: "refused_text_stands" });
     expect(await issue()).toMatchObject({ status: "blocked", statusVersion: held.statusVersion });
     expect((await t.drain()).filter(run => run.id !== actorRun)).toHaveLength(2);
   }, 60_000);
@@ -231,7 +234,7 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     const t = await task("policy after work", "opening");
     expect((await rounds(t)).map(run => run.status)).toEqual(["succeeded", "failed"]);
     const { held, issue, app, url, key, wakes } = await heldTask("person", t);
-    expect(held.unblockDescriptor).toMatchObject({ action: expect.stringContaining("The AI provider refused") });
+    expect(held.unblockDescriptor).toMatchObject({ action: expect.stringContaining("refused the task's text") });
     // The person's list leads with the reason; a second row of the same task joins that card.
     const cards = await t.cards();
     expect(cards.filter(card => card.id === card.obligationLeadId)).toMatchObject([{ whyNow: held.unblockDescriptor!.action }]);
@@ -307,16 +310,22 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
       expect(await t.drain()).toHaveLength(2);
       expect(await t.status()).toBe("blocked");
       expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      await writeFile(t.mode, "ok");
+      const h = await heldTask("person", t);
+      const released = await personWrites(h, "Please go on.");
+      expect(released).toHaveLength(3);
+      expect(released[2], JSON.stringify({ code: released[2]?.errorCode, reason: released[2]?.resultJson?.finalizationReasonCode,
+        wake: released[2]?.contextSnapshot?.wakeReason })).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
       await issueService(db).update(issueId, { status: "todo", actorUserId: t.owner });
       await wake();
       const runs = await t.drain();
       // Mentions annotate only, even on a runnable task.
       if (reason === "issue_comment_mentioned") {
-        expect(runs).toHaveLength(2);
-        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-      } else {
-        expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
+        expect(runs).toHaveLength(3);
         expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      } else {
+        expect(runs[3]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume]);
       }
     }, 60_000);
 });
