@@ -8338,7 +8338,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           // Fork: nor does a message begin anew that came back after a start that left the conversation as it was. Asked again under the lock,
           // and only for the person that start acted for. Else it begins anew (crash-start-returned.fork.ts).
-          const keptAfter = opts.contextSnapshot?.crashStartKept;
+          // After two falls an older start's look can bring the message here before the look of the start it came back from, which alone says so.
+          // The message names that start itself.
+          const saidKept = opts.contextSnapshot?.crashStartKept;
+          const keptAfter = saidKept ?? (enrichedContextSnapshot.forceFreshSession === true ? opts.payload?.crashStartReturned : undefined);
           delete enrichedContextSnapshot.crashStartKept;
           if (typeof keptAfter === "string" && !opts.taskRetryRequestId) {
             if (opts.queuedCommentRequestId && enrichedContextSnapshot.previousRunId === keptAfter
