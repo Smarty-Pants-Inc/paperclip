@@ -1,0 +1,13 @@
+{
+  "name": "fast-flows",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "dependencies": {
+    "@e2e-dev/core": "0.26.0",
+    "@e2e-dev/web": "0.17.1",
+    "e2e": "0.26.0"
+  }
+}

@@ -36,6 +36,11 @@ import {
 //   3. Overlaps `import("../../server/src/index.js")` with Postgres bootstrap
 //      and starts `server/src/index.ts` directly via `startServer()`.
 
+// One server can make a database that others start from: KEEP copies the cluster there when the server has stopped, FROM
+// starts on a copy of such a cluster instead of `initdb`. Migrations it already has are not applied again.
+const DATABASE_KEEP = process.env.PAPERCLIP_E2E_DATABASE_KEEP;
+const DATABASE_FROM = process.env.PAPERCLIP_E2E_DATABASE_FROM;
+
 type EmbeddedPostgresCtor = new (opts: {
   databaseDir: string;
   user: string;
@@ -152,7 +157,10 @@ async function startFastDisposablePostgres(
   // Allocate port and kick off `initdb` BEFORE returning so the `initdb` child
   // process runs in parallel on another core while the caller concurrently
   // transpiles `server/src/index.ts` via `tsx`.
+  if (DATABASE_FROM && !fs.existsSync(path.join(DATABASE_FROM, "PG_VERSION"))) throw new Error(`There is no database in ${DATABASE_FROM}`);
+  // Everything this server deletes later is in a folder that it has made itself.
   const firstDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-e2e-pg-"));
+  if (DATABASE_FROM) fs.cpSync(DATABASE_FROM, firstDataDir, { recursive: true });
   const firstPort = await getAvailablePort();
 
   const attemptStart = async (
@@ -204,7 +212,16 @@ async function startFastDisposablePostgres(
           try {
             await closeRegisteredClients(connectionString).catch(() => {});
           } finally {
-            await instance.stop().catch(() => {});
+            if (DATABASE_KEEP || DATABASE_FROM) {
+              await instance.stopGracefully();
+              // Even SIGQUIT can exit 0 and log "database system is shut down". Only an orderly stop
+              // finishes a shutdown checkpoint. Embedded Postgres runs with C messages.
+              const log = recentLogs.join("");
+              if (log.includes("received immediate shutdown request") || !/checkpoint starting: shutdown[\s\S]*checkpoint complete:/.test(log)) {
+                throw new Error("Test PostgreSQL did not complete an orderly shutdown checkpoint");
+              }
+            } else await instance.stop().catch(() => {});
+            if (DATABASE_KEEP) await fs.promises.cp(dataDir, DATABASE_KEEP, { recursive: true });
             await fs.promises.rm(dataDir, { recursive: true, force: true });
           }
         },
@@ -245,7 +262,7 @@ async function startFastDisposablePostgres(
     firstDataDir,
   );
   // Spawns the `initdb` child process synchronously before returning.
-  const firstInitPromise = firstInstance.initialise();
+  const firstInitPromise = DATABASE_FROM ? Promise.resolve() : firstInstance.initialise();
 
   const ready = (async () => {
     let lastError: unknown = new Error("embedded Postgres startup failed");
@@ -350,7 +367,8 @@ async function tuneDisposableCluster(connectionString: string): Promise<void> {
 }
 
 const usesExternalPostgres = Boolean(process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL?.trim());
-const useWarmTemplate = !usesExternalPostgres && hasWarmEmbeddedPostgresTemplate();
+if (usesExternalPostgres && (DATABASE_KEEP || DATABASE_FROM)) throw new Error("A database can be kept, or started from, only without PAPERCLIP_TEST_POSTGRES_ADMIN_URL");
+const useWarmTemplate = !usesExternalPostgres && !DATABASE_KEEP && !DATABASE_FROM && hasWarmEmbeddedPostgresTemplate();
 
 if (usesExternalPostgres) {
   const shutdownExternal = async (signal: "SIGINT" | "SIGTERM") => {
@@ -367,6 +385,11 @@ if (usesExternalPostgres) {
   process.once("SIGINT", () => void shutdownExternal("SIGINT"));
   process.once("SIGTERM", () => void shutdownExternal("SIGTERM"));
 } else {
+  // With KEEP or FROM, the exit code says whether everything has ended in order: 0 only then. A fault on the way is in the log,
+  // and leaves the signal's code (143). Without them, it is the signal's code as ever.
+  let serverEnded = false;
+  let inOrder = false;
+  if (DATABASE_KEEP || DATABASE_FROM) process.on("exit", () => { if (inOrder) process.exitCode = 0; });
   beforeTestPostgresShutdown({
     stop: async (signal) => {
       if (shuttingDown) return;
@@ -374,10 +397,12 @@ if (usesExternalPostgres) {
       stopUiBuild();
       await shutdownServer?.(signal === "SIGINT" ? "SIGINT" : "SIGTERM");
       if (db) await closeRegisteredClients(db.connectionString).catch(() => {});
+      serverEnded = true;
     },
     interrupt() {},
     afterStop: async () => {
       await db?.cleanup();
+      inOrder = serverEnded;
     },
   });
 }
@@ -440,7 +465,7 @@ try {
     },
     logging: { mode: "file", logDir: logsDir },
     server: {
-      deploymentMode: "local_trusted",
+      deploymentMode: process.env.PAPERCLIP_DEPLOYMENT_MODE ?? "local_trusted",
       exposure: "private",
       bind: "loopback",
       host: "127.0.0.1",

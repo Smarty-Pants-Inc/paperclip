@@ -5,6 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { fixture } from "./local-verify-fixture.mjs";
 
+// What is planned here is the whole inventory, so the unit tests have to be in it, in CI as well.
+process.env.PAPERCLIP_CI_UNIT_TESTS = "on";
+
 for (const [group, task, primary, directory] of [
   ["general-workspaces-b", "ci:workspaces-b", "@paperclipai/shared", "packages/shared"],
   ["general-workspaces-c", "ci:db", "@paperclipai/db", "packages/db"],

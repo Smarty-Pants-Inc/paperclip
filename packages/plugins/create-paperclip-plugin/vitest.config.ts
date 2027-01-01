@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { defineConfig } from "../../../scripts/ci/vitest-unit-gate.ts";
 
 export default defineConfig({
   test: {

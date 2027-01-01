@@ -17,6 +17,9 @@ import { assertSelectedTests, partitionTestLines } from "../test-line-shard.mjs"
 import { chatManifestData } from "../ci/refresh-chat-shard-durations.mjs";
 import { defaultServerParallelWorkers } from "../ci/vitest-workers.mjs";
 
+// What is planned here is the whole inventory, so the unit tests have to be in it, in CI as well.
+process.env.PAPERCLIP_CI_UNIT_TESTS = "on";
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const script = path.join(repoRoot, "scripts", "run-vitest-stable.mjs");
 const durationsManifest = path.join(repoRoot, "scripts", "general-server-shard-durations.json");
