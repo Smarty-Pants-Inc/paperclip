@@ -65,6 +65,7 @@ const FIXED = [
   "server/src/services/persisted-workspace-source.ts",
   "server/src/services/photon/media.ts",
   "server/src/services/railway-ssh.ts",
+  "server/src/services/remote-workspace-delta-compare.fork.ts",
   "server/src/services/remote-workspace-files.ts",
   "server/src/services/remote-workspace-initial-recipe.ts",
   "server/src/services/remote-workspace-migration-git.ts",
