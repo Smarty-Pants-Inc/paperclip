@@ -10,7 +10,7 @@ import type { StorageService } from "../storage/types.js";
 import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, untilAborted } from "./remote-workspace-archive-io.js";
 import { DELTA_OVER_BYTES } from "./remote-workspace-transport.js";
 import { compareLater } from "./remote-workspace-delta-compare.fork.js";
-import { recordOnSave } from "./remote-workspace-delta-record.fork.js";
+import { recordOutcome } from "./remote-workspace-delta-record.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { BASE_INVALID, baseReference, besideReference, DELTA_INVALID, isStoredWhole, uploadBesideDelta, type BesideDelta, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
@@ -157,7 +157,7 @@ export async function layDeltaBeside(input: Folder & { db: Db; storage: StorageS
     left(); const result: TrialResult = { ...trialResult(trial, base, ...trialFailure(error, signal.aborted)), ...(objectKey ? { objectKey } : {}) };
     logger[result.result === "different" ? "error" : "warn"]({ err: error, companyId: input.companyId, workspaceId: input.workspaceId, snapshotId: input.saveId, ...result },
       "No delta was laid beside this workspace save. The save itself is whole and in place");
-    await recordOnSave(db, input, sql`${snapshots.metadata} || ${JSON.stringify({ besideResult: result })}::jsonb`, stillOpen);
+    await recordOutcome(db, input, result, sql`${snapshots.metadata} || ${JSON.stringify({ besideResult: result })}::jsonb`, stillOpen);
   });
   // That too needs the row. The turn goes on when the time is over, and the result follows.
   await untilAborted(settled, signal).catch(() => undefined);
