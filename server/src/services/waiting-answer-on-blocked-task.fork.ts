@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueRelations, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { ANSWER_COMES_NEXT } from "./answers-not-brought.fork.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
@@ -113,6 +114,9 @@ export async function heardBlockedQuestion(tx: Db, input: Scope & { runId: strin
 
   const text = parseObject(submission.payload).text;
   if (typeof text !== "string") return false;
+  // This turn was told to leave an answer to the next one. Settled here, nobody would act on it. The note names cards by title
+  // only, so beside one that waits, another answer can be told twice. That is the smaller harm.
+  if (text.includes(ANSWER_COMES_NEXT)) return false;
   let opening: Record<string, unknown>;
   try { opening = parseObject(JSON.parse(text)); } catch { return false; }
   const witness = parseObject(row.witness);

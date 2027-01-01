@@ -3,10 +3,11 @@
 // answer that starts at once is. Real queue, worker, PostgreSQL, executor and Runner. Only the provider is a stand-in.
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRelations, issues, issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { ANSWER_COMES_NEXT } from "../answers-not-brought.fork.js";
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../question-response-delivery.js";
@@ -45,12 +46,14 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
       requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, commentId: row!.id, mutation: "comment" },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, skipIssueComment, wakeCommentId: row!.id, source: "issue.comment", wakeReason: "issue_commented" } });
   };
+  const months = new Map<string, string>();
   async function ask(sourceRunId: string, month = "april") {
     const cards = issueThreadInteractionService(t.db);
     const issue = { companyId: t.companyId, id: t.issueId };
-    const card = await cards.create(issue, { kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId,
+    const card = await cards.create(issue, { kind: "ask_user_questions", title: month, continuationPolicy: "wake_assignee", sourceRunId,
       payload: { version: 1, questions: [{ id: "months", prompt: "Which month next?", selectionMode: "single", required: true,
         options: [{ id: month, label: month }, { id: "later", label: "Later" }] }] } }, { agentId: t.agentId, runId: sourceRunId });
+    months.set(card.id, month);
     return { id: card.id, month };
   }
   async function answer(card: Awaited<ReturnType<typeof ask>>) {
@@ -69,8 +72,11 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
     .where(eq(issueQuestionResponseDeliveries.interactionId, id)).then(rows => rows[0]!);
 
   // Each provider input is JSON containing a bootstrap or resume envelope. Check every entry, not just the first card.
+  // A turn that is told to leave the answer to the next one reads it, but doesn't act on it.
   const heard = async (id: string) => (await t.turns()).filter(turn => {
     const text = turn.text!.replaceAll("\\", "");
+    const note = text.indexOf(ANSWER_COMES_NEXT);
+    if (note >= 0 && text.slice(text.lastIndexOf("Paperclip note", note), note).includes(`"${months.get(id)}"`)) return false;
     for (const [, tail] of text.matchAll(/"humanResponses":\s*(?=(\[.*))/gs)) {
       for (let end = tail!.indexOf("]"); end >= 0; end = tail!.indexOf("]", end + 1)) {
         try {
@@ -129,7 +135,7 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
       console.info("before sweep", JSON.stringify({ delivery: await delivery(id), wakes: await requests(id), heard: await heard(id) }));
       await passes();
       await once(id, blocker);
-      expect(await cardRuns(id)).toEqual(behind ? [] : [scoped(blocker)]);
+      expect(await cardRuns(id)).toEqual([scoped(blocker)]);
     }, 200_000);
 
   boxIt("both cards are heard once when two answers are waiting together", async () => {
@@ -188,7 +194,38 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
         .where(eq(agentWakeupRequests.id, promoted.wakeupRequestId!)))[0]?.reason).toBe("issue_execution_promoted");
     }
     await once(id, blocker);
-    expect(await cardRuns(id)).toEqual(timing === "with a queued comment" ? [] : [scoped(blocker)]);
+    expect(await cardRuns(id)).toEqual([scoped(blocker)]);
+  }, 200_000);
+
+  // No pause and no fall: the person writes a message and then answers the card. The message's turn goes first and is told that the
+  // answer comes in the next one. So that one has to come.
+  boxIt.each([["the turn that asked", "blocked"], ["a later turn", "blocked"], ["the turn that asked", "in_progress"], ["a later turn", "in_progress"]] as const)(
+    "a message and then the answer, while %s is at work, on a task that is %s: the answer gets a turn of its own", async (working, status) => {
+    vi.stubEnv("PAPERCLIP_AGENT_CHAT_STEERING", "false");
+    const { first, blocker } = await blockedTask();
+    if (status === "in_progress") {
+      await t.db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker));
+      await setTask("in_progress");
+    }
+    const earlier = working === "a later turn" ? await ask(first.id) : null;
+    await t.holdNextTurn();
+    await comment("Look at the ledger.", true);
+    const turn = t.drain();
+    let card: Awaited<ReturnType<typeof ask>>;
+    try {
+      await expect.poll(async () => (await t.turns()).length, { timeout: 60_000, interval: 100 }).toBe(2);
+      card = earlier ?? await ask((await t.runs())[1]!.id);
+      await comment("Is March closed?", true);
+      await answer(card);
+    } finally {
+      await t.releaseTurn();
+      await turn;
+    }
+    await passes();
+    if (status === "blocked") await once(card.id, blocker);
+    else expect({ heard: await heard(card.id), requests: (await requests(card.id)).length }).toEqual({ heard: 1, requests: 1 });
+    expect(await cardRuns(card.id)).toEqual([status === "blocked" ? scoped(blocker) : { status: "succeeded", errorCode: null, scope: undefined, blockers: undefined }]);
+    expect((await t.turns()).filter(one => one.text!.includes(ANSWER_COMES_NEXT))).toHaveLength(1);
   }, 200_000);
 
   boxIt("returns the same request once when blocked after queueing", async () => {
