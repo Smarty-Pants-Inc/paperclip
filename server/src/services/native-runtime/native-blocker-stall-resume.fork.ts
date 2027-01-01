@@ -95,10 +95,11 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
 }
 
 /** The deferred-receipt worker may drain behind a proven no-turn cancellation,
- * not behind a generic failed finalization or a different run's receipt. */
+ * not behind a generic failed finalization or a different run's receipt.
+ * A run whose comments were all taken back ends with the same receipt. */
 export async function hasObsoleteStallReceipt(tx: Db, run: Pick<Run,
   "companyId" | "id" | "nativeIssueId" | "wakeupRequestId" | "errorCode" | "status" | "runtimeMode">, issueId: string | null) {
-  if (run.runtimeMode !== "native" || run.status !== "cancelled" || run.errorCode !== "issue_dependencies_blocked" ||
+  if (run.runtimeMode !== "native" || run.status !== "cancelled" || (run.errorCode !== STALL_OBSOLETE.code && run.errorCode !== COMMENTS_WITHDRAWN.code) ||
       !run.wakeupRequestId || !issueId || run.nativeIssueId !== issueId) return false;
   // The drain read its run before locking the task. Recheck Stop under that lock:
   // the first board write revokes execution before the second records cancellation.
@@ -114,12 +115,17 @@ export async function hasObsoleteStallReceipt(tx: Db, run: Pick<Run,
     receipt.detail.providerSessionEstablished === false;
 }
 
-/** An obsolete notification has no provider turn to cancel. Settle only its
+const STALL_OBSOLETE = { code: "issue_dependencies_blocked", cause: "obsolete_blocker_stall",
+  reason: "The stalled dependency notification is no longer current. No provider turn started." };
+/** As the queue ends a run whose comments are all gone before it is claimed. */
+export const COMMENTS_WITHDRAWN = { code: "queued_comment_discarded", cause: "comments_withdrawn", reason: "Queued messages were discarded before dispatch" };
+
+export const settleObsoleteStallWaiter = (tx: Db, run: Run, issueId: string, now: Date) => endWaitBeforeItBegan(tx, run, issueId, now, STALL_OBSOLETE);
+
+/** An obsolete notification, or a run whose comments were all taken back, has no provider turn to cancel. Settle only its
  * claimed wake and its own execution lock. Keep the block and saved session. */
-export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: string, now: Date) {
+export async function endWaitBeforeItBegan(tx: Db, run: Run, issueId: string, now: Date, { code, reason, cause }: { code: string; reason: string; cause: string }) {
   const scope = { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id };
-  const reason = "The stalled dependency notification is no longer current. No provider turn started.";
-  const code = "issue_dependencies_blocked";
   await notifyNativeFinalizationWork(tx, scope);
   await notifyExecutionRunWork(tx, scope);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.obsoleteStallTraceSeal);
@@ -142,5 +148,5 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
   await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
   await notifyLiveResourceRecovery(tx, { companyId: run.companyId, runId: run.id });
   await appendHeartbeatRunEvent(tx, { ...scope, eventType: "lifecycle", level: "info", stream: "system", message: reason,
-    payload: { code, reason: "obsolete_blocker_stall", wakeupRequestId: run.wakeupRequestId } });
+    payload: { code, reason: cause, wakeupRequestId: run.wakeupRequestId } });
 }

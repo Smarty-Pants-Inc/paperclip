@@ -834,5 +834,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   };
   const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown, refreshCompleteness };
   return { continuationSummary, executionContinuation, excludedHistoryIds, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
-    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
+    safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest,
+    // Fork: the input is made from these words. Until it is sent, it is asked whether they still stand (saved-input-comments.fork.ts).
+    wakeCommentRevisions: Object.fromEntries(wakeCommentRows.filter(row => !row.deletedAt).map(row => [row.id, row.updatedAt.toISOString()])) };
 }
