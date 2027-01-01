@@ -134,6 +134,7 @@ import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { withdrawnCardGuidance } from "../services/withdrawn-card-guidance.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -22465,7 +22466,10 @@ export function issueRoutes(
         body: req.body,
         actor: getActorInfo(req),
       });
-      res.json(await agentVisibleCard(req, interaction));
+      const card = await agentVisibleCard(req, interaction);
+      // First field: a caller that sees only the start of a large answer still sees it.
+      const guidance = await withdrawnCardGuidance(db, issue.id, getActorInfo(req));
+      res.json(guidance ? { guidance, ...card } : card);
     },
   );
 
