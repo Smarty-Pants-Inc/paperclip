@@ -46,6 +46,7 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
@@ -4682,6 +4683,9 @@ export function recoveryService(
     const context = parseObject(run?.contextSnapshot);
     if (!run || !parseObject(context.legacyDispositionEpisode).id) return null;
     if (!["queued", "running", "scheduled_retry"].includes(run.status)) return "repair_not_active";
+    // Fork: a comment joined this run while it waited. Its own wake is closed, so only this run can still deliver it: the run
+    // is now an ordinary one, and the checks of an ordinary run decide.
+    if (extractWakeCommentIds(context).length > 0) return null;
     const episode = legacyDispositionEpisode(run);
     // Infrastructure retries retain the successful disposition source even
     // though their immediate retryOfRunId points at a failed repair attempt.

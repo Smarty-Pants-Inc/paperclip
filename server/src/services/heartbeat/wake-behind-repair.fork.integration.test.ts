@@ -1,11 +1,13 @@
 // Fork: the server queues a repair run for a task that its agent left open. A message or a finished subtask can come after that
 // run was claimed and before it is handed to the agent. It waits behind the repair, and because it waits, the server cancels
 // the repair, which did no work. What waited must start then.
+// A message can also come earlier, while the repair still waits for its place. It joins the repair, and its own wake is closed.
+// The server must then not take the repair back, or nothing is left that brings the agent the message.
 // Real PostgreSQL, the server's own heartbeat service and sweep, and real processes as the agents.
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issueRelations, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { heartbeatService } from "../heartbeat.js";
 
@@ -15,7 +17,8 @@ describe.skipIf(!support.supported)("a wake behind the server's own repair run",
   beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-wake-behind-repair-"); db = createDb(database.connectionString); }, 120_000);
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await database?.cleanup(); }, 60_000);
 
-  it.each(["a person's message", "a finished subtask", "a wake for another agent"])("starts when the repair is taken back before it began: %s", async what => {
+  /** The agent's run ended well and left its task open. The repair that the server made for it waits, because other work has the agent's only slot. */
+  async function repairInLine() {
     const companyId = randomUUID(), owner = randomUUID(), other = randomUUID(), agentId = randomUUID(), secondId = randomUUID(), issueId = randomUUID(), now = Date.now();
     await db.insert(authUsers).values([owner, other].map(id => ({ id, name: "A member", email: `${id}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() })));
     await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `R${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`, defaultResponsibleUserId: owner });
@@ -23,7 +26,6 @@ describe.skipIf(!support.supported)("a wake behind the server's own repair run",
     await db.insert(agents).values([agentId, secondId].map(id => ({ id, companyId, name: id === agentId ? "Worker" : "Second worker", role: "engineer", status: "active", adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"], cwd: "/tmp" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } })));
     await db.insert(issues).values({ id: issueId, companyId, title: "A task", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
-    // The agent's run ended well and left the task open; another run takes the agent's only slot.
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", status: "succeeded", livenessState: "advanced", responsibleUserId: owner, runtimeMode: "legacy",
       invocationSource: "assignment", triggerDetail: "system", createdAt: new Date(now - 61_000), startedAt: new Date(now - 60_000), finishedAt: new Date(now - 30_000),
       contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_assigned" } });
@@ -33,15 +35,25 @@ describe.skipIf(!support.supported)("a wake behind the server's own repair run",
     const repairs = async () => (await runs(agentId)).filter(run => run.contextSnapshot?.wakeReason === "issue_disposition_repair");
     await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
     expect((await repairs()).map(run => run.status), "the repair waits for the slot").toEqual(["queued"]);
+    const writes = async (to: string, person: string, body: string) => {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body }).returning();
+      await heartbeat.wakeup(to, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person,
+        payload: { issueId, commentId: comment!.id, mutation: "comment" }, contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeReason: "issue_commented", source: "issue.comment" } });
+      return comment!.id;
+    };
+    const freeTheSlot = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    return { companyId, owner, other, agentId, secondId, issueId, heartbeat, runs, repairs, writes, freeTheSlot };
+  }
+
+  it.each(["a person's message", "a finished subtask", "a wake for another agent"])("starts when the repair is taken back before it began: %s", async what => {
+    const { companyId, other, agentId, secondId, issueId, heartbeat, runs, repairs, writes, freeTheSlot } = await repairInLine();
     // The slot is free. The wake comes as soon as the repair is claimed, while the server still prepares it.
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await freeTheSlot();
     const pass = heartbeat.resumeQueuedRuns();
     for (const end = Date.now() + 30_000; (await repairs())[0]!.status === "queued" && Date.now() < end;) await new Promise(done => setTimeout(done, 5));
     const to = what.includes("another agent") ? secondId : agentId;
     if (what.includes("message")) {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: other, body: "Check April." }).returning();
-      await heartbeat.wakeup(to, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: other,
-        payload: { issueId, commentId: comment!.id, mutation: "comment" }, contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeReason: "issue_commented", source: "issue.comment" } });
+      await writes(to, other, "Check April.");
     } else {
       await heartbeat.wakeup(to, { source: "automation", triggerDetail: "system", reason: "issue_children_completed", requestedByActorType: "system", requestedByActorId: null,
         payload: { issueId, completedChildIssueId: randomUUID() }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_children_completed", source: "issue.children_completed",
@@ -57,5 +69,23 @@ describe.skipIf(!support.supported)("a wake behind the server's own repair run",
     const reason = what.includes("message") ? "issue_commented" : "issue_children_completed";
     // The task belongs to the first agent, so the server turns the other agent's run away, as it does without a repair.
     expect((await runs(to)).filter(run => run.contextSnapshot?.wakeReason === reason).map(run => run.status)).toEqual([to === agentId ? "succeeded" : "cancelled"]);
+  }, 90_000);
+
+  it.each(["makes it wait for another task", "puts it in review"])("brings the agent a message that joined the waiting repair, though the person then %s", async change => {
+    const { companyId, owner, agentId, issueId, heartbeat, repairs, runs, writes, freeTheSlot } = await repairInLine();
+    const [repair] = await repairs(), commentId = await writes(agentId, owner, "Check April.");
+    expect((await runs(agentId)).find(run => run.id === repair!.id), "the message joined the repair").toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: [commentId] } });
+    if (change.includes("review")) await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+    else {
+      const [first] = await db.insert(issues).values({ companyId, title: "Another task", status: "backlog", createdByUserId: owner }).returning();
+      await db.insert(issueRelations).values({ companyId, issueId: first!.id, relatedIssueId: issueId, type: "blocks", createdByUserId: owner });
+    }
+    await freeTheSlot();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect((await runs(agentId)).find(run => run.id === repair!.id), "the agent's program ran with the message")
+      .toMatchObject({ status: "succeeded", errorCode: null, processStartedAt: expect.any(Date), contextSnapshot: { wakeCommentIds: [commentId] } });
+    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+    expect(task!.status, "the task stays as the person left it").toBe(change.includes("review") ? "in_review" : "in_progress");
   }, 90_000);
 });
