@@ -544,10 +544,23 @@ test("when the browser can't read what it kept, the page doesn't say “Saved”
   await expect.poll(() => waiting(again)).toBe(0);
 });
 
+/** The browser's storage is full for this page. The returned function makes room again. */
+const diskIsFull = async (tab: Page) => {
+  await tab.evaluate(() => {
+    const store = IDBObjectStore.prototype as unknown as { add: unknown; real?: unknown };
+    store.real = store.add;
+    store.add = () => { throw new DOMException("The disk is full.", "QuotaExceededError"); };
+  });
+  return () => tab.evaluate(() => {
+    const store = IDBObjectStore.prototype as unknown as { add: unknown; real?: unknown };
+    store.add = store.real;
+  });
+};
+
 test("when the browser takes no words while a save is on its way, their author is told to copy them", async ({ world, smart, open }) => {
   const ben = await open(world.ben);
   await openSmart(ben, smart);
-  await ben.evaluate(() => { IDBObjectStore.prototype.add = () => { throw new DOMException("The disk is full.", "QuotaExceededError"); }; });
+  await diskIsFull(ben);
   const letGo = ben.hold("push");
   await toEndOf(ben, lines(ben).last());
   await ben.keyboard.type("Not on disk.");
@@ -562,18 +575,10 @@ test("when the browser takes no words, their author is told to copy them, and th
   const ben = await open(world.ben);
   const context = ben.context();
   await openSmart(ben, smart);
-  // The browser's storage is full.
-  await ben.evaluate(() => {
-    const store = IDBObjectStore.prototype as unknown as { add: unknown; real?: unknown };
-    store.real = store.add;
-    store.add = () => { throw new DOMException("The disk is full.", "QuotaExceededError"); };
-  });
+  const mend = await diskIsFull(ben);
   await typeOffline(ben, "One.");
   await expect(ben.locator(".smarts .toast")).toContainText("Copy your text before you close this page.");
-  await ben.evaluate(() => {
-    const store = IDBObjectStore.prototype as unknown as { add: unknown; real?: unknown };
-    store.add = store.real;
-  });
+  await mend();
   await ben.keyboard.type(" Two.");
   await expect(ben.locator(".smarts .toast"), "this browser hasn’t agreed to keep it, so no day is named").toHaveText("Only in this browser. It’s saved as soon as you’re connected again. Do that soon, or copy your text.");
   await expect.poll(() => written(ben)).toEqual(["One. Two."]);
@@ -680,6 +685,122 @@ test("words typed in one tab go in from another that stays open, when the first 
   await ben.cut(false);
   await expect.poll(() => written(ada), { timeout: 20_000 }).toEqual(["One. Two."]);
   await saved(ben);
+  await expect.poll(() => waiting(ben)).toBe(0);
+});
+
+test("the warning to copy comes when the disk doesn't answer, and stays until the refused words themselves are kept", async ({ world, smart, open }) => {
+  const ben = await open(world.ben);
+  await openSmart(ben, smart);
+  // The disk takes its turns when the test lets it. It refuses the first one.
+  await ben.evaluate(() => {
+    const store = IDBObjectStore.prototype, real = store.add, seen = new Map<IDBTransaction, number>();
+    const disk = window as unknown as { begun: number; turns: number };
+    disk.begun = disk.turns = 0;
+    store.add = function (...of) {
+      const turn = this.transaction;
+      if (!seen.has(turn)) {
+        const mine = seen.size + 1;
+        seen.set(turn, disk.begun = mine);
+        const wait = () => { if (disk.turns < mine) this.count().onsuccess = wait; else if (mine === 1) turn.abort(); };
+        wait();
+      }
+      return real.apply(this, of);
+    };
+  });
+  const begun = (turn: number) => expect.poll(() => ben.evaluate(() => (window as unknown as { begun: number }).begun)).toBe(turn);
+  const letGo = () => ben.evaluate(() => { (window as unknown as { turns: number }).turns += 1; });
+  const notice = ben.locator(".smarts .toast"), copy = "Copy your text before you close this page.";
+  await typeOffline(ben, "1");
+  await begun(1);
+  await ben.keyboard.type("2"); // waits behind it
+  await expect(notice, "the disk doesn't answer").toContainText(copy);
+  await letGo();
+  await begun(2);
+  await ben.keyboard.type("3"); // takes the refused one along
+  await letGo();
+  await begun(3);
+  await ben.getByTestId("smart-save").click();
+  await expect(notice, "the first is still on its way").toContainText(copy);
+  await letGo();
+  await expect(notice).toContainText("Only in this browser");
+  expect(await waiting(ben)).toBe(3);
+  await ben.cut(false);
+  await saved(ben);
+  await expect.poll(() => waiting(ben)).toBe(0);
+});
+
+test("words of a closed tab come in beside words that the browser couldn't keep, and the warning to copy those stays", async ({ world, smart, open }) => {
+  const ben = await open(world.ben), ada = await open(world.ada);
+  const context = ben.context();
+  const other = await openTab(context);
+  await keepsForGood(ben);
+  await openSmart(ben, smart);
+  await openSmart(other, smart);
+  await typeOffline(other, "Kept.");
+  await stored(other);
+  const kept = await waiting(other);
+
+  // From now on the browser takes nothing more from this tab.
+  const mend = await diskIsFull(ben);
+  await typeOffline(ben, "At risk.");
+  const notice = ben.locator(".smarts .toast"), copy = "Copy your text before you close this page.";
+  await expect(notice).toContainText(copy);
+  await other.close();
+  for (const words of ["Kept.", "At risk."]) await expect.poll(async () => (await written(ben)).join()).toContain(words);
+  await ben.getByTestId("smart-save").click();
+  await expect(notice, "his own words are still only on this page").toContainText(copy);
+  expect(await waiting(ben)).toBe(kept);
+
+  // The browser takes words again, and the refused ones go along with the next. Now it can promise to keep them all.
+  await mend();
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type(" More.");
+  await expect(notice).toContainText("Only in this browser until");
+  const all = await written(ben);
+  await stored(ben);
+  await ben.close();
+  const again = await openTab(context);
+  await openSmart(again, smart);
+  await openSmart(ada, smart);
+  for (const tab of [again, ada]) await expect.poll(() => written(tab), { timeout: 20_000 }).toEqual(all);
+  await saved(again);
+  await expect.poll(() => waiting(again)).toBe(0);
+});
+
+test("a tab that is still open isn't taken for one that lost a piece of its words", async ({ world, smart, open }) => {
+  const ben = await open(world.ben);
+  const context = ben.context();
+  await openSmart(ben, smart);
+  await typeOffline(ben, "First.");
+  await stored(ben);
+
+  // The browser refuses one edit and takes the one behind it. The page itself still has both.
+  await ben.evaluate(() => {
+    const store = IDBObjectStore.prototype, real = store.add;
+    let refuse = true;
+    store.add = function (...of) {
+      const request = real.apply(this, of);
+      if (refuse) {
+        refuse = false;
+        const until = performance.now() + 500, transaction = this.transaction;
+        const wait = () => { if (performance.now() < until) this.count().onsuccess = wait; else transaction.abort(); };
+        wait();
+      }
+      return request;
+    };
+  });
+  await ben.keyboard.type(" Second.");
+  await expect(ben.locator(".smarts .toast")).toContainText("Copy your text before you close this page.");
+
+  const other = await openTab(context);
+  await openSmart(other, smart);
+  await expect.poll(() => written(other)).toEqual(["First."]);
+  await saved(other);
+  await ben.cut(false);
+  for (const tab of [ben, other]) {
+    await expect.poll(() => written(tab), { timeout: 20_000 }).toEqual(["First. Second."]);
+    await saved(tab);
+  }
   await expect.poll(() => waiting(ben)).toBe(0);
 });
 

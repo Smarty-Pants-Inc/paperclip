@@ -230,7 +230,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       // A browser that hasn't agreed to keep it may forget it sooner, so no day is named then.
       const day = (at: number) => (lasting ? ` until ${new Date(at).toLocaleDateString([], { month: "long", day: "numeric" })}` : "");
       // First, and in every state but saved: the only copy is on this page.
-      if (until === "not" && state !== "saved" && state !== "partly") return { say: "What you typed isn’t saved, and this browser can’t keep it. Copy your text before you close this page." };
+      if (words.onlyHere$.value && state !== "saved" && state !== "partly") return { say: "What you typed isn’t saved, and this browser can’t keep it. Copy your text before you close this page." };
       if (typeof until === "number" && state === "offline") return { say: `Only in this browser${day(until)}. It’s saved as soon as you’re connected again.${lasting ? "" : " Do that soon, or copy your text."}` };
       if (typeof until === "number" && state === "reading") return { say: `What you typed here isn’t saved yet. It’s only in this browser${day(until)}, and goes in as soon as you may write here again.` };
       if (words.unread$.value) return { say: "This browser couldn’t check whether something you typed here earlier still waits to be saved.", help: { again: recover } };
