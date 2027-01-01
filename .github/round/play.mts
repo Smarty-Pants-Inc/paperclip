@@ -50,10 +50,21 @@ if (command === "turn") {
   const [what, where] = args as [string, string?], { companyId, issueId, agentId, environmentId } = state, runId = randomUUID(), config = { provider: "fake", image: "test", reuseLease: true };
   const id = where === "new" || !state.box ? `sandbox://fake/${randomUUID()}` : state.box as string, folder = state.boxes[id] ??= await fs.mkdtemp(path.join(dir, "box-"));
   await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running", startedAt: new Date(), controllerProcess: currentControllerProcessStamp() });
-  const leases = environmentService(db), [previous] = await db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, id)).orderBy(desc(environmentLeases.createdAt)).limit(1);
-  if (previous?.status === "active") await leases.releaseLease(previous.id, "released", { cleanupStatus: "success" });
-  const lease = await leases.acquireLease({ companyId, environmentId, heartbeatRunId: runId, issueId, provider: "fake", providerLeaseId: id, leasePolicy: "reuse_by_environment",
-    metadata: { driver: "sandbox", ...config, agentId }, ...(previous ? { replacesReusableLeaseId: previous.id, executionWorkspaceId: previous.executionWorkspaceId } : {}) });
+  // The process of a turn ends here with its sandbox still held, so the server takes that sandbox over, as after a crash. The next turn waits until it's free again.
+  const leases = environmentService(db), waiting = performance.now(); let lease, taken: string | undefined;
+  for (;;) {
+    const [previous] = await db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, id)).orderBy(desc(environmentLeases.createdAt)).limit(1);
+    if (previous?.status === "active") await leases.releaseLease(previous.id, "released", { cleanupStatus: "success", expectedState: { status: "active", pendingCleanupAttemptId: null } });
+    try {
+      lease = await leases.acquireLease({ companyId, environmentId, heartbeatRunId: runId, issueId, provider: "fake", providerLeaseId: id, leasePolicy: "reuse_by_environment",
+        metadata: { driver: "sandbox", ...config, agentId }, ...(previous ? { replacesReusableLeaseId: previous.id, executionWorkspaceId: previous.executionWorkspaceId } : {}) }); break;
+    } catch (error) {
+      const [now] = previous ? await db.select().from(environmentLeases).where(eq(environmentLeases.id, previous.id)) : []; taken = `${now?.status} ${now?.failureReason ?? ""}`.trim();
+      if ((error as { status?: number }).status !== 409 || !previous || performance.now() - waiting > 180_000) { process.stderr.write(`the last sandbox is ${taken}\n`); throw error; }
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+  }
+  const waited = taken && { sandboxWas: taken, seconds: Math.round((performance.now() - waiting) / 1_000) };
   const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, runId, agentId, environmentId, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
   const ready = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease, target: box(folder, lease) });
   const startSeconds = Math.round((performance.now() - began) / 100) / 10, same = big && state.sums ? await sums(ready.remoteRoot) === readFileSync(state.sums, "utf8") : undefined;
@@ -76,7 +87,7 @@ if (command === "turn") {
   const copy = path.join(dir, "copies", saved.snapshotId);
   if (!big && !existsSync(copy)) await fs.cp(ready.remoteRoot, copy, { recursive: true, filter: file => !file.endsWith(".paperclip-runtime") });
   const beside = row!.metadata?.beside as { byteSize: number; base: { snapshotId: string } } | undefined;
-  say({ save: saved.snapshotId, form: row!.format.slice(-2), bytes: row!.byteSize, base: row!.baseSnapshotId, unchanged: "unchanged" in saved, folder: row!.metadata?.folder, ...(beside ? { beside: { bytes: beside.byteSize, base: beside.base.snapshotId }, ...(process.env.PLAY_WAIT ? { compared: await compared() } : {}) } : {}),
+  say({ save: saved.snapshotId, form: row!.format.slice(-2), bytes: row!.byteSize, base: row!.baseSnapshotId, unchanged: "unchanged" in saved, folder: row!.metadata?.folder, ...(waited ? { waited } : {}), ...(beside ? { beside: { bytes: beside.byteSize, base: beside.base.snapshotId }, ...(process.env.PLAY_WAIT ? { compared: await compared() } : {}) } : {}),
     ...(big ? { startSeconds, startsSame: same, saveSeconds, timing: await timingOf(runId), maxMemoryMB: Math.round(process.resourceUsage().maxRSS / 1024) } : {}) });
 }
 if (command === "key") { const [row] = await db.select().from(snapshots).where(eq(snapshots.id, args[0]!)); say({ key: row!.objectKey }); }
