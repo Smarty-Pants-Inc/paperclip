@@ -293,11 +293,13 @@ export async function canSelectFreshWorkspace(input: {
 
 /** Fork: a start that ended before the task's saved folder was its own: the store or the sandbox provider refused, say. A start records
  * the folder and marks it dirty in one step, before anything can change it. Without that record nothing of it is in the folder, and
- * there is nothing to keep apart from it. */
+ * there is nothing to keep apart from it. Not when its old sandbox is proved lost with no conversation saved from it: a start in this folder
+ * asks for that sandbox again and ends the same way each time. A new folder gets a new one. */
 async function endedBeforeItsFolder(db: Db, source: typeof heartbeatRuns.$inferSelect, issueId: string) {
   const recovery = source.resultJson?.executionRecovery as Record<string, unknown> | undefined, profile = source.runnerProfileJson;
   if (source.runtimeMode !== "legacy" || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false
-    || profile?.adapterDispatch == null || profile.remoteWorkspace != null || profile.nativeWorkspaceSync != null) return false;
+    || profile?.adapterDispatch == null || profile.remoteWorkspace != null || profile.nativeWorkspaceSync != null
+    || source.error?.includes("runner_harness_backup_unavailable")) return false;
   const [bound] = await db.select({ metadata: executionWorkspaces.metadata }).from(issues).innerJoin(executionWorkspaces, and(
     eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
     .where(and(eq(issues.companyId, source.companyId), eq(issues.id, issueId)));
