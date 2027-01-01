@@ -596,6 +596,13 @@ Coordinator navigation uses **Chat**, **Tasks**, and **Inbox**. Inbox uses the
 inbox icon and keeps the existing decision feed, its count, and decision history
 at `/decisions`. The previous Inbox destination under More is removed.
 
+Set `PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS` to a comma-separated list of
+company IDs to keep provider refusal cards for agent-created tasks in **Company**
+for one hour from the first applied refusal. The hold and its dependent-work
+card then return to their normal audience if still open. A new refusal does not
+restart the hour. Tasks created by people or routines and holds addressed to
+a person are immediate. Unset or empty enables no companies.
+
 Inbox opens to **Needs attention** with **Assigned to you** selected. The assignee,
 agent, project, and grouping choices are saved per person and company, so the
 next visit opens the same way (a board member who picks **All assignees** keeps
