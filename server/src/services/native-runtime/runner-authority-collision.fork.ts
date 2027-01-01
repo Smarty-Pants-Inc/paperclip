@@ -407,12 +407,13 @@ for (const saved of JSON.parse(process.argv[2])) {
   try { file = fs.openSync(path.join(process.argv[1], saved.path), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
   catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') less(); throw error; }
   const stat = fs.fstatSync(file), hash = crypto.createHash('sha256'), part = Buffer.alloc(1048576);
-  if (stat.isFile() && saved.entries !== undefined) {
+  // The file only grows, and damage can take entries away, or all of them. So its length counts beside a damaged file, too.
+  if (!stat.isFile() || stat.size < saved.bytes) less();
+  if (saved.entries !== undefined) {
     const held = fs.readFileSync(file, 'utf8').split(/\\r?\\n/).filter(line => { try { return !!JSON.parse(line); } catch { return false; } }).length;
     if (held < saved.entries) less();
     continue;
   }
-  if (!stat.isFile() || stat.size < saved.bytes) less();
   for (let at = 0; at < saved.bytes;) {
     const read = fs.readSync(file, part, 0, Math.min(part.length, saved.bytes - at), at);
     if (!read) less();
