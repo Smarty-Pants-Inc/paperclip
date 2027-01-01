@@ -43,8 +43,10 @@ import {
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
+  oweStopAfterWake,
   RESUME_RETRY_FIRST_DELAY_MS,
   resumeFailureTimedOut,
+  sandboxIsWaking,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -2646,12 +2648,31 @@ function createSandboxEnvironmentDriver(
           leavesUnsavedAnswer = replacingUnretiredOwner && unsavedRunId !== null;
           const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
+          let stoppedWhileWaiting = false;
           let confirmedAbsent = false;
           const askedSince = Date.now();
           let noSaveForReplacement = false;
           // Fork: without a run nobody waits here, and a provider that can't be asked never says that a sandbox is gone.
           const canWait = () => input.adapterType === "paperclip_runner" && input.heartbeatRunId !== null
             && pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease");
+          const planFor = (cause: unknown, providerCannotStart: boolean) => reusableSandboxReplacementPlan({
+            db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
+            executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause,
+            providerCannotStart,
+            // Fork: a failed resume cannot waive the outstanding writer's save.
+            unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
+          });
+          // Fork: no older save counts yet while the newest answer is only in that sandbox (last-saved-turn.fork.ts).
+          const isStillNeeded = async () => {
+            const { newestAnswerIsOnlyInSandbox } = await import("./native-runtime/last-saved-turn.fork.js");
+            // Its last lease can be another task's in the same folder: then either of the two can have its newest answer only there.
+            return await newestAnswerIsOnlyInSandbox(db, reusableLease)
+              || reusableLease.issueId !== input.issueId && !await leavesConversation() && await newestAnswerIsOnlyInSandbox(db, { ...reusableLease, issueId: input.issueId });
+          };
+          // Fork: such a start needs no long wait here. A new conversation needs nothing of the old sandbox. With the only copy in the
+          // sandbox, waitForSandbox below waits for it and tells the person so.
+          const goesOnWithoutLongWait = async (cause: unknown) => await leavesConversation()
+            || canWait() && (await planFor(cause, false) ? await isStillNeeded() : await planFor(cause, true) !== null);
           let lastRun: Awaited<ReturnType<typeof resumeLeaseLastRun>> | undefined;
           const reusableLeaseProviderId = reusableLease.providerLeaseId;
           const askToResume = (timeoutMs: number): Promise<PluginEnvironmentResumeLeaseResult> => pluginWorkerManager.call(
@@ -2692,6 +2713,8 @@ function createSandboxEnvironmentDriver(
             let retryDelayMs = RESUME_RETRY_FIRST_DELAY_MS;
             let idleStartWaitExtended = false;
             let everyResumeTimedOut = true;
+            const runWasStopped = async () => input.heartbeatRunId !== null && (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.heartbeatRunId))))[0]?.status === "cancelled";
             lastRun = await measureRunPhase("environment.acquire.last_run", () => resumeLeaseLastRun(db, reusableLease));
             let resumed: PluginEnvironmentResumeLeaseResult;
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
@@ -2717,7 +2740,8 @@ function createSandboxEnvironmentDriver(
                   const retryAt = Date.now() + retryDelayMs * 1.25;
                   if (retryAt >= resumeDeadline) {
                     const waitForIdleStart = resumeDeadline < idleResumeDeadline && retryAt < idleResumeDeadline
-                      && resumeFailureTimedOut(error)
+                      // When another server sent the wake, the provider answers "still provisioning" instead of timing out.
+                      && (resumeFailureTimedOut(error) || sandboxIsWaking(error) && !await goesOnWithoutLongWait(error))
                       && await reusableSandboxLeaseIsIdle({
                         db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
                       });
@@ -2729,6 +2753,11 @@ function createSandboxEnvironmentDriver(
                     idleStartWaitExtended = true;
                   }
                   await delay(jitteredResumeRetryDelayMs(retryDelayMs));
+                  // Fork: after a Stop nobody waits for it any more, and the person's next message is not held up behind this start.
+                  if (await runWasStopped()) {
+                    stoppedWhileWaiting = true;
+                    throw new Error("The run was stopped while it waited for its sandbox.", { cause: error });
+                  }
                   retryDelayMs = nextResumeRetryBaseDelayMs(retryDelayMs);
                 }
               }
@@ -2752,20 +2781,18 @@ function createSandboxEnvironmentDriver(
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
             if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            // Fork: a stopped run gets no other sandbox. A wake can have started this one, so it owes a stop.
+            if (stoppedWhileWaiting) {
+              await oweStopAfterWake(db, reusableLease);
+              throw error;
+            }
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
-            const planFor = (providerCannotStart: boolean) => reusableSandboxReplacementPlan({
-              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-              executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause: error,
-              providerCannotStart,
-              // Fork: a failed resume cannot waive the outstanding writer's save.
-              unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
-            });
-            replacementPlan = await planFor(false);
+            replacementPlan = await planFor(error, false);
             // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then given up with its disk.
             // A wake that timed out can have started it all the same, so it owes a stop like any other that is given up.
             if (!replacementPlan && (idleStartWaitSpent || canWait())) {
-              replacementPlan = await planFor(true);
+              replacementPlan = await planFor(error, true);
               noSaveForReplacement = replacementPlan !== null;
               if (noSaveForReplacement) replacementPlan = "retire";
             }
@@ -2807,11 +2834,6 @@ function createSandboxEnvironmentDriver(
             }
           };
           if (!providerLease && askedForResume && canWait()) {
-            // Fork: no older save counts yet while the newest answer is only in that sandbox (last-saved-turn.fork.ts).
-            const { newestAnswerIsOnlyInSandbox } = await import("./native-runtime/last-saved-turn.fork.js");
-            // Its last lease can be another task's in the same folder: then either of the two can have its newest answer only there.
-            const isStillNeeded = async () => await newestAnswerIsOnlyInSandbox(db, reusableLease)
-              || reusableLease.issueId !== input.issueId && !await leavesConversation() && await newestAnswerIsOnlyInSandbox(db, { ...reusableLease, issueId: input.issueId });
             if (noSaveForReplacement && !await seenDestroyed()) await waitForSandbox();
             else if (await isStillNeeded() && !await seenDestroyed()) await waitForSandbox(isStillNeeded);
           }
