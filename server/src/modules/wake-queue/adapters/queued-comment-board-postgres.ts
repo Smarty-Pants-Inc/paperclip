@@ -573,9 +573,11 @@ export async function findAutomaticSteeringHead(
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   // What opened this reply or joined it is in it already. An answered card's wake-up names the text it was asked about once more, and must not stand
-  // before the texts written since.
-  const taken = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot),
-    ...Object.entries(parseObject(activeRun.resultJson?.queuedSteeringAcknowledgements)).flatMap(([id, ack]) => parseObject(ack).status === "acknowledged" ? [id] : [])]);
+  // before the texts written since. Only such a wake-up looks at what joined from another queue: a text that waits in a queue of its own hasn't joined from there.
+  const opened = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot)]);
+  const joined = parseObject(activeRun.resultJson?.queuedSteeringAcknowledgements);
+  const isIn = (id: string, wake: IssueQueueWake) => opened.has(id) || (parseObject(joined[id]).status === "acknowledged" &&
+    (isInteractionWake(wake) || parseObject(joined[id]).queueId === wake.id));
   // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
@@ -601,7 +603,7 @@ export async function findAutomaticSteeringHead(
       }
       continue;
     }
-    const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id) && !taken.has(id) && !skip?.has(id));
+    const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id) && !isIn(id, wake) && !skip?.has(id));
     if (!ids.length) continue;
     const comments = await executor.select().from(issueComments).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
