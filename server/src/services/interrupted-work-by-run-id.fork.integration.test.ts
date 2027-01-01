@@ -5,7 +5,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRu
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { deliverReconciledExecutions, markExecutionReconciliation } from "./execution-recovery-resolution.js";
 import { heartbeatService } from "./heartbeat.js";
-import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./heartbeat/run-admission.js";
+import { closeProcessRunAdmission } from "./heartbeat/run-admission.js";
 
 type Statement = { query: string; params: unknown[] };
 type PlanNode = { "Relation Name"?: string; "Actual Rows": number; "Actual Loops": number; "Rows Removed by Filter"?: number; Plans?: PlanNode[] };
@@ -28,7 +28,6 @@ beforeAll(async () => {
 // The search looks at all waiting work, so a case must not leave its own to the next.
 beforeEach(async () => { await db.delete(issueRecoveryActions); });
 afterAll(async () => {
-  resetProcessRunAdmissionForTests();
   await db?.$client.end();
   await database?.cleanup();
 });
