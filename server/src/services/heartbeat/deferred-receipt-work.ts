@@ -42,7 +42,7 @@ const heldStartState = (() => {
   const written = (table: string) => sql`(select md5(string_agg(t.xmin::text, ',' ORDER BY t.xmin::text)) from ${sql.identifier(table)} t
         where t.company_id = ${wake.companyId} and t.issue_id = ${task})`;
   // Named once here as well: each use of the evidence unpacks it.
-  const renewed = ["freshContinuationCheck,checks", "freshContinuationCheck,checkedAt", "freshContinuationCheck,nextCheckAt", "freshContinuationCheck,progressAt",
+  const renewed = ["freshContinuationCheck,checks", "freshContinuationCheck,checkedAt", "freshContinuationCheck,nextCheckAt", "freshContinuationCheck,progressAt", "freshContinuationCheck,observationOrder",
     "retainedSourceFallbackCheck,checks", "retainedSourceFallbackCheck,checkedAt", "retainedSourceFallbackCheck,nextCheckAt", "systemRecoveryActiveAt",
     "continuationDeliveryAttemptedAt", "continuationDeliveryRetryAt", "continuationDeliveryAgentWaits"];
   const holds = sql`(select md5(string_agg(concat_ws('|', t.id, t.updated_at, t.status, t.outcome,
