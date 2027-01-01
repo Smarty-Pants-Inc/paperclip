@@ -162,6 +162,16 @@ describe("large response concurrency", () => {
     }
   });
 
+  it("saves the result of a finished action before the reads that came earlier", async () => {
+    const signal = new AbortController().signal, order: string[] = [];
+    const held = Array.from({ length: RUNNER_API_COMPANY_CAPTURE_SLOTS }, () => acquireRunnerApiResponseSlot("first-served"));
+    const wait = (name: string, bytes?: number) => waitForRunnerApiResponseSlot("first-served", signal, undefined, bytes).then(release => { order.push(name); return release; });
+    const waiting = [wait("read 1"), wait("read 2"), wait("finished action", 1_000_000)];
+    for (const release of held) { release(); await new Promise(resolve => setImmediate(resolve)); }
+    for (const release of await Promise.all(waiting)) release();
+    expect(order).toEqual(["finished action", "read 1", "read 2"]);
+  });
+
   it("answers twenty reads of a company that come at the same moment, and refuses none", async () => {
     vi.useFakeTimers();
     let done = 0, most = 0, busy = 0;
