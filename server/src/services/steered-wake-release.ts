@@ -184,8 +184,6 @@ async function markGivenBack(tx: Tx, companyId: string, run: { contextSnapshot: 
 }
 
 const HOLDING_KINDS = new Set(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"]);
-const ANSWERED_STATUSES: Record<string, string[]> = { ask_user_questions: ["answered"], request_confirmation: ["accepted", "rejected"],
-  request_checkbox_confirmation: ["accepted", "rejected"] };
 
 /** Whether a card in this state gives back input a chat turn held on it: a run's own question closed with no answer, or a run's own
  * confirmation closed any way (accepted and rejected too: a decision is no answer to the messages its turn read). */
@@ -197,8 +195,7 @@ export function cardReturnsHeldInput(card: { kind: string; status: string; sourc
 /** Whether a card in this state can give back input a chat turn held on it: a run's own question or confirmation, closed with no answer.
  * Such a close has no outcome of its own for the agent, so the input given back is the agent's one wake for it. */
 export function cardMayReturnHeldInput(card: { kind: string; status: string; sourceRunId?: string | null; dismissedAt?: Date | string | null }) {
-  if (!HOLDING_KINDS.has(card.kind) || !card.sourceRunId || ANSWERED_STATUSES[card.kind]!.includes(card.status)) return false;
-  return card.status !== "pending" || Boolean(card.dismissedAt);
+  return cardReturnsHeldInput(card) && (card.kind === "ask_user_questions" || !["accepted", "rejected"].includes(card.status));
 }
 
 /**
@@ -478,8 +475,12 @@ export async function chatReplyDueUntil(db: Pick<Db, "select">, run: { id: strin
       sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.runtimeMode, "native"),
       eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`,
-      // Only messages that went into the turn can be given back.
-      sql`coalesce(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', '{}'::jsonb) <> '{}'::jsonb`));
+      // Only messages that went into the turn can be given back: with a receipt, or sent into it and still without one (late-steering-receipt.fork.ts).
+      sql`(coalesce(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', '{}'::jsonb) <> '{}'::jsonb
+        or ${heartbeatRuns.resultJson} ?| array['automaticSteeringSends', 'nativeSteeringCommands']
+        or exists (select 1 from agent_wakeup_requests sent where sent.company_id = ${heartbeatRuns.companyId} and sent.agent_id = ${heartbeatRuns.agentId}
+          and sent.status = 'deferred_issue_execution' and jsonb_path_exists(sent.payload,
+            '$.queuedSteeringReservations.*.targetRunId ? (@ == $run)', jsonb_build_object('run', ${heartbeatRuns.id}::text))))`));
   const until = row?.finishedAt ? row.finishedAt.getTime() + CHAT_REPLY_DUE_MS : 0;
   return until > Date.now() ? until : null;
 }

@@ -47,6 +47,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   noteTexts(method, params);
   const reply = (result) => send({ id, result });
   const event = (method, details) => send({ method, params: { threadId, turnId, ...details } });
+  const itemPair = (item) => {
+    event("item/started", { item });
+    event("item/completed", { item });
+  };
+  const finish = (text) => {
+    itemPair({ id: `${turnId}:f:b0`, type: "agentMessage", phase: "final_answer", text, answers: [] });
+    event("turn/completed", { turn: { id: turnId, status: "completed" } });
+  };
   if (method === "initialize") reply({ user: { sessionId: threadId } });
   else if (method === "thread/start" || method === "thread/resume") {
     threadId = params?.threadId ?? threadId;
@@ -56,6 +64,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     turnId = randomUUID();
     reply({ turn: { id: turnId, status: "inProgress" } });
     event("turn/started", { turn: { id: turnId, status: "inProgress" } });
+    if (existsSync(join(dir, "lose-receipt"))) {
+      itemPair({ id: `${turnId}:input:opening`, type: "userMessage", content: [] });
+      if (JSON.stringify(params.input).includes("Compare the plan with last week.")) return finish("Last week's plan was shorter.");
+    }
     const probe = JSON.stringify(params.input).includes("Respond only with hello");
     const text = probe ? "hello" : "Checking the plan now.";
     const item = { id: randomUUID(), type: "agentMessage", phase: probe ? "final_answer" : "commentary", text: "" };
@@ -67,6 +79,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       signal("verified");
     }
   } else if (method === "turn/steer") {
+    if (existsSync(join(dir, "lose-receipt"))) {
+      const watcher = watch(dir, () => {
+        if (!existsSync(join(dir, "finish"))) return;
+        watcher.close();
+        const comment = readFileSync(join(dir, "comment"), "utf8");
+        itemPair({ id: `${turnId}:input:${comment}`, type: "userMessage", content: [] });
+        finish("This week's plan is ready.");
+      });
+      signal("steered");
+      return;
+    }
     reply({ accepted: true });
     const item = { id: randomUUID(), type: "userMessage", content: [] };
     event("item/started", { item });

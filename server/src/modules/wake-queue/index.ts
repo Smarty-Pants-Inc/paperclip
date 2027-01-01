@@ -15,6 +15,7 @@ import {
 import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./adapters/queued-comment-postgres.js";
 import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
 import { settleLateSteers } from "./adapters/late-steering-receipt.fork.js";
+export { settleReadSteers } from "./adapters/late-steering-receipt.fork.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import { releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";

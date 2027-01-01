@@ -214,33 +214,41 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
   commentCondition?: SQL;
   /** Fork: the only runs that can have taken these messages, when the caller knows them. No other run's context is opened. */
   runIds?: string[];
-}): Promise<Array<{ id: string; runId: string; turnId: string | null }>> {
+}): Promise<Array<{ id: string; runId: string; turnId: string | null; at: Date; seq: number }>> {
   if (input.commentIds.length === 0) return [];
   return tx.select({ id: issueComments.id, runId: heartbeatRuns.id,
-    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'` })
-    .from(heartbeatRuns).innerJoin(heartbeatRunEvents, and(
-      eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id),
-    )).innerJoin(issueComments, and(
+    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`, at: heartbeatRunEvents.createdAt, seq: heartbeatRunEvents.seq })
+    .from(heartbeatRuns).innerJoin(heartbeatRunEvents, runsOwnEvents()).innerJoin(issueComments, and(
       eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-      inArray(issueComments.id, input.commentIds), eq(issueComments.authorType, "user"),
+      sql`${issueComments.id} = any(${sql.param(input.commentIds)}::uuid[])`, eq(issueComments.authorType, "user"),
       isNotNull(issueComments.authorUserId), sql`${issueComments.authorAgentId} is null`,
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
       isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`, input.commentCondition,
     )).where(and(
-      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      steeredEntrySql(input.companyId, input.issueId, input.agentId),
       input.runIds ? sql`${heartbeatRuns.id} = any(${sql.param(input.runIds)}::uuid[])` : undefined, // Fork
-      sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
-      eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
-      // A message the run's end released back to its wake was not delivered by this run.
-      sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? ${issueComments.id}::text, false)`,
-      sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
       input.conversationSessionGeneration != null
         ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${input.conversationSessionGeneration}::integer)` : undefined,
-      eq(heartbeatRunEvents.eventType, "item.started"), isNotNull(heartbeatRunEvents.sourceEventId),
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
-      sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text`,
-      sql`${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
     )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
+}
+
+const runsOwnEvents = () => and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id));
+
+/** A run that ran to success recorded that the comment row entered a turn of this agent on this task: the model read it. */
+function steeredEntrySql(companyId: string, issueId: string, agentId: string) {
+  return and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    sql`((${heartbeatRuns.nativeIssueId} = ${issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId})`,
+    eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
+    /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
+       receipt of it is not a delivery, and the released wake must survive every delivered filter. */
+    sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? ${issueComments.id}::text, false)`,
+    sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+    eq(heartbeatRunEvents.eventType, "item.started"), isNotNull(heartbeatRunEvents.sourceEventId),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'userMessage'`,
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text`,
+    sql`${heartbeatRunEvents.createdAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
+  );
 }
 
 /** A completion report has one reply, for its opening. Neither a steer nor a history citation
@@ -273,19 +281,8 @@ export function authoredReportReplySql(run: { id: SQL; companyId: SQL; agentId: 
 }
 
 function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
-  return sql`exists (select 1 from ${heartbeatRuns} steered_run
-    join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
-    where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
-      and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
-      and steered_run.status = 'succeeded' and ${canDeliverOutsideOpeningSql(sql`steered_run.context_snapshot`)}
-      /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
-         receipt of it is not a delivery, and the released wake must survive every delivered filter. */
-      and not coalesce(steered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
-      and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
-      and entered.event_type = 'item.started' and entered.source_event_id is not null
-      and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'
-      and entered.payload->'prpEvent'->>'itemId' like '%:input:' || ${issueComments.id}::text
-      and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))`;
+  return sql`exists (select 1 from ${heartbeatRuns} inner join ${heartbeatRunEvents} on ${runsOwnEvents()}
+    where ${steeredEntrySql(companyId, issueId, agentId)})`;
 }
 
 export const TASK_HISTORY_READ_EVENT = "task_history.read";

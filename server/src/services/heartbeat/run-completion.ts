@@ -59,6 +59,7 @@ import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResum
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
 import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
+import { settleReadSteers } from "../../modules/wake-queue/index.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -1354,7 +1355,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         let presentationDecisionRecorded = false;
         if (issueId && !skipRunIssueComment && !stopMarker && livenessRun.runtimeMode === "native" &&
             livenessRun.status === "succeeded" && isConversation(issueContext) && !externalChatPresentationContext &&
-            acknowledgedSteering(livenessRun.resultJson).length) {
+            // Fork: a message sent without a receipt that the model read counts before the replies are told apart.
+            acknowledgedSteering(await settleReadSteers(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })).length) {
           const scope = { companyId: livenessRun.companyId, issueId, runId: livenessRun.id };
           await materializeCommittedSteeredChatReplies(db, scope);
           // Recovery may have won the same transaction before live completion arrived.

@@ -403,14 +403,11 @@ function latestTranscriptContent(entries: TranscriptEntry[]): TranscriptContentV
   return latest ?? { at: "", completed: false };
 }
 
-function transcriptWords(entries: TranscriptEntry[]): string[] {
-  const words: string[] = [];
+function transcriptContent(entries: TranscriptEntry[]) {
+  const prose: Extract<TranscriptEntry, { kind: "assistant" | "thinking" }>[] = [];
   const toolOutputs = new Map<string, string>();
   for (const entry of canonicalTranscript(entries, false)) {
-    if (entry.kind === "assistant" || entry.kind === "thinking") {
-      words.push(JSON.stringify([entry.kind, entry.itemId, entry.channel, entry.text,
-        entry.kind === "thinking" ? entry.lifecycle === "completed" : undefined]));
-    }
+    if (entry.kind === "assistant" || entry.kind === "thinking") prose.push(entry);
     if (entry.kind === "tool_result" && entry.toolUseId) toolOutputs.set(entry.toolUseId, entry.content);
     // The log's provider card and native tool result carry the same output,
     // despite their intentionally different tool labels/presentation.
@@ -419,6 +416,13 @@ function transcriptWords(entries: TranscriptEntry[]): string[] {
       toolOutputs.set(entry.payload.executionId, entry.payload.output);
     }
   }
+  return { prose, toolOutputs };
+}
+
+function transcriptWords(entries: TranscriptEntry[]): string[] {
+  const { prose, toolOutputs } = transcriptContent(entries);
+  const words = prose.map(entry => JSON.stringify([entry.kind, entry.itemId, entry.channel, entry.text,
+    entry.kind === "thinking" ? entry.lifecycle === "completed" : undefined]));
   return [...words, ...[...toolOutputs].map(([id, output]) => JSON.stringify(["tool_result", id, output]))];
 }
 
@@ -436,26 +440,10 @@ function containsTranscriptWords(candidate: TranscriptEntry[], current: Transcri
 
 // Recovery preserves agent prose (including streamed prefixes), but only
 // tool-result identity: the parsers can format the same output differently.
-function pickerContent(entries: TranscriptEntry[]) {
-  const prose: Array<{ kind: "assistant" | "thinking"; text: string }> = [];
-  const toolResults = new Set<string>();
-  for (const entry of canonicalTranscript(entries, false)) {
-    if (entry.kind === "assistant" || entry.kind === "thinking") {
-      prose.push({ kind: entry.kind, text: entry.text });
-    }
-    if (entry.kind === "tool_result" && entry.toolUseId) toolResults.add(entry.toolUseId);
-    if (entry.kind === "provider_activity" && entry.family === "tool_execution" &&
-      typeof entry.payload.executionId === "string" && typeof entry.payload.output === "string") {
-      toolResults.add(entry.payload.executionId);
-    }
-  }
-  return { prose, toolResults };
-}
-
 function containsPickerContent(candidate: TranscriptEntry[], current: TranscriptEntry[]): boolean {
-  const available = pickerContent(candidate);
-  const drawn = pickerContent(current);
-  if (![...drawn.toolResults].every(id => available.toolResults.has(id))) return false;
+  const available = transcriptContent(candidate);
+  const drawn = transcriptContent(current);
+  for (const id of drawn.toolOutputs.keys()) if (!available.toolOutputs.has(id)) return false;
   // Longest first prevents a short prefix from consuming a longer row's match.
   return drawn.prose.sort((a, b) => b.text.length - a.text.length).every(item => {
     const exact = available.prose.findIndex(row => row.kind === item.kind && row.text === item.text);
@@ -2626,11 +2614,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       liveRuns?.find(live => live.id === run.id), linkedRunMetaById.get(run.id),
       settlingRun?.id === run.id ? settlingRun : undefined];
     const start = reads.find(read => read?.startedAt)?.startedAt ?? reads.find(read => read?.createdAt)?.createdAt;
-    const delivery = steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined);
+    const delivery = steeringDeliveryPoints(rawTranscriptByRun.get(run.id) ?? [], start ? toMs(start) : undefined,
+      id => commentsById.get(id)?.steeredIntoRunId === run.id);
     // A fresher text log can supply output without carrying the opening read.
     delivery.opening ??= steeringDeliveryPoints(nativeTranscriptByRun.get(run.id) ?? []).opening;
     return [run.id, delivery];
-  })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById, settlingRun]);
+  })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById, settlingRun, commentsById]);
   const tailOwner = liveRun ?? settlingRun;
   // Ask about this run before testing for rows: a replay can temporarily clear the raw map.
   const heldPaperclipRunnerRunId = tailOwner &&
@@ -3084,15 +3073,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const steeringOpeningSlotByCommentId = new Map<string, { ms: number; rank: number }>();
     const sentBeforeOpeningByRun = new Map<string, { id: string; sentMs: number; openingMs: number }[]>();
     const steeringSlotByQuestionId = new Map<string, number>();
-    const receiptsByCommentId = new Map([...inputRunIds].map(([id, runId]) => [id, { runId }]));
+    const receiptsByCommentId = new Map(inputRunIds);
     for (const comment of comments) {
       if (comment.deletedAt) continue;
       // Delivery provenance, not the author, identifies steering input (which
       // may come from another agent or a bridge). Reserve identity here;
       // only the stream's read point can split activity.
-      const receipt = receiptsByCommentId.get(comment.id);
-      const runId = receipt?.runId ?? comment.steeredIntoRunId;
-      if (runId) receiptsByCommentId.set(comment.id, { runId });
+      if (comment.steeredIntoRunId && !receiptsByCommentId.get(comment.id)) receiptsByCommentId.set(comment.id, comment.steeredIntoRunId);
     }
     // Reserve the named question's slot before a lagging ACK query arrives.
     // These are server facts, not a browser memory of which query won a race.
@@ -3104,7 +3091,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // Earlier input belongs to the opening slot, including cards whose
         // continuation is a new run rather than an in-run steer.
         if (sentMs > 0 && sentMs <= admissionMs) continue;
-        receiptsByCommentId.set(id, { runId });
+        receiptsByCommentId.set(id, runId);
       }
     };
     for (const run of linkedRuns ?? []) {
@@ -3118,14 +3105,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const { runId, questionIds } of nativeReplyKeysByCommentId.values()) reserveQuestions(runId, questionIds);
     const interactionsById = new Map(interactions?.map(interaction => [interaction.id, interaction]));
     // Each question owns a slot; an unread reservation cannot split activity.
-    for (const [commentId, { runId }] of receiptsByCommentId) {
+    for (const [commentId, runId] of receiptsByCommentId) {
       const point = inputHeardPoints.get(commentId);
       const read = point?.runId === runId ? point : undefined;
       // Unknown reserves a slot but cannot split output or release the pin.
       const readMs = read?.atMs ?? Infinity;
       const interaction = interactionsById.get(commentId);
       const sentMs = toMs(commentsById.get(commentId)?.createdAt ?? interaction?.resolvedAt ?? interaction?.createdAt) || read?.atMs;
-      const atMs = sentMs;
       // A steered input sent before the session read the run's opening message still follows the opening's work.
       const opening = openingInputsByRun.get(runId);
       const openingMs = opening && !opening.questionIds.has(commentId) ? opening.placementMs : undefined;
@@ -3134,7 +3120,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
       steeringAnchorByCommentId.set(commentId, readMs);
       const slots = steeringSlotsByRun.get(runId) ?? [];
-      slots.push({ id: commentId, atMs, readMs, afterEventSeq: read?.afterEventSeq });
+      slots.push({ id: commentId, atMs: sentMs, readMs, afterEventSeq: read?.afterEventSeq });
       steeringSlotsByRun.set(runId, slots);
     }
     const steeringAnchorsByRun = new Map<string, number[]>();
@@ -3186,7 +3172,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // (by the run-history row or by the run's own snapshot) has drawn work. The clock starts when the pinned row is
   // drawn and the check runs at its deadline, then again on every render after it (new work, a read), never on a
   // poll. Ids and flags only; never the message text.
-  const beaconSocketConnected = useHasCompanyLiveConnection(companyId);
+  const socketConnected = useHasCompanyLiveConnection(companyId);
   const pinnedSince = useRef(new Map<string, number>());
   // The two links are read from separate sources and never from a value derived from both: the window is the
   // run-history row (the issue's runs read); the snapshot is the run's own live context (live run, active run, or the
@@ -3204,7 +3190,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     if (!isBeaconId(companyId) || !isBeaconId(issueId)) return;
     const input = { pinnedInputIds, runs, deliveryPointsByRun, rawTranscriptByRun, nativeTranscriptByRun,
-      linkedRunMetaById, snapshotRequestsByRun, socketConnected: beaconSocketConnected };
+      linkedRunMetaById, snapshotRequestsByRun, socketConnected };
     let timer: number | undefined;
     const check = () => {
       const since = pinnedSince.current;
@@ -5727,16 +5713,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       : savedReplyEndMs(tailRunId ?? "", tailRunStatus, projectedComments.find(comment =>
         comment.id === (tailReadReceipt?.id ?? tailFinalRef.current.item?.id))) ?? null
     : tailRunFinishedAtMs ?? (tailTerminal ? toMs(tailTerminal.ts) : null);
-  const latestUserComment = useMemo(() => comments
-    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId)
-    .reduce<(typeof comments)[number] | null>((latest, comment) =>
-      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments]);
-  // Only the live reply's activity line skips the waiting answer. Other readers still need the latest user comment.
-  const statusUserComment = useMemo(() => waitingAnswerCommentIds.size === 0 ? latestUserComment : comments
-    .filter(comment => !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId &&
-      !waitingAnswerCommentIds.has(comment.id))
-    .reduce<(typeof comments)[number] | null>((latest, comment) =>
-      !latest || toMs(comment.createdAt) >= toMs(latest.createdAt) ? comment : latest, null), [comments, latestUserComment, waitingAnswerCommentIds]);
+  // comments is already sorted by send time, including the tie order.
+  const latestUserComment = useMemo(() => comments.findLast(comment =>
+    !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId) ?? null, [comments]);
+  const statusUserComment = useMemo(() => waitingAnswerCommentIds.size === 0 ? latestUserComment : comments.findLast(comment =>
+    !comment.deletedAt && comment.authorUserId && !comment.authorAgentId && !comment.createdByRunId && !waitingAnswerCommentIds.has(comment.id)) ?? null,
+  [comments, latestUserComment, waitingAnswerCommentIds]);
   // Submission may settle as soon as the comment is saved, while the preceding
   // run is still closing. Keep the send's identity independently of that run.
   const [statusSend, setStatusSend] = useState<{
@@ -5834,9 +5816,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   [conversationMode, statusLineRun, statusLineFinished, transcriptByRun]);
   const statusLineFreshTurn = Boolean(statusLineDeferred && !statusLineHeard) ||
     (!statusLineRead && (statusLineFollowup || runnerSubmissionPending) && statusLineItems.length === 0);
-  const statusSocketConnected = useHasCompanyLiveConnection(companyId);
   const openedStatusSocket = useRef<string | null>(null);
-  if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
+  if (socketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
   const deliveryAgent = agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? "");
   const assigneeChatDelivery = agentChatDeliveryDefault(deliveryAgent);
@@ -5963,7 +5944,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? statusLineNoWordsYet ? undefined : nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? fallbackActivity,
       items: statusLineGoesOn ? [] : statusLineReplyItems,
       stopping: stoppingReply,
-      reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
+      reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !socketConnected),
       // A run sent back to the queue names no step, not even one still held for reading.
       startupLabel: !statusLineGoesOn && statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
     })}
