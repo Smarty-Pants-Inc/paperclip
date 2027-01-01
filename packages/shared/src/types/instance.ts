@@ -219,6 +219,11 @@ export interface InstanceExperimentalSettings {
    */
   enableAntigravitySwarm: boolean;
   /**
+   * Let a personal assistant connection read the question cards of the person
+   * it acts for, and no others (`paperclip_list_task_questions`). Default off.
+   */
+  enableAssistantQuestionCards: boolean;
+  /**
    * @deprecated Compatibility-only. Provider WebSocket ingress now follows
    * enableNativeRunner and this value has no runtime effect.
    */
