@@ -27,6 +27,8 @@ export type OpeningHistory = {
   leftOut: number;
   /** Carried cut, also when it is owed. A person's message is sent again while it is that person's newest. */
   cut: Revisions;
+  /** Those carried cut once more that no turn can bring whole. The conversation was told to read them: they are not sent again. */
+  settled?: Revisions;
   /** Not told, though left out or cut: a message the run was woken for, and one by anyone but this agent that no earlier
    * turn told the conversation of or that this agent has not answered. The next turn carries it. */
   owed: Revisions;
@@ -105,6 +107,13 @@ export function messagesOwedWhole(continuation: Pick<ExecutionContinuationEnvelo
   return (message: Message) => !isTakenBack(message) && (isPersonMessage(message) || mustTell.has(message.id));
 }
 
+/** A message of a short turn that an earlier turn has shown cut and that no turn brings whole. It comes again while it is its
+ * sender's newest, when there is room, and brings nothing new. */
+export function shownCutForGood(continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">, fitsShortTurn: (message: Message) => boolean) {
+  const owedWhole = messagesOwedWhole(continuation), shownCut = continuation.resumeDelta?.shownCut ?? {};
+  return (message: Message) => Object.hasOwn(shownCut, message.id) && !(owedWhole(message) && fitsShortTurn(message));
+}
+
 /** The receipt of one form, or null when the form left out a message without saying so: then only what it carried whole counts. */
 export function openingHistory(input: {
   of: OpeningHistory["of"];
@@ -112,8 +121,10 @@ export function openingHistory(input: {
   shown: readonly Message[];
   /** The left-out messages the form's omission note counts. */
   noted: number;
-  /** The form says that every message it leaves out follows in a later turn. */
-  leftOutFollow?: boolean;
+  /** The form is a short turn: it says that every new message it leaves out follows in a later one. */
+  shortTurn?: boolean;
+  /** The messages that the form shows cut for the last time. */
+  settledIds?: readonly string[];
   continuation: Pick<ExecutionContinuationEnvelope, "messages" | "originCommentIds" | "resumeDelta" | "answeredBy">;
   /** Whether a short turn could carry this message whole. */
   fitsShortTurn: (message: Message) => boolean;
@@ -122,27 +133,30 @@ export function openingHistory(input: {
 }): OpeningHistory | null {
   const shown = new Map(input.shown.map(message => [message.id, message]));
   const mustTell = mustTellIds(input.continuation), owedWhole = messagesOwedWhole(input.continuation);
-  const cut: Revisions = {}, owed: Revisions = {}, unanswered = new Set<string>();
+  const cut: Revisions = {}, owed: Revisions = {}, settled: Revisions = {}, unanswered = new Set<string>();
   let leftOut = 0;
   if (input.of === "snapshot") {
     for (const { id } of unansweredMessages(input.source, input.continuation.answeredBy)) unanswered.add(id);
     for (const { id } of leftOutUnanswered(input.continuation, input.shown, input.newestInShortTurn).follow) mustTell.add(id);
   }
+  const again = shownCutForGood(input.continuation, input.fitsShortTurn);
   for (const message of input.source) {
     const carried = shown.get(message.id);
-    if (!carried) {
+    if (!carried && input.shortTurn && again(message)) cut[message.id] = message.updatedAt;
+    else if (!carried) {
       leftOut += 1;
-      if (input.leftOutFollow || (mustTell.has(message.id) && !message.deleted)) owed[message.id] = message.updatedAt;
+      if (input.shortTurn || (mustTell.has(message.id) && !message.deleted)) owed[message.id] = message.updatedAt;
     } else if (carried.bodyTruncated === true) {
       // A person's cut message follows whole, and so does another's that is new and one the run was woken for. Only a
       // message that no short turn can hold stays cut once such a turn showed it.
       const follows = (owedWhole(message) || (unanswered.has(message.id) && !isTakenBack(message)))
         && (input.of === "snapshot" || input.fitsShortTurn(message));
       cut[message.id] = message.updatedAt;
-      if (follows) owed[message.id] = message.updatedAt;
+      if (input.settledIds?.includes(message.id)) settled[message.id] = message.updatedAt;
+      else if (follows) owed[message.id] = message.updatedAt;
     }
   }
-  return leftOut === input.noted ? { of: input.of, leftOut, cut, owed } : null;
+  return leftOut === input.noted ? { of: input.of, leftOut, cut, owed, ...(Object.keys(settled).length ? { settled } : {}) } : null;
 }
 
 export const openingHistoryReceipt = (delivered: OpeningHistory | null, bootstrap: OpeningHistory | null): OpeningHistoryReceipt =>
@@ -154,5 +168,5 @@ export function readOpeningHistory(profile: Record<string, unknown>, form: "deli
   const history = record(receipt[form]);
   if (receipt.schema !== OPENING_HISTORY_SCHEMA || (history.of !== "snapshot" && history.of !== "delta")
     || typeof history.leftOut !== "number") return null;
-  return { of: history.of, leftOut: history.leftOut, cut: record(history.cut) as Revisions, owed: record(history.owed) as Revisions };
+  return { of: history.of, leftOut: history.leftOut, cut: record(history.cut) as Revisions, owed: record(history.owed) as Revisions, settled: record(history.settled) as Revisions };
 }
