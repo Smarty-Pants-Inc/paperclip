@@ -62,6 +62,7 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
     proof: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn'`,
     phase: nativeRunFinalizations.phase, detail: nativeRunFinalizations.failureDetail,
     retirement: nativeRunFinalizations.runnerRetirement, decisionId: nativeRunFinalizations.decisionId,
+    lastRecovery: sql<unknown>`${nativeRunFinalizations.recoveryHistory}->-1`,
     inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
     lease: nativeRunFinalizations.leaseOwner, resultId: nativeRunFinalizations.resultId,
     attempt: nativeRunFinalizations.attempt, generation: nativeRunFinalizations.controllerGeneration,
@@ -432,14 +433,17 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   if (receiverId && attempts[end]?.id !== writer) return null;
   if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
   let earlierSignInMiss = false;
+  const portTakenEarlier: string[] = [];
   for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
     const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });
     if (!failed || (failed.sessionId && failed.sessionId !== pin.sessionId)) return null;
     // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal.
     if (id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&
         "retiredLeases" in failed) earlierSignInMiss = true;
+    const box = id !== pin.failedStartId && portTakenIn(failed.lastRecovery);
+    if (box) portTakenEarlier.push(box);
   }
-  return { first: attempts[end - 1]!.id, earlierSignInMiss };
+  return { first: attempts[end - 1]!.id, earlierSignInMiss, portTakenEarlier };
 }
 
 /** Fork: only silence speaks against a box: no connection, or nothing heard on it until the time was over. A 502 or 504 is
@@ -457,6 +461,18 @@ export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | nu
     silentRunnerSignIn(record(entry).runnerIngressSignIn)).length;
 }
 
+/** Fork: the Runner ended because something else held its port. Its own last words say so: its saved state also lists those of its
+ * earlier starts, and the same code is on other refusals of the way in. The same words stand before every cause, and only 98, "address
+ * in use" on Linux, says that somebody holds the port. */
+export const saysPortTaken = (message: string): boolean =>
+  /^paperclip-runnerd: runner_ingress_bind_conflict: failed to bind listener: [^\n]*\(os error 98\)/m.test(message);
+
+/** Fork: the sandbox in which this failure of a run met a taken port. Null: it was another failure, or no failure. */
+export function portTakenIn(recoveryEntry: unknown): string | null {
+  const { providerLeaseId } = record(record(recoveryEntry).runnerPortTaken);
+  return typeof providerLeaseId === "string" ? providerLeaseId : null;
+}
+
 // Fork: one stopped opening can be a brief outage. A second run that
 // could not connect to this very conversation must not return that box
 // to service. A person's message is not progress; a new writer is.
@@ -464,6 +480,13 @@ export async function repeatedSignInMiss(db: AttemptReader, binding: Required<So
   writer: NonNullable<Awaited<ReturnType<typeof preTurnRetrySession>>>, receiverId?: string) {
   const chain = await failedStartChain(db, binding, { ...writer, failedStartId: binding.runId }, receiverId);
   return chain?.earlierSignInMiss === true;
+}
+
+/** Fork: an earlier start of this saved conversation, since its last turn, also ended on the taken port of this sandbox. */
+export async function portTakenBefore(db: AttemptReader, binding: Required<Source>, box: string): Promise<boolean> {
+  const writer = await preTurnRetrySession(db, binding);
+  const chain = writer && await failedStartChain(db, binding, { ...writer, failedStartId: binding.runId });
+  return chain?.portTakenEarlier.includes(box) === true;
 }
 
 // Fork: a scheduled directory wait copies the old receiver's context; a setup

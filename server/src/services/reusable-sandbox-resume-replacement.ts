@@ -13,8 +13,8 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { isDamagedSave } from "./native-runtime/native-harness-object.js";
-import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, verifyDurableNativeHarnessBackup, isCurrentWarmTurnBackup } from "./native-runtime/native-harness-backup-storage.js";
-import { saveIsReadByStart } from "./native-runtime/unread-saved-conversation.fork.js";
+import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup, isCurrentWarmTurnBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { saveIsReadByStart, unreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { hasConfirmedSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
@@ -358,17 +358,18 @@ export async function anySave(db: Db, task: { companyId: string; issueId: string
 /**
  * Fork: whether the last turn of each of these conversations can be opened without the sandbox that made these saves. It is asked
  * for that very save, or for a later one of the same conversation, which went on elsewhere. A good save of another conversation
- * of the task says nothing about it.
+ * of the task says nothing about it. A save that nobody can open, whatever the reason, is none: the answer is no, so the sandbox is
+ * kept, and the start itself judges the save and goes on. Only when the store or this server fails just now, the question stays open.
  */
 export async function lastTurnsOpen(db: Db, lease: Pick<EnvironmentLease, "companyId" | "providerLeaseId">, turns: { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]): Promise<boolean> {
-  const notDamaged = (error: unknown) => { if (isDamagedSave(error)) return false; throw error; };
+  const notDamaged = (error: unknown) => { if (isDamagedSave(error) || unreadSave(error) === "gone") return false; throw error; };
   const storage = durableNativeHarnessStorage();
   for (const { stamp, lastTurn } of turns) {
     if (await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId, stamp, providerLeaseId: lease.providerLeaseId! }).catch(notDamaged)) continue;
     const [newer] = storage ? await db.select({ manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, lease.companyId),
       eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.status, "current"), gt(nativeHarnessBackups.createdAt, lastTurn))) : [];
     if (!newer || newer.manifestSha256 === stamp.manifestSha256 || !await verifyDurableNativeHarnessBackup({ db, storage: storage!, companyId: lease.companyId,
-      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256 }).catch(notDamaged)) return false;
+      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256, beforeRemoval: true, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }).catch(notDamaged)) return false;
   }
   return true;
 }

@@ -115,6 +115,15 @@ describe("native workspace export sources of one sandbox", () => {
     expect(await nativeWorkspaceExportPendingForResource(db, next.row, next.runId)).toBe(true);
   });
 
+  it("asks for the files of every company in the sandbox, and only for those of one company when it is named", async () => {
+    const f = await sandboxHistory(0);
+    await f.lease("prepared", "expired");
+    const next = await f.newest(), another = randomUUID();
+    expect(await nativeWorkspaceExportPendingForResource(db, { ...next.row, companyId: another }, next.runId)).toBe(true);
+    expect(await nativeWorkspaceExportPendingForResource(db, { ...next.row, companyId: another }, next.runId, another)).toBe(false);
+    expect(await nativeWorkspaceExportPendingForResource(db, next.row, next.runId, f.companyId)).toBe(true);
+  });
+
   it("does not protect a failed run whose remote workspace reference is JSON null or absent", async () => {
     const f = await sandboxHistory(0);
     for (const profile of [{ remoteWorkspace: null }, {}]) await f.observe((await f.custom("failed", profile)).runId);

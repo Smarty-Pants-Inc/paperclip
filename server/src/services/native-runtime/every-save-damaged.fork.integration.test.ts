@@ -231,7 +231,7 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
   }, 300_000);
 
   // An earlier conversation of the task has a good save. That says nothing about the one that the person is in.
-  boxIt.each(["damaged", "gone from the store"])("keeps the disk of a sandbox that no longer fits when the save of its last conversation is %s and an older conversation's is good", async how => {
+  const keepsWhatNoLongerFits = async (how: string) => {
     const t = await refusingSandboxTask(fixture);
     try {
       resetBacklogContinuationPacingForTests(t.db);
@@ -250,6 +250,12 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       expect(t.boxes.size, "both in one sandbox").toBe(1);
       for (const { runId, reference } of await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))) {
         if (runId !== newest.id) continue;
+        if (how === "closed to its own key") {
+          // The object is whole. Nobody has opened it since it was written, and nobody can.
+          await t.db.update(nativeHarnessBackups).set({ reference: sql`jsonb_set(${nativeHarnessBackups.reference} - 'fullRead', '{material,tag}', '"AAAAAAAAAAAAAAAAAAAAAA=="'::jsonb)` })
+            .where(eq(nativeHarnessBackups.runId, newest.id));
+          continue;
+        }
         const object = `${process.env.PAPERCLIP_STORAGE_S3_ENDPOINT}/${process.env.PAPERCLIP_STORAGE_S3_BUCKET}/${(reference as { objectKey: string }).objectKey}`;
         expect((await fetch(object, how === "damaged" ? { method: "PUT", body: "damaged" } : { method: "DELETE" })).ok).toBe(true);
       }
@@ -262,7 +268,8 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       expect(await t.heard(WORDS), seen).toBe(1);
       expect(await cleanUp(t, box!), seen).toEqual({ there: true, runs: false, others: 1 });
     } finally { await t.close(); }
-  }, 300_000);
+  };
+  boxIt.each(["damaged", "gone from the store"])("keeps the disk of a sandbox that no longer fits when the save of its last conversation is %s and an older conversation's is good", keepsWhatNoLongerFits, 300_000);
 
   boxIt.each(["damaged", "gone from the store"])("answers the person's message in a new conversation when every save is %s", async how => {
     const t = await everySave(how);
@@ -281,4 +288,16 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
       expect(notices, "said once").toHaveLength(1);
     } finally { await t.close(); }
   }, 420_000);
+
+  // The object is whole, but nobody can open it. Every start ended with the same error, and a Retry, a message and a new session as well.
+  boxIt("keeps the disk of a sandbox that no longer fits, and answers, when the key of the last conversation's save does not open it", async () => {
+    // A save is given up only while the store gives out another task's save.
+    const other = await refusingSandboxTask(fixture);
+    try {
+      await other.say("Check January.");
+      await other.drain();
+      await expect.poll(async () => (await other.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, other.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    } finally { await other.close(); }
+    await keepsWhatNoLongerFits("closed to its own key");
+  }, 300_000);
 });
