@@ -1,1 +1,1 @@
-{ "name": "fast-flows-plain", "version": "1.0.0", "private": true, "type": "module", "paperclipPlugin": { "manifest": "./manifest.js", "worker": "./worker.js" } }
+{ "name": "fast-flows-plain", "version": "1.0.0", "private": true, "type": "module", "engines": { "node": ">=24.11.0" }, "paperclipPlugin": { "manifest": "./manifest.js", "worker": "./worker.js" } }
