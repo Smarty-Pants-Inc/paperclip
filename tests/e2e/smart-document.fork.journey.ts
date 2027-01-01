@@ -504,6 +504,20 @@ test("when the browser has lost a piece of the words it kept, the page says so a
   await expect.poll(() => waiting(again), "what is left still waits").toBe(all - lost);
 });
 
+/** From its next page on, this tab's browser can't read what it kept. The returned function mends that. */
+const readsFail = async (tab: Page) => {
+  await tab.addInitScript(() => {
+    const index = IDBIndex.prototype, real = index.getAll;
+    const broken = window as unknown as { readsFail: boolean };
+    broken.readsFail = true;
+    index.getAll = function (...of) {
+      if (broken.readsFail && this.name === "owner") throw new DOMException("The disk didn’t answer.", "UnknownError");
+      return real.apply(this, of);
+    };
+  });
+  return () => tab.evaluate(() => { (window as unknown as { readsFail: boolean }).readsFail = false; });
+};
+
 test("when the browser can't read what it kept, the page doesn't say “Saved”, and it can be read again", async ({ world, smart, open }) => {
   const ben = await open(world.ben);
   const context = ben.context();
@@ -515,15 +529,7 @@ test("when the browser can't read what it kept, the page doesn't say “Saved”
   await ben.close();
 
   const again = await openTab(context);
-  await again.addInitScript(() => {
-    const index = IDBIndex.prototype, real = index.getAll;
-    const broken = window as unknown as { readsFail: boolean };
-    broken.readsFail = true;
-    index.getAll = function (...of) {
-      if (broken.readsFail && this.name === "owner") throw new DOMException("The disk didn’t answer.", "UnknownError");
-      return real.apply(this, of);
-    };
-  });
+  const mend = await readsFail(again);
   await openSmart(again, smart);
   const state = again.getByTestId("smart-save"), notice = again.locator(".smarts .toast");
   await expect(state, "not “Saved”").toHaveAttribute("data-state", "partly", { timeout: 20_000 });
@@ -531,7 +537,7 @@ test("when the browser can't read what it kept, the page doesn't say “Saved”
   await again.getByTestId("smart-read-again").click();
   await expect(notice, "it still can't, and says so again").toContainText("couldn’t check whether");
   expect(await waiting(again), "nothing is forgotten").toBe(all);
-  await again.evaluate(() => { (window as unknown as { readsFail: boolean }).readsFail = false; });
+  await mend();
   await again.getByTestId("smart-read-again").click();
   await expect.poll(() => written(again)).toEqual(["On disk."]);
   await saved(again);
@@ -603,6 +609,78 @@ test("words typed without a connection wait while the document is locked: their 
   await lock(world, smart, false);
   for (const tab of [again, ada]) await expect.poll(() => written(tab), { timeout: 20_000 }).toEqual(["Typed on the train."]);
   await saved(again);
+});
+
+test("words that the browser can read only on a second try, while the document is locked, go in when it opens again", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  const context = ben.context();
+  await openSmart(ada, smart);
+  await openSmart(ben, smart);
+  await typeOffline(ben, "On disk.");
+  await expect.poll(() => written(ben)).toEqual(["On disk."]);
+  await stored(ben);
+  const all = await waiting(ben);
+  await ben.close();
+
+  // He may write as he opens it, but his browser doesn't say what it kept. Then somebody locks it.
+  const again = await openTab(context);
+  const mend = await readsFail(again);
+  await openSmart(again, smart);
+  const state = again.getByTestId("smart-save"), notice = again.locator(".smarts .toast");
+  await expect(state).toHaveAttribute("data-state", "partly", { timeout: 20_000 });
+  await lock(world, smart, true);
+  await expect(state).toHaveAttribute("data-state", "reading");
+  await mend();
+  await state.click();
+  await again.getByTestId("smart-read-again").click();
+  await expect(notice).toContainText("goes in as soon as you may write here again");
+
+  // It opens again. Nothing has got to the server yet, so it isn't saved.
+  const letGo = again.hold("push");
+  await lock(world, smart, false);
+  await expect.poll(() => written(again)).toEqual(["On disk."]);
+  await expect(state, "not “Saved”").toHaveAttribute("data-state", "saving");
+  expect(await waiting(again), "nothing is forgotten").toBe(all);
+  letGo();
+  await expect.poll(() => written(ada), { timeout: 20_000 }).toEqual(["On disk."]);
+  await saved(again);
+  await expect.poll(() => waiting(again)).toBe(0);
+});
+
+test("words typed in one tab go in from another that stays open, when the first is closed before they are saved", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  const context = ben.context(), state = ben.getByTestId("smart-save");
+  await openSmart(ada, smart);
+  await openSmart(ben, smart);
+
+  // The save is on its way when he closes the other tab.
+  const other = await openTab(context);
+  await openSmart(other, smart);
+  other.hold("push");
+  await toEndOf(other, lines(other).last());
+  await other.keyboard.type("One.");
+  await stored(other);
+  await other.close();
+  for (const tab of [ben, ada]) await expect.poll(() => written(tab)).toEqual(["One."]);
+  await saved(ben);
+  await expect.poll(() => waiting(ben)).toBe(0);
+
+  // Both tabs are without a connection, and he closes only the document.
+  const second = await openTab(context);
+  await openSmart(second, smart);
+  await ben.cut(true);
+  await typeOffline(second, " Two.");
+  await expect.poll(() => written(second)).toEqual(["One. Two."]);
+  await stored(second);
+  await second.getByRole("button", { name: "Close the document" }).click();
+  await expect(second.locator(".smarts")).toHaveCount(0);
+  await expect.poll(() => written(ben)).toEqual(["One. Two."]);
+  await expect(state).toHaveAttribute("data-state", "offline");
+  await expect(ben.locator(".smarts .toast")).toContainText("Only in this browser");
+  await ben.cut(false);
+  await expect.poll(() => written(ada), { timeout: 20_000 }).toEqual(["One. Two."]);
+  await saved(ben);
+  await expect.poll(() => waiting(ben)).toBe(0);
 });
 
 test("a large text on a slow line is saved, and the connection isn't given up meanwhile", async ({ world, smart, open }) => {
