@@ -459,10 +459,12 @@ export async function restoreDurableNativeHarnessBackup(input: {
         }, run),
       };
       // Fork: only a newer save that landed during a try leads to another one. The one deadline covers them all.
+      // The first try doesn't ask for a Stop: a copy that is already here is read after one, too. The cleanup of a start that
+      // somebody stopped needs it, and without it the next message would begin a new conversation.
       for (let tries = 1; ; tries++) {
-        signal?.throwIfAborted();
         const restored = await restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress, artifactRestoreScope });
         if (restored !== "overtaken") return restored;
+        signal?.throwIfAborted();
         if (tries === NATIVE_HARNESS_RESTORE_TRIES) throw new Error(NATIVE_HARNESS_RESTORE_OVERTAKEN);
         logger.warn({ companyId: input.companyId, scopeDigest: input.scopeDigest, receivedBytes: progress.receivedBytes },
           "A newer save of this session landed while an older one was downloading; restoring the newer one");
