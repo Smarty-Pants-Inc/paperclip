@@ -54,7 +54,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
-import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, hasFewerEntries, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
@@ -13486,25 +13486,24 @@ async function savedHarnessBackup(input: { db: Db; root: string; execution: Nati
   return verifyNativeHarnessBackupStreamed(copy);
 }
 
-/** Fork: whether the last save, as this server has it, is whole, before a close compares a start's own copy with it. Only a whole one can say
- * that the new copy is older. The server's file can be damaged while the stored one is good: then that one is fetched first. A Stop that ended
- * the start doesn't end this look. False: the store has no whole one either, and the new copy is the better one. */
-async function lastSaveIsWhole(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string }, lastSave: string): Promise<boolean> {
+/** Fork: what this server can say of the last save before a close compares a start's own copy with it. `whole`: it can say that the new copy is
+ * older. The server's file can be damaged while the stored one is good: then that one is fetched first. A Stop that ended the start doesn't end
+ * this look. `gone`: the store has no whole one either. `doubtful`: it says so twice, but nothing shows that the store itself is sound. */
+async function lastSaveState(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string }, lastSave: string): Promise<"whole" | "gone" | "doubtful"> {
   const whole = async () => await verifyNativeHarnessBackupStreamed({ ...input, recordRefusal: false }, [lastSave]) !== null;
-  if (await whole()) return true;
-  if (!durableNativeHarnessStorage() || !(await resumableNativeHarnessBackupManifests(input, [lastSave])).length) return false;
+  if (await whole()) return "whole";
+  if (!durableNativeHarnessStorage() || !(await resumableNativeHarnessBackupManifests(input, [lastSave])).length) return "gone";
   logger.warn({ runId: input.execution.binding.runId }, "A file of the server's own copy of the last save is damaged or missing; fetching the stored copy before a new one can take its place");
   for (let second = false; ; second = true) {
     try {
       await restoreDurableHarnessForExecution(input.db, input.execution, input.root, { ...interruptedStartDownloadLimits, replaceLocal: true, afterStop: true });
-      return whole();
+      return await whole() ? "whole" : "gone";
     } catch (error) {
       if (!isLostSave(error) && !isDamagedNativeHarnessBackup(error)) throw error;
       // One such answer can be wrong. As for a start that reads its save (unreadSaveError), it is believed at a second look, a minute later, and
-      // only of a store that is sound otherwise. Until then the save stays, and the next start looks for itself.
+      // only of a store that is sound otherwise.
       const storage = second ? durableNativeHarnessStorage() : null;
-      if (second && !(storage && await storageIsSound(input.db, storage, input.execution.binding))) throw error;
-      if (second) return false;
+      if (second) return storage && await storageIsSound(input.db, storage, input.execution.binding) ? "gone" : "doubtful";
       await new Promise(resolve => setTimeout(resolve, LOST_SAVE.secondLookMs));
     }
   }
@@ -30478,9 +30477,10 @@ async function createRunnerdBackendWithinSessionClaim(
                 // the save stays as it is: the copy of an older version would take the last turn away, and nobody would be told.
                 // Only a save that is whole says so. In the place of one that is damaged in the store, too, the new copy is the better one.
                 const lastSave = resolve(harnessBackupRoot(root), "current");
-                if (pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
-                  && await lastSaveIsWhole({ db: input.db, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, lastSave)
-                  && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))) {
+                const last = pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
+                  ? await lastSaveState({ db: input.db, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, lastSave) : null;
+                if (last === "whole" && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))
+                  || last === "doubtful" && await hasFewerEntries(lastSave, pendingRoot, nativeSessionKey(input.execution))) {
                   await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
                   return;
                 }
