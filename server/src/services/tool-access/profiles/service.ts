@@ -10,7 +10,7 @@ import { agents, issues, projects, routines, toolCatalogEntries, toolConnections
 import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
-import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
+import type { ActorInfo, DbTransaction, ToolAccessMutationDb } from "../types.js";
 import { lockProfileEntryReferences, lockToolAssignmentAgents } from "../assignment-locks.js";
 import {
   cleanupConnectionIntentPolicyAfterEntryDelete,
@@ -246,6 +246,15 @@ export function createToolProfileService(db: Db, now: () => Date) {
       entriesCreated: createdEntries,
       reviewedCatalogEntryIds: decisionIds,
     };
+  }
+
+  /** Asks for the caller's rights, then makes the change. */
+  async function reauthorizedTransaction<T>(
+    managementContext: ConnectionManagementContext | undefined,
+    change: (tx: DbTransaction) => Promise<T>,
+  ): Promise<T> {
+    await managementContext?.reauthorize();
+    return db.transaction(change);
   }
 
   async function createProfileEntries(
@@ -658,8 +667,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       summary: ToolProfileSummary;
       reassignedToProfileId: string | null;
       reassignedBindingCount: number;
-    }> => db.transaction(async tx => {
-      await managementContext?.reauthorize();
+    }> => reauthorizedTransaction(managementContext, async tx => {
       const existing = await getProfileRow(profileId, undefined, tx);
       const db = tx as unknown as Db;
       await tx.select({ id: toolProfiles.id }).from(toolProfiles)
@@ -766,8 +774,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
     addProfileEntry: async (
       profileId: string,
       input: CreateToolProfileEntryForProfile, managementContext?: ConnectionManagementContext,
-    ): Promise<ToolProfileEntry> => db.transaction(async tx => {
-      await managementContext?.reauthorize();
+    ): Promise<ToolProfileEntry> => reauthorizedTransaction(managementContext, async tx => {
       const db = tx as unknown as Db;
       const profile = await getProfileRow(profileId, undefined, tx);
       await assertProfileEntryInputs(tx, profile.companyId, [input]);
@@ -808,8 +815,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
     updateProfileEntry: async (
       entryId: string,
       input: UpdateToolProfileEntry, managementContext?: ConnectionManagementContext,
-    ): Promise<ToolProfileEntry> => db.transaction(async tx => {
-      await managementContext?.reauthorize();
+    ): Promise<ToolProfileEntry> => reauthorizedTransaction(managementContext, async tx => {
       const db = tx as unknown as Db;
       const [existing] = await db
         .select()
@@ -852,8 +858,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       return toProfileEntry(row);
     }),
 
-    deleteProfileEntry: async (entryId: string, managementContext?: ConnectionManagementContext): Promise<ToolProfileEntry> => db.transaction(async tx => {
-      await managementContext?.reauthorize();
+    deleteProfileEntry: async (entryId: string, managementContext?: ConnectionManagementContext): Promise<ToolProfileEntry> => reauthorizedTransaction(managementContext, async tx => {
       const db = tx as unknown as Db;
       const [existing] = await tx.select().from(toolProfileEntries).where(eq(toolProfileEntries.id, entryId));
       if (!existing) throw notFound("Tool profile entry not found");
@@ -880,8 +885,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       profileId: string,
       input: CreateToolProfileBindingForProfile,
       actor?: ActorInfo,
-    ): Promise<ToolProfileBinding> => db.transaction(async tx => {
-      await actor?.managementContext?.reauthorize();
+    ): Promise<ToolProfileBinding> => reauthorizedTransaction(actor?.managementContext, async tx => {
       const db = tx as unknown as Db;
       const [profile] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, profileId)).for("no key update");
       if (!profile) throw notFound("Tool profile not found");
@@ -922,8 +926,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
     unbindProfile: async (
       profileId: string,
       input: UnbindToolProfileBinding, managementContext?: ConnectionManagementContext,
-    ): Promise<{ unbound: number }> => db.transaction(async tx => {
-      await managementContext?.reauthorize();
+    ): Promise<{ unbound: number }> => reauthorizedTransaction(managementContext, async tx => {
       const db = tx as unknown as Db;
       const [profile] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, profileId)).for("no key update");
       if (!profile) throw notFound("Tool profile not found");

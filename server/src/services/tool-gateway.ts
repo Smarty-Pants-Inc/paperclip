@@ -2761,25 +2761,32 @@ export function createToolGatewayService(
     runId?: string | null,
   ): Promise<boolean> {
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
-    return cachedInToolDiscoveryScope(scope, scope?.agentChecked ?? null, `${companyId}\0${agentId}`, async () => {
-      const [agent] = await db
-        .select({
-          companyId: agents.companyId,
-          permissions: agents.permissions,
-        })
-        .from(agents)
-        .where(eq(agents.id, agentId))
-        .limit(1);
+    return cachedInToolDiscoveryScope(scope, scope?.agentChecked ?? null, `${companyId}\0${agentId}`,
+      () => readAgentInCompany(db, companyId, agentId));
+  }
 
-      if (!agent || agent.companyId !== companyId) {
-        throw new ToolGatewayHttpError(
-          404,
-          "Agent not found for company",
-          "agent_not_found",
-        );
-      }
-      return agentPermissionsAreLowTrust(companyId, agent.permissions);
-    });
+  async function readAgentInCompany(
+    dbClient: Pick<Db, "select">,
+    companyId: string,
+    agentId: string,
+  ): Promise<boolean> {
+    const [agent] = await dbClient
+      .select({
+        companyId: agents.companyId,
+        permissions: agents.permissions,
+      })
+      .from(agents)
+      .where(eq(agents.id, agentId))
+      .limit(1);
+
+    if (!agent || agent.companyId !== companyId) {
+      throw new ToolGatewayHttpError(
+        404,
+        "Agent not found for company",
+        "agent_not_found",
+      );
+    }
+    return agentPermissionsAreLowTrust(companyId, agent.permissions);
   }
 
   /**
@@ -11599,7 +11606,8 @@ export function createToolGatewayService(
     };
   }
 
-  async function assertGatewayContext(input: {
+  /** Reads through the client it is given. */
+  async function assertGatewayContext(dbClient: Pick<Db, "select">, input: {
     companyId: string;
     profileId?: string | null;
     agentId?: string | null;
@@ -11607,7 +11615,7 @@ export function createToolGatewayService(
     issueId?: string | null;
   }) {
     if (input.profileId) {
-      const [profile] = await db
+      const [profile] = await dbClient
         .select({ id: toolProfiles.id })
         .from(toolProfiles)
         .where(
@@ -11625,9 +11633,9 @@ export function createToolGatewayService(
         );
     }
     if (input.agentId)
-      await assertAgentInCompany(input.companyId, input.agentId);
+      await readAgentInCompany(dbClient, input.companyId, input.agentId);
     if (input.projectId) {
-      const [project] = await db
+      const [project] = await dbClient
         .select({ id: projects.id })
         .from(projects)
         .where(
@@ -11645,7 +11653,7 @@ export function createToolGatewayService(
         );
     }
     if (input.issueId) {
-      const [issue] = await db
+      const [issue] = await dbClient
         .select({ id: issues.id, projectId: issues.projectId })
         .from(issues)
         .where(
@@ -14005,7 +14013,7 @@ export function createToolGatewayService(
       managementContext?: ConnectionManagementContext;
     }): Promise<ToolMcpGatewayWithTokens> {
       await input.managementContext?.reauthorize();
-      await assertGatewayContext({
+      await assertGatewayContext(db, {
         companyId: input.companyId,
         profileId: input.body.profileId,
         agentId: input.body.agentId ?? null,
@@ -14157,7 +14165,7 @@ export function createToolGatewayService(
         const targets = [...new Set([existing.agentId, input.body.agentId].filter((id): id is string => Boolean(id)))];
         await assertAgentToolAssignmentInteractions(tx as unknown as Db,
           input.managementContext?.actor.type === "agent" ? input.managementContext.actor.agentId : null, input.companyId, targets);
-        await assertGatewayContext({
+        await assertGatewayContext(tx, {
           companyId: input.companyId,
           profileId: input.body.profileId ?? existing.profileId,
           agentId:
