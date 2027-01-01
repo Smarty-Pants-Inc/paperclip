@@ -5,6 +5,7 @@ import { failedToolCallDecision } from "./tool-call-refusals.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
+import { ADDRESS_CHANGED_DURING_CALL, connectionAddressMoved } from "./connection-address-current.js"; // Fork.
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
 import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
@@ -96,6 +97,7 @@ import { captureRunIdentityWithRetry } from "./run-identity.js";
 import { emitAggregatorAppRequestsFromToolCall, emitConnectionInvoked } from "./connector-telemetry.js";
 import { filterResolvedGitHubConnectionsForRun, gitHubRepositoryHint, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { isGitHubAppConnection as isGitHubAppInstallation, resolveGitHubAppCredential } from "./github-app-credentials.js";
+import { gitHubRunListing, type GitHubRunListing } from "./github-run-listing.fork.js";
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
 import {
   backgroundPollDelayMs,
@@ -2033,6 +2035,8 @@ export function createToolGatewayService(
   const INVALID_CONTEXT_DENIAL_CODES = new Set([
     "deny_missing_agent",
     "deny_run_context_mismatch",
+    // A prior invocation from before a task moved cannot override this refusal.
+    "deny_private_thread_memory",
     "deny_company_boundary",
     "deny_missing_tool",
   ]);
@@ -2363,7 +2367,7 @@ export function createToolGatewayService(
     exact?: ReturnType<typeof exactConnectedToolScope>,
     runScope?: ToolDiscoveryScope | null,
     runCandidates?: readonly RunCatalogCandidate[],
-    policyOnly = false,
+    policyOnly: boolean | "githubGuidance" = false,
   ): Promise<{
     tools: ToolGatewayDescriptor[];
     connectionsById: ReadonlyMap<string, typeof toolConnections.$inferSelect>;
@@ -2437,7 +2441,11 @@ export function createToolGatewayService(
             const query = tx
               .select({ catalogEntry: policyOnly ? {
                 ...getTableColumns(toolCatalogEntries),
-                inputSchema: sql<Record<string, unknown>>`'{}'::jsonb`,
+                // Fork: a GitHub App's guidance depends on which of its tools can name a repository.
+                inputSchema: policyOnly === "githubGuidance"
+                  ? sql<Record<string, unknown>>`case when ${toolConnections.config}->>'sourceTemplateKey' = 'github'
+                      then ${toolCatalogEntries.inputSchema} else '{}'::jsonb end`
+                  : sql<Record<string, unknown>>`'{}'::jsonb`,
                 outputSchema: sql<Record<string, unknown> | null>`null::jsonb`,
               } : getTableColumns(toolCatalogEntries) })
               .from(toolCatalogEntries)
@@ -2606,7 +2614,7 @@ export function createToolGatewayService(
     catalogEntry: typeof toolCatalogEntries.$inferSelect;
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
-  }>, includeHashes = false, policyOnly = false): ToolGatewayDescriptor[] {
+  }>, includeHashes = false, policyOnly: boolean | "githubGuidance" = false): ToolGatewayDescriptor[] {
     const connectionMetaById = new Map<string, {
       namespace: string;
       holdsOtherPartyData: boolean;
@@ -2669,8 +2677,9 @@ export function createToolGatewayService(
           ...(hasDuplicateBaseName ? [catalogEntry.id] : []),
         ]);
         const applicationKey = application.applicationKey ?? null;
-        const currentDefinition = policyOnly ? undefined : meta.resolveDefinition(catalogEntry.toolName);
-        const inputSchema = policyOnly ? {} : projectedConnectionToolInputSchema(
+        const omitSchema = policyOnly === true || (policyOnly === "githubGuidance" && !isGitHubAppInstallation(connection));
+        const currentDefinition = omitSchema ? undefined : meta.resolveDefinition(catalogEntry.toolName);
+        const inputSchema = omitSchema ? {} : projectedConnectionToolInputSchema(
           connection,
           currentDefinition?.inputSchema ?? catalogEntry.inputSchema ?? {},
           catalogEntry.toolName,
@@ -4607,7 +4616,6 @@ export function createToolGatewayService(
     grantsByConnectionId: Map<string, Array<typeof connectionGrants.$inferSelect>>;
     orgGrantMembersByGrantId: Map<string, string[]>;
     delegatedGrantsByConnectionId?: Map<string, Array<typeof connectionGrants.$inferSelect>>;
-    managedGitHubSelection?: Promise<Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>>;
     activeMemberRolesByUserId: Map<string, string | null>;
   };
 
@@ -4671,7 +4679,8 @@ export function createToolGatewayService(
     if (candidateConnectionIds?.size === 0) return [];
     const runCandidates = options?.runCandidates;
     // Guidance and skill checks must not cache schema-free metadata as callable tools.
-    const policyOnly = candidateConnections !== undefined;
+    const policyOnly = candidateConnections === undefined ? false
+      : options?.includeUnhealthy && candidateConnections.some(isGitHubAppInstallation) ? "githubGuidance" : true;
     const scope = runCandidates || policyOnly ? null : matchingToolDiscoveryScope(db, session);
     const sessionKey = scope ? sessionDiscoveryKey(session) : "";
     if (scope && candidateConnectionIds && !options?.includeUnhealthy) {
@@ -5003,9 +5012,10 @@ export function createToolGatewayService(
               db, companyId: session.companyId, agentId: session.agentId!, responsibleUserId: session.responsibleUserId, connections,
             }));
             const authorized = new Map<string, string | null>();
+            const listing = gitHubRunListing(db, session);
             await Promise.all(eligible.map(async (connection) => {
               try {
-                const grant = await resolveConnectionGrant(session, connection, false, undefined, batchContext);
+                const grant = await resolveConnectionGrant(session, connection, false, undefined, batchContext, listing);
                 resolvedGrants.set(connection.id, grant);
                 authorized.set(connection.id, connectionInstructionBlock({ connection, grantId: grant.id }));
               } catch (error) {
@@ -5013,7 +5023,7 @@ export function createToolGatewayService(
               }
             }));
             connectedTools = connectedTools.flatMap(tool => {
-              if (!tool.connectionId || !authorized.has(tool.connectionId)) return [];
+              if (!tool.connectionId || !authorized.has(tool.connectionId) || !listing.canCall(tool)) return [];
               const requiredInstructions = authorized.get(tool.connectionId);
               return [requiredInstructions ? { ...tool, requiredInstructions } : tool];
             });
@@ -6041,6 +6051,16 @@ export function createToolGatewayService(
     }
   }
 
+  /** Fork: call after a credential is read for a request to the connection's address, and before it is used. */
+  async function assertConnectionAddressCurrent(connection: typeof toolConnections.$inferSelect) {
+    if (await connectionAddressMoved(db, connection)) throw addressChangedDuringCall(connection);
+  }
+
+  function addressChangedDuringCall(connection: Pick<typeof toolConnections.$inferSelect, "id">) {
+    const { status, message, code } = ADDRESS_CHANGED_DURING_CALL;
+    return new ToolGatewayHttpError(status, message, code, { connectionId: connection.id });
+  }
+
   async function resolveGrantSecretValue(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -6458,6 +6478,7 @@ export function createToolGatewayService(
               grant,
               resolveOptions,
             );
+      await assertConnectionAddressCurrent(connection);
       if (tracked)
         await db
           .update(runIdentityContexts)
@@ -7106,6 +7127,7 @@ export function createToolGatewayService(
       const ref = grant.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
       if (!ref) throw new ToolGatewayHttpError(409, "Reconnect this connection to add its credential.", "grant_credential_missing");
       credential = { kind: "api_key", value: await resolveGrantSecretValue(session, connection, grant, ref) };
+      await assertConnectionAddressCurrent(connection);
     }
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
     try {
@@ -7148,8 +7170,9 @@ export function createToolGatewayService(
     allowInteraction = true,
     repository?: string,
     batchContext?: BatchGrantResolutionContext,
+    listing?: GitHubRunListing,
   ): Promise<typeof connectionGrants.$inferSelect> {
-    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, repository, batchContext);
+    const grant = await resolveConnectionGrantForSession(session, connection, allowInteraction, repository, batchContext, listing);
     if (session.createdByUserId && grant.subjectUserId && grant.subjectUserId !== session.createdByUserId) {
       throw new ToolGatewayHttpError(
         403,
@@ -7166,6 +7189,7 @@ export function createToolGatewayService(
     allowInteraction: boolean,
     repository?: string,
     batchContext?: BatchGrantResolutionContext,
+    listing?: GitHubRunListing,
   ): Promise<typeof connectionGrants.$inferSelect> {
     const pluginCatalog = batchContext?.pluginCatalog ?? await pluginAppCatalogFor(db, [connection]);
     if (!pluginCatalog.isAvailable(connectionSourceSlug(connection))) {
@@ -7213,12 +7237,8 @@ export function createToolGatewayService(
       const captured = githubOperationCredentials.get(session);
       const selected = captured && !repository
         ? { grant: captured.grant, error: undefined }
-        : await (batchContext && !repository
-            ? (batchContext.managedGitHubSelection ??= resolveManagedGitHubIdentitySelection(db, session.companyId, {
-                agentId: session.agentId,
-                responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
-                allowStandingDelegation: false,
-              }))
+        : await (listing
+            ? listing.select(connection)
             : resolveManagedGitHubIdentitySelection(db, session.companyId, {
                 agentId: session.agentId,
                 responsibleUserId: session.createdByUserId ?? session.responsibleUserId,
@@ -7852,6 +7872,10 @@ export function createToolGatewayService(
       }
     }
     if (template.templateId === "paperclip.cognee-cloud") {
+      // Fork: Cognee's address is a saved value too, and a reconnect replaces it together with the key. Read it again after the key.
+      const addressRef = grant.credentialSecretRefs.find((ref) => ref.configPath === "env.COGNEE_BASE_URL");
+      const address = addressRef && await resolveGrantSecretValue(session, connection, grant, addressRef).catch(() => null);
+      if (address !== env.COGNEE_BASE_URL) throw addressChangedDuringCall(connection);
       try { cogneeCloudUrl(env.COGNEE_BASE_URL ?? ""); }
       catch {
         throw new ToolGatewayHttpError(422, "Reconnect Cognee with the tenant API Base URL from its API Keys page.", "cognee_cloud_url_invalid");
@@ -7898,7 +7922,8 @@ export function createToolGatewayService(
         tool: input.entry?.toolName ?? "", parameters: asRecord(input.parameters) ?? {},
         signal: AbortSignal.timeout(input.timeoutMs),
         request: async (url, init) => {
-          const response = await guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions());
+          const response = options.remoteHttpRequest ? await options.remoteHttpRequest(String(url), init)
+            : await guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions());
           const body = await readBoundedRemoteResponse(response);
           if (!response.ok) throw new ToolGatewayHttpError(502,
             `Cognee Cloud request failed (HTTP ${response.status}).`, "cognee_api_error");
@@ -13682,13 +13707,12 @@ export function createToolGatewayService(
 
   async function assertReviewedToolAccess(
     session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown,
-    admission: Parameters<typeof policyService.decide>[1],
+    admission: Parameters<typeof policyService.decide>[1] | null,
   ) {
-    const access = await policyService.decide(
-      policyInputForTool({ session, tool, parameters, consumeRateLimit: false }),
-      admission,
-    );
-    if (!access.allowed && access.decision !== "require_approval") {
+    if (admission === null && (!session.issueId || !tool.connectionId)) return;
+    const input = policyInputForTool({ session, tool, parameters, consumeRateLimit: false });
+    const access = admission === null ? await policyService.contextRefusal(input) : await policyService.decide(input, admission);
+    if (access && !access.allowed && access.decision !== "require_approval") {
       throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
     }
   }
@@ -14964,13 +14988,18 @@ export function createToolGatewayService(
       companyId: string;
       agentId: string;
       runId: string;
-      prewarmContext?: { responsibleUserId: string | null };
+      prewarmContext?: { responsibleUserId: string | null; deferInstallationCheck?: () => void };
     }, unavailable?: ConnectionInstructionOmission[]) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
       ));
       if (!candidates.length) return null;
+      // A synthetic prewarm has no persisted run for policy to authorize. Never cache
+      // its missing App guidance as if the real run had checked the installation.
+      if (binding.prewarmContext && candidates.some(isGitHubAppInstallation)) {
+        binding.prewarmContext.deferInstallationCheck?.();
+      }
       const session = await agentRunSession(binding);
       const candidateIds = new Set(candidates.map((connection) => connection.id));
       // Prompt assembly needs authorization, not a full discovery listing. Share
@@ -14987,32 +15016,43 @@ export function createToolGatewayService(
           decisionCache,
         ),
       );
-      const visible = new Set(decisions.flatMap(({ tool, decision }) =>
-        (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
-      ));
+      const visible = new Map<string, ToolGatewayDescriptor[]>();
+      for (const { tool, decision } of decisions) {
+        if (!tool.connectionId || !(decision.allowed || decision.decision === "require_approval")) continue;
+        const group = visible.get(tool.connectionId) ?? [];
+        group.push(tool);
+        visible.set(tool.connectionId, group);
+      }
+      const listing = gitHubRunListing(db, session);
+      // Fork: a Plan or Ask task is offered no write, so a write alone brings no further App's guidance.
+      const [task] = session.issueId && candidates.some(isGitHubAppInstallation)
+        ? await db.select({ workMode: issues.workMode }).from(issues)
+          .where(and(eq(issues.companyId, binding.companyId), eq(issues.id, session.issueId)))
+        : [];
       const grantResults = await Promise.all(
         candidates
           .filter((connection) => visible.has(connection.id))
           .map(async (connection) => {
             try {
-              const grant = await resolveConnectionGrant(session, connection, false);
-              return { source: { connection, grantId: grant.id } };
+              const grant = await resolveConnectionGrant(session, connection, false, undefined, undefined, listing);
+              if (visible.get(connection.id)!.some(tool => listing.canCall(tool, task?.workMode))) {
+                return { source: { connection, grantId: grant.id } };
+              }
             } catch (error) {
               // A missing/revoked identity makes this connection unavailable, without
               // opening an interaction or blocking unrelated work at prompt assembly.
               if (!(error instanceof ToolGatewayHttpError) && !(error instanceof HttpError)) throw error;
               if (error.status >= 500) throw error;
-              if (error instanceof ToolGatewayHttpError && error.reasonCode === "github_identity_unavailable") {
-                logger.warn({ ...binding, connectionId: connection.id, reasonCode: error.reasonCode },
-                  "Connection instructions omitted for unavailable GitHub identity");
-                return { omission: {
-                  id: connection.id,
-                  name: connection.name,
-                  reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity.",
-                } };
-              }
-              return null;
+              if (!(error instanceof ToolGatewayHttpError && error.reasonCode === "github_identity_unavailable")) return null;
             }
+            logger.warn({ ...binding, connectionId: connection.id, reasonCode: "github_identity_unavailable" },
+              "Connection instructions omitted for unavailable GitHub identity");
+            return { omission: {
+              id: connection.id,
+              name: connection.name,
+              reason: "Instructions were omitted because this connection is not available to this run's managed GitHub identity.",
+              ...(listing.needsRefresh(connection.id) ? { recheckInstallation: true as const } : {}),
+            } };
           }),
       );
       const sources: Parameters<typeof composeConnectionInstructions>[0] = grantResults.flatMap(
@@ -16517,11 +16557,11 @@ export function createToolGatewayService(
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
-          if (input.runTarget || publication) {
+          if (input.runTarget || publication || (session.issueId && tool.connectionId)) {
             try {
-              await assertReviewedToolAccess(session, tool, effectiveParameters, {
+              await assertReviewedToolAccess(session, tool, effectiveParameters, input.runTarget || publication ? {
                 sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
-              });
+              } : null);
             } catch (error) {
               // This caller may not have the result after all: a held result stays for its run.
               if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held.value, replay.held.expiresAt);
@@ -16886,7 +16926,7 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
-        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, { admittedInvocationId: storedInvocation.id });
+        await assertReviewedToolAccess(session, tool, storedParameters, input.runTarget ? { admittedInvocationId: storedInvocation.id } : null);
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)

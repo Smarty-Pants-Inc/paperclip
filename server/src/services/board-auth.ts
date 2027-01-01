@@ -11,6 +11,7 @@ import {
   companies,
   companyMemberships,
   instanceUserRoles,
+  museAgentBindings,
   principalPermissionGrants,
 } from "@paperclipai/db";
 import {
@@ -20,10 +21,13 @@ import {
   type AgentRole,
   type ClientScopes,
   type PermissionKey,
+  type ResolveCliAuthChallenge,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { createHeadlessAgentInTransaction } from "./agent-lifecycle.js";
+import { createHeadlessAgentInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
+import { prepareOwnComputerAgentInTransaction, listOwnComputerTargets, personsOwnAgentId } from "./own-computer-connection.js";
+import { museRunnerBroker } from "./muse-runner-broker.js";
 import { authorizationService } from "./authorization.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { logger } from "../middleware/logger.js";
@@ -34,6 +38,8 @@ import {
   readCachedInstanceAdmin,
 } from "./membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { AgentTurnStarted } from "../modules/external-agents/index.js";
+import { DEADLOCK_DETECTED_CODE, postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CLI_AUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
@@ -189,7 +195,7 @@ function challengeStatusForRow(row: typeof cliAuthChallenges.$inferSelect): CliA
   if (row.expiresAt.getTime() <= Date.now()) return "expired";
   if (
     row.approvedAt &&
-    (row.challengeKind === "agent_key" ? Boolean(row.approvedAgentId) : Boolean(row.boardApiKeyId))
+    (row.challengeKind !== "board" ? Boolean(row.approvedAgentId) : Boolean(row.boardApiKeyId))
   ) {
     return "approved";
   }
@@ -544,25 +550,26 @@ export function boardAuthService(db: Db) {
     clientName?: string | null;
     requestedAccess: "board" | "instance_admin_required";
     requestedCompanyId?: string | null;
-    challengeKind?: "board" | "agent_key";
+    challengeKind?: "board" | "agent_key" | "own_computer";
     agentName?: string | null;
     agentRole?: string | null;
   }) {
-    const challengeKind = input.challengeKind === "agent_key" ? "agent_key" : "board";
+    const challengeKind = input.challengeKind ?? "board";
+    const forAgent = challengeKind !== "board";
     const requestedAgentName = input.agentName?.trim() || null;
-    if (challengeKind === "agent_key" && !requestedAgentName) {
-      throw badRequest("agentName is required when challengeKind is 'agent_key'");
+    if (forAgent && !requestedAgentName) {
+      throw badRequest(`agentName is required when challengeKind is '${challengeKind}'`);
     }
     const requestedAgentRole =
-      challengeKind === "agent_key" ? input.agentRole?.trim() || "general" : null;
+      forAgent ? input.agentRole?.trim() || "general" : null;
 
     const challengeSecret = createCliAuthSecret();
     const pendingBoardToken =
-      challengeKind === "agent_key" ? createAgentApiToken() : createBoardApiToken();
+      forAgent ? createAgentApiToken() : createBoardApiToken();
     const expiresAt = cliAuthChallengeExpiresAt();
     const labelBase = input.clientName?.trim() || "paperclipai cli";
     const pendingKeyName =
-      challengeKind === "agent_key"
+      forAgent
         ? `${labelBase} (@${requestedAgentName})`
         : input.requestedAccess === "instance_admin_required"
           ? `${labelBase} (instance admin)`
@@ -608,7 +615,21 @@ export function boardAuthService(db: Db) {
     return challenge;
   }
 
-  async function describeCliAuthChallenge(id: string, token: string, options: { viewerUserId?: string } = {}) {
+  /** The key's number, and whether the agent is the approving person's own. Never the key. */
+  async function describeApprovedAgentKey(challenge: typeof cliAuthChallenges.$inferSelect) {
+    const { requestedCompanyId: companyId, approvedAgentId: agentId } = challenge;
+    if (!companyId || !agentId) return { agentApiKeyId: null, bindingId: null, isPersonsOwnAgent: false };
+    const [key] = await db.select({ id: agentApiKeys.id }).from(agentApiKeys).where(and(
+      eq(agentApiKeys.companyId, companyId), eq(agentApiKeys.keyHash, challenge.pendingKeyHash), eq(agentApiKeys.agentId, agentId)));
+    const [binding] = key ? await db.select({ id: museAgentBindings.id }).from(museAgentBindings).where(and(
+      eq(museAgentBindings.companyId, companyId), eq(museAgentBindings.agentId, agentId),
+      eq(museAgentBindings.apiKeyId, key.id), isNull(museAgentBindings.revokedAt))) : [];
+    const ownAgentId = challenge.requestedCompanyId && challenge.approvedByUserId
+      ? await personsOwnAgentId(db, challenge.requestedCompanyId, challenge.approvedByUserId) : null;
+    return { agentApiKeyId: key?.id ?? null, bindingId: binding?.id ?? null, isPersonsOwnAgent: ownAgentId !== null && ownAgentId === challenge.approvedAgentId };
+  }
+
+  async function describeCliAuthChallenge(id: string, token: string, options: { viewerUserId?: string; interactive?: boolean } = {}) {
     const challenge = await getCliAuthChallengeBySecret(id, token);
     if (!challenge) return null;
 
@@ -621,21 +642,28 @@ export function boardAuthService(db: Db) {
       : null;
 
     const status = challengeStatusForRow(challenge);
+    const ownComputerTargets = options.interactive && challenge.challengeKind === "own_computer" && status === "pending" && access?.user
+      ? challenge.requestedAccess === "instance_admin_required" && !access.isInstanceAdmin
+        ? [] : await listOwnComputerTargets(db, access.user.id, challenge.requestedCompanyId,
+          access.memberships.filter(m => m.permissionKeys.includes("agents:create")).map(m => m.companyId))
+      : undefined;
     return {
       id: challenge.id,
+      ...(ownComputerTargets ? { ownComputerTargets } : {}),
       status,
       command: challenge.command,
       clientName: challenge.clientName ?? null,
       requestedAccess: challenge.requestedAccess as "board" | "instance_admin_required",
-      challengeKind: (challenge.challengeKind ?? "board") as "board" | "agent_key",
+      challengeKind: (challenge.challengeKind ?? "board") as "board" | "agent_key" | "own_computer",
       requestedAgentName: challenge.requestedAgentName ?? null,
       requestedAgentRole: challenge.requestedAgentRole ?? null,
       requestedCompanyId: challenge.requestedCompanyId ?? null,
       requestedCompanyName: company?.name ?? null,
-      ...(challenge.challengeKind === "agent_key" && status === "approved"
+      ...(challenge.challengeKind !== "board" && status === "approved"
         ? {
             agentId: challenge.approvedAgentId ?? null,
             companyId: challenge.requestedCompanyId ?? null,
+            ...await describeApprovedAgentKey(challenge),
           }
         : {}),
       approvedAt: challenge.approvedAt?.toISOString() ?? null,
@@ -645,9 +673,13 @@ export function boardAuthService(db: Db) {
     };
   }
 
-  async function approveCliAuthChallenge(id: string, token: string, userId: string) {
-    const publications: ActivityPublication[] = [];
-    const result = await db.transaction(async (tx) => {
+  async function approveCliAuthChallenge(id: string, token: string, userId: string, ownComputer?: ResolveCliAuthChallenge["ownComputer"]) {
+    let publications: ActivityPublication[] = [];
+    let replacedRuns: string[] = [];
+    let connectedAgentId: string | null = null;
+    // Nothing of a refused attempt stays, so the person's answer is carried out from the start instead of being lost.
+    const result = await retryTransientLockContention(() => db.transaction(async (tx) => {
+      publications = [], replacedRuns = [], connectedAgentId = null;
       await tx.execute(
         sql`select ${cliAuthChallenges.id} from ${cliAuthChallenges} where ${cliAuthChallenges.id} = ${id} for update`,
       );
@@ -683,14 +715,24 @@ export function boardAuthService(db: Db) {
         throw forbidden("Instance admin required");
       }
 
-      if (challenge.challengeKind === "agent_key") {
+      if (challenge.challengeKind !== "board") {
         const requestedName = challenge.requestedAgentName?.trim();
         if (!requestedName) {
-          throw badRequest("Agent name is missing on agent_key challenge");
+          throw badRequest("Agent name is missing on this challenge");
         }
 
+        const choice = challenge.challengeKind === "own_computer" ? ownComputer : undefined;
+        if (challenge.challengeKind === "own_computer" && !choice?.companyId) {
+          throw unprocessable("Choose an organization before allowing this computer.", { code: "own_computer_organization_required" });
+        }
         let targetCompanyId = challenge.requestedCompanyId;
-        if (!targetCompanyId) {
+        if (choice?.companyId) {
+          if (targetCompanyId && choice.companyId !== targetCompanyId) {
+            throw conflict("This request names a different organization.", { code: "own_computer_target_changed" });
+          }
+          targetCompanyId = choice.companyId;
+          if (!access.companyIds.includes(targetCompanyId)) throw forbidden("An active organization membership is required.");
+        } else if (!targetCompanyId) {
           const candidateCompanies =
             access.companyIds.length > 0
               ? await tx
@@ -751,54 +793,63 @@ export function boardAuthService(db: Db) {
           );
         }
 
-        const existingCompanyAgents = await tx
-          .select()
-          .from(agents)
-          .where(
-            and(
-              eq(agents.companyId, targetCompanyId),
-              ne(agents.status, "terminated"),
-            ),
-          );
-        const lowerTarget = requestedName.toLowerCase();
-        let agent = existingCompanyAgents.find(
-          (row) =>
-            row.name.trim().toLowerCase() === lowerTarget ||
-            deriveAgentUrlKey(row.name, row.id).toLowerCase() === lowerTarget,
-        );
-
-        if (agent) {
-          if (agent.status === "pending_approval") {
-            throw conflict(
-              "Agent is pending board approval and cannot receive an API key until approved.",
-              { code: "board_approval_required" },
-            );
-          }
-          const configureDecision = await authz.decide({
-            actor: authActor,
-            action: "agent_config:update",
-            resource: { type: "agent", companyId: targetCompanyId, agentId: agent.id },
+        let agent: Pick<typeof agents.$inferSelect, "id" | "name">;
+        if (choice) {
+          agent = await prepareOwnComputerAgentInTransaction(tx, publications, {
+            companyId: targetCompanyId, userId, actor: authActor, choice,
+            ownerName: access.user.name,
           });
-          if (!configureDecision.allowed) {
-            throw forbidden(
-              configureDecision.explanation ??
-                "Missing permission to manage the target agent",
-              { code: "forbidden", reason: configureDecision.reason },
-            );
-          }
         } else {
-          if (targetCompany.requireBoardApprovalForNewAgents) {
-            throw conflict(
-              "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
-              { code: "board_approval_required" },
+          const existingCompanyAgents = await tx
+            .select()
+            .from(agents)
+            .where(
+              and(
+                eq(agents.companyId, targetCompanyId),
+                ne(agents.status, "terminated"),
+              ),
             );
+          const lowerTarget = requestedName.toLowerCase();
+          let headless = existingCompanyAgents.find(
+            (row) =>
+              row.name.trim().toLowerCase() === lowerTarget ||
+              deriveAgentUrlKey(row.name, row.id).toLowerCase() === lowerTarget,
+          );
+
+          if (headless) {
+            if (headless.status === "pending_approval") {
+              throw conflict(
+                "Agent is pending board approval and cannot receive an API key until approved.",
+                { code: "board_approval_required" },
+              );
+            }
+            const configureDecision = await authz.decide({
+              actor: authActor,
+              action: "agent_config:update",
+              resource: { type: "agent", companyId: targetCompanyId, agentId: headless.id },
+            });
+            if (!configureDecision.allowed) {
+              throw forbidden(
+                configureDecision.explanation ??
+                  "Missing permission to manage the target agent",
+                { code: "forbidden", reason: configureDecision.reason },
+              );
+            }
+          } else {
+            if (targetCompany.requireBoardApprovalForNewAgents) {
+              throw conflict(
+                "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+                { code: "board_approval_required" },
+              );
+            }
+            headless = await createHeadlessAgentInTransaction(tx as unknown as Db, {
+              companyId: targetCompanyId,
+              name: requestedName,
+              role: normalizeAgentRole(challenge.requestedAgentRole),
+              createdByUserId: userId,
+            });
           }
-          agent = await createHeadlessAgentInTransaction(tx as unknown as Db, {
-            companyId: targetCompanyId,
-            name: requestedName,
-            role: normalizeAgentRole(challenge.requestedAgentRole),
-            createdByUserId: userId,
-          });
+          agent = headless;
         }
 
         const [createdAgentKey] = await tx
@@ -811,6 +862,16 @@ export function boardAuthService(db: Db) {
             responsibleUserId: userId,
           })
           .returning();
+
+        if (choice) {
+          const connected = await museRunnerBroker(tx as unknown as Db).bindOwnComputerInTransaction(tx, {
+            companyId: targetCompanyId, agentId: agent.id, ownerId: userId, apiKeyId: createdAgentKey.id,
+            replacesBindingId: choice.replacesBindingId, replacesRevision: choice.replacesRevision ?? null,
+            paidUsageAllowed: choice.paidUsageAllowed === true,
+          });
+          replacedRuns = connected.replacedRuns;
+          connectedAgentId = agent.id;
+        }
 
         const approvedAt = challenge.approvedAt ?? new Date();
         const updated = await tx
@@ -887,10 +948,14 @@ export function boardAuthService(db: Db) {
         }, publications);
       }
       return { status: "approved" as const, challenge: updated, created: true };
-    });
+    }), 3, { shouldRetry: error => error instanceof AgentTurnStarted || postgresErrorCode(error) === DEADLOCK_DETECTED_CODE });
     for (const publication of publications) {
       try { publishActivity(publication); }
       catch (err) { logger.warn({ err }, "Failed to publish committed CLI approval activity"); }
+    }
+    if (connectedAgentId) {
+      scheduleAgentLifecycle(db, connectedAgentId);
+      await museRunnerBroker(db).endReplacedRuns(replacedRuns);
     }
     return result;
   }
