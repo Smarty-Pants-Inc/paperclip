@@ -150,7 +150,7 @@ import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { lastTryInConversation } from "./called-off-start.fork.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
-import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART, LOST_SAVE, storageIsSound } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError, readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
@@ -13400,13 +13400,20 @@ async function lastSaveIsWhole(input: { db: Db; root: string; execution: NativeE
   if (await whole()) return true;
   if (!durableNativeHarnessStorage() || !(await resumableNativeHarnessBackupManifests(input, [lastSave])).length) return false;
   logger.warn({ runId: input.execution.binding.runId }, "A file of the server's own copy of the last save is damaged or missing; fetching the stored copy before a new one can take its place");
-  try {
-    await restoreDurableHarnessForExecution(input.db, input.execution, input.root, { ...interruptedStartDownloadLimits, replaceLocal: true, afterStop: true });
-  } catch (error) {
-    if (!isLostSave(error) && !isDamagedNativeHarnessBackup(error)) throw error;
-    return false;
+  for (let second = false; ; second = true) {
+    try {
+      await restoreDurableHarnessForExecution(input.db, input.execution, input.root, { ...interruptedStartDownloadLimits, replaceLocal: true, afterStop: true });
+      return whole();
+    } catch (error) {
+      if (!isLostSave(error) && !isDamagedNativeHarnessBackup(error)) throw error;
+      // One such answer can be wrong. As for a start that reads its save (unreadSaveError), it is believed at a second look, a minute later, and
+      // only of a store that is sound otherwise. Until then the save stays, and the next start looks for itself.
+      const storage = second ? durableNativeHarnessStorage() : null;
+      if (second && !(storage && await storageIsSound(input.db, storage, input.execution.binding))) throw error;
+      if (second) return false;
+      await new Promise(resolve => setTimeout(resolve, LOST_SAVE.secondLookMs));
+    }
   }
-  return whole();
 }
 
 export function verifyNativeHarnessBackup(input: {
