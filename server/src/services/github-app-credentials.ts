@@ -64,7 +64,8 @@ async function readInstallation(db: Db, connection: Connection, grant: Grant, jw
 
 // Fork: discovery shares a request and the last definite answer, never the call cache.
 type ListingAnswer = Installation | null | undefined;
-type ListingEntry = { version: string; value: ListingAnswer; checkAfter: number; pending?: Promise<ListingAnswer> };
+type ListingEntry = { version: string; value: ListingAnswer; checkAfter: number; hold: number; pending?: Promise<ListingAnswer> };
+/** Per connection, least recently checked first. The limit is far above any server's App connections. */
 const listingAnswers = new Map<string, ListingEntry>();
 
 /** Null means unavailable. Undefined means GitHub did not answer and we have no prior answer. */
@@ -75,10 +76,12 @@ export async function listedGitHubAppInstallation(db: Db, connection: Connection
   ])).digest("hex");
   const previous = listingAnswers.get(id);
   // Replace the entry on edits. A late response can then only update the old entry.
-  const entry: ListingEntry = previous?.version === version ? previous : { version, value: undefined, checkAfter: 0 };
+  const entry: ListingEntry = previous?.version === version ? previous : { version, value: undefined, checkAfter: 0, hold: 0 };
   if (entry.checkAfter > Date.now()) return entry.value;
   if (!entry.pending) {
+    listingAnswers.delete(id);
     listingAnswers.set(id, entry);
+    if (listingAnswers.size > 4096) listingAnswers.delete(listingAnswers.keys().next().value!);
     entry.pending = refreshListingAnswer(db, connection, grant, entry).finally(() => { delete entry.pending; });
   }
   return entry.pending;
@@ -86,6 +89,7 @@ export async function listedGitHubAppInstallation(db: Db, connection: Connection
 
 async function refreshListingAnswer(db: Db, connection: Connection, grant: Grant, entry: ListingEntry) {
   const started = performance.now();
+  let firstHold = 30_000, answered = true;
   try {
     const answer = await readInstallation(db, connection, grant, undefined, 3_000);
     const owner = answer.account!.login!.toLowerCase();
@@ -94,14 +98,16 @@ async function refreshListingAnswer(db: Db, connection: Connection, grant: Grant
       ? null : { account: { login: owner }, repository_selection: answer.repository_selection };
   } catch (error) {
     if (!(error instanceof HttpError) || error.status >= 500 || (error.details as { retryable?: boolean } | undefined)?.retryable) {
+      answered = false;
       // A quick error should not hide a recovered installation for the next 30 seconds.
-      entry.checkAfter = performance.now() - started >= 1_000 ? Date.now() + 30_000 : 0;
-      return entry.value;
-    }
-    entry.value = null;
+      if (performance.now() - started < 1_000) firstHold = 5_000;
+    } else entry.value = null;
   }
-  // Recheck a definite no on the next listing so a restored App can return immediately.
-  entry.checkAfter = entry.value ? Date.now() + margin : 0;
+  // Every check reads the private key, and each read is recorded. So no answer is asked for again on the very next
+  // listing: a yes stands for 5 minutes. Anything else is checked again soon, in case GitHub restores the App, and then
+  // twice as late each time, up to those same 5 minutes.
+  entry.hold = answered && entry.value ? 0 : Math.min(margin, Math.max(firstHold, entry.hold * 2));
+  entry.checkAfter = Date.now() + (entry.hold || margin);
   return entry.value;
 }
 

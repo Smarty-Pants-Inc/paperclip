@@ -341,14 +341,33 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     expect([older.requests - before[0], newer.requests - before[1]]).toEqual([1, 1]);
   }, 300_000);
 
-  it("offers both own Apps on the next turn after a quick 503 with no prior answer", async () => {
+  // Each check of an App reads its private key, which the server records for good. The seconds are when one may fall due.
+  for (const [state, due] of [["suspended", [0, 30, 90, 210]], ["down", [0, 5, 15, 35, 75, 155]]] as const) {
+    it(`asks less and less often about an App that stays ${state}, not at every listing`, async () => {
+      const { app, turn } = await company(`Stays ${state}`);
+      await app("Older", ["acme/older"]);
+      const { id, installation } = await app("Newer", ["acme/newer"]);
+      const key = (await api("GET", `/tool-connections/${id}`)).credentialSecretRefs.find((ref: { configPath: string }) => ref.configPath === "credentials.privateKey").secretId;
+      const counts = async () => [installation.requests, (await api<unknown[]>("GET", `/secrets/${key}/access-events`)).length] as const;
+      installation.state = state;
+      const before = await counts(), started = Date.now();
+      for (const _ of ["first", "second", "third", "fourth"]) expect(await turn()).toMatchObject({ texts: ["Older"], leftOut: ["Newer"], tools: tools("Older") });
+      const after = await counts(), allowed = due.filter(seconds => started + seconds * 1000 <= Date.now()).length;
+      expect(after[0] - before[0], "requests to GitHub").toBeGreaterThan(0);
+      expect(after[0] - before[0], "requests to GitHub").toBeLessThanOrEqual(allowed);
+      expect(after[1] - before[1], "recorded reads of the key").toBeLessThanOrEqual(allowed);
+    }, 300_000);
+  }
+
+  it("offers both own Apps again soon after a quick 503 with no prior answer", async () => {
     const { app, turn } = await company("Brief outage");
     const first = (await app("Older", ["acme/older"], { own: true })).installation;
     const second = (await app("Newer", ["acme/newer"], { own: true })).installation;
     first.state = second.state = "down";
     expect((await turn()).tools).toEqual([]);
     first.state = second.state = "ok";
-    expect((await turn()).tools).toEqual(["Newer: get_file_contents", "Older: get_file_contents"]);
+    const offered = await until("the Apps to be offered", async () => { const { tools } = await turn(); return tools.length > 0 && tools; }, 60_000);
+    expect(offered).toEqual(["Newer: get_file_contents", "Older: get_file_contents"]);
   }, 300_000);
 
   it("omits an own App whose installation owner differs from its saved repositories", async () => {
@@ -358,7 +377,7 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     expect(await turn()).toMatchObject({ texts: ["Alive"], leftOut: ["Renamed"], tools: ["Alive: get_file_contents"] });
   }, 300_000);
 
-  it("gives the guidance of a suspended App again at the next turn after GitHub restores it", async () => {
+  it("gives the guidance of a suspended App again soon after GitHub restores it", async () => {
     const { app, turn } = await company("Restored");
     await app("Older", ["acme/older"]);
     const newer = await app("Newer", ["acme/newer"]);
@@ -370,6 +389,8 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     // Two turns: a later one could begin from what the server kept of an earlier one.
     for (const _ of ["first", "second"]) expect(await turn()).toMatchObject({ texts: ["Older"], leftOut: ["Newer"], tools: tools("Older") });
     newer.installation.state = "ok";
+    // The next check is due 30 seconds after the first one, or a minute after the second.
+    await until("the restored App's guidance", async () => (await turn()).texts.includes("Newer"));
     expect(await turn({ app: "Newer", repo: "newer" })).toMatchObject({ texts: ["Newer", "Older"], leftOut: [],
       tools: ["Newer: get_file_contents", ...tools("Older")], reads: ["acme/newer with the token of Newer"] });
   }, 300_000);
