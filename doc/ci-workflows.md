@@ -526,6 +526,51 @@ annotation for each such test, and a row to the step summary with the file, test
 retry count and job. Fix a test that this reporter reports. Do not treat the
 retry as the fix. Playwright retries stay at zero.
 
+## What a red test file leaves in the log
+
+`scripts/ci/test-evidence-reporter.mjs` prints one record for each Vitest file with a failed or unfinished case, in the
+lanes that use the config of the root, the server or the Runner package. Programs that compare red tests read it instead of the prose of
+the log. Green files print nothing. A lane that runs through Turbo prints all its records
+together at the end, because Turbo can cut long lines. Every line is `PAPERCLIP_TEST_EVIDENCE ` and one JSON object with `version` (1), `id`
+(the same in all lines of one record) and `kind`:
+
+| `kind` | Fields |
+| --- | --- |
+| `file` | `file`, `project`, `collected`: the number of cases |
+| `case` | `index`, `title` (each suite, then the name), `status` (`passed`, `failed`, `skipped`, `todo`, `incomplete`), `errors` |
+| `end` | `count`, `complete`, `incomplete` (reasons), `errors`: those of hooks and of loading the file, each with its `suite` |
+
+- **Whole or not:** use a record only with an `end` whose `count` is `collected` and the number of `case` lines. A cut-off
+  record has no `end`. `complete` is `false` for `case-without-result` (also behind a failed `beforeAll`),
+  `file-not-finished`, `not-collected`, `cancelled`, `repeated-case` (the errors of all tries stand in one list),
+  `cut-stack` (Node keeps ten lines of a stack, and the caller may stand below them), `unmapped-sites` (Vitest's own list
+  of places was shorter), `unprinted-property` (the error has one that the log hides, as with an `AssertionError`) and
+  `unreadable-detail`.
+- **One case or the whole file:** the last four of these also stand in `incomplete` of the error they are about, and
+  `repeated-case` in that of its case. If `end` names only such reasons, and `case-without-result`, all other cases of the
+  file are whole.
+- **An error** has `name`, `message` and `sites`: every place in the checkout that the stack names, innermost first, each
+  with `file`, `line` and `column`, counted from 1. Paths start at the root of the repository. Places in libraries are left
+  out, so the first site is the innermost one of ours, not always where the error was thrown. In a message, `<root>` stands
+  for the folder of the checkout, and colours are taken out.
+- **`detailSha256`** is there if the log shows more than name, message and places. It is the SHA-256, in hex, of the UTF-8
+  text of `JSON.stringify` of an object with the keys that exist among `cause`, `diff` and `properties`. What is absent
+  has no key, so it differs from what is empty. `properties` are those that Vitest prints under "Serialized Error".
+  `cause` holds `name`, `message`, `sites` and the same three keys again, or `value` if it is no object. All keys are
+  sorted, all texts are treated like a message, and what JSON can't hold stands as `{"$undefined":"undefined"}` or
+  `{"$number":"NaN"}`. If a value isn't plain data, there is no hash, and the record isn't `complete`. Ids and times in a
+  diff change the hash.
+- **What Vitest shortens is short here too,** and `complete` says nothing about it: the content of a `Map`, a `Set` or a
+  `Buffer` in a property, the outer text of an `AggregateError`, and the position fields of an error, such as `line`. A
+  test that returns the promise of an async helper without `await` has no place of its own in the stack, and neither has
+  one that imports a module which throws while it loads.
+- **Two cases can have the same title.** `index` numbers the lines and is no identity.
+- **Not in it:** errors outside any file's own run, such as an unhandled rejection. Vitest lists them at the end of the log.
+  A test can print such a line too, so this is evidence and no signature.
+
+To get the cases of a green file as well, add `--reporter=<path of the script>` and set `PAPERCLIP_TEST_EVIDENCE_FILE` to a
+new file. Every record is then appended there, and nothing is printed.
+
 ## Typecheck lane in CI
 
 The required `Typecheck + Release Registry` job runs one command:

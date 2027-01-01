@@ -736,6 +736,12 @@ jobs:
           pnpm exec vitest run --project @paperclipai/server server/src/__tests__/cli-invocation-safety.test.ts
           pnpm run test:release-registry
 
+      # Here because it starts the real Vitest, and the job with the other tests of the count installs no packages.
+      - name: Test the evidence of red test files
+        # Also after a red typecheck or a red test before it: a skipped step says nothing about this one.
+        if: ${{ !cancelled() }}
+        run: node --test scripts/ci/test-evidence-reporter.integration.test.mjs
+
       # What the compiler knows of unchanged files, 4 MB. A landing saves it, and the next pull requests and landings
       # start from it. Upstream saves it on master in release-verify.yml, which never runs for a line.
       - name: Save incremental typecheck cache
