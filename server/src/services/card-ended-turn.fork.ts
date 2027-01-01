@@ -1,5 +1,5 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRunEvents, issueQuestionResponseDeliveries, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { and, desc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, issueQuestionResponseDeliveries, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { PersistedNativeSession, PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { deferredInteractionCondition } from "./issue-question-context.js";
@@ -37,8 +37,18 @@ export async function recordTurnEndedAtCard(db: Db, run: { companyId: string; ag
  */
 export async function turnEndedAtCard(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; runId: string; interactionId: unknown }): Promise<{ notice: string; settled: string[] } | null> {
   const card = issueThreadInteractions;
-  const newest = await db.select({ id: card.id }).from(card).where(and(eq(card.companyId, input.companyId), eq(card.issueId, input.issueId),
-    eq(card.createdByAgentId, input.agentId))).orderBy(desc(card.createdAt), desc(card.id)).limit(5);
+  // /new keeps the issue. An old turn can raise its card after the command was sent,
+  // so check the source run's generation, not the card's date, before taking five.
+  const currentChatRun = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.id, card.sourceRunId),
+    sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`,
+  ));
+  const newest = await db.select({ id: card.id }).from(card)
+    .innerJoin(issues, and(eq(issues.companyId, input.companyId), eq(issues.id, card.issueId)))
+    .where(and(eq(card.companyId, input.companyId), eq(card.issueId, input.issueId), eq(card.createdByAgentId, input.agentId),
+      or(isNull(issues.conversationAgentId), exists(currentChatRun))))
+    .orderBy(desc(card.createdAt), desc(card.id)).limit(5);
   if (!newest.length) return null;
   const comesNow = typeof input.interactionId === "string" ? input.interactionId : "";
   // Named with its table: in a select's own fields a bare "id" inside a subquery would be that of the subquery's table.

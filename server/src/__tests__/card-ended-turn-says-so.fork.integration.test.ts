@@ -210,6 +210,113 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     expect(told()[1], await f.dump()).toMatch(/^(open|over)$/);
   }, 120_000);
 
+  const unrelated = "What is the capital of Norway?";
+  const checkReset = async (f: Task, boundary: string) => {
+    await waitForCondition("the chat to start a new session", async () => {
+      const [chat] = await t.db().select().from(issues).where(eq(issues.id, f.issueId));
+      return chat?.conversationBoundaryCommentId === boundary && chat.conversationSessionGeneration === 1;
+    }, 40_000);
+    await f.settled();
+  };
+  const nextTopic = async (f: Task) => {
+    await f.send(unrelated);
+    await turn(f, 2);
+    expect(t.turns()[1]!.opening).toContain(unrelated);
+    expect(told(), await f.dump()).toEqual(["nothing", "nothing"]);
+  };
+
+  it.each(["confirmation", "questions"] as const)("after /new, the previous %s card does not send the agent back to the old topic", async kind => {
+    const f = await t.chat();
+    t.play(async turn => {
+      if (turn.number === 1) await turn.card(kind, TITLE);
+      await turn.final("Oslo.");
+    });
+    await f.send(ORDER);
+    await f.settled();
+    await checkReset(f, await f.send("/new"));
+    const question = kind === "questions";
+    expect(await f.cards()).toEqual([{ kind: question ? "ask_user_questions" : "request_confirmation", status: question ? "expired" : "pending" }]);
+    if (!question) expect(t.turns()[0]!.cancelled).toBe(true);
+    // On versions where questions don't end the turn there was no cutoff to report.
+    expect((await report(t.turns()[0]!.runId)).left.includes(REPORTED)).toBe(t.turns()[0]!.cancelled);
+    await nextTopic(f);
+  }, 120_000);
+
+  it("a /new message sent while the old turn works precedes its card, but that card still belongs to the old chat", async () => {
+    const f = await t.chat();
+    let boundary = "";
+    t.play(async turn => {
+      if (turn.number === 1) {
+        boundary = await f.send("/new");
+        await turn.card("confirmation", TITLE);
+      } else await turn.final("Oslo.");
+    });
+    await f.send(ORDER);
+    await f.ended();
+    await checkReset(f, boundary);
+    const { card } = await taskAndCard(f);
+    expect(card.sourceRunId).toBe(t.turns()[0]!.runId);
+    expect(t.turns()[0]!.cancelled).toBe(true);
+    await nextTopic(f);
+  }, 120_000);
+
+  it("accepting the old card after /new brings the answer but not the cutoff note", async () => {
+    const f = await t.chat();
+    t.play(async turn => {
+      if (turn.number === 1) await turn.card("confirmation", TITLE);
+      else await turn.final("Thank you.");
+    });
+    await f.send(ORDER);
+    await f.settled();
+    await checkReset(f, await f.send("/new"));
+    const { card } = await taskAndCard(f);
+    await press.accept(f);
+    await turn(f, 2);
+    expect(JSON.parse(t.turns()[1]!.opening).interactionResponses).toMatchObject([{ interactionId: card.id, response: { status: "accepted" } }]);
+    expect(told(), await f.dump()).toEqual(["nothing", "nothing"]);
+  }, 120_000);
+
+  it("a permission card raised in the new chat after /new still gets its note", async () => {
+    const f = await t.chat();
+    t.play(async turn => {
+      if (turn.number === 1) await turn.card("confirmation", TITLE);
+      else await turn.final("Two spades deep.");
+    });
+    await checkReset(f, await f.send("/new"));
+    await f.send(ORDER);
+    await f.settled();
+    await f.send("How deep?");
+    await turn(f, 2);
+    expect(told(), await f.dump()).toEqual(["nothing", "open"]);
+    expect(t.turns()[1]!.opening).toContain(TITLE);
+  }, 120_000);
+
+  it("after /new, five old cards with later timestamps cannot crowd out the current cutoff", async () => {
+    const f = await t.chat();
+    t.play(async turn => {
+      if (turn.number <= 5) await turn.card("confirmation", `Old permission ${turn.number}?`);
+      else if (turn.number === 6) await turn.card("confirmation", TITLE);
+      else await turn.final("Two spades deep.");
+    });
+    for (let i = 1; i <= 5; i++) {
+      await f.send(`Ask for permission number ${i}.`);
+      await turn(f, i);
+    }
+    expect(await f.cards()).toHaveLength(5);
+    await checkReset(f, await f.send("/new"));
+    await f.send(ORDER);
+    await turn(f, 6);
+    // Simulate clock skew on the new card only. Its run and the other five come from the real services.
+    await t.db().update(issueThreadInteractions).set({ createdAt: new Date(0) })
+      .where(eq(issueThreadInteractions.sourceRunId, t.turns()[5]!.runId));
+    await f.send("How deep?");
+    await turn(f, 7);
+    const opening = t.turns()[6]!.opening;
+    expect(told()[6]).toBe("open");
+    expect(opening).toContain(TITLE);
+    expect(opening).not.toContain("Old permission");
+  }, 180_000);
+
   it("a question: the report says that Paperclip ended the turn exactly if the step after it was cut off", async () => {
     const f = await t.chat(false);
     let later = false;
