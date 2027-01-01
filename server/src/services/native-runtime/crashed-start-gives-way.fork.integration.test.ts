@@ -295,12 +295,13 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(t.boxes.size).toBe(1);
   }, 400_000);
 
-  /** A start falls, and the copy that it leaves is saved. */
+  /** A start falls while it opens the conversation, and its close is over. It leaves the good save alone. */
   async function savedAfterAFall() {
     const first = await sleepingConversation();
-    const fallen = await fall(() => t.say(WORDS), false, () => undefined);
-    await expect.poll(async () => { await pass(0); return (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)))
-      .some(b => b.status === "current"); }, { timeout: 60_000 }).toBe(true);
+    await fall(() => t.say(WORDS), false, () => undefined);
+    await expect.poll(async () => { await pass(0); return (await t.holds()).map(h => h.evidence.systemRecovery as { state: string } | undefined)
+      .filter(save => save && save.state !== "complete").length; }, { timeout: 60_000 }).toBe(0);
+    expect(await savedRuns()).toEqual([first.id]);
     expect(await t.runs()).toHaveLength(2);
     return first;
   }
@@ -351,10 +352,10 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expect.poll(async () => (await pass(1, other.wakeup as never)).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
     await expectSameConversation(first, 2);
     await expect.poll(() => t.transfers.some(transfer => transfer.refused), { timeout: 60_000, message: "its save was refused" }).toBe(true);
-    // The newest copy is still the fallen start's. Whoever asks for the owner of that copy hears of the run that holds the conversation.
+    // The newest copy is still the first turn's. Whoever asks for the owner of the fallen start hears of the run that holds the conversation.
     const [, fallen, answered] = await t.runs();
     expect((await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(copy => copy.status === "current")
-      .map(copy => copy.runId)).toEqual([fallen!.id]);
+      .map(copy => copy.runId)).toEqual([first.id]);
     const row = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
     const here = await row(fallen!.id), there = { ...await row(answered!.id), runId: fallen!.id, failureDetail: here.failureDetail };
     const owners = [];
