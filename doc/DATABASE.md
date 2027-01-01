@@ -238,11 +238,20 @@ setting unset, ORM queries keep their existing unprepared behavior and tagged
 SQL uses the driver default. With `false`, preparation stays disabled.
 
 With `true`, a database client and its private pools admit up to 1,000 distinct
-SQL texts for preparation. The usual limit is 8,192 characters per text. One
-slot can hold a SELECT explicitly marked by the application, up to 22,528
-characters. The slot is shared by the pools and is not freed if the statement
-is demoted. The assigned-work sweep uses it for a company-and-issue lookup,
-not for a page of issues. Other long texts run unprepared. A transaction-mode pooler
+SQL texts for preparation, first come, and never evict one. The usual limit is
+8,192 characters per text. Beside those 1,000, up to 64 SELECTs that the
+application marks as pinned hold slots of their own, at most 8 texts for each
+pin name, so a call site whose text varies cannot take them all. One SELECT
+explicitly marked as long holds one more slot. A marked text may have up to
+40,960 characters; a mark that holds no slot is reported in the log, once
+per process for each name and cause: too long, no slot left for the name or in all,
+misplaced mark, changed result type, missing statement or duplicate name. A
+marked text takes its slot whatever the 1,000 hold; a pinned SELECT past its
+bounds competes for one of the 1,000 like any other text. The pools share
+these budgets. Demotion frees an ordinary slot but not a pinned or long slot. The
+assigned-work sweep uses the long slot for a company-and-issue lookup and pins
+the two- and three-issue lookups separately. Longer lists and paged sweeps stay
+unmarked. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
 SQL text across clients, so after a migration changes a column type, the
 pooler's statement for an affected text keeps failing with `cached plan must
@@ -257,7 +266,8 @@ the statement unprepared on the same connection. The transaction callback does
 not run again and receives the result. A later statement in a transaction, or a
 statement in a savepoint, is not retried, so that transaction or savepoint fails
 once for each affected text in each process. `preparedStatementStats(db)`
-reports the prepared texts and the unprepared, demoted, retried, and restarted
+reports the first-come texts held (`texts`), the pinned texts held (`pinned`,
+not counting the long one), and the unprepared, demoted, retried, and restarted
 counts.
 
 ## Switching between modes
@@ -502,7 +512,10 @@ is missing, through the migration connection when one is set, and adds the
 part of the migration sequence, and its definition lives outside `schema/` so
 `db:generate` does not emit it. The `instance_scan_leases` table, one row per
 shared scan, is created the same way; each row names the controller boot that
-runs that scan and when its hold lapses. A database that an earlier build ran
+runs that scan and when its hold lapses. A second row per scan, named
+`generation:<scan>`, counts in the `holder_boot_id` column how often the scan
+has changed hands. It is a row and not a column, so the table keeps its shape
+and a build that does not know it neither reads nor writes it. A database that an earlier build ran
 with the switch on also has that build's one-row `instance_scan_lease` table. This build neither
 reads nor writes it, and keeps it so that a rollback works: a build before
 `instance_scan_leases` reads the one-row table again. Old and new controllers

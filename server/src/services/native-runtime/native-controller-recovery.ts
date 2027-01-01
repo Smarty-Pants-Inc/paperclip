@@ -14,8 +14,9 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, findNativeSessionRunBefore, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
@@ -24,6 +25,7 @@ import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
+import { writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
@@ -292,6 +294,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
@@ -482,6 +485,10 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
   } catch { /* measuring only */ }
 }
 
+/** Fork: how long after its time a try to write a result down is still waited for, how long after it the next look comes, and how long
+ * at most without a look: the try can come sooner than booked, or be given up. */
+const RESULT_RETRY_OVERDUE_MS = 60_000, RESULT_RETRY_LOOK_MS = 2_000, RESULT_RETRY_LOOK_EVERY_MS = 30_000;
+
 /** Bind a read of retained Runner lifecycle to the surviving sandbox and
  * return the directory that Runner wrote under. The ordinary admission owner
  * still checks current permissions before execution. */
@@ -544,7 +551,21 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
-  if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult)) {
+  // A finished turn can bind this read while its task still needs evidence. The Runner must
+  // still prove suspension for this run; this does not authorize adoption of a live Runner.
+  const needsProof = owner.phase !== "committed" && !stoppedWithoutResult;
+  const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
+    ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId, "read_sandbox") : [];
+  // Fork: that turn is over, but its result could not be written down yet: no decision about its task is saved, and the next try is
+  // booked. A message that came meanwhile waits for that try. Nobody made it a minute after it was due, or no other one is booked:
+  // refused as before. So is one whose task has its decision and only waits for a later one.
+  const nextTry = needsProof && !finished && !owner.leaseOwner && !owner.decisionId && owner.phase === "retryable_failure"
+    ? owner.nextAttemptAt?.getTime() : undefined;
+  if (nextTry !== undefined && nextTry > Date.now() - RESULT_RETRY_OVERDUE_MS) {
+    const now = Date.now();
+    throw new NativeControllerRecoveryWaitingError(new Date(Math.min(Math.max(nextTry, now) + RESULT_RETRY_LOOK_MS, now + RESULT_RETRY_LOOK_EVERY_MS)));
+  }
+  if (owner.leaseOwner || (needsProof && (!finished || finished.recoveryState !== null))) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
@@ -558,6 +579,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
  * reads evidence; it grants neither command nor acknowledgement authority. */
 export async function resolveNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
+  /** Fork: the run whose files this server holds for the session, if it asks for a start of its own folder. */
+  folderRunId?: string;
 }): Promise<NativeControllerRecoveryOutcome> {
   if (!isNativeSessionId(input.normalizedSessionId)) return { kind: "missing_evidence", reason: "session_binding" };
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
@@ -567,7 +590,12 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
   if (!current) return { kind: "missing_evidence", reason: "current_binding" };
-  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
+  const selection = { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true };
+  let source = await findNativeSessionResumeRun(db, selection);
+  // Fork: a start that crashed while it opened the conversation has no record of its own. The run before it saved the conversation.
+  // Only for a server without that start's files: one that has them goes on from them, in the sandbox where its Runner's state is.
+  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.runnerProfileJson.nativeControllerRecovery == null && source.id !== input.folderRunId)
+    source = await writerBeforeFallenOpening(db, input, source, skipped => findNativeSessionRunBefore(db, selection, skipped)) ?? source;
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
     // proof. Read only IDs, and retain the selector's existing 32-row boundary.

@@ -390,7 +390,15 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   });
 
   it("uses issue changes written by durable chat authorization before admission", async () => {
-    const { user, company, agent, issue, queue } = await waitingConversationFixture();
+    const { user, company, agent, issue, queue, deps } = await waitingConversationFixture();
+    const admit = deps.wakeQueue.admitIssueWake.getMockImplementation()!;
+    let lockedOutcome: unknown;
+    deps.wakeQueue.admitIssueWake.mockImplementation((target, evaluate, effects) => admit(target, async (tx, admission) => {
+      const outcome = await evaluate(tx, admission);
+      lockedOutcome = outcome;
+      return outcome;
+    }, effects));
+    const onSkip = vi.fn();
     await db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null, status: "todo" })
       .where(eq(issues.id, issue.id));
     const [comment] = await db.insert(issueComments).values({ companyId: company.id, issueId: issue.id,
@@ -406,10 +414,12 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
 
     await expect(queue.enqueueWakeup(agent.id, {
       source: "assignment", triggerDetail: "system", reason: "External chat message received",
-      requestedByActorType: "user", requestedByActorId: user.id, durableChatRequest: request,
+      requestedByActorType: "user", requestedByActorId: user.id, durableChatRequest: request, onSkip,
       payload: { issueId: issue.id, commentId: comment.id, mutation: "chat_message_received" },
       issueStateGuard: { assigneeAgentId: agent.id, statuses: ["todo"] },
     })).resolves.toBeNull();
+    expect(lockedOutcome).toEqual({ kind: "skipped", reason: "issue_state_guard_mismatch" });
+    expect(onSkip).not.toHaveBeenCalled();
 
     const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId));
     expect(receipt).toMatchObject({ status: "skipped", reason: "issue_state_guard_mismatch",

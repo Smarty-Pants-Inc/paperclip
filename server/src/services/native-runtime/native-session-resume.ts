@@ -22,9 +22,11 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { conversationsGoBack, readLastSavedTurnPin, runsPassedOver } from "./last-saved-turn-pin.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { personsPiCrash } from "./native-terminal-hold.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
@@ -34,6 +36,7 @@ import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { claimedOnlyForRetry } from "./same-run-resume-disposition.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -439,6 +442,7 @@ export async function nativeSessionProviderEvidence(
 
 // Fork: transient selection authority, not a field a stored run can supply.
 const keptForSuccessor = Symbol("keptForSuccessor");
+const retriedOpening = Symbol("retriedOpening");
 
 type NativeSessionResumeSelection = {
   companyId: string;
@@ -461,10 +465,40 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
+  const back = conversationsGoBack() && input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
+  if (back) {
+    // An unconfirmed submission can only go back to its own preceding save. Recheck late work and the
+    // task pointer both at admission and when the controller asks for the journal.
+    if (back.sandbox === "unconfirmed") {
+      if (!input.currentRunId || !back.retry || back.retry.failedRunId !== back.lostRunId
+        || back.missingRunIds.length !== 1 || back.missingRunIds[0] !== back.lostRunId || back.openingRunIds?.length) return null;
+      const { savedBeforeRefusal } = await import("./last-saved-turn.fork.js");
+      const proof = await savedBeforeRefusal(db, { ...input, sessionId: input.normalizedSessionId, runId: input.currentRunId });
+      if (!proof?.submittedAt || proof.failedRunId !== back.lostRunId || proof.savedRunId !== back.savedRunId
+        || proof.manifestSha256 !== back.retry.manifestSha256) return null;
+    }
+    const saved = await selectNativeSessionResumeBarrier(db, input, runsPassedOver(back));
+    if (!saved || saved.id !== back.savedRunId || back.sandbox === "unconfirmed" && saved.supersededByFreshContinuation) return null;
+    return back.retry && back.sandbox !== "unconfirmed" ? { ...saved, [retriedOpening]: back.retry.failedRunId } : saved;
+  }
+  const barrier = await selectNativeSessionResumeBarrier(db, input, [], { inspectRefusal: true });
+  // An exact crash delivery can fail before it even has a checkpoint. Its process fields alone
+  // must neither hide the writer nor authorize a second delivery of the crash retry.
+  if (input.currentRunId && barrier?.status === "failed" && barrier.runnerProfileJson.driverKind === "pi_rpc"
+    && (barrier.runnerProfileJson.sessionCheckpoint == null || barrier.errorCode === "native_checkpoint_resume_refused")) {
+    const { savedBeforeRefusal } = await import("./last-saved-turn.fork.js");
+    const proof = await savedBeforeRefusal(db, { ...input, sessionId: input.normalizedSessionId, runId: input.currentRunId });
+    if (proof?.submittedAt === null && proof.failedRunId === barrier.id) {
+      const writer = await selectNativeSessionResumeBarrier(db, input, [barrier.id]);
+      if (writer?.id === proof.savedRunId && !writer.supersededByFreshContinuation) return writer;
+    }
+    if (!input.includeProgressBarrier && barrier.runnerProfileJson.sessionCheckpoint == null) return null;
+  }
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    if (await personsPiCrash(db, { ...input, runId: input.currentRunId }, barrier.id)) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     const pin = await readKeptRestart(db, input, barrier);
     if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     if (pin?.stage) {
@@ -501,6 +535,11 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
       (checkpoint.cursor == null || isDeepStrictEqual(checkpoint.cursor, source.cursor));
   });
   return inherited ? selected : barrier;
+}
+
+/** Fork: the newest run of this session but these. The caller proves of each of them that it says nothing more than the run before it. */
+export function findNativeSessionRunBefore(db: Db, input: NativeSessionResumeSelection, runIds: string[]) {
+  return selectNativeSessionResumeBarrier(db, input, runIds);
 }
 
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
@@ -629,6 +668,8 @@ export async function nativeRunHasNoProviderWork(db: Db,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
     controllerPid: nativeRunFinalizations.controllerPid,
+    attempt: nativeRunFinalizations.attempt, recoveryHistory: nativeRunFinalizations.recoveryHistory,
+    controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
     processStart: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and ${heartbeatRunEvents.eventType} in (${sql.join(OWN_PROCESS_START_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
@@ -669,7 +710,9 @@ export async function nativeRunHasNoProviderWork(db: Db,
         evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
   }
   const noProviderWork = (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
-    evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
+    evidence.processStartedAt === null && evidence.leaseOwner === null &&
+    // Fork: the server's own retry names its controller before it is prepared. That is no executor's claim.
+    (evidence.controllerPid === null || claimedOnlyForRetry(evidence)) && !evidence.processStart)) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
     record(evidence.profile?.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1" &&
     checkpoint.activeTurnId == null &&
@@ -687,13 +730,15 @@ export async function nativeRunHasNoProviderWork(db: Db,
   return !(await nativeSessionProviderEvidence(db, [runId], input.companyId)).has(runId);
 }
 
-async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
+async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[],
+  { inspectRefusal = false }: { inspectRefusal?: boolean } = {}) {
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
+      driverKind: heartbeatRuns.driverKind,
       sessionIdAfter: heartbeatRuns.sessionIdAfter,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
@@ -731,7 +776,9 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         .where(and(
           eq(heartbeatRunEvents.companyId, input.companyId),
           eq(heartbeatRunEvents.runId, candidates.id),
-          inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
+          or(inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
+            and(eq(candidates.driverKind, "pi_rpc"), sql`${heartbeatRunEvents.eventType} ~ '^(turn|tool|semantic_tool|item)[.]'`,
+              conversationsGoBack() ? undefined : ne(heartbeatRunEvents.eventType, "turn.submitted"))),
         ))),
     )))
     .orderBy(desc(candidates.createdAt), desc(candidates.id))
@@ -797,7 +844,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ...(input.includeProgressBarrier ? [] : [
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
-        eq(barrier.hasCheckpoint, true),
+        or(eq(barrier.hasCheckpoint, true), inspectRefusal && input.currentRunId ? and(eq(barrier.status, "failed"), eq(barrier.driverKind, "pi_rpc")) : undefined),
         sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
       ]),
       sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,
@@ -1370,6 +1417,7 @@ export function rebindNativeSessionCheckpoint(input: {
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
     [keptForSuccessor]?: string;
+    [retriedOpening]?: string;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1441,8 +1489,11 @@ export function rebindNativeSessionCheckpoint(input: {
   if ((input.previousRun.supersededByFreshContinuation === true && (!kept || kept !== input.currentExecution.binding.runId)) || crash !== undefined) {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
-    if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
-      || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
+    // The delivery names the fallen opening. Its pinned writer must not itself have been superseded.
+    const source = input.previousRun.supersededByFreshContinuation === true
+      ? input.previousRun.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.previousRun.id
+      : input.previousRun[retriedOpening];
+    if (!crash || !input.requireSameSession || !source || source !== crash.sourceRunId
       || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
       || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
       || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;

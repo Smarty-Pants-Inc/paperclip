@@ -258,6 +258,20 @@ export function validatePaperclipRunnerGrokConfig(config: Record<string, unknown
   return bindingId;
 }
 
+export const ANTIGRAVITY_MODEL_NOT_GEMINI = "paperclip_runner_antigravity_model_not_gemini";
+const ANTIGRAVITY_GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9._-]*$/;
+
+function assertAntigravityGeminiModel(model: string): void {
+  if (model.length > 512 || !ANTIGRAVITY_GEMINI_MODEL_PATTERN.test(model)) {
+    // The refusal is also a system comment. Don't publish arbitrary task text as Markdown.
+    const label = /^[a-zA-Z0-9._/-]{1,512}$/.test(model) ? `"${model}"` : "the supplied model ID";
+    throw new PaperclipRunnerProviderProfileError(
+      ANTIGRAVITY_MODEL_NOT_GEMINI,
+      `Google Antigravity only accepts Gemini models (starting with "gemini-"); refused ${label}.`,
+    );
+  }
+}
+
 /** A task may change a Runner model (and supported effort), but not provider identity. */
 export function projectPaperclipRunnerTaskConfig(
   backend: "codex_app_server" | "opencode_server" | "pi_rpc" | "acpx_runtime" | "cursor_cloud_api",
@@ -269,9 +283,24 @@ export function projectPaperclipRunnerTaskConfig(
   const task = backend === "pi_rpc" ? withoutUnchosenPiTaskLevels(asRecord(taskOverrides)) : asRecord(taskOverrides);
   if (backend === "pi_rpc") piRpcThinking(task);
   const config = { ...base };
+  const antigravity = backend === "acpx_runtime" && base.acpxAgent === "antigravity";
+  if (antigravity && task.model !== undefined && task.model !== null && typeof task.model !== "string") {
+    throw new PaperclipRunnerProviderProfileError(
+      ANTIGRAVITY_MODEL_NOT_GEMINI,
+      "Google Antigravity task model override must be a Gemini model ID string.",
+    );
+  }
   // The server resolves a connection's model namespace after task overrides.
   // Carry that model into durable input without allowing routing to change the harness.
-  const model = optionalString(managedModel) ?? optionalString(task.model);
+  const taskModel = optionalString(task.model);
+  const managed = optionalString(managedModel);
+  const model = antigravity ? taskModel ?? managed : managed ?? taskModel;
+  if (antigravity) {
+    if (taskModel !== null) assertAntigravityGeminiModel(taskModel);
+    if (managed !== null) assertAntigravityGeminiModel(managed);
+    const effectiveModel = model ?? optionalString(base.model);
+    if (effectiveModel !== null) assertAntigravityGeminiModel(effectiveModel);
+  }
   const grok = backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "grok_local";
   const supportsEffort = backend === "codex_app_server" || backend === "pi_rpc" || grok || (backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "claude_local");
   const effortKey = supportsEffort

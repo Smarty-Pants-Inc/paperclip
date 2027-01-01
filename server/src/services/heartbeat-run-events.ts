@@ -500,11 +500,12 @@ async function appendNewNativeSourceEvents(
     new Date().toISOString(), eventIds, rows];
   // An owned statement that matches no row returns null; the transaction path then finds out why.
   const owner = first.owner ? [first.owner.authorityRunId, first.owner.bootId, String(first.owner.generation)] : [];
+  const notice = progressWake ? chatNativeProgressCommitNotification(db) : null;
   let inserted: Record<string, unknown>[];
   try {
     inserted = progressWake
       ? await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL
-        : APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters, chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL,
+        : APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters, notice, DATABASE_WORK_CHANNEL,
         ...owner])
       : await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_OWNED_SQL
         : APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, [...parameters, ...owner]);
@@ -516,7 +517,7 @@ async function appendNewNativeSourceEvents(
   if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_not_persisted");
   const woken = inserted[0]!;
   if (progressWake && woken.wake_runtime_mode === "native" && typeof woken.wake_issue_id === "string") {
-    publishChatNativeProgressSettled(db, { companyId: first.companyId, issueId: woken.wake_issue_id });
+    publishChatNativeProgressSettled(db, { companyId: first.companyId, issueId: woken.wake_issue_id }, notice !== null);
   }
   const bySourceSeq = new Map(inserted.map(raw => [Number(raw.source_seq), decodeRunEventRow(raw)]));
   return inputs.map(input => ({

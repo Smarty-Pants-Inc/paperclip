@@ -1,0 +1,62 @@
+import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, gte, sql } from "drizzle-orm";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+
+// Neither the worker nor admission reads old results to find a note. They look only at chat turns that
+// ended lately, by the index on (company, finish), and open the results of those few.
+const pending = sql`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`;
+const chat = sql`${heartbeatRuns.contextSnapshot}->>'issueId'`;
+const ended = sql`${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.status} in ('succeeded','failed','cancelled','interrupted','timed_out')`;
+
+type Turn = { companyId: string; runId: string };
+function needsNote(input: Turn) {
+  return and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), ended,
+    sql`${chat} is not null and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
+    sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' and not (${pending})`);
+}
+
+/** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
+ * even when it is the only message. */
+export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn) {
+  await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
+  await tx.update(heartbeatRuns).set({
+    resultJson: sql`${heartbeatRuns.resultJson} || '{"steeredWakeReleasePending":true}'::jsonb`,
+  }).where(needsNote(input));
+}
+
+/** An older server may have ended the turn without leaving a note. */
+export async function ensureSteeredWakeRelease(db: Db, input: Turn) {
+  const [missing] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(needsNote(input));
+  if (missing) await db.transaction(tx => noteSteeredWakeRelease(tx, input));
+}
+
+/** Called under the issue lock, both for new input and for promotion. A broken release must not
+ * close a chat forever. Allow five minutes beyond the ten-minute save guard, measured from the
+ * original finish, never from the last attempt. Expiry lets work pass; it does NOT erase the debt.
+ * `settledRunId`: the caller has just handed this turn's messages back. A second pass may have written its note again since, but owes nothing more. */
+export async function steeredReleaseHoldsChat(tx: Pick<Db, "select">, companyId: string, issueId: string, settledRunId?: string) {
+  const [row] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(pending, ended, sql`${heartbeatRuns.id} in (
+    select lately.id from (select r.id from heartbeat_runs r where r.company_id = ${companyId}::uuid and r.finished_at is not null
+      and r.finished_at > now() - interval '15 minutes' and coalesce(r.native_issue_id, r.issue_id) = ${issueId}::uuid
+      ${settledRunId ? sql`and r.id <> ${settledRunId}::uuid` : sql``} offset 0) lately)`)).limit(1);
+  return Boolean(row);
+}
+
+/** A request hint concerns only its own chat. A full pass also finds turns with no deferred wake.
+ * A pass looks back one hour, the one at a server's start six: a note that old is no longer worth a surprise. */
+export function pendingSteeredWakeReleases(db: Db, scope?: { companyId?: string; requestId?: string; steeredRunId?: string }, cutoff?: Date | null) {
+  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
+    .innerJoin(companies, and(eq(companies.id, heartbeatRuns.companyId), eq(companies.status, "active")))
+    .where(and(scope?.steeredRunId ? pending : undefined, ended,
+      scope?.companyId ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+      scope?.steeredRunId ? eq(heartbeatRuns.id, scope.steeredRunId) : sql`${heartbeatRuns.id} in (
+        select lately.id from (select r.id, r.result_json from companies c
+          join heartbeat_runs r on r.company_id = c.id and r.finished_at is not null
+            and r.finished_at > now() - ${scope?.companyId ? "1 hour" : "6 hours"}::interval
+          join issues chat on chat.id = coalesce(r.native_issue_id, r.issue_id) and chat.conversation_agent_id is not null
+          where ${scope?.companyId ? sql`c.id = ${scope.companyId}::uuid` : sql`true`}
+            ${scope?.requestId ? sql`and chat.id::text = (select w.payload->>'issueId' from agent_wakeup_requests w
+              where w.id = ${scope.requestId}::uuid and w.company_id = c.id)` : sql``} offset 0) lately
+        where lately.result_json ? 'steeredWakeReleasePending')`,
+      cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined));
+}

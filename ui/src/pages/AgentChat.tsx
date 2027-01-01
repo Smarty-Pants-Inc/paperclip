@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient, type QueryState } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
 import { accountSessionQueryOptions } from "@/api/companies-query";
+import { classifyError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
@@ -31,6 +32,10 @@ import { Button } from "@/components/ui/button";
 
 const AGENT_CHAT_STALE_TIME_MS = 30_000;
 const AGENT_CHAT_BY_REF_GC_TIME_MS = 60_000;
+
+function isChatRefusal(state: Pick<QueryState, "status" | "error"> | undefined) {
+  return state?.status === "error" && ["auth", "forbidden", "not_found"].includes(classifyError(state.error));
+}
 
 /** A chat page that shows a message instead of a conversation: it names itself, not the page left before it. */
 function ChatMessagePage({ children }: { children: ReactNode }) {
@@ -187,7 +192,13 @@ export function AgentChat() {
     setNewIssueAssigneeAgentId(assigneeId);
     return () => setNewIssueAssigneeAgentId(undefined);
   }, [assigneeId, setNewIssueAssigneeAgentId]);
-  const chatKey = queryKeys.agentChats.detail(effectiveCompanyId, effectiveUserId, effectiveAgent?.id);
+  // Remember a refusal at the start of this visit. On Back, a fresh read
+  // can go pending before it answers; don't restore the old conversation
+  // from the list or the original page load's bootstrap in that gap.
+  const { chatKey, reopeningRefusedChat } = useMemo(() => {
+    const key = queryKeys.agentChats.detail(effectiveCompanyId, effectiveUserId, effectiveAgent?.id);
+    return { chatKey: key, reopeningRefusedChat: isChatRefusal(client.getQueryState(key)) };
+  }, [client, effectiveCompanyId, effectiveUserId, effectiveAgent?.id]);
   const chat = useQuery({
     queryKey: chatKey,
     staleTime: AGENT_CHAT_STALE_TIME_MS,
@@ -195,9 +206,9 @@ export function AgentChat() {
     queryFn: async ({ signal }) => {
       const existingDetail = client.getQueryState(chatKey);
       const canReuseSpeculativeByRef =
-        !existingDetail?.isInvalidated && existingDetail?.data === undefined;
+        !reopeningRefusedChat && !existingDetail?.isInvalidated && existingDetail?.data === undefined;
       const canReuseEarlyHandle =
-        canReuseSpeculativeByRef || isRestoredSavedRead(client, chatKey);
+        !reopeningRefusedChat && (canReuseSpeculativeByRef || isRestoredSavedRead(client, chatKey));
       if (canReuseEarlyHandle && earlyHandle) {
         const resolvedEarly = await awaitEarlyAgentChatBootstrap(
           earlyHandle.promise,
@@ -273,6 +284,9 @@ export function AgentChat() {
     },
     initialData: () => {
       if (!enabled || !agent || !session.isSuccess) return undefined;
+      // While the detail reports a refusal, the list can still name the old chat.
+      // A live refetch can change that state back to pending.
+      if (reopeningRefusedChat || isChatRefusal(client.getQueryState(chatKey))) return undefined;
       return client.getQueryData<Issue[]>(queryKeys.agentChats.list(resolvedCompanyId, userId))
         ?.find(issue => issue.companyId === resolvedCompanyId && issue.conversationAgentId === agent?.id);
     },
@@ -282,7 +296,14 @@ export function AgentChat() {
     },
     enabled: enabled && !!agent && session.isFetched,
   });
-  const effectiveChat = chat.data !== undefined ? chat.data : (validEarlyPayload ? validEarlyPayload.chat : undefined);
+  // The issue can say only "not found" when the member has lost company access.
+  const refused = isChatRefusal(chat);
+  const refetchAgents = agents.refetch;
+  useEffect(() => {
+    if (refused && resolvedCompanyId) void refetchAgents();
+  }, [refused, resolvedCompanyId, refetchAgents]);
+  const earlyChat = reopeningRefusedChat ? null : validEarlyPayload;
+  const effectiveChat = chat.data !== undefined ? chat.data : earlyChat?.chat;
   // As soon as the conversation issue id is known, start the single
   // chat-bootstrap request once per conversation so TaskDetailSurface's
   // first-frame reads share it without re-triggering on subsequent renders.
@@ -385,7 +406,7 @@ export function AgentChat() {
   }, [effectiveAgent, effectiveCompanyId, effectiveChat, client, effectiveUserId]);
   // An outage before anything loaded keeps the quiet loading copy; loaded
   // data renders through it.
-  const canRenderEarly = Boolean(enabled && validEarlyPayload && effectiveAgent && effectiveCompanyId);
+  const canRenderEarly = Boolean(enabled && earlyChat && effectiveAgent && effectiveCompanyId);
   const reconnecting = agentsView.kind === "reconnecting" || sessionView.kind === "reconnecting"
     || chatView.kind === "reconnecting" || (!rosterAgent && historyView.kind === "reconnecting");
   if (holdSavedPaint)

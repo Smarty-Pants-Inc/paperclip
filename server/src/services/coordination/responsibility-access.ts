@@ -861,7 +861,7 @@ export async function assertCoordinatedTaskItemAuthorizedInTx(params: {
         resource: { type: "issue", companyId, issueId: parentIssue.id },
       });
       if (!readDec.allowed) {
-        throw forbidden(readDec.explanation || "Parent issue is not readable by this actor");
+        throw notFound("Parent issue not found");
       }
       const mutateDec = await authz.decide({
         actor: authActor,
@@ -912,7 +912,7 @@ export async function assertCoordinatedTaskItemAuthorizedInTx(params: {
           resource: { type: "issue", companyId, issueId: b.id },
         });
         if (!bDec.allowed) {
-          throw forbidden(bDec.explanation || "Blocker issue is not readable by this actor");
+          throw notFound("One or more blocker issues were not found");
         }
       }
     }

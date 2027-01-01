@@ -42,7 +42,7 @@ function fixture(provider: ActiveStopProvider = "copilot") {
     // the state storage/emitter and callback are test doubles; no provider runs.
     const request = events.find(event => event.eventType === "runtime_request.created")!.payload.prpEvent.payload.request;
     const state = {
-      terminalTurns: new Map(), workspaceChangesByTurn: new Map(), result: null,
+      terminalTurns: new Map(), terminalTurnSourceSeqs: new Map(), workspaceChangesByTurn: new Map(), result: null,
       conversationMode: "direct", activeTurnId: "turn", turnStarted: true,
       pendingRuntimeRequestMap: new Map([[request.requestId, { request, settle: permissionResponse }]]),
       cancelPendingRequests: CodexSessionState.prototype.cancelPendingRequests,

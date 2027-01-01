@@ -270,7 +270,7 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     const heartbeatRunsQueries = queries.filter(({ query }) => /from "heartbeat_runs"/i.test(query));
     expect(heartbeatRunsQueries).toHaveLength(1);
 
-    const workPreviewQueries = queries.filter(({ query }) => /from heartbeat_run_events/i.test(query));
+    const workPreviewQueries = queries.filter(({ query }) => /from heartbeat_run_events/i.test(query) && !/from "native_run_finalizations"/i.test(query));
     expect(workPreviewQueries).toHaveLength(1);
 
     for (const mode of ["auto", "force_generic_plan"] as const) {

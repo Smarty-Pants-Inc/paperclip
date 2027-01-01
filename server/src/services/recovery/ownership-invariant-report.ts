@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, isNull, lt, notExists, or, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
+  companies,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -18,7 +19,8 @@ import { persistActivity } from "../activity-log.js";
 import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
-import { readReservedRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
+import { runSlotShare } from "../heartbeat/run-slot-settings.js";
+import { readModelWaits, readReservedRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -462,7 +464,7 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
   // hash every wake request of the company and read each payload.
   const rows = await db.execute<{ id: string; company_id: string; issue_id: string; agent_id: string }>(sql`
     with dropped as materialized (
-      select c.id, c.company_id, c.issue_id, c.created_at, i.assignee_agent_id as agent_id from issue_comments c
+      select c.id, c.company_id, c.issue_id, c.created_at, c.author_user_id, i.assignee_agent_id as agent_id from issue_comments c
       join issues i on i.id = c.issue_id and i.company_id = c.company_id
       where c.author_user_id is not null and c.deleted_at is null
         and c.author_agent_id is null and c.created_by_run_id is null and c.created_at >= ${since}::timestamptz
@@ -481,7 +483,7 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
     )
     select c.id, c.company_id, c.issue_id, c.agent_id from dropped c
     where ${taskRuns("closing", sql`closing.agent_id = c.agent_id and closing.status = 'succeeded'
-        and closing.started_at < c.created_at and closing.finished_at >= c.created_at`)}
+        and (closing.started_at < c.created_at or ${anotherPersonsRetrySql("closing")}) and closing.finished_at >= c.created_at`)}
       and not ${taskRuns("r", sql`r.status in ('queued', 'running', 'scheduled_retry')`)}
     order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
   // Consumption is per comment: a later run counts only if it received this
@@ -505,42 +507,7 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
  * The reconciliation worker saves it as a deferred receipt and promotes it. */
 export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: number, processStartedAt: Date): Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const since = new Date(now.getTime() - INTENT_LOOKBACK_MS).toISOString();
-  // Run lookups are taskRuns probes. `offset 0` also keeps the steer check's
-  // event lookup a per-row index lookup; without it PostgreSQL can build a
-  // hash join over all events of the company.
-  // Three stages, cheapest first. Most user comments have a wake (stage one)
-  // or a later run (stage two). Only the few comments left reach the steer
-  // check, which reads run event payloads.
-  const rows = await db.execute<{ id: string; company_id: string; issue_id: string; created_at: string }>(sql`
-    with unwoken as materialized (
-      select c.id, c.company_id, c.issue_id, c.created_at from issue_comments c
-      join issues i on i.id = c.issue_id and i.company_id = c.company_id
-      where c.author_user_id is not null and c.deleted_at is null
-        and c.author_agent_id is null and c.created_by_run_id is null
-        and c.created_at >= ${since}::timestamptz
-        and i.assignee_agent_id is not null and i.conversation_agent_id is null
-        and (i.status in ('todo', 'in_progress')
-          or (i.status = 'done' and ${taskClosedByAgentSql(sql`c.company_id`, sql`c.issue_id`)}))
-        and i.execution_run_id is null
-        and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
-          and w.payload->>'issueId' = c.issue_id::text
-          and (w.payload->>'commentId' = c.id::text
-            or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) ? c.id::text))
-    ), candidate as materialized (
-      select c.id, c.company_id, c.issue_id, c.created_at from unwoken c
-      where not ${taskRuns("r", sql`(r.status in ('queued', 'running', 'scheduled_retry')
-          or coalesce(r.started_at, r.created_at) >= c.created_at)`)}
-        and ${taskRuns("prior", sql`true`)}
-    )
-    select c.id, c.company_id, c.issue_id, c.created_at::text as created_at from candidate c
-    where not ${taskRuns("steered", sql`coalesce(steered.started_at, steered.created_at) <= c.created_at
-      and (steered.finished_at is null or steered.finished_at >= c.created_at)
-      and exists (select 1 from heartbeat_run_events steer_event
-        where steer_event.company_id = steered.company_id and steer_event.run_id = steered.id
-          and steer_event.event_type in ('item.started', 'item.completed')
-          and steer_event.created_at >= c.created_at
-          and strpos(steer_event.payload::text, c.id::text) > 0 offset 0)`)}
-    order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
+  const rows = await findUnwokenComments(db, sql`c.created_at >= ${since}::timestamptz`, limit);
   // A comment inside the grace may still get its normal wake: check it again
   // when the grace ends (a saved deadline), and report only older ones. This
   // process writes that wake after the comment commits, so a comment from
@@ -553,6 +520,64 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
         companyId: row.company_id, runId: null, issueId: row.issue_id, reason: USER_COMMENT_WITHOUT_WAKE })),
     nextDueAt: young.length ? new Date(Math.min(...young) + COMMENT_WAKE_GRACE_MS) : null,
   };
+}
+
+/** After taking the issue lock, repeat the scan for just the reported comment. */
+export async function userCommentStillWithoutWake(tx: Db, companyId: string, issueId: string, commentId: string) {
+  const rows = await findUnwokenComments(tx, sql`c.company_id = ${companyId} and c.issue_id = ${issueId} and c.id = ${commentId}`, 1, true);
+  return rows.length > 0;
+}
+
+/** Fork, SQL: a retry planned before the comment for somebody else. It opens without the comment
+ * (messagesKeptForTheirOwnRun), so its later start doesn't show that the comment was read. */
+function anotherPersonsRetrySql(run: "closing" | "r") {
+  const r = sql.raw(run);
+  return sql`(${r}.created_at <= c.created_at and ${r}.responsible_user_id is distinct from c.author_user_id
+    and (${r}.retry_of_run_id is not null or ${r}.context_snapshot->>'taskRetryRequestId' is not null))`;
+}
+
+/** `recheck`: only what the comment itself still owes. A start that came since the first look says nothing about it. */
+function findUnwokenComments(db: Db, scope: SQL, limit: number, recheck = false) {
+  // Run lookups are taskRuns probes. `offset 0` also keeps the steer check's
+  // event lookup a per-row index lookup; without it PostgreSQL can build a
+  // hash join over all events of the company.
+  // Three stages, cheapest first. Most user comments have a wake (stage one)
+  // or a later run (stage two). Only the few comments left reach the steer
+  // check, which reads run event payloads.
+  return db.execute<{ id: string; company_id: string; issue_id: string; created_at: string }>(sql`
+    with unwoken as materialized (
+      select c.id, c.company_id, c.issue_id, c.created_at, c.author_user_id from issue_comments c
+      join issues i on i.id = c.issue_id and i.company_id = c.company_id
+      where c.author_user_id is not null and c.deleted_at is null
+        and c.author_agent_id is null and c.created_by_run_id is null
+        and ${scope}
+        and i.assignee_agent_id is not null and i.conversation_agent_id is null
+        and (i.status in ('todo', 'in_progress')
+          or (i.status = 'done' and ${taskClosedByAgentSql(sql`c.company_id`, sql`c.issue_id`)}))
+        and (${recheck} or i.execution_run_id is null)
+        and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
+          and w.payload->>'issueId' = c.issue_id::text
+          and (w.payload->>'commentId' = c.id::text
+            or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) ? c.id::text))
+    ), candidate as materialized (
+      select c.id, c.company_id, c.issue_id, c.created_at from unwoken c
+      where (${recheck} or not ${taskRuns("r", sql`(r.status in ('queued', 'running', 'scheduled_retry')
+          or (coalesce(r.started_at, r.created_at) >= c.created_at and not ${anotherPersonsRetrySql("r")}))`)})
+        and ${taskRuns("prior", sql`true`)}
+        -- A Stop deliberately returned this input. A cancelled or pruned wake
+        -- isn't evidence of a lost send. The locked recheck uses this same query.
+        and not ${taskRuns("returned", sql`returned.result_json#>'{personStop,returned}' ? c.id::text
+          and returned.result_json->'treeHoldTurnStop' is null`)}
+    )
+    select c.id, c.company_id, c.issue_id, c.created_at::text as created_at from candidate c
+    where not ${taskRuns("steered", sql`coalesce(steered.started_at, steered.created_at) <= c.created_at
+      and (steered.finished_at is null or steered.finished_at >= c.created_at)
+      and exists (select 1 from heartbeat_run_events steer_event
+        where steer_event.company_id = steered.company_id and steer_event.run_id = steered.id
+          and steer_event.event_type in ('item.started', 'item.completed')
+          and steer_event.created_at >= c.created_at
+          and strpos(steer_event.payload::text, c.id::text) > 0 offset 0)`)}
+    order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
 }
 
 /** Invariant 4 with section E's closed outcomes: an accepted intent (a user's
@@ -618,8 +643,11 @@ async function checkVisibleNextAction(db: Db, now: Date, limit: number): Promise
   const rows: Array<{ id: string; companyId: string; executionRunId: string | null; updatedAt: Date }> = [];
   for (let offset = 0; offset < MAX_RECORDS_PER_KIND; offset += limit) {
     const page = await db.select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId,
-    updatedAt: issues.updatedAt })
-    .from(issues).where(and(eq(issues.status, "in_progress"), isNotNull(issues.assigneeAgentId),
+      // Time spent stopped does not spend the next-action grace.
+      updatedAt: sql`greatest(${issues.updatedAt}, ${companies.lastResumedAt})`.mapWith(issues.updatedAt) })
+    .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
+    .where(and(eq(issues.status, "in_progress"), isNotNull(issues.assigneeAgentId),
+      sql`not (${companies.status} = 'paused' and ${companies.pauseReason} is not distinct from 'emergency_stop')`,
       // A saved monitor deadline is a first-class wait path.
       or(isNull(issues.monitorNextCheckAt), lt(issues.monitorNextCheckAt, now)),
       notExists(db.select({ one: sql`1` }).from(heartbeatRuns).where(and(
@@ -645,8 +673,9 @@ async function checkVisibleNextAction(db: Db, now: Date, limit: number): Promise
       violations.push({ rule: "I7_visible_next_action", kind: "issue", recordId: row.id, companyId: row.companyId,
         runId: row.executionRunId, issueId: row.id, reason: row.executionRunId ? "lock_without_live_run" : "no_owner_no_wake" });
     } else {
-      // Rows are ordered by updated_at, so the first one in grace is earliest.
-      nextDueAt ??= new Date(row.updatedAt.getTime() + NEXT_ACTION_GRACE_MS);
+      // A company's Resume can put an older task's deadline after a newer one's.
+      const due = new Date(row.updatedAt.getTime() + NEXT_ACTION_GRACE_MS);
+      if (!nextDueAt || due < nextDueAt) nextDueAt = due;
     }
   }
   return { violations, nextDueAt };
@@ -664,19 +693,24 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   }
   if (state.queuedRunDueAt && state.queuedRunDueAt <= now) { state.queuedRunCursor = null; state.queuedRunDueAt = null; }
   const { runs, next } = await readUndispatchedQueuedRuns(db, { pageSize: limit, createdAfter: window.createdAfter,
-    after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
+    after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND, checkModels: runSlotShare() !== null });
   const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
   const aged = runs.filter(run => run.createdAt.getTime() < cutoff);
   // Under the server limit an ordinary waiter is lost only when the server had room
   // for the whole re-drive interval: it was never full in it, whatever the turnover.
   // A finish is stamped shortly before it commits; the margin keeps such a run in the window.
   const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
-  const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
+  const since = new Date(now.getTime() - settleMs);
+  const slots = aged.length > 0 ? await readServerRunSlots(db, since) : null;
   const waiting = slots !== null && (slots.atCapacity || slots.contended);
   const reservedRunIds = waiting ? await readReservedRunIds(db, aged.map(run => run.runId)) : null;
+  // Only reserved runs can be lost under server contention; those never wait for a model.
+  const checkModels = aged.some(({ modelWatch }) => modelWatch?.limited || (modelWatch?.changedAt ?? 0) > since.getTime());
+  const models = !waiting && checkModels ? await readModelWaits(db, aged.map(run => run.runId), since) : null;
   // With room now, read again once dispatch has had the interval to use it.
-  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId))
+  let settleDueAt = models?.settling || (slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId)))
     ? new Date(now.getTime() + settleMs) : null;
+  if (models?.change) settleDueAt = new Date(models.change.at + settleMs);
   if (state.queuedRunSettleDueAt && (!settleDueAt || state.queuedRunSettleDueAt < settleDueAt)) settleDueAt = state.queuedRunSettleDueAt;
   state.queuedRunSettleDueAt = next ? settleDueAt : null;
   state.queuedRunCursor = next;
@@ -685,7 +719,7 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
-      if (waiting && !reservedRunIds?.has(run.runId)) continue;
+      if ((waiting && !reservedRunIds?.has(run.runId)) || models?.waiting.has(run.runId) || models?.change?.ordinary.has(run.runId)) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {

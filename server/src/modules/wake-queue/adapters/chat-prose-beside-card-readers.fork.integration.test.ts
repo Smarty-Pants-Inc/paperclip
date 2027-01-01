@@ -47,8 +47,11 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
     const [issue] = await db.insert(issues).values({ companyId, title: "Mid-run card answer", status: "in_progress", assigneeAgentId: agentId }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "running",
       responsibleUserId: "person", startedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: issue!.id } }).returning();
+    // An earlier turn asked. The turn that asked itself never counts as having heard the answer.
+    const [asking] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "succeeded",
+      startedAt: new Date(Date.now() - 90_000), finishedAt: new Date(Date.now() - 80_000), contextSnapshot: {} }).returning();
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue!.id, kind: "ask_user_questions", status: "answered",
-      sourceRunId: run!.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
+      sourceRunId: asking!.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
       payload: { version: 1, questions: [{ id: "price", prompt: "Price?", selectionMode: "single", options: [{ id: "custom", label: "Price", freeText: true }] }] } as never,
       result: { version: 1, answers: [{ questionId: "price", optionIds: [], otherText: "$90" }] } as never }).returning({
         id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,

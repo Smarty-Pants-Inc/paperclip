@@ -1,9 +1,10 @@
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, not, sql } from "drizzle-orm";
 import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
+import { saveWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
 import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
@@ -69,7 +70,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
     attempt: next.attempts, attemptLimit: 6, retryable: true, retryAt: next.nextAttemptAt ?? undefined,
     ...(handoff ? { message: handoff } : {}),
   };
-  return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+  // Fork: saved input can wait on this save alone. Its end wakes the pass that lets the input go on without the files.
+  return writeExecutionControl(db, exhausted ? [DELIVERY_QUEUES.workspaceRecovery, DELIVERY_QUEUES.executionDisposition]
+    : DELIVERY_QUEUES.workspaceRecovery, async tx => {
     const [updated] = await tx.update(issueRecoveryActions).set({
       ownerType: exhausted && !stopProofRearmPending(next, evidence) ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
@@ -140,7 +143,7 @@ export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
         then (${issueRecoveryActions.evidence}->>'runId')::uuid end`),
       sql`${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out', 'cancelled', 'succeeded')`,
     )).where(and(
-      workspaceRecoverySourceEligible(true),
+      workspaceRecoverySourceEligible(true), not(saveWaitsOnEmergencyStop()),
       sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
         or ${retainedSourceFallbackPendingCondition()}
         or ${stopProofRearmPendingCondition()}

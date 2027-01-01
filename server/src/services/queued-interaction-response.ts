@@ -3,13 +3,14 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromWakePayload, wakeNeedsOwnTurn } from "../lib/queued-comment-context.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { currentConversationCommentCondition } from "./agent-conversations.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
 import type { IssueComment, IssueQueuedCommentEntry } from "@paperclipai/shared";
+import { withoutMarks } from "./question-answer-mark.fork.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -115,6 +116,9 @@ export function queuedInteractionSummary(interaction: {
 // A silent/tool-only success is not acknowledgment: require a durable reply
 // by that run on this task after the exact response read.
 // A person's comment cannot stand in for the run's own reply.
+// Ours: the run that asked never counts. It goes on after its question, and a look at its cards says nothing about whether it has taken the answer up:
+// its next words may be about something else. The answer has a turn of its own, which is told that this one may have used it already.
+// A connection request stays as it is: what comes back there isn't an answer in words, and its turn has always gone on.
 function consumedInteractionResponseExists(companyId: string, issueId: string, runId?: string, agentId?: string) {
   // Keep the assignee join outside the issue lookup. Otherwise PostgreSQL
   // can unpack every context in a busy agent's history to find this task.
@@ -131,12 +135,16 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
     WHERE response_read.company_id = ${companyId}
       AND response_read.event_type = ${INTERACTION_RESPONSE_READ_EVENT}
       AND response_read.payload->>'issueId' = ${issueId}
+      -- Reading and acknowledging a plan decision cannot do the work. Only its implementation turn delivers it.
+      AND NOT (issue_thread_interactions.kind = 'request_confirmation' AND issue_thread_interactions.status = 'accepted'
+        AND issue_thread_interactions.payload @> '{"target":{"type":"issue_document","key":"plan"}}'::jsonb)
       AND response_read.payload->>'interactionId' = issue_thread_interactions.id::text
       AND response_read.payload->>'status' = issue_thread_interactions.status
       AND (response_read.payload->>'resolvedAt')::timestamptz = issue_thread_interactions.resolved_at
       AND (response_read.payload->>'resultSha256' = ${resultRevisionSql(sql`issue_thread_interactions.result`)}
         OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
+      AND (issue_thread_interactions.kind = 'connection_intent' OR consuming_run.id IS DISTINCT FROM issue_thread_interactions.source_run_id)
       AND response_read.created_at >= issue_thread_interactions.resolved_at
       AND response_read.created_at >= consuming_run.started_at
       AND consuming_run.finished_at >= date_trunc('milliseconds', response_read.created_at)
@@ -395,14 +403,14 @@ function deliveredInteractionRunExists(companyId: string, issueId: string) {
 /**
  * The explicit steering message for a resolved interaction. It preserves the
  * question labels, selected options, custom answers, approval target and exact
- * revision.
+ * revision. (Ours: not the server's own marks. The page is given this text with its queue.)
  */
 export function queuedInteractionSteeringBody(interaction: {
   id: string; kind: string; status: string; title?: string | null; payload?: unknown; result?: unknown;
 }): string {
   return `${queuedInteractionSummary(interaction)}\n\n${JSON.stringify({
     interactionId: interaction.id, kind: interaction.kind, status: interaction.status,
-    payload: interaction.payload, result: record(interaction.result),
+    payload: withoutMarks(interaction.payload), result: record(interaction.result),
   }, null, 2)}`;
 }
 
@@ -450,7 +458,7 @@ export async function readQueuedInteractionResponse(db: Db, companyId: string, i
   };
   const source: NonNullable<IssueQueuedCommentEntry["source"]> = {
     kind: "interaction", interactionId: interaction.id, interactionKind: interaction.kind,
-    requiresFreshSession: record(record(payload)._paperclipWakeContext).forceFreshSession === true,
+    requiresFreshSession: wakeNeedsOwnTurn(record(payload)._paperclipWakeContext),
     summary: heading,
   };
   return { comment, source, toolActionOutcome: isToolActionConfirmation(interaction),

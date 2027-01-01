@@ -15,6 +15,8 @@ import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, norm
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
+import { restoreHiddenSettings } from "../lib/hidden-agent-settings.fork.js";
+import { redactEventPayload } from "../redaction.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
@@ -134,6 +136,10 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
+  // Fork: the request was filed as the pages show it, so each hidden value comes from the waiting agent.
+  for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
+    if (patch[key]) patch[key] = restoreHiddenSettings(patch[key], existing[key], redactEventPayload(existing[key] as Record<string, unknown> | null)) as Record<string, unknown>;
+  }
   // The approved hire becomes a live report: serialize with a manager's retirement and refuse a retired manager.
   const managerId = patch.reportsTo !== undefined ? patch.reportsTo
     : (await txDb.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, existing.id)))[0]?.reportsTo;

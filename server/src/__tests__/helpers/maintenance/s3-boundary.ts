@@ -1,14 +1,20 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary() {
-  const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void>; versioned?: boolean }) {
+  const versioned = options?.versioned === true;
+  const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string; versionId: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
+  let headFailure: number | undefined, dropReused = false;
+  const usedConnections = new WeakSet<object>();
   const xml = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const server = createServer(async (req, res) => {
+    const reused = usedConnections.has(req.socket); usedConnections.add(req.socket);
+    // A store can give up an idle connection in the very moment in which the next request arrives on it.
+    if (dropReused && reused && req.method === 'HEAD') { req.socket.destroy(); return; }
     const url = new URL(req.url!, 'http://fixture.invalid');
     const operation = { method: req.method!, path: url.pathname + url.search, status: 0 }; requests.push(operation);
     const reply = (status: number, body?: string | Buffer) => { operation.status = status; res.statusCode = status; res.end(body); };
@@ -22,7 +28,22 @@ export function createMaintenanceS3Boundary() {
         res.setHeader('content-type', 'application/xml');
         reply(200, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${keys.map(key => `<Contents><Key>${xml(key)}</Key><Size>${objects.get(key)!.bytes.length}</Size></Contents>`).join('')}</ListBucketResult>`); return;
       }
-      if (!key || [...url.searchParams.keys()].some(key => key !== 'x-id')) throw new Error('Unknown S3 fixture operation/query');
+      // Retention lists unfinished uploads and deletes every version. This small-object bucket
+      // has no multipart uploads and only the null version of each live key.
+      if (options?.workspaceSnapshots && !key && req.method === 'GET' && url.searchParams.has('uploads')
+        && [...url.searchParams.keys()].every(name => ['uploads', 'prefix', 'max-uploads', 'x-id'].includes(name))) {
+        res.setHeader('content-type', 'application/xml');
+        reply(200, '<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'); return;
+      }
+      if (options?.workspaceSnapshots && !key && req.method === 'GET' && url.searchParams.has('versions')
+        && [...url.searchParams.keys()].every(name => ['versions', 'prefix', 'max-keys', 'x-id'].includes(name))) {
+        const keys = [...objects.keys()].filter(key => key.startsWith(url.searchParams.get('prefix') ?? '')).sort();
+        if (keys.length > Math.min(1000, Number(url.searchParams.get('max-keys') ?? 1000))) throw new Error('Listing exceeds bounded single-page fixture');
+        res.setHeader('content-type', 'application/xml');
+        reply(200, `<ListVersionsResult><IsTruncated>false</IsTruncated>${keys.map(key => `<Version><Key>${xml(key)}</Key><VersionId>null</VersionId></Version>`).join('')}</ListVersionsResult>`); return;
+      }
+      const nullVersion = options?.workspaceSnapshots && req.method === 'DELETE' && url.searchParams.get('versionId') === 'null';
+      if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !(nullVersion && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
       if (req.method === 'PUT') {
         const chunks: Buffer[] = []; let length = 0;
         for await (const chunk of req) { length += chunk.length; if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
@@ -39,22 +60,38 @@ export function createMaintenanceS3Boundary() {
         }
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
         if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
-        const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream') };
-        objects.set(key, object); res.setHeader('ETag', object.etag); reply(200); return;
+        const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream'), versionId: randomUUID() };
+        objects.set(key, object); res.setHeader('ETag', object.etag); if (versioned) res.setHeader('x-amz-version-id', object.versionId); reply(200); return;
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
+      if (req.method === 'HEAD' && headFailure) { reply(headFailure); return; }
+      if (req.method === 'GET') await options?.beforeGet?.(key);
       const object = objects.get(key);
       if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
-      if (req.headers.range) throw new Error('Range is outside this small-object fixture contract');
-      res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType); res.setHeader('content-length', object.bytes.length);
+      if (req.headers.range && !options?.workspaceSnapshots) throw new Error('Range is outside this small-object fixture contract');
+      if (versioned) res.setHeader('x-amz-version-id', object.versionId);
+      res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType);
+      if (req.headers.range) {
+        const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
+        if (!range || req.method !== 'GET') throw new Error('Unknown S3 fixture range');
+        const start = Number(range[1]), end = Math.min(Number(range[2]), object.bytes.length - 1);
+        if (start > end) { reply(416); return; }
+        res.setHeader('content-range', `bytes ${start}-${end}/${object.bytes.length}`);
+        res.setHeader('content-length', end - start + 1);
+        reply(206, object.bytes.subarray(start, end + 1)); return;
+      }
+      res.setHeader('content-length', object.bytes.length);
       reply(200, req.method === 'GET' ? object.bytes : undefined);
     } catch (error) {
       errors.push(`${req.method} ${url.pathname + url.search}: ${error instanceof Error ? error.message : String(error)}`);
       if (!res.headersSent) { res.setHeader('content-type', 'application/xml'); reply(501, '<Error><Code>NotImplemented</Code></Error>'); } else res.destroy();
     }
   });
-  return { server, snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
+  return { server, failHeads: (status: number | undefined) => { headFailure = status; },
+    /** Keep idle connections open, and drop one as soon as a HEAD arrives on it again. */
+    dropReusedConnections: (drop: boolean) => { dropReused = drop; server.keepAliveTimeout = drop ? 120_000 : 5_000; },
+    snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
     objects: [...objects].map(([key, object]) => ({ key, bytes: object.bytes.length, sha256: createHash('sha256').update(object.bytes).digest('hex') })) }) };
 }
 

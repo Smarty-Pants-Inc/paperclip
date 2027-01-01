@@ -201,7 +201,10 @@ export function projectRoutes(db: Db) {
     if (actor.type === "board" && actor.userId) {
       if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
       if (actor.userId === project.privacyOwnerUserId || actor.userId === project.personalOwnerUserId) return true;
-      const instanceAdmin = actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+      const instanceAdmin = actor.source !== "cloud_tenant"
+        && !actor.ignoreInstanceAdmin
+        && actor.isInstanceAdmin !== false
+        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
         .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
       if (instanceAdmin) return true;
       const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
@@ -486,6 +489,10 @@ export function projectRoutes(db: Db) {
     const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
       ? await projectToolContext(db, req.actor, true) : null;
     await assertProjectDecisionOwner(req, companyId, projectData.decisionOwnerUserId);
+    // Upstream #27055, without its refusal of project variables: agents of this fork set those.
+    if (req.actor.type === "agent" && projectData.executionWorkspacePolicy?.authorizationPolicy != null) {
+      throw forbidden("Agents cannot configure project workspace authorization policies");
+    }
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       [
@@ -637,10 +644,10 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
-      ? await projectService(db, { companyId: existing.companyId }).update(id, body)
+      ? await projectService(db, { companyId: existing.companyId, byAgent: req.actor.type === "agent" }).update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
-        const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
+        const updated = await projectService(targetDb, { companyId: existing.companyId, byAgent: req.actor.type === "agent" }).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },

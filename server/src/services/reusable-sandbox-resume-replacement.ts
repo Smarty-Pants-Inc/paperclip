@@ -1,15 +1,16 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { isUuidLike, readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
-import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { isCurrentWarmTurnBackup, verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { hasConfirmedSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
@@ -37,6 +38,27 @@ export const REUSABLE_SANDBOX_RESUME_REPLACED_REASON = "resume_failed";
 
 export type ReusableSandboxReplacementPlan = "retire" | "keep";
 
+// A failed download never retires a live owner. After its stop, distinguish a spent workspace export (fresh session)
+// from a failed second save of an already published turn (same session, no later work).
+export async function stoppedAfterRefusedWarmSave(db: Db, lease: EnvironmentLease): Promise<"spent" | "saved" | null> {
+  const { companyId, heartbeatRunId: runId, issueId, providerLeaseId } = lease;
+  if (!runId || !issueId || !providerLeaseId || !hasConfirmedSandboxStopAndRetain(lease)) return null;
+  if ((readWarmCloseOwed(lease)?.failedCloses ?? 0) > 0 && await spentExport(db, lease, runId)) return "spent";
+  const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, providerLeaseId);
+  if (!stamp || stamp.sourceProviderLeaseId !== providerLeaseId) return null;
+  const [event] = await db.select({ agentId: heartbeatRunEvents.agentId, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+      eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed"), sql`${heartbeatRunEvents.sourceEventId} is null`,
+      sql`${heartbeatRunEvents.payload}->>'providerLeaseId' = ${providerLeaseId} and ${heartbeatRunEvents.payload} ? 'refusedProviderState'`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const saved = event?.payload?.refusedProviderState as { backupId?: string; controllerBootId?: string; controllerGeneration?: number } | undefined;
+  if (!event?.agentId || !saved?.backupId || !isUuidLike(saved.backupId) || typeof saved.controllerBootId !== "string"
+    || typeof saved.controllerGeneration !== "number") return null;
+  return await isCurrentWarmTurnBackup(db, { companyId, issueId, agentId: event.agentId, runId, backupId: saved.backupId,
+    controllerBootId: saved.controllerBootId, controllerGeneration: saved.controllerGeneration, scopeDigest: stamp.sessionScopeSha256,
+    manifestSha256: stamp.manifestSha256, completedAt: new Date(stamp.completedAt), normalizedSessionId: stamp.normalizedSessionId,
+    runnerInstanceId: stamp.runnerInstanceId }) ? "saved" : null;
+}
 
 /**
  * A provider refused to start a sandbox because it is still changing state,
@@ -44,11 +66,8 @@ export type ReusableSandboxReplacementPlan = "retire" | "keep";
  * resolve it, so it is retried like a 5xx.
  */
 export function sandboxStateTransitionFailure(error: unknown): boolean {
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
-    const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
-    if (/state change in progress|\bis still [a-z_]+ at its start deadline\b|\bis still settling cancelled work\b/i.test(message)) return true;
-  }
-  return false;
+  // In-run retries and the next run's provider wait must recognize the same transitions.
+  return sandboxProviderFailureLabel(error).label === "sandbox_state_transition";
 }
 
 export const RESUME_RETRY_FIRST_DELAY_MS = 250;
@@ -230,10 +249,10 @@ export async function reusableSandboxReplacementPlan(input: {
 
 async function spentExport(db: Db, lease: EnvironmentLease, owner: string) {
   const marker = readReplaceBeforeReuseMarker(lease.metadata);
-  // Fork: the handoff only leaves the idle box alone. A late stop receipt
-  // cannot make it usable again or authorize running in its old folder.
+  // Fork: a failed opening marks its predecessor. If idle close saw the stop first, the stopped writer still owns the lease itself.
+  const stoppedWriter = owner === lease.heartbeatRunId && hasConfirmedSandboxStopAndRetain(lease);
   if (!lease.issueId || !lease.provider || !lease.providerLeaseId ||
-      marker?.runId !== lease.heartbeatRunId || marker?.predecessorRunId !== owner) return false;
+      (!stoppedWriter && (marker?.runId !== lease.heartbeatRunId || marker?.predecessorRunId !== owner))) return false;
   const exhausted = "native_workspace_sync_out_retry_exhausted";
   const [writer] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, lease.companyId),

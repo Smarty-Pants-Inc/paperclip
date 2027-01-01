@@ -3,6 +3,7 @@ import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@papercl
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeRunProjectionScope } from "../native-run-projection-notifications.js";
+import { pinnedColumn } from "../prepared-pins.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
 import { pendingNativeRunProjectionCondition, projectCommittedRun } from "./native-run-projection.js";
@@ -43,8 +44,9 @@ export function nativeRunProjectionWork(db: Db, project = projectCommittedRun,
   }
 
   function queryBranch(kind: CandidateKind, predicate: ReturnType<typeof and>, scope?: NativeRunProjectionScope, after?: string): Promise<CandidateRow[]> {
+    const pin = kind === "projection" && !after && (scope?.issueId || scope?.runId);
     return db.select({
-      id: heartbeatRuns.id,
+      id: pin ? pinnedColumn("native.run-projection", heartbeatRuns.id) : heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       issueId: nativeRunFinalizations.issueId,
       kind: sql<CandidateKind>`${kind}`,

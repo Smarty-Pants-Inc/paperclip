@@ -7,9 +7,12 @@ import { expect } from "vitest";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boardAuthService } from "../board-auth.js";
+import { findAutomaticSteeringHead } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
+import { applyOwnershipReportBackstops } from "../native-runtime/native-finalization-reconciler.js";
 import { preTurnFailure } from "../native-runtime/pre-turn-session.js";
 import { issueService } from "../issues.js";
 import { AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -128,6 +131,29 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       }
     }, 90_000);
 
+  realProcessIt("a directory Retry sees a late turn even after the replacement claims the task", async () => {
+    const { db, companyId, agentId, owner } = box.current();
+    const { issueId, runId } = await lostUpload(owner, 1, true);
+    const queued = await press("task", await openBoard(owner, true), issueId, runId);
+    box.beforeSelection = waitForDirectory;
+    await drain();
+    const scheduled = (await runs(issueId)).at(-1)!;
+    expect.soft(scheduled).toMatchObject({ retryOfRunId: queued.id, scheduledRetryReason: "agent_directory_busy",
+      contextSnapshot: { executionRetryAccounting: { agentDirectoryWaits: 1, failureRetries: 0 } } });
+    let pinAtClaim: unknown;
+    box.afterClaim = async id => {
+      if (id !== scheduled.id) return;
+      box.afterClaim = undefined;
+      pinAtClaim = (await runs(issueId)).find(run => run.id === id)?.contextSnapshot?.preTurnRetrySession;
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.accepted",
+        stream: "provider", level: "info", message: "The earlier opening was accepted." });
+    };
+    await promote(issueId);
+    expect.soft(pinAtClaim).toMatchObject({ receivingRunId: scheduled.id, failedStartId: runId, personRetry: true });
+    expect((await runs(issueId)).at(-1)).toMatchObject({ id: scheduled.id, status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    expect(await opens()).toHaveLength(1);
+  }, 90_000);
+
   realProcessIt.each([...box.common, ...box.taskControls].map(cause => ({ route: "task", cause })))(
     "the $route continuation after $cause respects the current conversation", box.checkContinuation, 60_000);
 
@@ -230,7 +256,9 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     }
   }, 60_000);
 
-  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer", "B before failure"].map(order => ({ route, order }))))(
+  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B before claim", "B after claim", "B with wake", "B answer", "B before failure"].map(order => ({ route, order })))
+    // A run-detail Retry names its failed run, so B's message waits for its own run (the case below).
+    .filter(({ route, order }) => route === "task" || order !== "B then A"))(
     "a queued manual $route Retry checks the authors on its shared account: $order", async ({ route, order }) => {
     const { db, companyId, agentId, owner, commenter, grantId, heartbeat } = box.current();
     const text = "Check the cedar ledger.";
@@ -244,10 +272,21 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     const queued = (await runs(issueId)).at(-1)!;
     expect(queued.status).toBe("queued");
     box.checkRetryWriter(queued, prior);
-    if (order === "B after claim") {
-      box.afterClaim = async id => {
-        if (id === queued.id) await issueService(db).addComment(issueId, text, { userId: commenter }, { authorType: "user" });
+    let later: string | undefined;
+    const separate = order === "B before claim" || order === "B after claim" || order === "B with wake";
+    if (separate) {
+      const write = async () => {
+        later = (await issueService(db).addComment(issueId, text, { userId: commenter }, { authorType: "user" })).id;
+        if (order !== "B with wake") return; // Crash after comment commit, before the wake.
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: commenter, payload: { issueId, commentId: later, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, commentId: later, wakeCommentId: later, source: "issue.comment", wakeReason: "issue_commented" } });
+        const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const [active] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id));
+        expect(await findAutomaticSteeringHead(db, task!, active!, false)).toBeNull();
       };
+      if (order === "B before claim") await write();
+      else box.afterClaim = async id => { if (id === queued.id) await write(); };
     } else if (order === "B answer") {
       const cards = (await import("../issue-thread-interactions.js")).issueThreadInteractionService(db);
       const issue = { companyId, id: issueId };
@@ -270,18 +309,63 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     }
     await release();
     await drain();
-    const next = (await runs(issueId)).at(-1)!;
+    const next = (await runs(issueId)).find(run => run.id === queued.id)!;
     expect(next).toMatchObject({ id: queued.id, status: "succeeded", responsibleUserId: owner,
       contextSnapshot: { aiConnection: { grantId } } });
+    let receiver = queued.id;
+    if (separate) {
+      expect(later).toBeTruthy();
+      // Run the missing-wake repair past its grace, twice. Only B's run should receive B's text.
+      for (const pass of [1, 2]) {
+        const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), now: new Date(Date.now() + pass * 31_000) });
+        await applyOwnershipReportBackstops(db, report);
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+        await drain();
+      }
+      const own = (await runs(issueId)).at(-1)!;
+      expect(own).toMatchObject({ status: "succeeded", responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [later],
+        aiConnection: { grantId, sessionIdentity: expect.stringContaining(`${grantId}:${commenter}:`) } } });
+      receiver = own.id;
+    }
     if (order !== "B answer") {
       const submissions = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
         sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
-      expect(submissions).toEqual([{ run: queued.id }]);
+      expect(submissions).toEqual([{ run: receiver }]);
     }
     // An unqueued note predating the first loss is ordinary task history.
     const keep = order === "A only" || order === "B before failure";
     expect(next.nativeSessionId === prior.nativeSessionId).toBe(keep);
-    expect((await opens()).slice(1)).toEqual([`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+    expect((await opens()).slice(1)).toEqual([`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`,
+      ...(later ? [`thread/resume:thread-${next.nativeSessionId}`] : [])]);
+  }, 60_000);
+
+  realProcessIt("another person's message waits behind a queued detail Retry and starts a run of its own", async () => {
+    const { db, companyId, agentId, owner, commenter } = box.current();
+    const { issueId, runId } = await lostUpload(owner, 1, true);
+    const browser = await openBoard(owner, true), release = await occupySlot();
+    await browser.post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual",
+      reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, idempotencyKey: randomUUID() }).expect(202);
+    const queued = (await runs(issueId)).at(-1)!;
+    const { token } = await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: commenter, name: "Comment" });
+    const text = "Check the cedar ledger.";
+    const theirs = await request.agent(box.api!).set("Origin", "http://127.0.0.1:3100").set("Authorization", `Bearer ${token}`)
+      .post(`/api/issues/${issueId}/comments`).send({ body: text }).expect(201);
+    await waitForCondition("the message waits for its own run", async () => (await taskWakes(issueId))
+      .some(w => w.payload?.commentId === theirs.body.id && w.status === "deferred_issue_execution"));
+    const own = await browser.post(`/api/issues/${issueId}/comments`).send({ body: "Check the pine ledger too." }).expect(201);
+    await waitForCondition("the Retry's own person joins it", async () => (await taskWakes(issueId))
+      .some(w => w.payload?.commentId === own.body.id && w.runId === queued.id));
+    await release();
+    await waitForCondition("the message's own run ends", async () => {
+      await drain();
+      return (await runs(issueId)).some(run => run.contextSnapshot?.wakeCommentId === theirs.body.id && run.status === "succeeded");
+    });
+    const all = await runs(issueId), last = all.at(-1)!;
+    expect(all.find(run => run.id === queued.id)).toMatchObject({ status: "succeeded", responsibleUserId: owner });
+    expect(last).toMatchObject({ responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [theirs.body.id] } });
+    expect(await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`))).toEqual([{ run: last.id }]);
   }, 60_000);
 });

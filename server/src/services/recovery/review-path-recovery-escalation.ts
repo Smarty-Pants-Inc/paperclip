@@ -19,6 +19,7 @@ import {
 } from "./review-path-recovery.js";
 import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 import { hasUnconsumedIssueMonitorPath } from "./issue-graph-liveness.js";
+import { companyDefersStranding } from "./pause-hold-guard.js";
 import { findLatestHeartbeatRunIdForIssue } from "../heartbeat-run-issue-lookup.js";
 
 /** A spent repair wake must leave an operator action, never another automatic wake. */
@@ -64,6 +65,7 @@ export async function escalateExhaustedIssueReviewPathRecovery(
 
     const latestRunId = await findLatestHeartbeatRunIdForIssue(tx, run.companyId, issueId);
     if (latestRunId !== run.id || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return null;
+    if (await companyDefersStranding(tx, issue)) return null;
 
     const consumedPathRef = reviewPathConsumedRefFromRun({
       runId: run.id, issueId, contextSnapshot: run.contextSnapshot,

@@ -1018,6 +1018,11 @@ describe("automatic scheduled retry", () => {
       paused: false, approval: false }, now)).toMatchObject({ state: "failed", canRetry: true });
   });
 
+  it.each(["pi_tool_call_limit_reached", "max_turns_continuation"])("keeps a planned %s continuation working however long it waited for a place", scheduledRetryReason => {
+    expect(projectTaskInterruption(issue, { run: { ...scheduled, scheduledRetryReason, scheduledRetryAt: new Date(now - 90 * 60_000) }, agent,
+      paused: false, approval: false }, now)).toMatchObject({ state: "working", canRetry: false });
+  });
+
   it("offers Retry once the scheduled retries are exhausted", () => {
     expect(projectTaskInterruption(issue, { run: { ...scheduled, status: "failed", errorCode: "transient_failure_retry_exhausted",
       scheduledRetryAt: new Date(now - 60_000) }, agent, paused: false, approval: false }, now))

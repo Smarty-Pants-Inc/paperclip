@@ -29,11 +29,13 @@ import {
   userSecretDeclarations,
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { conflict } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
+import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
 import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import {
@@ -50,6 +52,14 @@ type GrantInput = {
   permissionKey: PermissionKey;
   scope?: Record<string, unknown> | null;
 };
+
+// Only the named, instance-admin grant route may assign this permission. Company grant replacements
+// can neither create it nor remove it as a side effect of saving unrelated permissions.
+function assertCompanyGrants(grants: Pick<GrantInput, "permissionKey">[]) {
+  if (grants.some(grant => grant.permissionKey === "run_slots:manage")) {
+    throw forbidden("Use the individual agent permission grant route to delegate instance run slots");
+  }
+}
 
 type MemberArchiveInput = {
   reassignment?: {
@@ -529,6 +539,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(grants);
     await assertInboxReadGrantScopes(db, companyId, grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
@@ -543,6 +554,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, found.principalType),
             eq(principalPermissionGrants.principalId, found.principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (grants.length > 0) {
@@ -581,6 +593,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(data.grants);
     await assertInboxReadGrantScopes(db, companyId, data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
@@ -666,6 +679,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, existing.principalType),
             eq(principalPermissionGrants.principalId, existing.principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (data.grants.length > 0) {
@@ -815,6 +829,14 @@ export function accessService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, companyId);
+      if (assignmentPatch.assigneeAgentId) {
+        const moving = await tx.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
+          assigneeAdapterOverrides: issues.assigneeAdapterOverrides }).from(issues).where(assignedOpenIssueWhere).for("update");
+        for (const task of moving) {
+          const patch = await settingsForNewHolder(tx, { task, agentId: assignmentPatch.assigneeAgentId, actor: {} });
+          if (Object.keys(patch).length > 0) await tx.update(issues).set(patch).where(eq(issues.id, task.id));
+        }
+      }
       const resetInProgress = await tx
         .update(issues)
         .set({
@@ -1085,6 +1107,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(grants);
     await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
       await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
@@ -1095,6 +1118,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, principalType),
             eq(principalPermissionGrants.principalId, principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (grants.length === 0) return;
@@ -1175,6 +1199,7 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
     scope?: Record<string, unknown> | null,
   ) {
+    assertCompanyGrants([{ permissionKey }]);
     if (!enabled) {
       await db
         .delete(principalPermissionGrants)
@@ -1311,7 +1336,7 @@ export function accessService(db: Db) {
       if (existing.principalType === "user" && existing.status !== nextStatus) {
         await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
       }
-      return tx
+      const updated = await tx
         .update(companyMemberships)
         .set({
           membershipRole: nextMembershipRole,
@@ -1321,9 +1346,66 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      const roleRank: Record<string, number> = { viewer: 1, operator: 2, admin: 3, owner: 4 };
+      const orderedRoles = ["viewer", "operator", "admin", "owner"] as const;
+      const prevRole = normalizeHumanRole(existing.membershipRole, "operator");
+      const nextRole = normalizeHumanRole(nextMembershipRole, "operator");
+      if (
+        existing.principalType === "user" &&
+        data.membershipRole !== undefined &&
+        roleRank[nextRole]! < roleRank[prevRole]!
+      ) {
+        const nextAllowedKeys = new Set(grantsForHumanRole(nextRole).map((grant) => grant.permissionKey));
+        if (nextRole === "viewer") {
+          const viewerKeys = [...nextAllowedKeys];
+          await tx
+            .delete(principalPermissionGrants)
+            .where(
+              viewerKeys.length === 0
+                ? and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                  )
+                : and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                    notInArray(principalPermissionGrants.permissionKey, viewerKeys),
+                  ),
+            );
+        } else {
+          const revokedHigherRoleKeys = Array.from(
+            new Set(
+              orderedRoles
+                .filter((role) => roleRank[role]! > roleRank[nextRole]!)
+                .flatMap((role) => grantsForHumanRole(role).map((grant) => grant.permissionKey))
+                .filter((key) => !nextAllowedKeys.has(key)),
+            ),
+          );
+          if (revokedHigherRoleKeys.length > 0) {
+            await tx
+              .delete(principalPermissionGrants)
+              .where(
+                and(
+                  eq(principalPermissionGrants.companyId, companyId),
+                  eq(principalPermissionGrants.principalType, existing.principalType),
+                  eq(principalPermissionGrants.principalId, existing.principalId),
+                  inArray(principalPermissionGrants.permissionKey, revokedHigherRoleKeys),
+                ),
+              );
+          }
+        }
+      }
+      return updated;
     });
     if (result) {
       invalidateMembershipReadCache(db, {
+        companyId,
+        principalType: result.principalType as PrincipalType,
+        principalId: result.principalId,
+      });
+      invalidatePermissionGrantReadCache(db, {
         companyId,
         principalType: result.principalType as PrincipalType,
         principalId: result.principalId,

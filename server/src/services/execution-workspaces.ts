@@ -13,12 +13,14 @@ import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@pap
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { pluginWorkspaceReservationHasUsers } from "./plugin-workspace-reservations.js";
-import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
+import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock, type LifecycleLockBounds } from "./execution-workspace-lifecycle-lock.js";
+import { ScanMovedError } from "./instance-scan-lease.js";
+import { reachedTransactionLimit } from "./transaction-limits.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
-import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { IsolatedRepositorySourceBusy, workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
@@ -50,7 +52,7 @@ import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSq
 import type { SQL } from "drizzle-orm";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, TERMINAL_WORKSPACE_RETRY_MS, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
+import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, TERMINAL_WORKSPACE_RETRY_MS, type ScanPageGuard, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
   TERMINAL_WORKSPACE_RETRY_KEY, type TerminalWorkspaceFailure,
@@ -319,7 +321,7 @@ function preserveWorkspaceMetadataForPatch(
       if (patch[key] !== undefined && patch[key] !== current[key]) throw conflict("Remote workspace coordinates belong to its sandbox storage");
     }
   }
-  const remoteAuthorityKeys = ["remoteWorkspace", "remoteWorkspaceSnapshotRepositories", "lifecycleGeneration", "reopenPendingConsumption", "reopenPendingConsumptionSince", "remoteWorkspaceMigration", "remoteWorkspaceRecoverySourceRunIds", "remoteWorkspaceRecoveredFiles", "legacyWorkspaceRecoveryMigration"] as const;
+  const remoteAuthorityKeys = ["remoteWorkspace", "remoteWorkspaceSnapshotRepositories", "lifecycleGeneration", "reopenPendingConsumption", "reopenPendingConsumptionSince", "remoteWorkspaceMigration", "remoteWorkspaceRecoverySourceRunIds", "remoteWorkspaceRecoveredFiles", "legacyWorkspaceRecoveryMigration", "remoteWorkspaceAbandonedEpochs", "remoteWorkspaceInitialRecipe"] as const;
   if (patch.metadata !== undefined && remoteAuthorityKeys.some(key => current.metadata?.[key] !== undefined || patch.metadata?.[key] !== undefined)) {
     nextPatch.metadata = { ...patch.metadata };
     for (const key of remoteAuthorityKeys) {
@@ -2617,6 +2619,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     onSkip: () => T;
     skipLog?: { event: string; message: string };
     sweepOwned?: boolean;
+    lockBounds?: LifecycleLockBounds;
     write: (context: { tx: DbTransaction; fresh: FenceableWorkspaceRow }) => Promise<T>;
   }): Promise<T> {
     return withExecutionWorkspaceLifecycleLock(db, input.workspaceId, async (tx) => {
@@ -2651,7 +2654,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
       if (!input.sweepOwned) await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.workspaceId}`));
       return input.write({ tx, fresh });
-    });
+    }, input.lockBounds);
   }
 
   // Clear the reopen-pending flag through the lifecycle gateway. Every caller
@@ -2669,12 +2672,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // snapshot.
   async function clearReopenPendingConsumptionUnderLock(
     workspaceId: string,
-    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; sweepOwned?: boolean },
+    options: { expectedGeneration: number; requireStaleSinceBefore?: Date; sweepOwned?: boolean;
+      scanGuard?: ScanPageGuard; lockBounds?: LifecycleLockBounds },
   ): Promise<boolean> {
     return fenceLifecycleGenerationWrite<boolean>({
       workspaceId,
       expectedGeneration: options.expectedGeneration,
       sweepOwned: options.sweepOwned,
+      lockBounds: options.lockBounds,
       isWriteTarget: (fresh) => {
         if (!metadataHasReopenPendingConsumption(fresh.metadata)) return false;
         if (options.requireStaleSinceBefore) {
@@ -2689,16 +2694,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       },
       onSkip: () => false,
       write: async ({ tx, fresh }) => {
-        await tx
+        const changed = await tx
           .update(executionWorkspaces)
           .set({
             metadata: clearMetadataReopenPendingConsumption(fresh.metadata),
             updatedAt: new Date(),
           })
-          .where(eq(executionWorkspaces.id, workspaceId));
-        return true;
+          .where(eq(executionWorkspaces.id, workspaceId))
+          .returning({ id: executionWorkspaces.id });
+        if (changed.length > 0) await options.scanGuard?.confirm(tx);
+        return changed.length > 0;
       },
-    });
+    }).catch(error => { if (error instanceof ScanMovedError) return false; throw error; });
   }
 
   // Re-stamp the reopen-pending timestamp for a workspace whose consuming request
@@ -3892,7 +3899,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // `compact: false` skips workspace compaction and compaction-trash deletion
     // for this sweep only. Pending compactions keep their deadlines, so a later
     // sweep runs them.
-    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
+    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets;
+      scanGuard?: ScanPageGuard; lockBounds?: LifecycleLockBounds } = {}) => {
       // Skip this sweep while another sweep runs. A concurrent sweep would share
       // the cursor and the boundary and could corrupt the rotation state. A
       // skipped tick is safe: the next tick runs the sweep with intact state.
@@ -4039,6 +4047,15 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         delete metadata[TERMINAL_WORKSPACE_HOLD_KEY];
         return { ...target, metadata };
       };
+      // Somebody else is working on this one, or PostgreSQL ended the write while this process was held up. Nothing
+      // of it was saved. Give it a date of its own, so that the workspaces after it don't wait for it.
+      const deferBusyWorkspace = (workspaceId: string, error: unknown) => {
+        if (signal?.aborted || !options.lockBounds
+          || !(error instanceof IsolatedRepositorySourceBusy || reachedTransactionLimit(error))) throw error;
+        result.skippedBackoff += 1;
+        terminalWorkspaceDeadlines.set(workspaceId, now().getTime() + TERMINAL_WORKSPACE_RETRY_MS);
+        logger.info({ err: error, executionWorkspaceId: workspaceId }, "workspace is busy; the sweep comes back to it");
+      };
       const backOffTerminalWorkspace = async (snapshot: ExecutionWorkspaceRow, failure: TerminalWorkspaceFailure) => {
         const [target] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, snapshot.id));
         if (!target) return;
@@ -4089,6 +4106,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
 
       for (const candidate of candidates) {
         signal?.throwIfAborted();
+        // Page reads can straddle an entire handoff. Don't start another item
+        // with an obsolete snapshot; the new owner rebuilds from page one.
+        if (options.scanGuard && !options.scanGuard.current()) return result;
         let workspace = await releaseEndedTerminalHold(candidate.workspace);
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
@@ -4210,11 +4230,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const expirationTree = usingIssueIds ? issueTree.filter(issue => usingIssueIds.has(issue.id)) : issueTree;
         if (!sourceIssue || expirationTree.some(issue => !TERMINAL_ISSUE_STATUSES.has(issue.status))) {
           if (reopenPending) {
-            await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
+            try { await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true, scanGuard: options.scanGuard, lockBounds: options.lockBounds,
               expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
                 workspace.metadata as Record<string, unknown> | null,
               ),
-            });
+            }); } catch (error) { deferBusyWorkspace(workspace.id, error); continue; }
           }
           const idleMs = opts.gitRestorePoints?.idleMs;
           const pendingExpiration = opts.gitCacheExpirationEnabled && workspace.providerType !== "plugin" && !remoteWorkspace && hasPendingGitExpiration(workspace);
@@ -4484,11 +4504,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             // a later terminal cycle can archive the workspace again. Pass the
             // generation from this snapshot, so the clear skips a newer reopen that
             // raised the generation and installed its own fence after this read.
-            await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
+            try { await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true, scanGuard: options.scanGuard, lockBounds: options.lockBounds,
               expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
                 workspace.metadata as Record<string, unknown> | null,
               ),
-            });
+            }); } catch (error) { deferBusyWorkspace(workspace.id, error); continue; }
           }
           result.skippedNonTerminalTree += 1;
           continue;
@@ -4571,12 +4591,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           // the rebuilt worktree. Pass this snapshot's generation and re-confirm
           // staleness against the fresh row under the lock, so a newer reopen that
           // raised the generation or refreshed the timestamp keeps its live fence.
-          const cleared = await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true,
+          let cleared: boolean;
+          try { cleared = await clearReopenPendingConsumptionUnderLock(workspace.id, { sweepOwned: true, scanGuard: options.scanGuard, lockBounds: options.lockBounds,
             expectedGeneration: readExecutionWorkspaceLifecycleGeneration(
               workspace.metadata as Record<string, unknown> | null,
             ),
             requireStaleSinceBefore: staleBefore,
-          });
+          }); } catch (error) { deferBusyWorkspace(workspace.id, error); continue; }
           if (cleared) {
             result.clearedStaleReopenPending += 1;
             logger.info(
@@ -4626,8 +4647,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // checks and the archive write. The archive statement re-checks the
         // status, the terminal predicates, and the reopen-pending flag under the
         // lock, so it never archives a workspace that a reopen just restored.
-        const archived = await withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
-          return tx
+        let archived: ExecutionWorkspaceRow | null;
+        try { archived = await withExecutionWorkspaceLifecycleLock(db, workspace.id, async (tx) => {
+          const row = await tx
             .update(executionWorkspaces)
             .set({
               status: "archived",
@@ -4711,7 +4733,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             ))
             .returning()
             .then((rows) => rows[0] ?? null);
-        });
+          if (row) await options.scanGuard?.confirm(tx);
+          return row;
+        }, options.lockBounds); }
+        catch (error) {
+          if (!(error instanceof ScanMovedError)) { deferBusyWorkspace(workspace.id, error); continue; }
+          archived = null;
+        }
         if (!archived) {
           result.skippedRace += 1;
           continue;
@@ -4783,6 +4811,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
     },
 
+    // A previous holder may have swept past rows this boot never saw.
+    // The first page also rebuilds the in-memory deadlines and high-water mark.
+    restartTerminalWorkspaceRotation: () => {
+      terminalSweepCursor = null;
+      terminalInspections.clear();
+    },
     hasTerminalWorkspaceSweepContinuation: () => terminalSweepCursor !== null || terminalSweepRescanRequested,
 
     terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>, options: { targeted?: boolean } = {}) => {
@@ -6061,9 +6095,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         let cleared = 0;
         const updatedAt = new Date();
         for (const row of rows) {
-          const metadata = (row.metadata as Record<string, unknown> | null) ?? null;
-          const config = readExecutionWorkspaceConfig(metadata);
-          if (config?.environmentId !== environmentId) continue;
+          if (readExecutionWorkspaceConfig(row.metadata as Record<string, unknown> | null)?.environmentId !== environmentId) continue;
+          // Fork: the whole record is written back, and a start may have changed it since the list was read.
+          const [current] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, row.id)).for("no key update");
+          const metadata = (current?.metadata as Record<string, unknown> | null) ?? null;
+          if (readExecutionWorkspaceConfig(metadata)?.environmentId !== environmentId) continue;
 
           await tx
             .update(executionWorkspaces)

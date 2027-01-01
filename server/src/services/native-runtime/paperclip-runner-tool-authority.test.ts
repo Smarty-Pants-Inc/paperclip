@@ -1999,7 +1999,8 @@ describe("PaperclipRunnerToolAuthority", () => {
       .set({
         status: "accepted",
         resolvedByUserId: "test-user",
-        resolvedAt: new Date(),
+        // Long enough ago that no start is still to bring it: nothing here writes the wake that names it.
+        resolvedAt: new Date(Date.now() - 60_000),
         result: { outcome: "accepted" } as never,
       })
       .where(
