@@ -1,4 +1,4 @@
-import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceConnectorProfileId, type AiSignInRemoval, type ManagedGoogleAccessRemoval, type ToolConnection } from "@paperclipai/shared";
+import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceConnectorProfileId, isGoogleWorkspaceSourceTemplateKey, type AiSignInRemoval, type ManagedGoogleAccessRemoval, type ToolConnection } from "@paperclipai/shared";
 import type { ToastAction, ToastInput, ToastTone } from "../../context/ToastContext";
 
 export const GOOGLE_THIRD_PARTY_ACCESS_URL = "https://myaccount.google.com/connections";
@@ -99,11 +99,22 @@ export function removalEndsGoogleAccess(
   applicationMetadata?: unknown,
 ): boolean {
   if (connection?.authKind !== "oauth" || connection.connectionPurpose === "ai") return false;
-  const { strategy, connectorProfile } = (connection.config?.oauth ?? {}) as Record<string, unknown>;
+  const oauth = (connection.config?.oauth ?? {}) as Record<string, unknown>;
+  const { strategy, connectorProfile } = oauth;
   if (strategy === "paperclip_cloud_connector" || strategy === "paperclip_id_connector") {
     return typeof connectorProfile === "string" && isGoogleWorkspaceConnectorProfileId(connectorProfile);
   }
-  return isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig, applicationMetadata);
+  const provider = typeof oauth.provider === "string" ? oauth.provider.trim() : "";
+  return isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig, applicationMetadata)
+    || provider.toLowerCase() === "google"
+    || isGoogleWorkspaceSourceTemplateKey(provider)
+    || ["tokenUrl", "authorizationUrl", "issuer", "revocationUrl", "metadataUrl"].some((field) => isGoogleSignInAddress(oauth[field]));
+}
+
+/** The addresses by which the server knows a Google sign-in (`resolveGoogleConnectionRevocationTarget`). */
+function isGoogleSignInAddress(value: unknown): boolean {
+  if (typeof value !== "string" || !URL.canParse(value)) return false;
+  return ["oauth2.googleapis.com", "accounts.google.com"].includes(new URL(value).hostname.toLowerCase());
 }
 
 export function connectionRemovalToast(input: {

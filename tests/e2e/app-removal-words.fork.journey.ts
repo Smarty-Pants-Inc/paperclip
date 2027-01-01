@@ -86,4 +86,37 @@ for (const [device, viewport] of [["computer", { width: 1280, height: 900 }], ["
       await app.close();
     }
   });
+
+  test(`on a ${device}, Disconnect asks for no key that was never entered, and a Google sign-in, which ends with the app, has no such sentence`, async ({ page, request }) => {
+    await page.setViewportSize(viewport);
+    const app = await startApp();
+    try {
+      const company = await json(await request.post("/api/companies", { data: { name: `Disconnect words ${device} ${Date.now()}` } }));
+      for (const [auth, words] of [
+        ["none", "Agents lose access immediately. Other connections are unaffected. Actions already sent to the provider may still complete. You can connect it again later."],
+        ["bearer", "Agents lose access immediately. A key or sign-in from Executor can still work there until you change or end it at Executor. Other connections are unaffected. Actions already sent to the provider may still complete. To connect it again later, sign in or enter a key again."],
+      ] as const) {
+        const connected = await json(await request.post(`/api/companies/${company.id}/tools/apps/connect`, {
+          data: { galleryKey: "executor", connectionMethodKey: "mcp", name: `Executor ${auth}`, link: `${app.url}?app=executor-${auth}`, authMode: auth, ...(auth === "bearer" ? { credentialValues: { "credentials.authorization": "synthetic-key-of-executor" } } : {}) },
+        }));
+        await json(await request.post(`/api/companies/${company.id}/tools/apps/${connected.connectionId}/finish`, {
+          data: { enabledCatalogEntryIds: connected.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents" },
+        }));
+        await page.goto(`/${company.issuePrefix}/apps/${connected.connectionId}/permissions`);
+        await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+        await expect(page.getByRole("alertdialog").getByText(/^Agents lose access/)).toHaveText(words);
+      }
+
+      // Saved as somebody's own sign-in client for Google, without a template that says so.
+      const google = await json(await request.post(`/api/companies/${company.id}/tools/connections`, {
+        data: { name: "Team Drive", transport: "mcp_remote", authKind: "oauth", status: "active", enabled: true,
+          config: { url: `${app.url}?app=drive`, oauth: { provider: "custom", tokenUrl: "https://oauth2.googleapis.com/token" } } },
+      }));
+      await page.goto(`/${company.issuePrefix}/apps/${google.id}/advanced`);
+      await page.getByRole("button", { name: "Danger zone" }).click();
+      await expect(page.getByText(/^Agents lose access immediately\./)).toHaveText("Agents lose access immediately. To connect it again later, sign in or enter a key again.");
+    } finally {
+      await app.close();
+    }
+  });
 }
