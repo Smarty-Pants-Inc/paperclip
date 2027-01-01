@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
@@ -25,10 +25,17 @@ import { reconcileRetainedWorkspaces, recoverRetainedWorkspace } from "./workspa
 import { verifiedWorkspaceRepairReceipt, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
+/** Runs something around the real booking, at the moment the recovery reaches it. */
+const booking = vi.hoisted(() => ({ around: null as null | ((book: (connection: typeof db) => Promise<unknown>) => Promise<unknown>) }));
+vi.mock("./workspace-recovery-saved-stop.js", async importOriginal => {
+  const real = await importOriginal<typeof import("./workspace-recovery-saved-stop.js")>();
+  return { ...real, bookSavedStop: (...[connection, ...rest]: Parameters<typeof real.bookSavedStop>) =>
+    booking.around ? booking.around(other => real.bookSavedStop(other, ...rest)) : real.bookSavedStop(connection, ...rest) };
+});
 
 describe("a saved remote workspace waiting only for its stop", () => {
   useWorkspaceRecoveryFixture(targets);
-  afterEach(() => { vi.useRealTimers(); });
+  afterEach(() => { vi.useRealTimers(); booking.around = null; });
 
   async function scene(proveExit = true) {
     const f = await acceptedRemoteExport();
@@ -247,4 +254,40 @@ describe("a saved remote workspace waiting only for its stop", () => {
       expect(f.runtime.resumeRunLease).toHaveBeenCalledOnce();
     } finally { await successor.$client.end(); }
   }, 30_000);
+
+  // The sweeps of ended runs lock the task and then its run. The booking has to come in the same order, or PostgreSQL
+  // ends one of the two. Whose deadlock detector wakes first is chance in real work: here each side has its turn.
+  it.each(["booking", "sweep"] as const)("books the stop beside a sweep that holds the task and asks for the run, the %s's detector first", async first => {
+    const f = await scene();
+    const patience = (side: typeof first) => sql.raw(`set local deadlock_timeout = '${side === first ? "1s" : "30s"}'`);
+    let sweep!: Promise<unknown>, booked: unknown;
+    booking.around = async book => {
+      let holdsTask!: () => void;
+      const held = new Promise<void>(resolve => { holdsTask = resolve; });
+      sweep = db.transaction(async tx => {
+        await tx.execute(patience("sweep"));
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+        const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        holdsTask();
+        await waitForReal(async () => expect(await db.execute(
+          sql`select pid from pg_stat_activity where ${self!.pid} = any(pg_blocking_pids(pid))`)).toHaveLength(1), { timeout: 20_000 });
+        return tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)).for("update");
+      }).catch((error: unknown) => error);
+      await held;
+      const patient = { transaction: (write: (tx: typeof db) => Promise<unknown>) => db.transaction(async tx => {
+        await tx.execute(patience("booking"));
+        return write(tx as unknown as typeof db);
+      }) } as unknown as typeof db;
+      return booked = await book(patient).catch((error: unknown) => { booked = error; throw error; });
+    };
+    await f.start();
+    expect.soft(await sweep).toEqual([{ id: f.runId }]);
+    expect.soft(booked).toMatchObject({ next: { state: "awaiting_evidence" } });
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", attempts: 1, retriesUsed: 0 });
+    vi.setSystemTime(f.now + 17_000);
+    await f.confirm();
+    await f.pass();
+    expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
+    expect(f.downloads).toHaveLength(1);
+  }, 60_000);
 });

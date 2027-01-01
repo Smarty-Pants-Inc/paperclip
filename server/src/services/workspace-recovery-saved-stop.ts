@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import type { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
@@ -55,6 +55,10 @@ export async function bookSavedStop(db: Db, input: WorkspaceRecoverySourceIdenti
   });
   const until = Math.min(wait.deadlineAt!, now + 5 * 60_000);
   return writeEnvironmentCleanup(db, async tx => {
+    // Task before run, as the sweeps that settle ended runs lock them. The foreign keys of the
+    // operation below lock the run first, and the two sides would wait for each other.
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("key share");
     const operationId = await recordRemoteRecovery(tx, input, source, capture);
     const next: SystemRecoveryState = { ...wait, phase: "reconcile_effects", state: "awaiting_evidence",
       nextAttemptAt: until, deadlineAt: until, savedStop: { leaseId: lease.id, requestId: intent.requestId, operationId, proof },
