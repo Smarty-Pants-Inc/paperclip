@@ -7,8 +7,8 @@ name: Fix-line CI
 # hosted-runner plan that always selects the full suite (no diff base, no test
 # selection), so each commit that lands on fix-line is judged by the same checks
 # a pull request sees. Re-sync the jobs from upstream when pr-trusted.yml
-# changes, but keep the fork-specific parts: the gate job below, the two hosted
-# fan-out limits of 30 (general tests and the Runner checks; upstream bounds each
+# changes, but keep the fork-specific parts: the gate job below, the three hosted
+# fan-out limits of 30 (general tests, Runner checks and e2e; upstream bounds each
 # matrix at 4), the eighteen native server lanes with their hosted limit of 120
 # minutes, and the memory settings of the server builds in Build and Canary Dry Run.
 on:
@@ -1151,7 +1151,7 @@ jobs:
   verify:
     name: verify
     if: ${{ always() }}
-    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, verify_serialized_server, canary_dry_run, verify_runner_e2e_support]
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, verify_serialized_server, canary_scope, canary_dry_run, verify_runner_e2e_support]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
@@ -1173,7 +1173,9 @@ jobs:
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
           for (const job of ["typecheck_release_registry","general_tests","verify_paperclip_runner","build","docker_context_integrity","sandbox_provider_tests","verify_serialized_server","canary_dry_run","verify_runner_e2e_support"]) {
             if (plan) assert.equal(typeof plan.jobs[job]?.run, 'boolean', 'Missing suite decision: ' + job);
-            const selected = process.env.FULL_CI === 'true' && (!plan || plan.jobs[job].run);
+            const skipCanary = job === 'canary_dry_run' && results.canary_scope.result === 'success' &&
+              results.canary_scope.outputs.skip === 'true';
+            const selected = process.env.FULL_CI === 'true' && (!plan || plan.jobs[job].run) && !skipCanary;
             assert.equal(results[job].result, selected ? 'success' : 'skipped', job);
           }
           NODE
@@ -1849,10 +1851,44 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Compare the tested merge tree with its first parent. An unavailable or
+  # empty diff never grants a skip. Keep this off the other jobs' path.
+  canary_scope:
+    name: Check release inputs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      skip: ${{ steps.diff.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        continue-on-error: true
+        id: checkout
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        if: steps.checkout.outcome == 'success'
+        shell: bash
+        run: |
+          # Count removals too, including the old path of a renamed manifest.
+          git rev-parse --verify HEAD^2 >/dev/null || exit 0
+          git diff --quiet HEAD^1 HEAD || status=$?
+          [[ "${status:-0}" == 1 ]] || exit 0
+          if git diff --quiet --no-renames HEAD^1 HEAD -- 'scripts/release*' \
+              '.github/workflows/*release*' '.github/workflows/*canary*' \
+              ':(glob)**/package.json' ':(glob)**/pnpm-lock.yaml'; then
+            echo "No release inputs changed; skipping Canary Dry Run."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   canary_dry_run:
     name: Canary Dry Run
-    needs: [gate]
-    if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.canary_dry_run.run) }}
+    needs: [gate, canary_scope]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' &&
+      (needs.canary_scope.result != 'success' || needs.canary_scope.outputs.skip != 'true') &&
+      (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.canary_dry_run.run)
     runs-on: ${{ needs.gate.outputs.runner }}
     timeout-minutes: 20
 
@@ -2087,19 +2123,20 @@ jobs:
           retention-days: 14
 
   e2e_shards:
-    name: e2e shard (${{ matrix.shard_label }})
+    name: e2e shard (${{ matrix.shard }}/16)
     needs: [gate]
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 4 || 256 }}
-      matrix: ${{ fromJSON(needs.gate.outputs.plan != '' && toJSON((needs.gate.outputs.runner == 'ubuntu-latest' && fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.hosted_matrix) || fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.matrix) || (needs.gate.outputs.runner == 'ubuntu-latest' && '{"include":[{"shard_index":0,"shard_count":5,"shard_label":"1/5","task":"ci:e2e"},{"shard_index":1,"shard_count":5,"shard_label":"2/5","task":"ci:e2e"},{"shard_index":2,"shard_count":5,"shard_label":"3/5","task":"ci:e2e"},{"shard_index":3,"shard_count":5,"shard_label":"4/5","task":"ci:e2e"},{"shard_index":4,"shard_count":5,"shard_label":"5/5","task":"ci:e2e"}]}' || '{"include":[{"shard_index":0,"shard_count":16,"shard_label":"1/16","task":"ci:e2e"},{"shard_index":1,"shard_count":16,"shard_label":"2/16","task":"ci:e2e"},{"shard_index":2,"shard_count":16,"shard_label":"3/16","task":"ci:e2e"},{"shard_index":3,"shard_count":16,"shard_label":"4/16","task":"ci:e2e"},{"shard_index":4,"shard_count":16,"shard_label":"5/16","task":"ci:e2e"},{"shard_index":5,"shard_count":16,"shard_label":"6/16","task":"ci:e2e"},{"shard_index":6,"shard_count":16,"shard_label":"7/16","task":"ci:e2e"},{"shard_index":7,"shard_count":16,"shard_label":"8/16","task":"ci:e2e"},{"shard_index":8,"shard_count":16,"shard_label":"9/16","task":"ci:e2e"},{"shard_index":9,"shard_count":16,"shard_label":"10/16","task":"ci:e2e"},{"shard_index":10,"shard_count":16,"shard_label":"11/16","task":"ci:e2e"},{"shard_index":11,"shard_count":16,"shard_label":"12/16","task":"ci:e2e"},{"shard_index":12,"shard_count":16,"shard_label":"13/16","task":"ci:e2e"},{"shard_index":13,"shard_count":16,"shard_label":"14/16","task":"ci:e2e"},{"shard_index":14,"shard_count":16,"shard_label":"15/16","task":"ci:e2e"},{"shard_index":15,"shard_count":16,"shard_label":"16/16","task":"ci:e2e"}]}')) }}
+      max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 30 || 256 }}
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 
     env:
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
-      PAPERCLIP_CI_PROFILE_JOB: e2e shard (${{ matrix.shard_label }})
+      PAPERCLIP_CI_PROFILE_JOB: e2e shard (${{ matrix.shard }}/16)
 
     steps:
       - name: Checkout repository
@@ -2196,7 +2233,7 @@ jobs:
           }
           CONF
 
-      # Reuse master's exact UI build on non-UI PRs so all 8 E2E shards skip
+      # Reuse master's exact UI build on non-UI PRs so all E2E shards skip
       # rebuilding Vite (~35s each). Exact key only (no restore-keys): a UI
       # change misses and Playwright builds server/ui-dist inline.
       - name: Restore prebuilt UI assets (read only)
@@ -2207,6 +2244,7 @@ jobs:
           key: e2e-ui-dist-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig*.json', 'ui/package.json', 'ui/index.html', 'ui/vite.config.*', 'ui/tsconfig*.json', 'ui/src/**', 'ui/public/**', 'packages/shared/package.json', 'packages/shared/src/**', 'packages/adapter-utils/package.json', 'packages/adapter-utils/src/**', 'packages/adapters/*/package.json', 'packages/adapters/*/src/**', 'packages/plugins/sdk/package.json', 'packages/plugins/sdk/src/**', 'announcements/examples/animated/**') }}
 
       - name: Run e2e tests
+        shell: bash
         env:
           CI_PLAN: ${{ needs.gate.outputs.plan }}
           PAPERCLIP_E2E_SKIP_LLM: "true"
@@ -2216,21 +2254,28 @@ jobs:
           # Playwright's own --shard balances by test count, and one spec
           # (smoke-lab) is ~40% of the lane's wall clock. Partition by recorded
           # spec duration instead so both runners finish together.
-          specs="$(node ./scripts/e2e-shard.mjs \
-            --shard-index ${{ matrix.shard_index }} --shard-count ${{ matrix.shard_count }})"
-          echo "shard ${{ matrix.shard_label }} specs: $specs"
+          shard=${{ matrix.shard }}
+          count=${{ strategy.job-total }}
+          if (( count != 16 || shard != ${{ strategy.job-index }} + 1 )); then
+            echo "::error::Incomplete or out-of-order e2e matrix"; exit 1
+          fi
+          specs="$(node ./scripts/e2e-shard.mjs --fork-hosted --shard-index "$((shard - 1))" --shard-count "$count")"
+          echo "shard $shard/$count specs: ${specs:?Empty shard would run every spec}"
           # Each command says how it ended: the count of own reds reads that, so a red spec can't cover journeys that never started.
           rc=0; ended() { echo "ci-count: $1 ended with $2"; if [[ "$2" != 0 ]]; then rc=$2; fi; }
           # specs is an intentional argument list.
           # shellcheck disable=SC2086
           code=0; pnpm run test:e2e $specs || code=$?; ended specs "$code"
           # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
-          # and the last shard also runs the serial ones on one worker.
+          # and a lighter shard also runs the serial ones on one worker.
           # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
-          code=0; FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || code=$?
+          # Playwright exits zero for an empty --shard, so check its test list first.
+          parallel=(--project fork-parallel --shard="$shard/$count")
+          FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" --list --reporter=list | grep -E '^Total: [1-9]'
+          code=0; FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" || code=$?
           ended journeys "$code"
-          if [[ "${{ matrix.shard_index }}" == "$(( ${{ matrix.shard_count }} - 1 ))" ]]; then
+          if (( shard == 5 )); then
             code=0; FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || code=$?; ended serial-journeys "$code"
           fi
           exit $rc
@@ -2239,7 +2284,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:
-          name: playwright-report-${{ matrix.shard_index }}
+          name: playwright-report-${{ strategy.job-index }}
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
