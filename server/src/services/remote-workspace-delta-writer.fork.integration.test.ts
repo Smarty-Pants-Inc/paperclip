@@ -46,7 +46,7 @@ describe("a save that keeps only what has changed", () => {
   const boxes = sandboxedTasks("delta-writer-"), { task, save, object, store, requests, refuse } = boxes;
   let db: typeof boxes.db;
   beforeAll(() => { ({ db } = boxes); });
-  beforeEach(() => { for (const key of ["", "_COMPANIES", "_REPOSITORIES", "_MAX_SAVES", "_MAX_HOURS"]) vi.stubEnv(SETTING + key, undefined);
+  beforeEach(() => { for (const key of ["", "_COMPANIES", "_REPOSITORIES", "_MAX_SAVES", "_MAX_HOURS", "_COMPARE_MB_PER_SECOND"]) vi.stubEnv(SETTING + key, undefined);
     vi.stubEnv(`${SETTING}_COMPARE`, "off");
     // The suite has the server's own cleanup on. A server that writes such saves has it off.
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION", "off"); });
@@ -183,7 +183,7 @@ describe("a save that keeps only what has changed", () => {
 
   it("stops the server's start at a wrong value, and a base may never be two days old", () => {
     const company = randomUUID();
-    for (const [key, value] of [["", "yes"], ["_COMPANIES", "acme"], ["_REPOSITORIES", "first"], ["_MAX_SAVES", "101"], ["_MAX_SAVES", "0"], ["_MAX_HOURS", "48"], ["_MAX_HOURS", "0"], ["_MAX_HOURS", "1.5"], ["_COMPARE", "maybe"]]) {
+    for (const [key, value] of [["", "yes"], ["_COMPANIES", "acme"], ["_REPOSITORIES", "first"], ["_MAX_SAVES", "101"], ["_MAX_SAVES", "0"], ["_MAX_HOURS", "48"], ["_MAX_HOURS", "0"], ["_MAX_HOURS", "1.5"], ["_COMPARE", "maybe"], ["_COMPARE_MB_PER_SECOND", "0"]]) {
       setting(company, "on", { [SETTING + key!]: value! }); expect(() => loadConfig(), `${key}=${value}`).toThrow(SETTING + key!);
       vi.stubEnv(SETTING + key!, undefined);
     }
@@ -567,7 +567,8 @@ describe("a save that keeps only what has changed", () => {
       const compares = () => { for (const [key, value] of Object.entries({ PROVIDER: "s3", S3_BUCKET: "maintenance-test", S3_REGION: "us-east-1", S3_ENDPOINT: boxes.endpoint, S3_FORCE_PATH_STYLE: "true", S3_PREFIX: "" }))
         vi.stubEnv(`PAPERCLIP_STORAGE_${key}`, value); vi.stubEnv(`${SETTING}_COMPARE`, "on"); };
       const compared = async (id: string) => (await expect.poll(async () => beside(await save(id))?.compared, { timeout: 90_000 }).toBeDefined(), beside(await save(id))!.compared!);
-      const pairOf = async (work: Work, row: Awaited<ReturnType<typeof turn>>) => ({ companyId: work.companyId, workspaceId: (await work.workspace()).id, saveId: row.id, besideId: beside(row)!.id });
+      const pairOf = async (work: Work, row: Awaited<ReturnType<typeof turn>>) => ({ companyId: work.companyId, workspaceId: (await work.workspace()).id, saveId: row.id, besideId: beside(row)!.id,
+        bytes: row.byteSize! + beside(row)!.byteSize + work.base.byteSize! });
       /** The processes that work for these saves just now. */
       const processes = async (...ids: string[]) => {
         const found: number[] = [];
@@ -650,6 +651,15 @@ describe("a save that keeps only what has changed", () => {
         // One was being compared, five waited, and three of the nine had no room.
         expect(results.filter(result => result === "left_out")).toHaveLength(3); expect(results.filter(result => result === "equal")).toHaveLength(6); expect(most).toBe(1);
       }, 400_000);
+
+      it("no faster than the setting lets it write, because it shares the disk with the saves", async () => {
+        const work = await wholeSaved("beside", { [`${SETTING}_COMPARE_MB_PER_SECOND`]: "1" }), rows = [await turn(work), await turn(work)]; compares();
+        const pairs = []; for (const row of rows) pairs.push(await pairOf(work, row));
+        const began = Date.now(); for (const pair of pairs) compareLater(db, pair);
+        const done = []; for (const row of rows) { const found = await compared(row.id); expect(found).toMatchObject({ result: "equal" }); done.push(Date.parse((found as { at: string }).at)); }
+        // The first one wrote each of its three objects twice. The second one has to wait until a megabyte a second covers that.
+        expect(Math.max(...done) - began).toBeGreaterThanOrEqual(2 * pairs[0]!.bytes / 1_000);
+      }, 240_000);
 
       it("in a process that ends with its server and leaves nothing on the disk", async () => {
         const work = await wholeSaved("beside"); compares(); const run = await work.start(work.box); await fs.writeFile(path.join(run.root, "turn.txt"), "one");

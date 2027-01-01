@@ -964,7 +964,7 @@ export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "st
   db: Db; row: SnapshotRow; base: WorkspaceSnapshotRef; before: WorkspaceSnapshotRef | null; signal: AbortSignal;
   /** How long the trial has held the turn, and whether nobody has given it up yet. */
   held: () => number; stillOpen: SQL;
-}): Promise<string | null> {
+}): Promise<{ id: string; byteSize: number } | null> {
   await assertDeltaOf(input, input.base, input.before);
   const { row, storage, signal } = input, identity = { id: randomUUID(), companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true as const };
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-")), encrypted = path.join(scratch, "archive.encrypted");
@@ -977,7 +977,7 @@ export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "st
       base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString(), heldMs: input.held() };
     const [laid] = await input.db.update(executionWorkspaceSnapshots).set({ metadata: sql`(${executionWorkspaceSnapshots.metadata} - 'besideResult') || ${JSON.stringify({ beside })}::jsonb` })
       .where(and(scope({ ...identity, snapshotId: row.id }), inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]), input.stillOpen)).returning({ id: executionWorkspaceSnapshots.id });
-    return laid ? identity.id : null;
+    return laid ? { id: identity.id, byteSize: attempt.byteSize } : null;
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
