@@ -87,7 +87,7 @@ import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, noBlockedDecisionSql, noNewerTaskRunSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
-import { askPersonDecision, HELD_BY_PERSON, heldByPersonSql, heldMessageWaits, holdRequest, isHeldStart, personHoldsRun, setAsideWait } from "../person-set-aside.fork.js";
+import { askPersonDecision, HELD_BY_PERSON, heldByPersonSql, heldMessageWaits, heldRetryWaits, holdRequest, isHeldStart, personHoldsRun, setAsideWait } from "../person-set-aside.fork.js";
 import { keepsStartRefusal, liftForSavedStopMessage, rebuildStoppedRunLog, savedStopMessageMayStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -6945,8 +6945,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuationWait = setAsideWait(issue.status);
             return deferBlockedExecution(continuationHold(), HELD_BY_PERSON);
           }
-          if (reason === "issue_status_changed" && opts.requestedByActorType === "user" && !wakeCommentId && isConversation(issue)
-            && await heldMessageWaits(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) return { kind: "skipped" as const };
+          if (reason === "issue_status_changed" && opts.requestedByActorType === "user" && !wakeCommentId
+            && await (isConversation(issue) ? heldMessageWaits : heldRetryWaits)(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId }))
+            return { kind: "skipped" as const };
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
           // queued send keeps its own exact admission; the disposition worker

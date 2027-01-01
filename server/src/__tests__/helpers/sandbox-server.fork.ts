@@ -21,7 +21,7 @@ const serverRoot = fileURLToPath(new URL("../../..", import.meta.url));
 /** Hang guard of one step, far above a normal one. */
 export const STEP_MS = 90_000;
 const GATES = ["look", "launch", "reopen", "retire", "turn", "other"] as const;
-const MARKS = ["fail", "beside", "break"] as const;
+const MARKS = ["fail", "beside", "break", "lose"] as const;
 
 /** Pi's side of the Runner's protocol. It keeps its conversations on disk, as Pi does, and records what it is given. */
 function scriptedPi(root: string) {
@@ -74,6 +74,8 @@ async function turn(input) {
   if (raw.includes('HOLD-OTHER')) await gate('other');
   else if (raw.includes('HOLD-TURN')) { steerable = !raw.includes('NO-STEER'); await gate('turn'); }
   if (turnId !== mine) return; // Interrupted while it waited.
+  // The sandbox loses its Runner and the provider together, in the middle of the turn.
+  if (raw.includes('LOSE-RUNNER') && existsSync(root + '/lose')) { process.kill(process.ppid, 'SIGKILL'); return process.kill(process.pid, 'SIGKILL'); }
   // A question to the person, once: the turn with the answer has the options in it.
   if (raw.includes('ASK-FIRST') && !raw.includes('Steel')) {
     await call('request_human_input', { idempotencyKey: 'beam', interactionKind: 'questions', title: 'The beam', prompt: 'Which beam?', continuationPolicy: 'wake_assignee',

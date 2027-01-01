@@ -241,12 +241,22 @@ under the task lock:
   records that no provider work began. What admission had given the run goes back
   with it: the permission to go on after an ended run, and the order to begin a new
   conversation. The next run that takes the message along gets both. The message
-  goes out when the task is open again. A refused Retry has nothing to give back;
-  it can be pressed again.
-- A refused run is no attempt at the task. When the person takes the message back
-  and moves the task on, the recovery passes look past that run at the one before
-  it (`notHeldBackSql`). Only the step that goes on from the saved work of a run
-  that broke off still counts it.
+  goes out when the task is open again. A refused Retry of the task waits in the
+  same way, a person's and the one that the server makes after a lost run. A click
+  on Retry joins it and lets it go at once. A Retry from the page of one run gives
+  nothing back; it can be pressed again.
+- A refused run that gave something back is no attempt at the task. When the person
+  takes the message back and moves the task on, the recovery passes look past that
+  run at the one before it (`notHeldBackSql`).
+- The message's run can have taken what the server had begun after a run that failed
+  or was lost (`serverGoesOnWithoutMessage`). When the message is taken back, the
+  Retry of that run waits again. Without one, the server's own next try, which the
+  message had joined, counts as the refused try that it is, and recovery repeats it
+  without the message. A next try that carried no message is never marked as held
+  back, so recovery repeats it like any other refused start. The same holds when the
+  person takes the message back while its run still waits for a busy agent.
+- After a person's Stop neither comes back by itself. Only a Retry that a person
+  pressed later does.
 - The page says under the waiting message that the task is set to Blocked or in the
   backlog, from that step on, also while the message's run is still queued.
 - A block, or a move to Backlog, by the server or an agent keeps its own rules. A

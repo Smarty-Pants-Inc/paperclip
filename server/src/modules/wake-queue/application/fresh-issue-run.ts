@@ -270,7 +270,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // Fork: a message can come back from a run that was refused before it started, with what that run had been given
     // (person-set-aside.fork.ts). The run that takes it along goes on the same way.
     const given = contextSnapshot.explicitUserContinuation ? undefined : adopted
-      .map(wake => parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY])).find(context => context.explicitUserContinuation);
+      .map(wake => parseObject(wake.payload)).map(payload => ({ held: payload.heldByPerson === true, context: parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) }))
+      .find(({ held, context }) => context.explicitUserContinuation || held && context.previousRunId)?.context;
     if (given) Object.assign(contextSnapshot, givenToRun(given));
 
     const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);

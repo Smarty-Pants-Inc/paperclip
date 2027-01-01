@@ -314,6 +314,72 @@ describe("a person's block wins over their older message (fork)", () => {
       expect(await task.deliveries(message)).toEqual([]);
     }, CASE_MS);
 
+    // What the server had begun by itself after the task's last run goes on as well, once the task is open again, and only once.
+    describe("after a run that failed or was lost", () => {
+      /** The first message's run has ended so, and the agent is at work on another task before the server repeats it. */
+      async function unfinished(c: Company, how: "failed" | "lost") {
+        const task = await open(c);
+        let run: Run;
+        if (how === "failed") {
+          await server.mark.set("fail");
+          run = await task.end(await task.runFor(await task.say("FAIL-TURN on the first span.")));
+          await server.mark.clear("fail");
+        } else {
+          const turn = await server.gate("turn"), message = await task.say("HOLD-TURN NO-STEER LOSE-RUNNER on the first span.");
+          await turn.reached();
+          await server.mark.set("lose");
+          await turn.open();
+          run = await task.end(await task.runFor(message));
+          await server.mark.clear("lose");
+        }
+        expect(run.status).toBe("failed");
+        return { task, work: await busy(c) };
+      }
+      const discard = async (task: Task, message: string) => {
+        const { queueId, revision } = await task.queue();
+        await server.api("DELETE", `/issues/${task.id}/queued-comments/${message}`, { queueId, revision });
+      };
+      /** The server's own next run waits for the agent: the repeat of a failed turn, or the Retry of a lost run. */
+      const serversNextRun = (task: Task) => until("the server's own next run", async () => (await task.runs()).find(row =>
+        row.status === "queued" && (row.contextSnapshot?.nativeStatusWakeIntentId || row.contextSnapshot?.wakeReason === "task_retry")));
+
+      it.each([
+        ["failed", "was sent before the server's own next run", "in_progress"], ["failed", "joined the server's own next run", "in_progress"],
+        ["lost", "was sent before the server's own next run", "in_progress"], ["lost", "joined the server's own next run", "in_progress"],
+        ["lost", "was sent before the server's own next run", "todo"], ["lost", "still waited for the agent", "in_progress"], ["failed", "was never sent", "in_progress"], ["lost", "was never sent", "in_progress"],
+      ] as const)("%s, and a message that %s and was taken back: the task goes on with %s", async (how, sent, status) => {
+        const c = await server.company(), { task, work } = await unfinished(c, how);
+        if (sent === "joined the server's own next run" || sent === "was never sent") await serversNextRun(task);
+        const message = sent === "was never sent" ? null : await task.say(SECOND);
+        const run = message ? await task.runFor(message) : (await task.runs()).at(-1)!;
+        await task.change(BLOCK);
+        if (sent === "still waited for the agent") await discard(task, message!);
+        await work.finish();
+        await expectHeld(task, run);
+        if (message && sent !== "still waited for the agent") await discard(task, message);
+        const before = (await task.runs()).length;
+        await task.change({ status });
+        await until("the task to be done", async () => (await task.read()).status === "done" && (await task.runs()).every(row => row.status !== "running"));
+        const next = (await task.runs()).slice(before);
+        expect(next.map(row => row.status)).toEqual(["succeeded"]);
+        expect(await server.given(next[0]!.id)).toHaveLength(1);
+        if (message) expect(JSON.stringify(await server.given(next[0]!.id))).not.toContain(SECOND);
+      }, CASE_MS);
+
+      it("lost, and the message that had joined the server's own Retry stays: it is answered once, and no start falls before it", async () => {
+        const c = await server.company(), { task, work } = await unfinished(c, "lost");
+        await serversNextRun(task);
+        const message = await task.say(SECOND), run = await task.runFor(message);
+        await task.change(BLOCK);
+        await work.finish();
+        await expectHeld(task, run);
+        const before = (await task.runs()).length;
+        await task.change({ status: "in_progress" });
+        await expectDeliveredOnce(task, message);
+        expect((await task.runs()).slice(before).map(row => row.status)).toEqual(["succeeded"]);
+      }, CASE_MS);
+    });
+
     it("that is held back is not taken along by another agent's comment", async () => {
       const c = await server.company(), other = await reviewer(c), task = await open(c), work = await busy(c);
       const message = await task.say(FIRST), run = await task.runFor(message);
