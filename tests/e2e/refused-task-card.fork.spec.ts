@@ -272,20 +272,19 @@ flow("they receive it when the read at the hour fails and the server is back 10 
   expect(reads.filter(down).length, "reads while the server is down").toBeLessThanOrEqual(8);
 });
 
-for (const [who, path] of [["they receive it", "decisions"], ["the tasks that need attention receive the number", "issues?view=needs_attention"]] as const) {
-  flow(`${who} when the read at the hour gets no answer at all`, { path, movableClock: true }, async ({ page, due, isRead, hears }) => {
-    let lost = false;
-    await page.route(isRead, async (route) => {
-      if (!lost && Date.now() >= due - 1_000) { lost = true; return; }
-      await route.continue();
-    });
-    const arrives = await hears();
-    await expect.poll(() => lost).toBe(true);
-    await until(due);
-    await page.clock.runFor(17_000);
-    await arrives(Date.now());
+flow("the open Inbox receives it when the answer at the hour takes 22 seconds", { movableClock: true }, async ({ page, companyId, due, hears }) => {
+  const pending: { route: Route; response: APIResponse }[] = [];
+  const arrives = await hears();
+  await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, async (route) => {
+    if (Date.now() < due) return route.continue();
+    pending.push({ route, response: await route.fetch() });
   });
-}
+  await expect.poll(() => pending.length, { timeout: PROMPT_MS * 2 }).toBe(1);
+  await page.clock.runFor(22_000);
+  expect(pending.length, "the slow read isn't called off").toBe(1);
+  await pending[0]!.route.fulfill({ response: pending[0]!.response });
+  await arrives(Date.now());
+});
 
 // Keep the two replies in transit independently. The count starts on Tasks;
 // after navigation the Inbox must make progress on its own list.
@@ -300,8 +299,11 @@ for (const beforeHour of [false, true]) {
       if (!beforeHour && Date.now() < due) return route.continue();
       number ??= route;
     });
-    if (beforeHour) await readAgain();
-    await expect.poll(() => !!number, { intervals: [100] }).toBe(true);
+    // An event joins a read that is under way, so one alone may start no new read.
+    await expect.poll(async () => {
+      if (beforeHour && !number) await readAgain();
+      return !!number;
+    }, { intervals: [100, 1_000] }).toBe(true);
     const held = beforeHour ? undefined : await number!.fetch();
     if (!beforeHour) await page.clock.runFor(12_000);
 
@@ -370,7 +372,7 @@ flow("older runs arrive while the Inbox and its number have had no answer for a 
   }
 });
 
-flow("older runs that the person asks for stay when another read joins a lost one", { dueInMs: 15_000, endsInInbox: false, movableClock: true }, async ({ page, companyId, due, isRead, hears }) => {
+flow("older runs that the person asks for stay while the page reads again after the hour", { dueInMs: 15_000, endsInInbox: false, movableClock: true }, async ({ page, companyId, due, isRead, hears }) => {
   await seedOlderRuns(companyId);
   await page.goto(`${page.url()}?folder=history`);
   const rows = page.locator(".inbox-run-table tbody tr");
@@ -381,18 +383,22 @@ flow("older runs that the person asks for stay when another read joins a lost on
   await page.route((url) => url.pathname.endsWith("/attention/run-history") && url.searchParams.has("at"), (route) => {
     olderRead = route;
   });
-  let lost = false;
+  let down = false, failed = 0;
   await page.route(isRead, async (route) => {
-    if (!lost && Date.now() >= due) { lost = true; return; }
-    await route.continue();
+    if (!down) return route.continue();
+    failed += 1;
+    await route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"Internal server error"}' });
   });
   const arrives = await hears();
+  down = true;
   await until(due);
-  await expect.poll(() => lost).toBe(true);
   await page.clock.runFor(15_500);
+  await expect.poll(() => failed).toBeGreaterThan(1);
   await older.click();
   await expect.poll(() => !!olderRead).toBe(true);
   await page.clock.runFor(3_000);
+  down = false;
+  await page.clock.runFor(10_000);
   await arrives(Date.now());
   await olderRead!.continue();
   await expect.poll(() => rows.count()).toBeGreaterThan(shown);
