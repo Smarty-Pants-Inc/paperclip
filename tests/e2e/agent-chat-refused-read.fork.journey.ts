@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test as base, type APIRequestContext, type Page, type Request, type Response } from "@playwright/test";
+import { expect, test as base, type Page, type Request, type Response } from "@playwright/test";
 
 // The shared server is local_trusted. Run the same build with sign-in and a private
 // database. The fixture owns shutdown independently of page/context teardown.
@@ -121,50 +121,90 @@ async function checkRefusal(page: Page, issueId: string, chatPath: string, messa
   }
 }
 
-async function prepareChat(site: { origin: string; config: string }, owner: APIRequestContext, page: Page) {
-  const { origin, config } = site;
-  const headers = { Origin: origin };
-  const member = page.request;
-  async function post(request: APIRequestContext, route: string, data: object) {
-    const response = await request.post(`${origin}/api/${route}`, { headers, data });
-    expect(response.ok(), `POST ${route.split("/")[0]}: ${response.status()}`).toBe(true);
-    return response.json();
+// Playwright copies request URLs, headers and cookies into its errors and its
+// report, with tracing off too. Set-up carries invites and sign-in cookies, so it
+// uses fetch, and a failure names only the step and the status.
+const setupError = (step: string, result: string) => new Error(`Set-up failed: ${step} (${result})`);
+
+function signedOutPerson(origin: string) {
+  const cookies = new Map<string, string>();
+  async function call(step: string, method: "GET" | "POST" | "DELETE", route: string, data?: object) {
+    let result = "no answer";
+    try {
+      const response = await fetch(`${origin}/api/${route}`, {
+        method,
+        headers: {
+          Origin: origin, "Content-Type": "application/json",
+          Cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join("; "),
+        },
+        body: data && JSON.stringify(data),
+      });
+      result = `status ${response.status}`;
+      for (const cookie of response.headers.getSetCookie()) {
+        const [, name, value] = /^([^=]+)=([^;]*)/.exec(cookie) ?? [];
+        if (name) cookies.set(name, value);
+      }
+      const text = await response.text();
+      if (response.ok) return text ? JSON.parse(text) : null;
+    } catch {
+      // The cause can quote the request. The step and the status are enough.
+    }
+    throw setupError(step, result);
   }
-  async function signUp(request: APIRequestContext, name: string) {
+  return { call, cookies };
+}
+type Person = ReturnType<typeof signedOutPerson>;
+
+async function prepareChat(site: { origin: string; config: string }, page: Page) {
+  const { origin, config } = site;
+  const owner = signedOutPerson(origin);
+  const member = signedOutPerson(origin);
+  async function signUp(person: Person, name: string) {
     const email = `${randomUUID()}@example.invalid`;
-    await post(request, "auth/sign-up/email", { name, email, password: randomUUID() });
+    await person.call(`sign up ${name}`, "POST", "auth/sign-up/email", { name, email, password: randomUUID() });
     return email;
   }
   await signUp(owner, "Company owner");
-  const invite = execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", [
-    "--filter", "@paperclipai/db", "exec", "tsx", path.resolve("packages/db/scripts/create-auth-bootstrap-invite.ts"),
-    "--config", config, "--base-url", origin,
-  ], { encoding: "utf8" }).trim();
-  const accept = (request: APIRequestContext, url: string) =>
-    post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-  await accept(owner, invite);
-  const company = await post(owner, "companies", { name: "Refused chat" });
+  let invite: string;
+  try {
+    invite = execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", [
+      "--filter", "@paperclipai/db", "exec", "tsx", path.resolve("packages/db/scripts/create-auth-bootstrap-invite.ts"),
+      "--config", config, "--base-url", origin,
+    ], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    throw setupError("create the first invite", "command failed");
+  }
+  const accept = (person: Person, step: string, url: string) =>
+    person.call(step, "POST", `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
+  await accept(owner, "accept the first invite", invite);
+  const company = await owner.call("create the company", "POST", "companies", { name: "Refused chat" });
   const scope = `companies/${company.id}`;
-  const createAgent = (name: string) => post(owner, `${scope}/agents`, {
+  const createAgent = (name: string) => owner.call("create an agent", "POST", `${scope}/agents`, {
     name, adapterType: "process", adapterConfig: { command: "true" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
   });
   await createAgent("Owner primary");
   const agent = await createAgent("Shared agent");
-  const join = await post(owner, `${scope}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
+  const join = await owner.call("invite the member", "POST", `${scope}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
   const email = await signUp(member, "Chat member");
-  await accept(member, join.inviteUrl);
-  const { members } = await (await owner.get(`${origin}/api/${scope}/members`)).json();
+  await accept(member, "accept the member invite", join.inviteUrl);
+  const { members } = await owner.call("list the members", "GET", `${scope}/members`);
   const membership = members.find((row: { user?: { email: string } }) => row.user?.email === email);
   const chatRoute = `${scope}/chats/${agent.id}`;
   const chatPath = `/api/${chatRoute}`;
   const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
+  try {
+    await page.context().addCookies([...member.cookies].map(([name, value]) =>
+      ({ name, value, url: origin, httpOnly: true, sameSite: "Lax" as const })));
+  } catch {
+    throw setupError("sign the browser in", "cookies refused");
+  }
   async function seed(body: string) {
-    const chat = await post(member, chatRoute, {});
-    await post(member, `issues/${chat.id}/comments`, { body, clientRequestId: randomUUID() });
+    const chat = await member.call("open a chat", "POST", chatRoute, {});
+    await member.call("write the first message", "POST", `issues/${chat.id}/comments`, { body, clientRequestId: randomUUID() });
     return chat.id as string;
   }
-  return { url, scope, agent, chatPath, membership, headers, post, seed };
+  return { url, scope, agent, chatPath, membership, owner, seed };
 }
 
 async function goToTasks(page: Page, phone: boolean) {
@@ -227,8 +267,8 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
   const phone = viewport.width === 390;
   test.describe(phone ? "phone" : "desktop", () => {
     test.use({ viewport, isMobile: phone, hasTouch: phone });
-    test("a member can read the listed chat while its own reads return 500", async ({ site, request: owner, page }) => {
-      const { url, scope, agent, chatPath, seed } = await prepareChat(site, owner, page);
+    test("a member can read the listed chat while its own reads return 500", async ({ site, page }) => {
+      const { url, scope, agent, chatPath, seed } = await prepareChat(site, page);
       const body = "A message in the listed conversation";
       const id = await seed(body);
       const listPath = `/api/${scope}/chats`;
@@ -284,10 +324,9 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       await expectReadableAtRest("Back");
     });
 
-    test("a member's open chat stops reading after deletion and after losing access", async ({ site, request: owner, page }) => {
+    test("a member's open chat stops reading after deletion and after losing access", async ({ site, page }) => {
       const started = Date.now();
-      const { origin } = site;
-      const { url, scope, agent, chatPath, membership, headers, post, seed } = await prepareChat(site, owner, page);
+      const { url, scope, agent, chatPath, membership, owner, seed } = await prepareChat(site, page);
       async function open(body: string) {
         const id = await seed(body);
         const reads: string[] = [];
@@ -315,14 +354,14 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
 
       await test.step("owner deletes the open chat", async () => {
         const id = await open("A chat that will be deleted");
-        expect((await owner.delete(`${origin}/api/issues/${id}`, { headers })).ok()).toBe(true);
+        await owner.call("delete the chat", "DELETE", `issues/${id}`);
         await checkRefusal(page, id, chatPath, "Issue not found");
         await test.step("Tasks then Back without reloading opens a writable empty chat", () =>
           quickReturn(page, chatPath, id, phone));
       });
       await test.step("owner removes the member while a chat is open", async () => {
         const id = await open("A chat the member will lose");
-        await post(owner, `${scope}/members/${membership.id}/archive`, {});
+        await owner.call("remove the member", "POST", `${scope}/members/${membership.id}/archive`, {});
         await checkRefusal(page, id, chatPath, "User does not have access to this company");
       });
       console.log("journey ms excluding server startup", Date.now() - started);
