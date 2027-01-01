@@ -25,16 +25,17 @@ export async function reader(line) {
   return { counter, known, dirs };
 }
 
-// Only the matching run entry can supply the SHAs for a reduced plan.
+// The run's PR entry identifies the line and head, but its base SHA can move.
+// TIP is the first parent of the tested merge, verified by the workflow.
 function planContext(run, pull, paths) {
   if (run.event !== 'pull_request' || run.path !== '.github/workflows/count-start.yml' ||
-      String(run.id) !== RUN || run.head_sha !== HEAD_SHA || !Array.isArray(pull.labels)) return;
+      String(run.id) !== RUN || run.head_sha !== HEAD_SHA || !/^[a-f0-9]{40}$/.test(TIP) ||
+      !Array.isArray(pull.labels)) return;
   const matches = run.pull_requests.filter(entry => entry.number === pull.number &&
-    entry.base.ref === LINE && entry.base.sha === TIP && entry.head.sha === HEAD_SHA &&
+    entry.base.ref === LINE && entry.head.sha === HEAD_SHA &&
     entry.base.repo.id === run.repository.id && entry.head.repo.id === run.repository.id);
   if (matches.length !== 1) return;
-  const { base, head } = matches[0];
-  return { base: base.sha, head: head.sha, files: paths, fullCi: pull.labels.some(label => label.name === 'full-ci') };
+  return { base: TIP, head: HEAD_SHA, files: paths, fullCi: pull.labels.some(label => label.name === 'full-ci') };
 }
 
 // These are the restores: true rows in native-session-executor.test.ts.

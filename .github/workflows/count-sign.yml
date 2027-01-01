@@ -130,6 +130,15 @@ jobs:
           latest="$(gh api --paginate --slurp -X GET "$REPO/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 |
             jq -r '[.[].workflow_runs[] | select(.display_title == "Count #" + env.PR)] | max_by(.id) | "\(.id) \(.run_attempt) \(.status)"')"
           if [[ "$latest" != "$RUN $ATTEMPT completed" ]]; then echo 'Not the latest completed attempt. Nothing signed.'; exit 0; fi
+          # A commit status is shared even by different branches at the same SHA.
+          # Do not let one pull request turn another's trial green.
+          if [[ "$STATE" == success ]]; then
+            gh api --paginate --slurp "$REPO/pulls?state=open&per_page=100" > open.json
+            if ! jq -e '[.[][] | select(.head.sha == env.HEAD_SHA) | .number] == [(env.PR | tonumber)]' open.json > /dev/null; then
+              STATE=error
+              DESCRIPTION='Could not verify a unique open pull request for this commit. Check each count by hand.'
+            fi
+          fi
           now="$(gh api "$REPO/pulls/$PR" --jq '[.state,.head.repo.full_name,.head.sha,.base.ref] | join(" ")')"
           if [[ "$now" != "open $GITHUB_REPOSITORY $HEAD_SHA $LINE" ]]; then echo 'The pull request closed, moved or changed its base. Nothing signed.'; exit 0; fi
           gh api -X POST "$REPO/statuses/$HEAD_SHA" -f context=ci-count-trial -f state="$STATE" \
