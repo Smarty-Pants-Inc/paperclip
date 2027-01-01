@@ -802,7 +802,7 @@ const justWaited = (leftAt: number | null | undefined) => leftAt === null || (le
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRestoreTask?: () => void;
-  composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
+  composerInactive?: boolean; // until the task's pause state is known only the message box works: nothing is sent
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
@@ -5884,6 +5884,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     [handleRuntimeRequestDecision, onSkipInteraction],
   );
   const runtimeComposerDisabledReason = composerDisabledReason ?? undefined;
+  const pauseCheckNote = props.composerInactive ? "Checking whether this task is paused…" : undefined;
   const hasAgentAssignee = Boolean(submissionAgentId ?? issueAssigneeAgentId);
   const handleThreadAdd = useCallback(
     async (...args: Parameters<typeof onAdd>) => {
@@ -7038,7 +7039,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <TaskChatSeenCardsContext.Provider value={seenCards}>
-    <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
+    <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason || props.composerInactive ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
@@ -7313,9 +7314,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               </div>
             </div>
             {!noticeInDock && assigneeNotice}
-            {!showComposer ? <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4">{statusLine}{composerDisabledReason ? <p role="status" className="py-3 text-sm text-muted-foreground">{composerDisabledReason}</p> : null}</div> : null}
+            {!showComposer ? <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4">{statusLine}{composerDisabledReason ?? pauseCheckNote ? <p role="status" className="py-3 text-sm text-muted-foreground">{composerDisabledReason ?? pauseCheckNote}</p> : null}</div> : null}
             {showComposer ? (
-              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} inactive={props.composerInactive}>
+              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} boxOnly={props.composerInactive}>
                 {prepareInitialContent ? (
                   <>
                     {composerAccessory}
@@ -7413,7 +7414,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onWorkModeChange={onWorkModeChange}
                           disabled={Boolean(runtimeComposerDisabledReason)}
                           disabledReason={runtimeComposerDisabledReason}
-                          resendHeld={props.composerInactive}
+                          sendHeld={props.composerInactive}
+                          placeholder={pauseCheckNote}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
                           mentions={mentions}

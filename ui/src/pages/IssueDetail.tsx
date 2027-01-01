@@ -3478,9 +3478,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            composerInactive={composerPausePending}
+            composerInactive={composerPausePending && !readOnlyLine}
             showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
-            composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
+            composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? null}
             composerHint={composerHint}
             onVote={viewedPrimaryConversation ? undefined : onVote}
             // The task chat's composer is plain text: its messages are shown exactly as typed.
@@ -10588,7 +10588,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
-                  // Until the pause read answers (composer or "Task is paused.") the dock is drawn at once but inert.
+                  // Until the pause read answers (composer or "Task is paused.") the dock is drawn at once: its box takes text, nothing else works.
                   composerPausePending={!!issueId && treeControlState === undefined && !treeControlStateError}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
