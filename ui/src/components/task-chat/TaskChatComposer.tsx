@@ -215,7 +215,7 @@ interface TaskChatComposerProps {
   onWorkModeChange?: (mode: IssueWorkMode) => Promise<void> | void;
   disabled?: boolean;
   disabledReason?: string | null;
-  resendHeld?: boolean; // keep a waiting send, but send nothing by itself
+  sendHeld?: boolean; // the box takes text; nothing is sent or added, and the controls look disabled
   placeholder?: string;
   /** Preferred upload path: attaches the file to the task (mirrors legacy). */
   onAttachImage?: (file: File) => Promise<IssueAttachment | void>;
@@ -483,7 +483,7 @@ export function TaskChatComposer({
   onWorkModeChange,
   disabled = false,
   disabledReason,
-  resendHeld = false,
+  sendHeld = false,
   placeholder,
   onAttachImage,
   onImageUpload,
@@ -1136,7 +1136,7 @@ export function TaskChatComposer({
   }
 
   function handlePasteCapture(evt: ReactClipboardEvent<HTMLDivElement>) {
-    if (!canAcceptFiles || disabled || creation?.readOnly) return;
+    if (!canAcceptFiles || disabled || sendHeld || creation?.readOnly) return;
     const files = Array.from(evt.clipboardData?.files ?? []);
     if (files.length === 0) return;
     evt.preventDefault();
@@ -1262,11 +1262,11 @@ export function TaskChatComposer({
     (showAssignee || showConversationModel) && Boolean(companyId && modelAgents), modelRetry ? modelRetry.pending : null,
     showSecondaryStop, showStop, splitSend, noteOnly].join("|");
   useLayoutEffect(() => fitPhoneRow(), [fitPhoneRow, phoneControls]);
-  const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
+  const sendDisabled = disabled || sendHeld || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (!hasText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
   async function submit(mode?: ChatSendMode, reopenTask = false) {
-    if (disabled || (pause && !canResetPausedConversation)) return;
+    if (disabled || sendHeld || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (parseSwarmCommand(bodyRef.current)) {
@@ -1733,7 +1733,7 @@ export function TaskChatComposer({
     sourceId: `task-chat-composer:${resendSourceId}`,
     active: !retainedSendConfirmed && Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
     resend: resendUncertainSubmission,
-    auto: !resendHeld,
+    auto: !sendHeld,
   });
 
   /** Stop resending; the text stays in the editor to edit or send again. */
@@ -1821,7 +1821,7 @@ export function TaskChatComposer({
         submitKey={submitKey}
         fileDropTarget="parent"
         bordered={false}
-        className={cn(disabled && "opacity-60")}
+        className={cn((disabled || sendHeld) && "opacity-60")}
         contentClassName={
           phoneRow
             ? "task-chat-phone-editor max-h-(--tc-composer-editor-max-height) overflow-y-auto text-base scrollbar-auto-hide"
@@ -1853,7 +1853,7 @@ export function TaskChatComposer({
   return (
     <div className={cn("flex min-w-0 flex-col", creation?.contextBar ? "gap-0" : "gap-2")}>
       <ComposerFileDropTarget
-        enabled={canAcceptFiles && !disabled && !submitting && !creation?.readOnly}
+        enabled={canAcceptFiles && !disabled && !sendHeld && !submitting && !creation?.readOnly}
         newTask={Boolean(creation)}
         onFiles={(files) => {
           if (creation) creation.onSelectFiles(files);
@@ -2113,7 +2113,8 @@ export function TaskChatComposer({
         if (isModeShortcut) {
           e.preventDefault();
           e.stopPropagation();
-          changeMode(nextWorkMode(pendingMode));
+          // While held the keys are used up but change nothing, like the greyed mode control.
+          if (!sendHeld) changeMode(nextWorkMode(pendingMode));
         }
       }}
         onPasteCapture={handlePasteCapture}
@@ -2154,7 +2155,7 @@ export function TaskChatComposer({
           ) : null}
           <ComposerImageAttachments
             images={creation?.images ?? imageAttachments}
-            disabled={disabled || !!uncertainSubmission || submitting || creation?.readOnly}
+            disabled={disabled || sendHeld || !!uncertainSubmission || submitting || creation?.readOnly}
             onRemove={(id) => {
               if (creation) creation.onRemoveImage?.(id);
               else setAttachments(current => current.filter(item => item.id !== id));
@@ -2298,7 +2299,7 @@ export function TaskChatComposer({
               onGoal={!queuedEdit && !conversationMode && attachments.length === 0 &&
                 runnerGoalCapability?.availability === "available" && onRunnerGoalCommand
                 ? prepareGoal : undefined}
-              disabled={disabled || !!uncertainSubmission || Boolean(creation?.readOnly)}
+              disabled={disabled || sendHeld || !!uncertainSubmission || Boolean(creation?.readOnly)}
               mobile={mobile}
               triggerTestId="task-chat-composer-add"
               menuTestId="task-chat-composer-add-menu"
@@ -2313,7 +2314,7 @@ export function TaskChatComposer({
               </span>
             ) : (
               <ComposerModeChip mode={pendingMode} onRemove={onWorkModeChange ? () => changeMode("standard") : undefined}
-                disabled={disabled || !!uncertainSubmission} testId="task-chat-composer-mode" mobile={mobile} />
+                disabled={disabled || sendHeld || !!uncertainSubmission} testId="task-chat-composer-mode" mobile={mobile} />
             )}
             </div>
 
@@ -2345,7 +2346,7 @@ export function TaskChatComposer({
                     placement={placement}
                   />
                 )}
-                disabled={disabled}
+                disabled={disabled || sendHeld}
                 mobile={mobile}
               />
             ) : showAssignee && !queuedEdit ? (
@@ -2361,7 +2362,7 @@ export function TaskChatComposer({
                   if (value && companyId) trackRecentAssigneeSelection(value, companyId);
                   updatePendingAssignee(value);
                 }}
-                disabled={disabled}
+                disabled={disabled || sendHeld}
                 triggerTestId="task-chat-composer-assignee"
                 className="h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"
                 renderTriggerValue={(option) => {
@@ -2413,7 +2414,7 @@ export function TaskChatComposer({
               <Button type="button" variant="outline" size="sm" className={cn("shrink-0", mobile && "min-h-11")}
                 data-testid="task-chat-model-retry" aria-busy={modelRetry.pending}
                 title={changedModel ? "Retry the original message with this model" : "Choose a different model to retry the original message"}
-                disabled={disabled || !modelRetry.enabled || !changedModel || submitting || Boolean(uncertainSubmission)}
+                disabled={disabled || sendHeld || !modelRetry.enabled || !changedModel || submitting || Boolean(uncertainSubmission)}
                 onClick={() => { if (retryChoice) modelRetry.onRetry(retryChoice); }}>
                 {modelRetry.pending ? "Retrying…" : "Retry"}
               </Button>
@@ -2421,7 +2422,7 @@ export function TaskChatComposer({
             {showSecondaryStop ? (
               <ComposerStopButton
                 stopping={stopControl.stopping}
-                disabled={disabled}
+                disabled={disabled || sendHeld}
                 onStop={() => void stopResponse()}
                 variant="secondary"
                 testId="task-chat-composer-stop"
@@ -2431,7 +2432,7 @@ export function TaskChatComposer({
             <button
               type="button"
               onClick={() => void (showStop ? stopResponse() : submit())}
-              disabled={showStop ? disabled || stopControl.stopping : sendDisabled}
+              disabled={showStop ? disabled || sendHeld || stopControl.stopping : sendDisabled}
               title={
                 showStop
                   ? stopControl.stopping

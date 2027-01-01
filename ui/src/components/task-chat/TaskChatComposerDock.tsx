@@ -8,11 +8,43 @@ interface TaskChatComposerDockProps {
   streamlined: boolean;
   concealed?: boolean;
   placeholder?: boolean;
-  inactive?: boolean;
+  /** Only the message box works: everything else in the dock is inert. */
+  boxOnly?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, inactive = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, boxOnly = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const dock = dockRef.current;
+    if (!boxOnly || !dock) return;
+    const held = new Set<HTMLElement>();
+    // `inert` cannot be lifted for one descendant, so it goes on everything beside the path down to the box.
+    const hold = () => {
+      const box = dock.querySelector('[data-testid="task-chat-composer-input"]');
+      held.forEach((element) => {
+        if (box && element.contains(box)) element.removeAttribute("inert");
+      });
+      const visit = (parent: Element) => {
+        for (const child of parent.children) {
+          if (!(child instanceof HTMLElement) || child === box) continue;
+          if (box && child.contains(box)) visit(child);
+          else if (!child.hasAttribute("inert")) {
+            child.setAttribute("inert", "");
+            held.add(child);
+          }
+        }
+      };
+      visit(dock);
+    };
+    hold();
+    // Queued messages, notices and cards can arrive while the box is the only thing that works.
+    const observer = new MutationObserver(hold);
+    observer.observe(dock, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      held.forEach((element) => element.removeAttribute("inert"));
+    };
+  }, [boxOnly]);
   useLayoutEffect(() => {
     if (placeholder) return;
     const dock = dockRef.current;
@@ -57,7 +89,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
-    inert={concealed || placeholder || inactive}
+    inert={concealed || placeholder}
     aria-hidden={concealed || placeholder || undefined}
     className={cn(
       "task-chat-composer-dock flex max-w-(--tc-shell-max-w) shrink-0 flex-col gap-2",
