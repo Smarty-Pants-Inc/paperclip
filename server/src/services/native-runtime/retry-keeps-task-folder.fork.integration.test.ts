@@ -8,7 +8,7 @@ import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
-import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -21,6 +21,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { updateSystemRecovery } from "../system-recovery.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
+import { filesNotBroughtOver } from "../last-save-notice.fork.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -53,10 +54,10 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   }
 
   /** The provider refuses the calls this names for the first box, until the returned function lets it work again. */
-  function refuse(when: (method: string, params: Record<string, any>) => boolean) {
+  function refuse(when: (method: string, params: Record<string, any>) => boolean, code: number = -32000) {
     const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
     manager.call = async (plugin, method, params, ...rest) => {
-      if (when(method, params)) throw new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" });
+      if (when(method, params)) throw new JsonRpcCallError({ code, message: "Boat refused: the transfer was refused" });
       return call(plugin, method, params, ...rest);
     };
     return () => { manager.call = call; };
@@ -126,6 +127,43 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     // And so does the next message.
     await t.say(MORE);
     await expectSameConversation(first, await answered(MORE), [0, 1, 2]);
+  }, 240_000);
+
+  // The Retry's own start finds no box in time, so the server owes the task the next start. Closing the failed start reads
+  // `issue_work_products` before it plans that next start; the stale-lock sweep comes while the server is held there.
+  boxIt.each(["nobody sweeps", "the lock sweep comes before that start is planned"])("starts a person's Retry again by itself when %s", async how => {
+    const noBox = (method: string) => method === "environmentAcquireLease" || method === "environmentResumeLease";
+    const first = await firstTurn();
+    let working = refuse(noBox);
+    await t.say(WORDS);
+    await t.drain();
+    working();
+    const before = new Set((await t.runs()).map(run => run.id));
+    working = refuse(noBox, PLUGIN_RPC_ERROR_CODES.TIMEOUT);
+    let held!: () => void, release!: () => void;
+    const holding = new Promise<void>(resolve => { held = resolve; }), released = new Promise<void>(resolve => { release = resolve; });
+    const hold = t.db.transaction(async tx => {
+      await tx.execute(sql`lock table issue_work_products in access exclusive mode`);
+      held();
+      await released;
+    });
+    await holding;
+    let start: Run | undefined;
+    try {
+      await press();
+      await expect.poll(async () => { start = (await t.runs()).find(run => !before.has(run.id) && run.status === "failed"); return Boolean(start); },
+        { timeout: 60_000 }).toBe(true);
+      if (how !== "nobody sweeps") await t.heartbeat.sweepStaleIssueLocks({ companyId: t.companyId, issueId: t.issueId });
+    } finally { release(); await hold; }
+    await t.drain();
+    // The server itself chose to go on in the task's own folder.
+    expect(await t.db.execute(sql`select payload->'taskRetry'->>'strategy' as strategy from agent_wakeup_requests
+      where run_id = ${start!.id} and payload ? 'taskRetry'`)).toEqual([{ strategy: "continue" }]);
+    expect((await t.runs()).find(run => run.retryOfRunId === start!.id)?.status, await seen()).toBe("scheduled_retry");
+    working();
+    const last = await answered(WORDS);
+    expect(last.retryOfRunId).toBe(start!.id);
+    await expectSameConversation(first, last, [0, 1]);
   }, 240_000);
 
   // A start that never reached the folder says nothing against it. Any other reason for another folder stands, as on a task without a
@@ -384,6 +422,13 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await expectSameConversation(first, await answered(WORDS), [0, 1]);
     const notices = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.metadata?.kind === UNRECOVERED_FILES_NOTICE_KIND);
     expect(notices.map(notice => notice.body)).toEqual(["Your agent is continuing from the last save. Files changed since then may be missing."]);
+    // The page hides a notice that names its run once a newer run is there, and after a Retry one always is.
+    expect(notices[0]!.metadata).not.toHaveProperty("sourceRunId");
+    // A start of that turn can fail after the notice. The next one still tells the agent, and finds the notice by the run it links to.
+    const stopped = (notices[0]!.metadata as { sections: { rows: { label?: string; runId?: string }[] }[] }).sections[0]!.rows.find(row => row.label === "Stopped run")!.runId;
+    const told = (previousRunId: unknown) => filesNotBroughtOver(t.db, { companyId: t.companyId, issueId: t.issueId, context: { explicitUserContinuation: { previousRunId } } });
+    expect(await told(stopped)).toContain("were not brought over");
+    expect(await told(first!.id), "another run's files").toBeNull();
     await t.say(MORE);
     await expectSameConversation(first, await answered(MORE), [0, 1, 2]);
     expect((await t.turns()).map(turn => turn.text!.includes("The files changed after the last save were not brought over; do again what you need."))).toEqual([false, true, false]);

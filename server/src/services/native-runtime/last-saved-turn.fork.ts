@@ -569,8 +569,15 @@ async function triesBehind(db: Db, input: { companyId: string; agentId: string; 
 /** Since when the sandbox is up, by this server's clock and the sandbox's own uptime: two clocks need not agree for that. NaN: nobody knows. */
 async function upSince(target: AdapterExecutionTarget | null | undefined): Promise<number> {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return Number.NaN;
+  const { runner } = target;
+  return readUpSince(command => runner.execute(command));
+}
+
+/** The same for a sandbox that no start has yet. Ask it only where the provider sees the sandbox at work: a command can wake one. */
+export async function readUpSince(execute: (command: { command: string; args: string[]; bypassSession: true; timeoutMs: number }) =>
+  Promise<{ exitCode?: number | null; timedOut?: boolean; stdout: string }>): Promise<number> {
   const asked = Date.now();
-  const uptime = await target.runner.execute({ command: "cat", args: ["/proc/uptime"], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  const uptime = await execute({ command: "cat", args: ["/proc/uptime"], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
   return uptime?.exitCode === 0 && !uptime.timedOut && /^\d+(\.\d+)?\s/.test(uptime.stdout) ? asked - Number.parseFloat(uptime.stdout) * 1000 : Number.NaN;
 }
 
@@ -583,6 +590,12 @@ async function stopCutRunner(runner: Parameters<typeof sandboxRunnerEndForTurn>[
     logger.warn({ ...boundedErrorFields(error), runId: start, cutRunId: runId }, "could not prove that the cut turn's Runner has ended");
     return false;
   });
+}
+
+/** Whether the provider names a restart of this sandbox after that moment. How long ago it was, by the provider's two times. Never its clock with this server's. */
+export function restartNamedAfter(seen: unknown, moment: number): boolean {
+  const { at, observedAt } = record(record(seen).lastReboot);
+  return Date.now() - Math.max(0, Date.parse(String(observedAt)) - Date.parse(String(at))) > moment;
 }
 
 /** How long a start waits until the disk is whole, and how often it asks. */
@@ -606,10 +619,8 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
     // Only two such looks run at once for all starts of this server, and a sandbox that loads its files is slow: one without an answer says nothing yet.
     if (!seen && ++unseen < 3) { await delay(DISK_LOOK_EVERY_MS, undefined, { signal }); continue; }
     if (!seen || seen.providerLeaseId !== lease.providerLeaseId || seen.state !== "active") return false;
-    const { lastReboot, files } = record(seen);
-    const { at, observedAt } = record(lastReboot);
-    // How long ago it was, by the provider's two times. Never its clock with this server's.
-    named ||= Date.now() - Math.max(0, Date.parse(String(observedAt)) - Date.parse(String(at))) > turnBegan;
+    const { files } = record(seen);
+    named ||= restartNamedAfter(seen, turnBegan);
     if (!named && !restarted) {
       const up = await upSince(target);
       if (Number.isNaN(up) && ++unseen < 3) { await delay(DISK_LOOK_EVERY_MS, undefined, { signal }); continue; }

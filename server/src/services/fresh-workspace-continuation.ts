@@ -1102,7 +1102,7 @@ export async function verifyRetryWorkspace(...args: VerifyRetryWorkspaceArgument
   if (saved?.answer === "leave" && saved.workspace && result.mode === "fresh_isolated_workspace") await persistActivity(db, { companyId: run.companyId,
     actorType: "system", actorId: "task-recovery", action: "issue.retry_workspace_left", entityType: "issue", entityId: issueId, runId: run.id,
     details: { reason: saved.reason, workspaceId: saved.workspace.id, snapshotId: saved.workspace.snapshotId, sourceRunId: readiness.sourceRunId } });
-  return result.mode === "fresh_isolated_workspace" ? { ...result, seenSave: seen } : result;
+  return result.mode === "fresh_isolated_workspace" && seen ? { ...result, seenSave: seen } : result;
 }
 
 async function verifyRetainedRetryWorkspace(

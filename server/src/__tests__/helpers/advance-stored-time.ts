@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { automaticRunBrake } from "../../services/recovery/automatic-run-brake.js";
 
@@ -19,15 +19,16 @@ const gaveWay = (error: unknown): boolean => error instanceof AtWork || Boolean(
  * the database would find a deadlock after a second and could end the product's transaction, which no real clock ever does. Nor while the
  * server saves an ended run's files, which takes seconds: that step compares what it wrote about the box with the row, times included. With
  * other times in it, it can't confirm that the box has stopped, and tries again minutes later. `betweenStarts`: nor while a start is running,
- * whose right to run a jump of minutes would end. */
-export async function advanceStoredTime(db: Db, ms: number, options: { betweenStarts?: boolean } = {}) {
+ * whose right to run a jump of minutes would end. `betweenPreparations`: the same, but only for starts that no Runner has yet: a turn whose files
+ * are still being saved counts as running too, and can need the time to pass. */
+export async function advanceStoredTime(db: Db, ms: number, options: { betweenStarts?: boolean; betweenPreparations?: boolean } = {}) {
   for (const now = Date.now(), until = now + 60_000; ;) {
     try {
       // Asked without a lock first: a save under way needs those rows itself.
       const saves = await savesUnderWay(db);
       if (saves.length && Date.now() < now + 15_000) throw new AtWork("the server is saving a run's files");
       for (const attempt of saves) withoutServer.add(attempt);
-      return await moveStoredTime(db, ms, options.betweenStarts === true);
+      return await moveStoredTime(db, ms, options.betweenStarts ? "any" : options.betweenPreparations ? "prepared" : null);
     } catch (error) {
       if (!gaveWay(error) || Date.now() > until) throw error;
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -41,7 +42,7 @@ const withoutServer = new Set<string>();
 const savesUnderWay = async (db: Pick<Db, "select">) => (await db.select({ attempt: sql<string>`${issueRecoveryActions.evidence}#>>'{systemRecovery,attemptId}'` })
   .from(issueRecoveryActions).where(sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'running'`)).map(row => row.attempt).filter(attempt => !withoutServer.has(attempt));
 
-async function moveStoredTime(db: Db, ms: number, betweenStarts: boolean) {
+async function moveStoredTime(db: Db, ms: number, between: "any" | "prepared" | null) {
   const columns = [...await db.execute<{ table: string; column: string }>(sql`select c.table_name as table, c.column_name as column
     from information_schema.columns c join information_schema.tables t on t.table_name = c.table_name and t.table_schema = c.table_schema
     where c.table_schema = 'public' and t.table_type = 'BASE TABLE' and c.data_type = 'timestamp with time zone' and c.is_generated = 'NEVER'`)];
@@ -57,7 +58,7 @@ async function moveStoredTime(db: Db, ms: number, betweenStarts: boolean) {
       await tx.update(environmentLeases).set({ metadata: earlier(row.metadata, ms) as typeof row.metadata, updatedAt: row.updatedAt }).where(eq(environmentLeases.id, row.id));
     // Asked after the rows are locked: a save that is only due, or a start that is only queued, cannot begin before this move is over.
     if ((await savesUnderWay(tx)).length) throw new AtWork("the server is saving a run's files");
-    if (betweenStarts && (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "running")).limit(1)).length) throw new AtWork("a start is running");
+    if (between && (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.status, "running"), between === "any" ? undefined : ne(heartbeatRuns.runtimeMode, "native"))).limit(1)).length) throw new AtWork("a start is running");
     for (const row of await tx.select().from(issueRecoveryActions))
       await tx.update(issueRecoveryActions).set({ evidence: earlier(row.evidence, ms) as typeof row.evidence, updatedAt: row.updatedAt }).where(eq(issueRecoveryActions.id, row.id));
   });

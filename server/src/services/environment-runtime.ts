@@ -1,4 +1,4 @@
-import { ORDERED_STOP_MS, PREVIOUS_TURN_LEFT_AFTER_WAITS, PREVIOUS_TURN_STOP_AFTER_WAITS } from "./previous-turn-wait.fork.js";
+import { ORDERED_STOP_MS, PREVIOUS_TURN_UNPROVEN_AFTER_MS, PREVIOUS_TURN_STOP_AFTER_WAITS } from "./previous-turn-wait.fork.js";
 import { keepSandboxForHomeLeftOut, letHomeLeftOutGo } from "./home-left-out.fork.js";
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -86,7 +86,7 @@ import { claimedWorkspaceRecoveryLease, ownedWorkspaceRecoveryLease, type Worksp
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, prepareUnconfirmedSourceSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
-import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError, readEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
@@ -2710,15 +2710,15 @@ function createSandboxEnvironmentDriver(
                 // destroy would have ended it, a kept sandbox does not.
                 const unretiredRunId = readReplaceBeforeReuseMarker((current ?? lease).metadata)?.predecessorRunId;
                 const [stored] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
-                // Once a Retry has ordered the stop there, no later one waits for that turn again.
+                // That a Retry has ordered the stop there is no proof. Its confirmation is.
                 // Fork: nor is anything at work in a sandbox that is proven stopped.
-                const turn = unretiredRunId && !stoppedByRetry(current ?? lease) && !(stored && hasRemoteTerminationReceipt(stored)) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
+                const turn = unretiredRunId && !(stored && hasRemoteTerminationReceipt(stored)) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
                 if (turn !== "ended") {
                   // Fork: nothing is at work in a sandbox that the provider sees destroyed. It is an ordinary lost one, as for any other start.
                   if (await destroyedAtProvider(lease)) return;
                   const waits = input.retry!.previousTurnWaits ?? 0;
                   const ordered = (turn === "gave_up" || waits >= PREVIOUS_TURN_STOP_AFTER_WAITS) && await orderStop(lease, ["released", "retained"]);
-                  if (ordered || waits < PREVIOUS_TURN_LEFT_AFTER_WAITS) {
+                  if ((input.retry!.previousTurnWaitMs ?? 0) < PREVIOUS_TURN_UNPROVEN_AFTER_MS) {
                     if (!turnNotEnded || !ordered) turnNotEnded = new OutdatedSandboxTurnNotEndedError(lease.providerLeaseId!, ordered);
                     return void untouchedLeases.push(lease);
                   }
@@ -2930,7 +2930,8 @@ function createSandboxEnvironmentDriver(
               executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause,
               providerCannotStart: idleStartWaitSpent, providerConfirmedAbsent: confirmedAbsent, oldConversation,
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
-              failedRetryResume: input.retry ? { canStop: input.adapterType === "paperclip_runner" && canStop(reusableLease) } : undefined,
+              failedRetryResume: input.retry ? { canStop: input.adapterType === "paperclip_runner" && canStop(reusableLease),
+                waitIsOver: (input.retry.previousTurnWaitMs ?? 0) >= PREVIOUS_TURN_UNPROVEN_AFTER_MS } : undefined,
             });
             if (plan !== "stop") return plan;
             const deadline = warmSaveDeadline(reusableLease);
@@ -5710,7 +5711,9 @@ export function environmentRuntimeService(
     if (!claim) return false;
     const environment = row.environmentId ? await environmentsSvc.getById(row.environmentId).catch(() => null) : null;
     return runClaimedStopOnlyCleanup(claim, environment, { deadlineAt: performance.now() + ORDERED_STOP_MS }).then(stopped => stopped?.status === "released",
-      error => { logger.info({ err: error, leaseId: row.id }, "an ordered sandbox stop is not confirmed yet"); return false; });
+      // Only the kind: the provider's own error can carry a key in its message, cause or stack.
+      error => { logger.info({ errorKind: "ordered_stop_unconfirmed", providerStopFailure: readEnvironmentStopFailure(error)?.reason ?? null, leaseId: row.id },
+        "an ordered sandbox stop is not confirmed yet"); return false; });
   }
 
   /** Makes a claimed stop-only attempt and settles it by that attempt id only. A failed or timed-out call

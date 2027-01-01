@@ -1,5 +1,5 @@
 import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
-import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
+import { freshWorkspaceSchema, readEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
 import type { ConversationFolder } from "./kept-workspace-folder.fork.js";
@@ -634,7 +634,9 @@ export function environmentRunOrchestrator(
             "predecessor sandbox stop dispatching");
           const confirmed = await environmentRuntime.confirmClaimedStopOnly(claim, { deadlineAt: plan.deadlineAt,
             ...(options.signal ? { signal: options.signal } : {}) }).catch((error: unknown) => {
-            logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
+            // Only the kind: the provider's own error can carry a key in its message, cause or stack.
+            logger.info({ ...log, errorKind: "predecessor_stop_unconfirmed", providerStopFailure: readEnvironmentStopFailure(error)?.reason ?? null },
+              "predecessor sandbox stop is still unconfirmed; acquiring as before");
             return false;
           });
           stopped = confirmed;

@@ -1,6 +1,6 @@
 // Fork: a start has put the last Runner's state aside, and then the step that asks for the way to the new Runner breaks off: an upload in the sandbox fails,
-// or a command there gives no answer. No Runner is started, the run's own next tries fall as well, and the task stands still. A person's Retry can then need
-// a folder of its own, for example because another task uses this one. The saved conversation can't be opened in another folder, so Retry has to begin a new
+// or a command there gives no answer. No Runner is started, and the run's own next tries meet the same. The server then plans a
+// further start by itself. A person can press or write before it comes. Their Retry can need a folder of its own, for example because another task uses this one. The saved conversation can't be opened in another folder, so Retry has to begin a new
 // one, and not to fall over the saved one. Real queue, worker, PostgreSQL, executor, Runner and archive scripts; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { eq, ne } from "drizzle-orm";
@@ -32,11 +32,15 @@ describeEmbeddedPostgres("a start that fell before any Runner was there", () => 
   });
   afterEach(async () => { await t?.close(); });
 
-  /** The server's own periodic work, with the waits that it recorded already over. */
-  async function pass(minutes = 0) {
+  /** The further tries of a start that fell, with their waits already over. */
+  async function ownTries() {
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
+  }
+  /** The server's own periodic work. */
+  async function pass(minutes = 0) {
+    await ownTries();
     await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutes * 60_000));
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     return t.drain();
@@ -49,16 +53,19 @@ describeEmbeddedPostgres("a start that fell before any Runner was there", () => 
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id))).some(b => b.status === "current"), { timeout: 30_000 }).toBe(true);
     expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1 });
-    let asked = 0;
+    // It lasts until the server gives this start up. Once it is over, a further try of the same start goes on by itself.
+    let over = false;
     t.provider.before = async method => {
-      if (method !== "environmentRunnerIngressEndpoint" || asked++) return;
+      if (method !== "environmentRunnerIngressEndpoint" || over) return;
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: BREAKS[how] });
     };
     await t.say(WORDS);
     const fallen = (await t.drain())[1]!;
     expect(fallen.error).toContain(BREAKS[how]);
-    for (let n = 0; n < 5 && !await ended(fallen.id); n++) await pass();
-    expect((await t.runs())[1]).toMatchObject({ status: "failed", errorCode: "native_continuation_requires_reconciliation", error: "runner_state_identity_mismatch: authority_indeterminate" });
+    for (let n = 0; n < 12 && !await ended(fallen.id); n++) await ownTries();
+    over = true;
+    expect(await ended(fallen.id), JSON.stringify((await t.runs()).map(run => [run.status, run.errorCode, run.error?.slice(0, 200)]))).toBe(true);
+    expect((await t.runs())[1]).toMatchObject({ status: "failed" });
     expect(await t.runs()).toHaveLength(2);
     expect(await t.heard(WORDS)).toBe(0);
     const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId));

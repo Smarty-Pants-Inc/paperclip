@@ -69,7 +69,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
 
   /** The server's own periodic work once five more minutes have passed. */
   async function fiveMinutesLater() {
-    await advanceStoredTime(t.db, 5 * 60_000);
+    await advanceStoredTime(t.db, 5 * 60_000, { betweenPreparations: true });
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });

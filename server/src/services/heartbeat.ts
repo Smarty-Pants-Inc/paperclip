@@ -60,7 +60,7 @@ import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
 import { isLostSave, isUnreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
-import { settlePreviousTurn } from "./previous-turn-gate.fork.js";
+import { looksAtSandboxes, settlePreviousTurn } from "./previous-turn-gate.fork.js";
 import { executionRetryAttemptCount } from "./execution-recovery-attempt.js";
 import { PREVIOUS_TURN_WAIT_RETRY_REASON } from "./previous-turn-wait.fork.js";
 import { carriesPersonsRetry } from "./saved-conversation-refused.fork.js";
@@ -2755,15 +2755,15 @@ export function heartbeatService(
       if (issueId && agent.adapterType === "paperclip_runner" && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery) {
         const waits = executionRetryAttemptCount(run, PREVIOUS_TURN_WAIT_RETRY_REASON);
         const settled = await timePreparation("workspace_selection", () => settlePreviousTurn(db, { run, issueId, waits,
-          inspect: lease => environmentRuntime.inspectLeaseResource?.(lease.id), sendStop: lease => environmentRuntime.sendOrderedStop(lease) }));
+          ...looksAtSandboxes(environmentRuntime, environmentsSvc), sendStop: lease => environmentRuntime.sendOrderedStop(lease) }));
         // As a person's Retry does there. One that is tied to a certain conversation keeps it.
-        if (settled && context.requireSameSession !== true && parseObject(context.preTurnRetrySession).personRetry !== true) {
+        if (settled && settled.ownTurn && context.requireSameSession !== true && parseObject(context.preTurnRetrySession).personRetry !== true) {
           delete context.preTurnRetrySession;
-          context.forceFreshSession = true;
+          Object.assign(context, freshAfterUnfinishedRun(context)); // Nobody asked for it: the last saved turn can take it back.
         }
-        if (settled === "unsaved") context.unsavedOwnerHandoffRunId = run.id; // The page then says that the last turn couldn't be saved.
+        if (settled && settled.ownTurn && !settled.saved) context.unsavedOwnerHandoffRunId = run.id; // The page then says that the last turn couldn't be saved.
         // And the agent hears that an earlier turn had begun this work, so that nothing goes out twice (run-preparation.ts).
-        if (settled) context.earlierTurnLeft = { runId: run.id, saved: settled === "saved" };
+        if (settled) context.earlierTurnLeft = { runId: run.id, saved: settled.saved };
         // In a chat, what the person wrote during the wait has a turn of its own behind this one. It isn't history yet, or it is heard twice.
         if (waits > 0 && preparedConversation.conversation) context.leavesWaitingMessages = true;
       }
