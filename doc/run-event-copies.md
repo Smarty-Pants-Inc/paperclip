@@ -318,6 +318,10 @@ archive before issuing the entry. The manifest is an operator-supplied
 attestation, not a signature or another backup. Do not export checks from
 the copy table. No archive credentials are needed by the server. A limit
 with a manifest selects only runs listed in it, on preview and apply alike.
+Every listed ID gets a result. Holds do not consume the limit; after the
+requested number of eligible attempts, further runs are reported as
+`limit_reached`. These omissions also give exit code 1. With explicit
+positional IDs the manifest remains proof only, not an extra request.
 
 Only settled runs that ended at least `--days` days ago (14 unless you say
 otherwise, never fewer than 3) with a verified copy and a closed

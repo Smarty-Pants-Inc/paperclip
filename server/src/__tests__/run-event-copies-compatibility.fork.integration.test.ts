@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -106,6 +106,33 @@ it("uses the manifest even for preview and reports all unavailable names without
     { runId: unknown, outcome: "refused", reason: "run_unavailable" },
   ]) });
 }, 120_000);
+
+it("reports every manifest entry with a limit, including held, missing and over-limit turns", async () => {
+  const c = await conversation();
+  const held = await c.turn(9), big = await c.turn(8), missing = await c.turn(7);
+  const first = await c.turn(6), second = await c.turn(5);
+  const proof = await c.copy(second, missing, held, first, big);
+  // Match the canonical database UUID even if the manifest used capitals.
+  await writeFile(proof, (await readFile(proof, "utf8")).replace(first, first.toUpperCase()));
+  await f.db.execute(sql`update heartbeat_run_event_copies set state='waiting' where run_id=${held}`);
+  await f.db.execute(sql`update heartbeat_run_event_copies set content_bytes=31000000 where run_id=${big}`);
+  await f.db.execute(sql`delete from heartbeat_run_event_copies where run_id=${missing}`);
+  const skipped = [
+    { runId: held, outcome: "refused", reason: "no_verified_copy" },
+    { runId: big, outcome: "refused", reason: "content_too_large" },
+    { runId: missing, outcome: "refused", reason: "no_verified_copy" },
+  ];
+  const preview = await c.shorten("--limit", "5", "--archive-check", proof);
+  expect(preview.code).toBe(1);
+  expect(preview.summary).toMatchObject({ results: [...skipped,
+    { runId: first, outcome: "preview" }, { runId: second, outcome: "preview" }] });
+  const applied = await c.shorten("--limit", "1", "--archive-check", proof, "--apply");
+  expect(applied.code).toBe(1);
+  expect(applied.summary).toMatchObject({ results: [...skipped, { runId: first, outcome: "shortened" },
+    { runId: second, outcome: "refused", reason: "limit_reached" }] });
+  expect(await f.rowTexts(first)).toHaveLength(2);
+  for (const id of [held, big, missing, second]) expect(await f.rowTexts(id)).toHaveLength(3);
+}, 150_000);
 
 it("writes only the sealed upload and read-back to anonymous disk spools", async () => {
   const c = await conversation(), run = await c.turn();
