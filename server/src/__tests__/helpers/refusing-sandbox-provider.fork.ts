@@ -487,13 +487,13 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   return control;
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean; awaitReview?: boolean;
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean; awaitReview?: boolean; controllerDatabaseUrl?: string; idleTimeoutMs?: number;
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
   ownServices?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
-  const db = createDb(temporary.connectionString) as unknown as Db;
+  const db = createDb(options.controllerDatabaseUrl ?? temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
   const root = join(runtimeRoot, issueId.slice(0, 8)), shared = join(root, "model");
   await mkdir(shared, { recursive: true });
@@ -559,11 +559,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** How long the box needs for a command, in milliseconds. A command whose limit is shorter is cut, as the provider cuts it. */
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
+    /** A command that never reached its box: the provider is out, or the box is stopped. */
+    onUnreachedCommand?: (args: string[]) => void;
     /** Holds an order before it reaches the box. */
     beforeOrder?: (order: { command: string; args?: string[] }) => Promise<void>;
     /** At dispatch, after any hold or refusal, including commands after an upload. */
     onBoxCommand?: (command: string, args: string[]) => void;
     reopenRecordedFolder?: boolean;
+    /** An upload replaces the server's own read-only files too, as a real sandbox's user may. Here `cp` keeps their mode and then can't. */
+    uploadsReplaceReadOnly?: boolean;
     /** Uploads replace the folder, as the add-on's do: what was in the target is gone. Without it they are laid over it. */
     uploadsReplaceFolder?: boolean;
     /** What a look at a box says. "unproven": it throws, as when the organization is another one. */
@@ -617,6 +621,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
         if (direction === "in" && file.kind === "directory" && provider.uploadsReplaceFolder) await rm(target, { recursive: true, force: true });
+        if (direction === "in" && provider.uploadsReplaceReadOnly && existsSync(target)) execFileSync("chmod", ["-R", "u+rwX", target]);
         await cp(source, target, { recursive: file.kind === "directory", verbatimSymlinks: true,
           filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
         if (file.mode) await chmod(target, file.mode);
@@ -684,9 +689,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await provider.before?.(method, id);
+    const stopped = asleep.has(id) && NEEDS_A_BOX_AWAKE.includes(method);
+    if ((provider.outage || stopped) && method === "environmentExecute") provider.onUnreachedCommand?.(params.args ?? []);
     if (provider.outage) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat could not be reached" });
-    if (asleep.has(id) && NEEDS_A_BOX_AWAKE.includes(method))
-      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat request failed: the box is stopped" });
+    if (stopped) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat request failed: the box is stopped" });
     await writeResult();
     if (method === "environmentAcquireLease") {
       if (provider.refuseAcquire) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "No replacement box available" });
@@ -803,7 +809,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeFile(join(agentFiles, "AGENTS.md"), "Check the ledger.\n");
   }
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-    adapterConfig: { ...(options.codex ? { provider: "codex", model: "test-model" } : { provider: "pi_rpc", model: "example/first" }), lifecycleMode: "warm", idleTimeoutMs: 600_000,
+    adapterConfig: { ...(options.codex ? { provider: "codex", model: "test-model" } : { provider: "pi_rpc", model: "example/first" }), lifecycleMode: "warm", idleTimeoutMs: options.idleTimeoutMs ?? 600_000,
       ...(options.agentFiles ? { instructionsBundleMode: "managed", instructionsRootPath: agentFiles, instructionsEntryFile: "AGENTS.md" } : {}) },
     runtimeConfig: {}, permissions: {}, defaultEnvironmentId: environmentId });
   if (options.agentFiles) {

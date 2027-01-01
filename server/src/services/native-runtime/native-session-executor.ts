@@ -1688,6 +1688,8 @@ type WarmNativeSession = {
   sandboxLooks?: { failure: unknown; count: number };
   /** Fork: why its last close failed. */
   lastCloseFailure?: unknown;
+  /** The last close gave back the same failure. This alone does not retire the journal writer. */
+  closeFailureStored?: boolean;
   lastActivityAt: string;
 };
 
@@ -1843,6 +1845,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
       if (!retiredWithoutCheckpoint) {
         if (await leaveSandboxToNewerStart(entry)) return;
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
+        entry.closeFailureStored = entry.lastCloseFailure === error;
         entry.lastCloseFailure = error;
         void recordWarmCloseFailure(entry, error, reason, entry.failedCloses, origin === "idle_timer");
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
@@ -2102,6 +2105,9 @@ async function retireWarmPredecessorSteps(
   const since = Date.now();
   let saveRepeats = 0;
   let lastRejection: unknown;
+  // The new run can hold the session's own sandbox. Then it is awake and may be asked.
+  const holdsItsSandbox = Boolean(entry.providerLeaseId) && sandboxProviderLeaseId(otherSandboxTarget) === entry.providerLeaseId;
+  let closedAgain = false;
   // The person reads what the turn waits for: as soon as a save has to be repeated, or once a first one takes long.
   let said: Promise<void> | undefined;
   const sayWaiting = () => said ??= sayPredecessorSave(waiting, "saving_last_turn");
@@ -2163,6 +2169,14 @@ async function retireWarmPredecessorSteps(
         }
         continue;
       }
+      // Fork: this close can be the first to report an old failure: the connection to the Runner gave up by itself when another server
+      // stopped the sandbox. It runs again now, so close once more. That works, or the old failure comes back, and then the sandbox is asked.
+      // A timed-out repeat is still closing in the background. Never join
+      // it a second time and mistake one rejection for two attempts.
+      if (holdsItsSandbox && saveRepeats === 0 && !closedAgain && !entry.closeFailureStored && readRemoteRunnerRecoveryError(rejection)) {
+        closedAgain = true;
+        continue;
+      }
       entry.retirementUnproven = true;
       if (otherSandboxTarget && isDifferentSandboxTarget(entry, otherSandboxTarget)) {
         logger.warn(
@@ -2174,7 +2188,7 @@ async function retireWarmPredecessorSteps(
       }
       // Fork: the close failed, and the sandbox proves that the session is over all the same: this run goes on from what is there.
       // It stops nothing for that: a Runner that still lives is left alone.
-      if (await warmCloseFailureProvesOwnerGone(entry, rejection, entry.sandboxLeaseDb, false)) {
+      if (await warmCloseFailureProvesOwnerGone(entry, rejection, entry.sandboxLeaseDb, false, holdsItsSandbox ? "requested" : "bounded")) {
         logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
           "warm native session's Runner or sandbox is gone; released its owner");
         entry.retirementUnproven = undefined;
@@ -2607,7 +2621,7 @@ async function letGoWhenProvenGone(sessionId: string, entry: WarmNativeSession):
 }
 
 async function letGoWhenDatabaseProves(sessionId: string, entry: WarmNativeSession): Promise<boolean> {
-  if (!await warmCloseFailureProvesOwnerGone(entry, entry.lastCloseFailure, undefined, false, false)
+  if (!await warmCloseFailureProvesOwnerGone(entry, entry.lastCloseFailure, undefined, false, "database")
     || warmNativeSessions.get(sessionId) !== entry || entry.busy) return false;
   if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
   logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
@@ -3046,9 +3060,11 @@ async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boole
   }
 }
 
+const REQUESTED_LOOK_TIMEOUT_MS = 20_000;
+
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
 async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
-  allowUnsettledStop = true, asksSandbox = true): Promise<boolean> {
+  allowUnsettledStop = true, probe: "bounded" | "requested" | "database" = "bounded"): Promise<boolean> {
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (entry.leftSandbox || diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
@@ -3057,30 +3073,53 @@ async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: 
   // Fork: every later close gives this same failure back, so nothing but the sandbox can end it: it is asked at each of the first
   // tries, not only for the one log line. A sweep closes a kept session again and again, so it is counted like a retry.
   // So it is when the Runner's folder is gone from the sandbox: no later close finds the mark of its process again.
+  // And so it is with any other failure that a close gives back a second time: another server stopped the sandbox for a moment, say,
+  // and "the sandbox is stopped" stays the answer although it runs again. The writer's receipt for it says the same at the first time.
   const markerMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "marker_missing";
-  const closeStaysFailed = error instanceof NativeSessionCloseUnrecoverableError ? !laterCloseMaySave(error.settlement) : markerMissing;
+  const closeStaysFailed = error instanceof NativeSessionCloseUnrecoverableError ? !laterCloseMaySave(error.settlement)
+    : markerMissing || entry.closeFailureStored === true || nativeSessionDiagnostics(entry.session)?.writerRetiredFor(error) === true;
   const failure = markerMissing ? "marker_missing" : error;
   if (closeStaysFailed && entry.sandboxLooks?.failure !== failure) entry.sandboxLooks = { failure, count: 0 };
-  const looks = closeStaysFailed && asksSandbox && entry.sandboxLooks!.count++ <= WARM_IDLE_CLOSE_MAX_RETRIES;
+  // Preserve the original four looks. A waiting run can also ask after
+  // those attempts, when it may have just woken an unreachable sandbox.
+  const budgetSpent = (entry.sandboxLooks?.count ?? 0) > WARM_IDLE_CLOSE_MAX_RETRIES;
+  const extraLook = probe === "requested" && (budgetSpent || (entry.idleCloseRetries ?? 0) > WARM_IDLE_CLOSE_MAX_RETRIES);
+  const looks = closeStaysFailed && (probe === "requested" || (probe === "bounded" && !budgetSpent));
+  if (looks && !extraLook) entry.sandboxLooks!.count++;
   const runnerIds = looks && entry.sandboxRunner && db ? await sessionRunnerIds(db, entry) : null;
-  const inspection = asksSandbox && entry.sandboxRunner && (runnerIdMissing || looks || logEvidence)
+  const inspection = probe !== "database" && entry.sandboxRunner && (runnerIdMissing || looks || logEvidence)
     ? await inspectSandboxSessionRunner({ runner: entry.sandboxRunner.runner, runnerIds: runnerIds ?? [],
-      stateDirectory: remoteRunnerStateDirectory(entry.sandboxRunner.remoteCwd, entry.normalizedSessionId) }) : null;
+      stateDirectory: remoteRunnerStateDirectory(entry.sandboxRunner.remoteCwd, entry.normalizedSessionId),
+      // A sandbox that was just woken for that run answers slowly, and without an answer the run fails.
+      ...(probe === "requested" ? { timeoutMs: REQUESTED_LOOK_TIMEOUT_MS } : {}) }) : null;
   if (logEvidence) {
     entry.closeFailureEvidenceLogged = true;
     logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
       providerLeaseId: entry.providerLeaseId ?? null, ...warmCloseFailureEvidence(entry, error, inspection) },
     "warm native session close failed; sandbox Runner evidence");
   }
-  if ((runnerIdMissing || closeStaysFailed) && suspendedRunnerHasExited(entry, inspection)) return true;
-  if (closeStaysFailed && runnerIds && endedRunnerLeftNothing(entry, inspection)) return true;
+  // Process evidence cannot settle a controller's outstanding tool call.
+  // On extra looks even a missing marker or a final suspend failure needs
+  // the writer's receipt for this exact failure.
+  const writerRetired = nativeSessionDiagnostics(entry.session)?.writerRetiredFor(error);
+  const canUseExit = !extraLook || writerRetired;
+  const finalClose = looks && canUseExit && (markerMissing || error instanceof NativeSessionCloseUnrecoverableError || writerRetired);
+  if (((runnerIdMissing && canUseExit) || finalClose) && suspendedRunnerHasExited(entry, inspection)) return true;
+  if (finalClose && runnerIds && endedRunnerLeftNothing(entry, inspection)) return true;
   try {
     if (db && (await warmSandboxTerminated(db, entry) || await warmRunnerPortTakenBySuccessor(db, entry))) return true;
   } catch (proofError) {
     logger.warn({ err: proofError, runId: entry.runId }, "could not read the warm session's sandbox lease");
     return false;
   }
-  return db && allowUnsettledStop ? stopRetainedRunnerOfFinishedOwner(entry, error, db) : false;
+  // The next server can take this conversation up from its living Runner, but not from a stopped one that a rejected tool call left
+  // without an answer: that run would fail. So a look on request leaves such a Runner alone, for as long as an answer is owed. The
+  // flag alone outlives the call: the next run begins a journal of its own, and owes nothing. Nor is an answer owed that is queued:
+  // until a Runner confirms it, the next server refuses the conversation from a living Runner too, so leaving it alone wins nothing.
+  const tools = record(error instanceof NativeSessionCloseUnrecoverableError ? error.settlement?.semanticTools : undefined);
+  const calls = (list: unknown) => Array.isArray(list) ? list.map(call => record(call).callId) : [], queued = calls(tools.deliveries);
+  const owesAnswer = extraLook && tools.persistenceFailed === true && calls(tools.pending).some(callId => !queued.includes(callId));
+  return db && allowUnsettledStop && canUseExit && !owesAnswer ? stopRetainedRunnerOfFinishedOwner(entry, error, db) : false;
 }
 
 function warmCloseFailureEvidence(entry: WarmNativeSession, error: unknown, inspection: SandboxSessionRunnerInspection | null) {
@@ -13695,8 +13734,10 @@ function armWarmNativeSessionIdleTimer(
         current.lastIdleCloseRejection = rejection;
         // Fork: once the last retry returned its earlier failure, only the database is asked. A command in the sandbox could
         // wake it, or keep it from stopping by itself, every few minutes for as long as this owner is kept.
-        const asksSandbox = !repeated || (current.idleCloseRetries ?? 0) <= WARM_IDLE_CLOSE_MAX_RETRIES;
-        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop, asksSandbox).then(gone => {
+        // A handover is demand, not polling. closeAgainWhenAsked bounds those requests separately.
+        const probe = armOrigin === "asked_again" ? "requested"
+          : !repeated || (current.idleCloseRetries ?? 0) <= WARM_IDLE_CLOSE_MAX_RETRIES ? "bounded" : "database";
+        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop, probe).then(gone => {
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null },
@@ -20542,6 +20583,9 @@ async function executePaperclipNativeSessionAttempt(
                   existing.session = session;
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
+                  existing.lastCloseFailure = undefined;
+                  existing.closeFailureStored = undefined;
+                  existing.sandboxLooks = undefined;
                   existing.leftSandbox = undefined;
                   existing.askedCloses = undefined;
                   existing.runId = input.execution.binding.runId;
@@ -30597,6 +30641,7 @@ async function createRunnerdBackendWithinSessionClaim(
         onCloseTimings: timings => diagnostics.closeTimings(timings),
         onCloseSettled: () => diagnostics.closeSettled(),
         onRunnerGone: () => diagnostics.sessionOver(),
+        onFailedCloseWriterRetired: error => diagnostics.failedCloseWriterRetired(error),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:
           "runtimeContext" in input.execution
