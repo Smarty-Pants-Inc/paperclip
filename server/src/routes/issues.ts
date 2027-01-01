@@ -7106,12 +7106,13 @@ export function issueRoutes(
       const addresseeUserId = decision.code === "interaction_human_only" && typeof decision.details?.addresseeUserId === "string"
         ? decision.details.addresseeUserId
         : null;
-      const addresseeName = addresseeUserId ? await addresseeDisplayName(addresseeUserId) : null;
       // Ours: a typed reply that does not decide a marked card that is still open: the person is told so, unless the card waits for
       // somebody else, which the refusal says already. `undefined`: no reply was recorded, this is an answer on a card's own route.
       const tellStillOpen = relayedHumanUserId !== undefined && interaction.status === "pending"
         && reservingTouches(knownTouches(interaction.touches)).length > 0
         && (!interaction.addresseeUserId || interaction.addresseeUserId === relayedHumanUserId);
+      // That refusal names nobody: the person it is about is the one who wrote the reply.
+      const addresseeName = addresseeUserId && !tellStillOpen ? await addresseeDisplayName(addresseeUserId) : null;
       const refusal = addresseeName ? addressedHumanOnlyDenialMessage(addresseeName, decision.details?.askerIsNotAddressee === true) : decision.message;
       return denyIssueThreadInteractionResolution(res, {
         status: decision.status,
