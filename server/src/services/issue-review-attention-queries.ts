@@ -1,4 +1,4 @@
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
@@ -6,6 +6,7 @@ import {
   chatConversations,
   chatEndpoints,
   heartbeatRuns,
+  issueQuestionResponseDeliveries,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -365,6 +366,22 @@ const activeRunIssueIdExpr = sql`coalesce(
   ${heartbeatRuns.contextSnapshot} ->> 'taskId'
 )`;
 
+// Ours: a saved answer that is not its wake yet moves the review as a queued wake of the task's agent does, a paused agent's
+// too: its wake is saved to wait. Not after a try to hand it over failed (lastErrorCode, as for an agent that cannot be
+// woken): that answer waits, and nothing moves. A task with no agent assigned has nobody to wake.
+// Select it in the wakes' own statement, or the answer can stop being owed between two statements, before its wake is seen.
+function answersOnTheWaySelect(companyId: string, issueIds?: string[]): SQL {
+  const d = issueQuestionResponseDeliveries;
+  return sql`select ${d.id} as "id", ${d.companyId} as "companyId", ${d.issueId}::text as "issueId", ${issues.assigneeAgentId} as "agentId",
+      'queued' as "status", 'issue_commented' as "reason", null::text as "idempotencyKey", null::uuid as "runId",
+      ${d.createdAt} as "createdAt"
+    from ${d}
+    inner join ${issues} on ${issues.id} = ${d.issueId} and ${issues.companyId} = ${d.companyId}
+    where ${d.companyId} = ${companyId} and ${inArray(d.status, ["pending", "delivering"])} and ${d.lastErrorCode} is null
+      and ${issues.assigneeAgentId} is not null
+      ${issueIds ? sql`and ${inArray(d.issueId, issueIds)}` : sql``}`;
+}
+
 export async function loadSharedAttentionLivenessFacts(
   dbOrTx: ReviewAttentionDb,
   companyId: string,
@@ -614,7 +631,12 @@ export async function loadSharedAttentionLivenessFacts(
         ) as "activeRuns",
         (
           select coalesce(json_agg(t), '[]'::json)
-          from _shared_active_wakes t
+          from (
+            select * from _shared_active_wakes
+            union all
+            select "id", "companyId", "issueId", "issueId", null, "agentId", "status", "reason", "idempotencyKey", "runId", "createdAt"
+            from (${answersOnTheWaySelect(companyId)}) answers
+          ) t
         ) as "activeWakes",
         ${sharedRecoveryIssuesExpr} as "recoveryIssues",
         ${undeliveredToolDeliveriesExpr} as "undeliveredToolDeliveries",
@@ -941,6 +963,9 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`,
       ]
     : [];
+  if (loadActiveWakes && hasUuidTargets) {
+    activeWakeBranches.push(sql`(${answersOnTheWaySelect(companyId, uuidTargetReviewIds)})`);
+  }
   if (loadActiveToolActionWakes) {
     activeWakeBranches.push(sql`(
       select
