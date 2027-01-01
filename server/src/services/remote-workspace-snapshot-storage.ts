@@ -99,9 +99,9 @@ async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotR
   if (!head.exists || head.contentLength !== ref.byteSize) failure("object_size_mismatch");
 }
 /** Whether a save's object is in the store at its recorded size, and its key opens. Throws when the store doesn't answer. */
-export async function isStoredWhole(storage: StorageService, ref: WorkspaceSnapshotRef): Promise<boolean> {
+export async function isStoredWhole(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<boolean> {
   try { await snapshotKey(ref, BASE_INVALID); } catch (error) { if (isUnresolvableDelta(error)) return false; throw error; }
-  const head = await waitOutStorageOutages(() => storage.headObject(ref.companyId, ref.objectKey));
+  const head = await waitOutStorageOutages(() => storage.headObject(ref.companyId, ref.objectKey, { signal }));
   return head.exists && head.contentLength === ref.byteSize;
 }
 async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
@@ -962,22 +962,35 @@ export function besideReference(row: SnapshotRow): WorkspaceSnapshotRef | null {
 /** Checks, encrypts and stores a delta as a save's is, but beside its whole save. Only the last step writes to that save's row. */
 export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "storage" | "archivePath" | "manifestDigest" | "expectedArchive"> & {
   db: Db; row: SnapshotRow; base: WorkspaceSnapshotRef; before: WorkspaceSnapshotRef | null; signal: AbortSignal;
-  /** How long the trial has held the turn, and whether nobody has given it up yet. */
-  held: () => number; stillOpen: SQL;
+  /** Told where the object will lie, before the store gets any of it. */
+  sending: (objectKey: string) => void;
+  /** How long the trial may still take, in milliseconds, and whether the save's row still waits for its result. */
+  left: () => number; stillOpen: SQL;
+  /** Told once nothing can come between the result and the row any more. It says how long the trial has held the turn. */
+  publishing: () => number;
 }): Promise<{ id: string; byteSize: number } | null> {
   await assertDeltaOf(input, input.base, input.before);
   const { row, storage, signal } = input, identity = { id: randomUUID(), companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true as const };
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-")), encrypted = path.join(scratch, "archive.encrypted");
   try {
     const attempt = await sealArchive(input, identity, encrypted, DELTA_WORKSPACE_ARCHIVE_FORMAT, await lstat(input.archivePath));
+    input.sending(attempt.objectKey);
     await storage.putFile({ companyId: row.companyId, namespace: "workspace-snapshots-beside", objectKey: attempt.objectKey, originalFilename: null, contentType: "application/octet-stream",
       body: createReadStream(encrypted), byteSize: attempt.byteSize, sha256: attempt.sha256, sourceFile: encrypted, signal });
     await verifyStoredSize(storage, { schema: SCHEMA, ...identity, ...attempt }, signal);
-    const beside: BesideDelta = { ...attempt, schema: "paperclip.workspace-snapshot-beside.v1", id: identity.id,
-      base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString(), heldMs: input.held() };
-    const [laid] = await input.db.update(executionWorkspaceSnapshots).set({ metadata: sql`(${executionWorkspaceSnapshots.metadata} - 'besideResult') || ${JSON.stringify({ beside })}::jsonb` })
-      .where(and(scope({ ...identity, snapshotId: row.id }), inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]), input.stillOpen)).returning({ id: executionWorkspaceSnapshots.id });
-    return laid ? { id: identity.id, byteSize: attempt.byteSize } : null;
+    const own = scope({ ...identity, snapshotId: row.id });
+    return await input.db.transaction(async tx => {
+      // Somebody else can hold the row. This waits for it no longer than the trial may take, and then looks at the clock once more.
+      await tx.execute(sql`select set_config('lock_timeout', ${`${Math.max(1, Math.ceil(input.left()))}ms`}, true)`);
+      const [open] = await tx.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots)
+        .where(and(own, inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]), input.stillOpen)).for("update");
+      if (!open) return null;
+      signal.throwIfAborted();
+      const beside: BesideDelta = { ...attempt, schema: "paperclip.workspace-snapshot-beside.v1", id: identity.id,
+        base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString(), heldMs: input.publishing() };
+      await tx.update(executionWorkspaceSnapshots).set({ metadata: sql`(${executionWorkspaceSnapshots.metadata} - 'besideResult') || ${JSON.stringify({ beside })}::jsonb` }).where(own);
+      return { id: identity.id, byteSize: attempt.byteSize };
+    });
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 

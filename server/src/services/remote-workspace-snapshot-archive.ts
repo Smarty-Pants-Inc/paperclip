@@ -166,8 +166,8 @@ export async function workspaceArchive(input: {
   };
   const check = () => { input.signal?.throwIfAborted(); if (gitCheckFailure) throw gitCheckFailure.error; };
   let deadline = typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
-    ? Date.now() + input.timeoutMs : undefined;
-  const gitTimeoutMs = () => deadline === undefined ? 300_000 : Math.max(1_000, deadline - Date.now());
+    ? Date.now() + input.timeoutMs : undefined, leastGitMs = 1_000;
+  const gitTimeoutMs = () => deadline === undefined ? 300_000 : Math.max(leastGitMs, deadline - Date.now());
   check();
   const hashFile = async (file: string) => {
     check();
@@ -1232,8 +1232,11 @@ export async function workspaceArchive(input: {
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       if (input.countsPath) {
         // Nothing after this needs the budget, and the whole archive never waits longer than this for its delta.
-        const began = Date.now(), counts: GitObjects[] = []; deadline = Math.min(deadline ?? Infinity, began + (input.countsMs ?? 30_000));
-        const counted = await (async () => { for (const relative of repositories) counts.push(await gitObjectNames(path.join(tree, relative), relative)); })().then(() => true, () => false);
+        const began = Date.now(), counts: GitObjects[] = [], end = Math.min(deadline ?? Infinity, began + (input.countsMs ?? 30_000)); deadline = end; leastGitMs = 1;
+        const counted = await (async () => {
+          for (const relative of repositories) { if (Date.now() >= end) return false; counts.push(await gitObjectNames(path.join(tree, relative), relative)); }
+          return true;
+        })().catch(() => false);
         await fs.writeFile(input.countsPath, JSON.stringify({ ms: Date.now() - began, git: counted ? counts : null }), { flag: "wx", mode: 0o600 }).catch(() => undefined);
       }
       // The receipt that carries this record holds 16 KiB. What doesn't fit is left out, smallest packs first, and is
