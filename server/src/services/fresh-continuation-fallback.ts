@@ -34,6 +34,8 @@ import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
+import { parkedDuringRun } from "./native-runtime/person-block.fork.js";
+import { askPersonDecision } from "./person-set-aside.fork.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
@@ -1320,6 +1322,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const setupHold = run.runtimeMode === "native" && failedBeforeTurn(run) && owned.find(hold =>
     hold.cause === "native_continuation_requires_reconciliation" && hold.status === "resolved" && hold.outcome === "blocked"
     && hold.evidence.runId === run.id && object(hold.evidence.automaticRecovery).replay === "blocked");
+  // Fork: the failure's own block goes by time when it left no receipt, so a person's block right before it looked like its own. And
+  // somebody can have moved the task to the backlog while the run was there. Neither is undone for what was asked before it.
+  if (ownsBlock || await parkedDuringRun(tx, issue, run)) {
+    const decision = await askPersonDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId, context: run.contextSnapshot, run });
+    if (decision === "holds" || decision === "not_asked") return { kind: "person_owned", reason: "blocked_by_another_decision" };
+  }
   let verifiedWait = false;
   if (issue.status === "blocked") {
     const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
@@ -1976,6 +1984,17 @@ export async function continueAfterFinishedDependencies(tx: Db, input: { company
     '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'dependency_wait'`)).returning({ id: issueRecoveryActions.id });
+  if (due.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+}
+
+/** Fork: a person's Blocked or backlog stood in the way of a failed run's continuation, and the task is open again. Look again now, not at the
+ * next hourly check: a message that the failed run was made for would wait that long. */
+export async function continueOnTaskOpenAgain(tx: Db, input: { companyId: string; issueId: string }, now = new Date()): Promise<void> {
+  const due = await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+    '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))` }).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'blocked_by_another_decision'`)).returning({ id: issueRecoveryActions.id });
   if (due.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
 }
 

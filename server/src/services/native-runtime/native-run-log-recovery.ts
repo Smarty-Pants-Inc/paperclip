@@ -72,6 +72,9 @@ async function reopenedDigest(db: Db, companyId: string, agentId: string, runId:
   return digest === null || typeof digest === "string" ? digest : undefined;
 }
 
+/** Fork: whether the last failed repair of this log still keeps the next one waiting. */
+export const nativeRunLogRepairPaused = async (db: Db, companyId: string, runId: string) => (await lastRepair(db, companyId, runId)).paused;
+
 type RepairState = Awaited<ReturnType<typeof lastRepair>>;
 class RecoverySuperseded extends Error {}
 

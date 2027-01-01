@@ -403,15 +403,23 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(await t.runs()).toHaveLength(3);
   }, 180_000);
 
-  realProcessIt("a person who blocks the task ends the wait: no start of the server's own, and their message is answered as at any blocked task", async () => {
+  realProcessIt.each([1, 2])("a person who blocks the task ends the wait: no start of the server's own, and each older message is answered once the task is open again (%i)", async messages => {
     const t = await task();
     await t.write(VIOLET);
+    if (messages === 2) await t.write(ORANGE, await t.person());
     await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "blocked",
       unblockDescriptor: { owner: { userId: t.owner }, action: "Wait for the April report." } });
     await writeFile(t.mode, "ok");
     await t.passes();
     expect((await t.opens()).filter(open => open === t.resume)).toHaveLength(1);
-    await answeredAnew(t);
+    expect([sum((await t.heard()).violet), (await t.waiting()).length]).toEqual([0, messages]);
+    await issueService(t.db).update(t.issueId, { actorUserId: t.owner, status: "todo" });
+    await t.passes();
+    if (messages === 1) await answeredAnew(t);
+    expect(await t.waiting()).toEqual([]);
+    const runs = await t.runs(), took = await t.took();
+    // Which of the two goes first is not fixed: this pass takes the message that it has not looked at for longest.
+    expect(took.filter((_, run) => runs[run]!.status === "succeeded" && run > 1).sort(), "each once, in a run of its own").toEqual(messages === 1 ? [[1]] : [[1], [2]]);
   }, 180_000);
 
   // The hold has just been settled and the start is recorded, but nobody has written it yet. The pass over waiting messages comes first.

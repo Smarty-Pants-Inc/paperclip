@@ -114,6 +114,14 @@ export function withQueuedCommentIdsInRunContext(
   return context;
 }
 
+/** Fork: what admission gives a run beside its messages: the permission to go on after an ended run, and how to go on
+ * (last-saved-turn-pin.fork.ts names the last one). When the run is refused before it starts, the run that takes its messages up needs
+ * the same, or it opens the conversation that the ended run left unfinished. */
+const GIVEN_TO_RUN = ["explicitUserContinuation", "previousRunId", "forceFreshSession", "freshOnlyAfterUnfinishedRun"] as const;
+export function givenToRun(context: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  return Object.fromEntries(GIVEN_TO_RUN.flatMap(key => context?.[key] === undefined ? [] : [[key, context[key]]]));
+}
+
 /** Ours: a live run whose rendered wake is cleared gets it rebuilt from its comments when it recovers. The GitHub review
  * opening cannot be rebuilt (it is read once, when the run is admitted, and its submitted turn holds it), so that one
  * field stays in the run's record. A run that is prepared without a saved native input drops it and reads its own. */

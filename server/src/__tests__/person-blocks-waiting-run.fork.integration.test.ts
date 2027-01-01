@@ -6,8 +6,9 @@ import express from "express";
 import request from "supertest";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals, issueRelations, issues,
+import { agentWakeupRequests, agents, approvals, assets, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals, issueAttachments, issueComments, issueRelations, issues,
   provisionProcessWorkClaims } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -16,6 +17,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests, stopControllerInstanceLease,
   tickControllerInstanceLease } from "../services/controller-instance-lease.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 
@@ -85,7 +87,16 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     free = () => rmSync(hold, { force: true });
     const [busyRun] = await runsOf(busyWith.id);
     const asAgent = (agentId: string, runId: string) => app({ type: "agent", source: "agent_jwt", companyId, agentId, runId });
-    return { companyId, workerId, otherAgentId, agent: asAgent(workerId, busyRun!.id), asAgent, board, person: board(PERSON), started, task, free, busyWith: busyWith.id, busyRun: busyRun!.id };
+    return { companyId, workerId, otherAgentId, agent: asAgent(workerId, busyRun!.id), asAgent, board, person: board(PERSON), started, task, free, busyWith: busyWith.id, busyRun: busyRun!.id,
+      /** The agent works on one more task: its runs wait at the same place again. */
+      async workAgain() {
+        writeFileSync(hold, "");
+        const more = await task({ title: "One more task" }), before = started().length;
+        await heartbeatService(db).wakeup(workerId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: more.id },
+          contextSnapshot: { issueId: more.id, taskId: more.id, wakeReason: "issue_assigned" } });
+        await expect.poll(() => started().length, { timeout: 30_000 }).toBe(before + 1);
+        return asAgent(workerId, (await runsOf(more.id))[0]!.id);
+      } };
   }
   type T = Awaited<ReturnType<typeof setup>>;
   const runsOf = (issueId: string) => db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`).orderBy(asc(heartbeatRuns.createdAt));
@@ -114,6 +125,13 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     const r = await request(t.person).post(`/api/agents/${t.workerId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual", payload: { issueId: id } });
     expect(r.status, JSON.stringify(r.body)).toBe(202); };
 
+  /** A person approves what the agent asked for on this task. */
+  async function approve(t: T, id: string) {
+    const [approval] = await db.insert(approvals).values({ companyId: t.companyId, type: "request_board_approval", requestedByAgentId: t.workerId, status: "pending", payload: { title: "Send it" } }).returning();
+    await db.insert(issueApprovals).values({ companyId: t.companyId, issueId: id, approvalId: approval!.id });
+    const r = await request(t.person).post(`/api/approvals/${approval!.id}/approve`).send({}); expect(r.status, JSON.stringify(r.body)).toBe(200);
+  }
+
   /** The awaited task is done: the run for it waits in the queue. */
   async function dependency(t: T) {
     const awaited = await t.task({ title: "Awaited task", assigneeAgentId: null }), task = await t.task();
@@ -137,6 +155,24 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
 
   type Queue = (t: T) => Promise<string>;
   type Act = (t: T, id: string) => Promise<unknown>;
+  /** An attempt on this task that failed a minute ago. */
+  async function failedBefore(t: T, id: string) {
+    const before = new Date(Date.now() - 60_000);
+    return (await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.workerId, issueId: id, status: "failed", invocationSource: "assignment",
+      createdAt: before, startedAt: before, finishedAt: before, contextSnapshot: { issueId: id, taskId: id } }).returning())[0];
+  }
+  /** The run that waits is a retry, planned for an hour later. */
+  const plannedAgain = (queue: Queue): Queue => async t => {
+    const id = await queue(t), failed = await failedBefore(t, id);
+    await db.update(heartbeatRuns).set({ retryOfRunId: failed!.id, status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 3_600_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure" })
+      .where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${id} and ${heartbeatRuns.finishedAt} is null`);
+    return id;
+  };
+  const blockThenRetryNow: Act = async (t, id) => {
+    await block(t, id);
+    const r = await request(t.person).post(`/api/issues/${id}/scheduled-retry/retry-now`).send({});
+    expect([r.status, r.body.outcome], JSON.stringify(r.body)).toEqual([200, "promoted"]);
+  };
   const play = async (queue: Queue, act: Act) => {
     const t = await setup(), id = await queue(t), waiting = (await runsOf(id)).find(run => !run.finishedAt);
     await act(t, id);
@@ -162,7 +198,7 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     expect(t.started().filter(id => runs.some(run => run.id === id)), "no process started for the task").toEqual([]);
   }, 90_000);
 
-  /** A wake that waits behind the task's own run becomes a run only when that one ends. */
+  /** A wake waits behind the task's own run, the person blocks the task, and then that run ends. */
   async function behindOwnRun(t: T, ask: (id: string) => Promise<unknown>) {
     const id = t.busyWith; await ask(id);
     const wake = async () => (await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id}`)
@@ -172,15 +208,20 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     await block(t, id);
     free(); await ended(t.busyRun);
     const run = async () => (await runsOf(id)).find(run => run.wakeupRequestId === wakeId);
-    await expect.poll(async () => Boolean(await run()), { timeout: 30_000 }).toBe(true);
-    await ended((await run())!.id);
-    return { run: (await run())!, task: await now(id) };
+    return { id, async started() {
+      await expect.poll(async () => { await look(id); return Boolean(await run()); }, { timeout: 30_000 }).toBe(true);
+      await ended((await run())!.id);
+      return t.started().includes((await run())!.id);
+    } };
   }
 
-  it("starts nothing for a start that waited behind the task's own run when the person blocked it", async () => {
-    const t = await setup(), { run, task } = await behindOwnRun(t, id => start(t, id));
-    expect([run.status, run.errorCode, task.status, task.unblockDescriptor?.action]).toEqual(["cancelled", "issue_blocked", "blocked", ACTION.action]);
-    expect(t.started()).not.toContain(run.id);
+  it.each(["todo", "in_progress"])("keeps a start that waited behind the task's own run when the person blocked it, until the task is free: %s", async status => {
+    const t = await setup(), { id, started } = await behindOwnRun(t, id => start(t, id));
+    await look(id);
+    expect((await runsOf(id)).map(run => run.id)).toEqual([t.busyRun]);
+    expect(await now(id)).toMatchObject({ status: "blocked", unblockDescriptor: ACTION });
+    await patch(t.person, id, { status });
+    expect(await started()).toBe(true);
   }, 90_000);
 
   it("starts as before for another agent's comment that waited there", async () => {
@@ -189,40 +230,45 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
       contextSnapshot: { issueId: other.id, taskId: other.id, wakeReason: "issue_assigned" } });
     await expect.poll(() => t.started().length, { timeout: 30_000 }).toBe(2);
     const [theirs] = await runsOf(other.id);
-    const { run } = await behindOwnRun(t, id => say(t.asAgent(t.otherAgentId, theirs!.id), id, "My part is done."));
-    expect(t.started()).toContain(run.id);
+    const { started } = await behindOwnRun(t, id => say(t.asAgent(t.otherAgentId, theirs!.id), id, "My part is done."));
+    expect(await started()).toBe(true);
   }, 90_000);
 
   it.each<[string, Queue, Act]>([
     ["nobody blocks the task", dependency, async () => {}],
     ["the person takes the Blocked back", dependency, async (t, id) => { await block(t, id); await patch(t.person, id, { status: "todo" }); }],
     ["the person writes afterwards", dependency, async (t, id) => { await block(t, id); await say(t.person, id, "Now it can go on."); }],
-    ["the person then approves what the agent asked for", dependency, async (t, id) => {
-      const [approval] = await db.insert(approvals).values({ companyId: t.companyId, type: "request_board_approval", requestedByAgentId: t.workerId, status: "pending", payload: { title: "Send it" } }).returning();
-      await db.insert(issueApprovals).values({ companyId: t.companyId, issueId: id, approvalId: approval!.id });
-      await block(t, id);
-      const r = await request(t.person).post(`/api/approvals/${approval!.id}/approve`).send({}); expect(r.status, JSON.stringify(r.body)).toBe(200);
-    }],
+    ["the person then approves what the agent asked for", dependency, async (t, id) => { await block(t, id); await approve(t, id); }],
+    ["the person then approves it, and the run carries their message", message, async (t, id) => { await block(t, id); await approve(t, id); }],
     ["the person then presses Retry", dependency, async (t, id) => { await block(t, id);
       const r = await request(t.person).post(`/api/issues/${id}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: (await runsOf(id))[0]!.id });
       expect([r.status, r.body.accepted], JSON.stringify(r.body)).toEqual([202, true]); }],
-    ["the person then presses Retry now on a planned run", async t => { const id = await assigned(t), before = new Date(Date.now() - 60_000);
-      const [failed] = await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.workerId, issueId: id, status: "failed", invocationSource: "assignment",
-        createdAt: before, startedAt: before, finishedAt: before, contextSnapshot: { issueId: id, taskId: id } }).returning();
-      await db.update(heartbeatRuns).set({ retryOfRunId: failed!.id, status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 3_600_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure" })
-        .where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${id} and ${heartbeatRuns.finishedAt} is null`); return id; }, async (t, id) => { await block(t, id);
-      const r = await request(t.person).post(`/api/issues/${id}/scheduled-retry/retry-now`).send({});
-      expect([r.status, r.body.outcome], JSON.stringify(r.body)).toEqual([200, "promoted"]); }],
+    ["the person then presses Retry now on a planned run", plannedAgain(assigned), blockThenRetryNow],
+    ["the person then presses Retry now on a planned run that carries their message", plannedAgain(message), blockThenRetryNow],
+    ["the agent itself moves the task with the message to the backlog", message, (t, id) => patch(t.agent, id, { status: "backlog" })],
     ["the agent itself blocks the task", dependency, (t, id) => patch(t.agent, id, { status: "blocked", unblockDescriptor: { owner: { agentId: t.workerId }, action: "Look again." } })],
     ["the same request names a finished task to wait for", dependency, async (t, id) => block(t, id,
       { blockedByIssueIds: [(await t.task({ title: "Done before", status: "done", assigneeAgentId: null })).id] })],
-    ["it carries the message of the person who blocks", message, (t, id) => block(t, id)],
-    ["it carries another person's message", t => message(t, t.board(OTHER)), (t, id) => block(t, id)],
-    ["it carries a message beside the awaited task's end", dependencyAndMessage, (t, id) => block(t, id)],
   ])("starts the waiting run as before: %s", async (_name, queue, act) => {
     const { t, waiting } = await play(queue, act);
     expect(t.started(), "the waiting run started").toContain(waiting.id);
     expect(waiting.status).toBe("succeeded");
+  }, 90_000);
+
+  it.each<[string, Queue]>([
+    ["of the person who blocks", message],
+    ["of another person", t => message(t, t.board(OTHER))],
+    ["beside the awaited task's end", dependencyAndMessage],
+  ])("keeps a message until the person sets the task free: %s", async (_name, queue) => {
+    const { t, id, waiting, task } = await play(queue, (t, id) => block(t, id));
+    expect([waiting.status, waiting.errorCode, task.status, task.unblockDescriptor?.action]).toEqual(["cancelled", "issue_blocked", "blocked", ACTION.action]);
+    expect(t.started()).not.toContain(waiting.id);
+    const [words] = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, id));
+    await patch(t.person, id, { status: "todo" });
+    const next = async () => (await runsOf(id)).find(run => run.id !== waiting.id && JSON.stringify(run.contextSnapshot).includes(words!.id));
+    await expect.poll(async () => Boolean(await next()), { timeout: 30_000 }).toBe(true);
+    await ended((await next())!.id);
+    expect(t.started()).toContain((await next())!.id);
   }, 90_000);
 
   it("gives the task to another agent whom the same request names", async () => {
@@ -277,6 +323,215 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
     await ended((await runsOf(id))[1]!.id); await look(id);
     expect(await startedOf(t, id)).toHaveLength(1);
   }, 90_000);
+
+  describe("a message that waits behind the Blocked", () => {
+    const LINE = { reason: "task_blocked", message: "Your message waits: the task is set to Blocked." };
+    const queue = async (t: T, id: string) => { const r = await request(t.person).get(`/api/issues/${id}/queued-comments`); expect(r.status, JSON.stringify(r.body)).toBe(200);
+      return { messages: r.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id), wait: r.body.executionWait ?? null }; };
+    const carried = (run: { contextSnapshot: Record<string, unknown> | null }) => [...new Set([run.contextSnapshot?.wakeCommentIds ?? [], run.contextSnapshot?.wakeCommentId ?? []].flat())] as string[];
+    /** The runs that started, without the server's own question afterwards what became of the task. */
+    const starts = async (t: T, id: string) => (await runsOf(id)).filter(run => t.started().includes(run.id) && !["issue_disposition_repair", "issue_review_path_lost"].includes(String(run.contextSnapshot?.wakeReason)));
+    const saved = async (id: string) => (await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`)).length;
+    /** Everything that is due has started and ended. */
+    const settled = (t: T, id: string, reached: () => Promise<void>) => expect.poll(async () => { await look(id); return reached().then(() => "reached", (error: Error) => error.message); }, { timeout: 40_000, interval: 200 }).toBe("reached");
+
+    /** Two people write, the task is blocked, and the agent gets free. */
+    async function held(waitsFor?: string) {
+      const t = await setup(), id = (await t.task()).id, first = await say(t.person, id, WORDS);
+      await queued(id);
+      const second = await say(t.board(OTHER), id, "And May."), [run] = await runsOf(id);
+      await expect.poll(async () => carried((await runsOf(id))[0]!), { timeout: 15_000 }).toEqual([first, second]);
+      const open = waitsFor ? (await t.task({ title: waitsFor, assigneeAgentId: null })).id : null;
+      await (open ? patch(t.person, id, { status: "blocked", blockedByIssueIds: [open] }) : block(t, id));
+      const before = await queue(t, id);
+      t.free(); await ended(run!.id); await look(id);
+      expect([(await runsOf(id)).map(run => run.status), (await now(id)).status, await saved(id)]).toEqual([["cancelled"], "blocked", 2]);
+      const shown = { messages: [first, second], wait: LINE };
+      expect([before, await queue(t, id)], "both writers see it from the Blocked on").toEqual([shown, shown]);
+      return { t, id, first, second, open };
+    }
+    type Held = Awaited<ReturnType<typeof held>>;
+
+    it.each<[string, (h: Held) => Promise<unknown>, string?]>([
+      ["a person sets it to todo", ({ t, id }) => patch(t.person, id, { status: "todo" })],
+      ["a person sets it to in progress", ({ t, id }) => patch(t.person, id, { status: "in_progress" })],
+      ["a person sets it to in review", ({ t, id }) => patch(t.person, id, { status: "in_review" })],
+      ["the agent itself sets it to todo from another task", async ({ t, id }) => { await patch(await t.workAgain(), id, { status: "todo" }); t.free(); }],
+      ["the task it waits for is done", ({ t, open }) => patch(t.person, open!, { status: "done" }), "Awaited task"],
+      // The run that never started is no attempt: Retry names the one that failed before it.
+      ["a person presses Retry", async ({ t, id }) => { const failed = await failedBefore(t, id);
+        const r = await request(t.person).post(`/api/issues/${id}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: failed!.id });
+        expect([r.status, r.body.accepted], JSON.stringify(r.body)).toEqual([202, true]); }],
+      ["a person approves what the agent asked for", ({ t, id }) => approve(t, id)],
+      ["a person writes again", ({ t, id }) => say(t.person, id, "Now it can go on.")],
+      ["a person sets it to done, which such a message reopens", ({ t, id }) => patch(t.person, id, { status: "done" })],
+    ])("goes out once, in order, when %s", async (_name, out, waitsFor) => {
+      const h = await held(waitsFor), { t, id, first, second } = h;
+      await out(h);
+      await settled(t, id, async () => expect((await starts(t, id)).flatMap(carried)).toEqual(expect.arrayContaining([first, second])));
+      await settled(t, id, async () => expect([await saved(id), (await runsOf(id)).filter(run => ["queued", "running"].includes(run.status)).length]).toEqual([0, 0]));
+      const runs = await starts(t, id);
+      expect(runs.filter(run => !carried(run).length), "no start without a message").toEqual([]);
+      expect(runs.flatMap(carried).filter(message => [first, second].includes(message)), "each once, the older one first").toEqual([first, second]);
+      for (const run of runs) if (carried(run).length === 1) expect(run.responsibleUserId).toBe(carried(run)[0] === second ? OTHER : PERSON);
+      expect(await queue(t, id)).toEqual({ messages: [], wait: null });
+    }, 90_000);
+
+    it("waits under its own writer's name, also when nothing is left of that person's request", async () => {
+      const t = await setup(), id = (await t.task()).id, first = await say(t.person, id, WORDS);
+      await queued(id);
+      const second = await say(t.board(OTHER), id, "And May."), [run] = await runsOf(id);
+      await expect.poll(async () => carried((await runsOf(id))[0]!), { timeout: 15_000 }).toEqual([first, second]);
+      // No route leaves a run like that today. The run still has the message, and its request no longer says so.
+      await db.update(agentWakeupRequests).set({ runId: null }).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.requestedByActorId} = ${OTHER}`);
+      await block(t, id);
+      t.free(); await ended(run!.id); await look(id);
+      const waiting = await db.select({ by: agentWakeupRequests.requestedByActorId, message: sql<string>`${agentWakeupRequests.payload}->>'commentId'` }).from(agentWakeupRequests)
+        .where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+      expect(new Set(waiting.map(row => `${row.by} ${row.message}`))).toEqual(new Set([`${PERSON} ${first}`, `${OTHER} ${second}`]));
+      await patch(t.person, id, { status: "todo" });
+      await settled(t, id, async () => expect((await starts(t, id)).flatMap(carried)).toEqual([first, second]));
+      for (const row of await starts(t, id)) if (carried(row).length === 1) expect(row.responsibleUserId).toBe(carried(row)[0] === second ? OTHER : PERSON);
+    }, 90_000);
+
+    it("is asked for by name as soon as the task is open again, not at the next look at everything that waits", async () => {
+      const { t, id } = await held(), asked = new Set<string>();
+      const waiting = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${id} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+      const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, (event, hints) => {
+        if (event === "settled") for (const hint of hints ?? []) if (hint.startsWith("{")) asked.add(JSON.parse(hint).requestId);
+      });
+      await patch(t.person, id, { status: "in_progress" }).finally(stop);
+      expect([...asked]).toEqual(expect.arrayContaining(waiting.map(request => request.id)));
+    }, 90_000);
+
+    it("waits in the backlog in the same way, and the page says so", async () => {
+      const t = await setup(), id = await message(t), [run] = await runsOf(id), words = carried(run!);
+      await patch(t.person, id, { status: "backlog" });
+      const before = await queue(t, id);
+      t.free(); await ended(run!.id); await look(id);
+      const shown = { messages: words, wait: { ...LINE, message: "Your message waits: the task is in the backlog." } };
+      expect([(await runsOf(id)).map(run => [run.status, run.errorCode]), (await now(id)).status, before, await queue(t, id)]).toEqual([[["cancelled", "issue_in_backlog"]], "backlog", shown, shown]);
+      await patch(t.person, id, { status: "todo" });
+      await settled(t, id, async () => expect([(await starts(t, id)).flatMap(carried), await queue(t, id)]).toEqual([words, { messages: [], wait: null }]));
+    }, 90_000);
+
+    // The history says when the task went to the backlog, and who moved it. Without that entry an older message would start its run there.
+    it("is in the backlog only together with the history entry that says so", async () => {
+      const t = await setup(), id = await message(t);
+      let locked = () => {}, open = () => {};
+      const isLocked = new Promise<void>(resolve => { locked = resolve; }), isOpen = new Promise<void>(resolve => { open = resolve; });
+      const history = db.transaction(async tx => { await tx.execute(sql`lock table activity_log in exclusive mode`); locked(); await isOpen; });
+      await isLocked;
+      const moved = patch(t.person, id, { status: "backlog" });
+      await expect.poll(async () => (await db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and query ilike '%insert into "activity_log"%'`)).length,
+        { timeout: 15_000 }).toBeGreaterThan(0).catch((error: unknown) => { open(); throw error; });
+      const meanwhile = (await now(id)).status;
+      open(); await Promise.all([history, moved]);
+      expect([meanwhile, (await now(id)).status]).toEqual(["todo", "backlog"]);
+      t.free();
+    }, 90_000);
+
+    it.each([["from the start", async (t: T) => (await t.task({ status: "backlog" })).id],
+      ["since before it", async (t: T) => { const { id } = await t.task(); await patch(t.person, id, { status: "backlog" }); return id; }]] as const)("starts its run as before on a task that has been in the backlog %s", async (_since, task) => {
+      const t = await setup(), id = await task(t), words = await say(t.person, id, WORDS);
+      await queued(id); const [run] = await runsOf(id);
+      t.free(); await ended(run!.id);
+      expect([t.started().includes(run!.id), carried(run!)]).toEqual([true, [words]]);
+    }, 90_000);
+
+    it("ends with the task when a person cancels it", async () => {
+      const { t, id } = await held();
+      await patch(t.person, id, { status: "cancelled" });
+      await settled(t, id, async () => expect(await saved(id)).toBe(0));
+      expect([(await now(id)).status, await starts(t, id), await queue(t, id)]).toEqual(["cancelled", [], { messages: [], wait: null }]);
+    }, 90_000);
+
+    it("shows the line also behind the task's own run, and starts nothing when that one ends", async () => {
+      const t = await setup(), id = t.busyWith, words = await say(t.person, id, WORDS);
+      await expect.poll(async () => (await queue(t, id)).messages, { timeout: 15_000 }).toEqual([words]);
+      await block(t, id);
+      const before = await queue(t, id);
+      t.free(); await ended(t.busyRun); await look(id);
+      expect([(await runsOf(id)).length, (await now(id)).status]).toEqual([1, "blocked"]);
+      expect([before, await queue(t, id)]).toEqual([{ messages: [words], wait: LINE }, { messages: [words], wait: LINE }]);
+      await patch(t.person, id, { status: "todo" });
+      await settled(t, id, async () => expect((await starts(t, id)).flatMap(carried)).toEqual([words]));
+      expect(await queue(t, id)).toEqual({ messages: [], wait: null });
+    }, 90_000);
+
+    it("shows the line also for a message that joined a run for something else", async () => {
+      const t = await setup(), id = await dependencyAndMessage(t), [words] = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, id)), [run] = await runsOf(id);
+      await expect.poll(async () => carried((await runsOf(id))[0]!), { timeout: 15_000 }).toEqual([words!.id]);
+      await block(t, id);
+      const before = await queue(t, id);
+      t.free(); await ended(run!.id);
+      expect([(await runsOf(id)).map(run => run.status), before, await queue(t, id)]).toEqual([["cancelled"], { messages: [words!.id], wait: LINE }, { messages: [words!.id], wait: LINE }]);
+    }, 90_000);
+
+    it("waits like a message when it is a decision on an approval, and goes out once", async () => {
+      const t = await setup(), id = (await t.task()).id;
+      await approve(t, id); await queued(id);
+      await block(t, id); const [run] = await runsOf(id);
+      t.free(); await ended(run!.id); await look(id);
+      expect([(await runsOf(id)).map(run => run.status), (await now(id)).status, await saved(id)]).toEqual([["cancelled"], "blocked", 1]);
+      await patch(t.person, id, { status: "in_progress" });
+      const told = async () => (await starts(t, id)).filter(run => run.contextSnapshot?.approvalId);
+      await settled(t, id, async () => expect([(await told()).length, await saved(id), (await runsOf(id)).filter(run => ["queued", "running"].includes(run.status)).length]).toEqual([1, 0, 0]));
+      expect(await starts(t, id)).toHaveLength(1);
+    }, 90_000);
+
+    it("goes out at the end of the task it waits for also when something else joined its run last", async () => {
+      const t = await setup(), id = (await t.task()).id, words = await say(t.person, id, WORDS);
+      await queued(id); await approve(t, id);
+      await expect.poll(async () => (await runsOf(id))[0]!.contextSnapshot?.wakeReason, { timeout: 15_000 }).toBe("approval_approved");
+      const [run] = await runsOf(id), open = (await t.task({ title: "Awaited task", assigneeAgentId: null })).id;
+      await patch(t.person, id, { status: "blocked", blockedByIssueIds: [open] });
+      t.free(); await ended(run!.id); await look(id);
+      expect([(await runsOf(id)).map(run => run.status), (await now(id)).status, await saved(id)]).toEqual([["cancelled"], "blocked", 2]);
+      expect(await queue(t, id)).toEqual({ messages: [words], wait: LINE });
+      await patch(t.person, open, { status: "done" });
+      await settled(t, id, async () => expect([await saved(id), (await runsOf(id)).filter(run => ["queued", "running"].includes(run.status)).length]).toEqual([0, 0]));
+      const runs = await starts(t, id);
+      expect([runs.flatMap(carried), runs.filter(run => run.contextSnapshot?.approvalId).length]).toEqual([[words], 1]);
+    }, 90_000);
+
+    it.each([["with a note", null], ["naming an open task", "Awaited task"]])("waits also when its run is a retry that comes due behind the Blocked, %s", async (_how, names) => {
+      const t = await setup(), id = await plannedAgain(message)(t), [words] = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, id));
+      const open = names ? (await t.task({ title: names, assigneeAgentId: null })).id : null;
+      await (open ? patch(t.person, id, { status: "blocked", blockedByIssueIds: [open] }) : block(t, id));
+      const retry = (await runsOf(id)).find(run => run.status === "scheduled_retry")!;
+      await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(eq(heartbeatRuns.id, retry.id));
+      t.free(); await heartbeatService(db).promoteDueScheduledRetries(); await look(id);
+      expect([(await runsOf(id)).find(run => run.id === retry.id)!.status, (await now(id)).status, await saved(id)]).toEqual(["cancelled", "blocked", 1]);
+      expect(await queue(t, id)).toEqual({ messages: [words!.id], wait: LINE });
+      await (open ? patch(t.person, open, { status: "done" }) : patch(t.person, id, { status: "in_progress" }));
+      await settled(t, id, async () => expect([(await starts(t, id)).flatMap(carried), await saved(id)]).toEqual([[words!.id], 0]));
+    }, 90_000);
+
+    it("starts at once with the Blocked when both come in one save, with a file", async () => {
+      const t = await setup(), id = await message(t), [waiting] = await runsOf(id);
+      const [asset] = await db.insert(assets).values({ companyId: t.companyId, provider: "local_disk", objectKey: randomUUID(), contentType: "text/plain", byteSize: 4, sha256: "0".repeat(64), originalFilename: "may.txt", createdByUserId: PERSON }).returning();
+      const [file] = await db.insert(issueAttachments).values({ companyId: t.companyId, issueId: id, assetId: asset!.id }).returning();
+      await block(t, id, { comment: "Blocked, but look at May first.", attachmentIds: [file!.id] });
+      await expect.poll(async () => carried((await runsOf(id))[0]!).length, { timeout: 15_000 }).toBe(2);
+      t.free(); await ended(waiting!.id);
+      expect(t.started()).toContain(waiting!.id);
+    }, 90_000);
+
+    it.each(["a start", "a message"])("doesn't hold up the end of a task that the person names afterwards: %s", async kept => {
+      const t = await setup(), id = t.busyWith;
+      const words = kept === "a start" ? (await start(t, id), null) : await say(t.person, id, WORDS);
+      await expect.poll(() => saved(id), { timeout: 15_000 }).toBe(1);
+      await block(t, id); t.free(); await ended(t.busyRun); await look(id);
+      expect([(await runsOf(id)).length, await saved(id)]).toEqual([1, 1]);
+      const awaited = (await t.task({ title: "Done before", status: "done", assigneeAgentId: null })).id;
+      await patch(t.person, id, { status: "blocked", blockedByIssueIds: [awaited] });
+      await settled(t, id, async () => expect([await saved(id), (await runsOf(id)).filter(run => ["queued", "running"].includes(run.status)).length]).toEqual([0, 0]));
+      const later = (await starts(t, id)).slice(1);
+      expect(later.filter(run => run.contextSnapshot?.wakeReason === "issue_blockers_resolved")).toHaveLength(1);
+      expect(words ? later.flatMap(carried) : later.filter(run => run.contextSnapshot?.wakeReason !== "issue_blockers_resolved").length).toEqual(words ? [words] : 1);
+    }, 90_000);
+  });
 
   // The page sends only the list; another client can say Blocked with it.
   it.each([["with Blocked", { status: "blocked" }], ["only the task, as the page does", {}]])("the same finished task starts it when the person names that task again, %s", async (_how, said) => {

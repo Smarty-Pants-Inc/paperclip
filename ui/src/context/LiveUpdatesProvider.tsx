@@ -2855,8 +2855,9 @@ function invalidateActivityQueries(
           }
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
-        // A server hold on a message (or its release) reaches the open page now, not on a reload.
-        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment")) {
+        // A server hold on a message (or its release) reaches the open page now, not on a reload. A person's block is such a hold.
+        if (action === "issue.comment_added" || action?.startsWith("issue.execution_") || action?.startsWith("issue.queued_comment") ||
+          action === "issue.blocked_by_person" || (action === "issue.updated" && details?.status)) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         if (action?.startsWith("issue.attachment_") || action?.startsWith("issue.work_product_")) {

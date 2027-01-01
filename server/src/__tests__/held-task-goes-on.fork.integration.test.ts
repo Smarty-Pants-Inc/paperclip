@@ -245,7 +245,7 @@ describe("a task on hold after a failed setup", () => {
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
     };
-    return { shown, retry, companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
+    return { app, shown, retry, companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
       failSetup, sweep, age, later, blockedRecords };
   }
   const HOLD = "system:issue.updated", REPEAT = "system:issue.status_decision_recorded";
@@ -273,6 +273,34 @@ describe("a task on hold after a failed setup", () => {
     const [record] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
       eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)));
     expect(record?.details).toMatchObject({ outcome: "queued", status: "in_progress", previousStatus: "blocked" });
+  }, 120_000);
+
+  // The agent ended its run with "blocked". In progress alone is no answer to that: the task goes back to the agent's own request.
+  it.each([["nobody wrote", false], ["a person wrote, blocked the task and took the message back", true]])("goes back to what the agent asked for when %s", async (_name, writes) => {
+    const f = await fixture(), { patch } = f;
+    f.machines.available = true;
+    await f.finishedRun("blocked");
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", startedAt: new Date() }).returning();
+    const said = writes ? await request(f.app()).post(`/api/issues/${f.issueId}/comments`).send({ body: "Please add April." }).expect(201) : null;
+    if (said) await expect.poll(async () => (await f.runs()).at(-1)?.status).toBe("queued");
+    await patch({ status: "blocked", unblockDescriptor: { owner: { userId }, action: "Wait for my answer." } });
+    await Promise.allSettled([...wakes]);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await f.heartbeat.resumeQueuedRuns();
+    await f.heartbeat.drainActiveRunExecutions();
+    if (said) {
+      const { body } = await request(f.app()).get(`/api/issues/${f.issueId}/queued-comments`).expect(200);
+      await request(f.app()).delete(`/api/issues/${f.issueId}/queued-comments/${said.body.id}`).send({ queueId: body.queueId, revision: body.revision }).expect(200);
+    }
+    await patch({ status: "in_progress" });
+    await Promise.allSettled([...wakes]);
+    for (let pass = 0; pass < 3; pass++) {
+      await f.heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+      await f.heartbeat.drainActiveRunExecutions();
+    }
+    const task = await f.task();
+    expect(task.status).toBe("blocked");
+    expect(task.unblockDescriptor).not.toMatchObject({ action: "Wait for my answer." });
   }, 120_000);
 
   it("goes on although an agent repeats the status without a word", async () => {

@@ -129,6 +129,7 @@ import { hasQueuedInteractionResponse } from "../services/queued-interaction-res
 import { chatPinnedMessageBeaconHandler, type ChatPinnedMessageBeaconRouteOptions } from "./chat-pinned-message-beacon.js";
 import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
+import { messagesOnTaskSetAside } from "../services/person-set-aside.fork.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
@@ -18185,8 +18186,9 @@ export function issueRoutes(
         existing.status !== "in_review" && updateFields.status === "in_review";
       // A dependency block's issue.updated is its release authority. Make it
       // visible with the block so a later board decision can retire it.
+      // Fork: a move to the backlog, too: an older message must not start its run between the move and its entry.
       const persistTransitionActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        enteringReviewRequested || Boolean(reviewInteractionId) || updateFields.status === "backlog" ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
@@ -20917,7 +20919,7 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const actor = getActorInfo(req);
-    let [queue, held] = await Promise.all([
+    let [queue, held, setAside] = await Promise.all([
       queuedCommentQueue.readBoardQueue({
         executor: db,
         issue,
@@ -20927,7 +20929,9 @@ export function issueRoutes(
       // A chat message held by the agent's daily limit has no wake receipt yet:
       // show it as saved and waiting, with the reason, instead of as sent.
       issue.conversationAgentId ? heldConversationComments(db, issue) : Promise.resolve(null),
+      messagesOnTaskSetAside(db, issue),
     ]);
+    held ??= setAside;
     if (held && (queue.state !== null || queue.entries.length > 0)) {
       // Earlier queued work keeps its controls; held messages join it read-only.
       const queuedIds = new Set(queue.entries.map(entry => entry.comment.id));

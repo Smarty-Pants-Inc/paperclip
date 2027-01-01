@@ -297,6 +297,7 @@ const retryWaitMessages: Record<string, string> = {
   process_running: "Retry is waiting for the previous execution to stop. Your message is saved.",
   execution_active: "Retry is waiting for the current run to finish. Your message is saved.",
   decision_pending: "Retry is waiting for a pending approval or question to be resolved. Your message is saved.",
+  task_blocked: "Retry is waiting for the task to be open again.",
   "budget.blocked": "Retry is waiting for the budget to allow new work. Check Costs for unrecorded or unpriced usage.",
   // Admission records an unpriced-usage refusal as budget.blocked; the
   // projection shows it as the accounting matter it is.

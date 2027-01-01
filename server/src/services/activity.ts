@@ -94,7 +94,7 @@ export function activityActorFallbackName(actorType: string, actorId: string) {
 }
 
 /** Wake reasons recorded when a person presses Retry on a failed run or task. */
-const PERSON_RETRY_WAKE_REASONS = new Set(["retry_failed_run", "task_retry"]);
+export const PERSON_RETRY_WAKE_REASONS = new Set(["retry_failed_run", "task_retry"]);
 
 export type RunRetriedBy = { kind: "person"; personName: string; summary: string } | { kind: "automatic"; summary: string };
 

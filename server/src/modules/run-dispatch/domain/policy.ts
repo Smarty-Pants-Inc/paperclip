@@ -141,6 +141,8 @@ export type QueuedRunFacts = {
   continuationDecisionChanged?: boolean;
   /** Fork: a person blocked the task after this waiting run was asked for, and the run carries no comment and no later decision of a person. */
   personBlockedSince?: boolean;
+  /** Fork: a person blocked the task, or it was moved to the backlog, after everything people asked this run for. */
+  heldByPerson?: boolean;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
@@ -540,6 +542,14 @@ export function decideQueuedRunStaleness(
     return { stale: true, errorCode: "issue_not_in_progress",
       reason: "Cancelled because a newer task decision superseded the automatic continuation",
       details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
+  }
+
+  // Fork: before the rules below, because this refusal gives the person's messages back.
+  if (facts.heldByPerson) {
+    const parked = facts.issueStatus === "backlog";
+    return { stale: true, errorCode: parked ? "issue_in_backlog" : "issue_blocked",
+      reason: `Not started: ${parked ? "the task was moved to the backlog" : "a person blocked the task"} after the message or request this run was for`,
+      details: { issueId: facts.issueId, heldByPerson: true } };
   }
 
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {

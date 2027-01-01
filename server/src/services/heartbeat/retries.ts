@@ -109,6 +109,7 @@ import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-contr
 import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
+import { notHeldBackSql } from "../native-runtime/person-block.fork.js";
 import { readPredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 import { transferRetryAt } from "../native-runtime/transfer-retry-at.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
@@ -1056,7 +1057,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           // Fork: that caller read the task without its lock. A person's message can have started the next run since.
           if (opts?.latestRunSeenId && lockIssueId) {
             const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-              eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), ne(heartbeatRuns.id, run.id),
+              eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), ne(heartbeatRuns.id, run.id), notHeldBackSql(),
               or(eq(heartbeatRuns.issueId, lockIssueId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${lockIssueId}`),
               sql`${heartbeatRuns.createdAt} > (select seen.created_at from heartbeat_runs seen where seen.company_id = ${run.companyId} and seen.id = ${opts.latestRunSeenId})`)).limit(1);
             if (newer) return { outcome: "not_scheduled", errorCode: "newer_run_exists", issueId, details: { newerRunId: newer.id },

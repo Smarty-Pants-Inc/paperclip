@@ -622,17 +622,31 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     }
     await patch({ status: "backlog" });
     await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
-    await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
-    await heartbeat.drainActiveRunExecutions();
-    await heartbeat.resumeDeferredExecutionReceipts({ companyId });
-    await heartbeat.drainActiveRunExecutions();
-    const runs = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
-    const [saved] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipts[0]!.id));
-    expect.soft(saved?.status).toBe("completed");
-    expect.soft(runs.find(r => r.id === targetId)?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
-    const delivered = runs.filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair");
-    expect(delivered.map(r => [r.contextSnapshot?.wakeReason, r.contextSnapshot?.wakeCommentId, r.contextSnapshot?.nativeStatusWakeIntentId]))
-      .toEqual([["issue_commented", comment!.id, undefined]]);
+    const settle = async () => {
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await heartbeat.drainActiveRunExecutions();
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      await heartbeat.drainActiveRunExecutions();
+    };
+    const delivered = async () => (await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)))
+      .filter(r => r.stdoutExcerpt?.includes("dependency-ready") && r.contextSnapshot?.wakeReason !== "issue_disposition_repair");
+    const saved = async () => (await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipts[0]!.id)))[0]!;
+    // Nobody asked for the start after the removal: it ends with the move, is not saved, and does not come back.
+    const removalEnded = async () => {
+      const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, targetId));
+      const saves = await h.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.reason, reason), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      return [run?.status, saves.length];
+    };
+    await settle();
+    expect.soft(await removalEnded()).toEqual(["cancelled", 0]);
+    // The person moved the task to the backlog after the comment: it waits until the task is open again.
+    expect.soft([(await saved()).status, await delivered()]).toEqual(["deferred_issue_execution", []]);
+    await patch({ status: "todo" });
+    await expect.poll(async () => { await settle(); return (await delivered()).map(r => r.contextSnapshot?.wakeCommentId); }, { timeout: 15_000 }).toEqual([comment!.id]);
+    expect((await delivered()).map(r => [r.id === targetId, r.contextSnapshot?.nativeStatusWakeIntentId])).toEqual([[false, undefined]]);
+    expect((await saved()).status).not.toBe("deferred_issue_execution");
+    expect(await removalEnded()).toEqual(["cancelled", 0]);
   });
 
   it.each(["confirmation", "approval"])("restores the %s arriving before preparation retry promotion", async kind => {

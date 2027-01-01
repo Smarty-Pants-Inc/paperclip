@@ -31,6 +31,7 @@ import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
 import { markAutomaticHolds, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { heldByPersonSql, queuedRunTakenBack, serverGoesOnWithoutMessage } from "../../../services/person-set-aside.fork.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import { QueuedCommentMutationError, type ReorderQueuedCommentsInput, type ReorderQueuedCommentsResult } from "../application/queued-comment-use-cases.js";
@@ -162,10 +163,14 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       }
       await notifyStrandedAgentStatus(tx, { companyId, agentId: wakeAgentId });
       await notifyChatInboundWakeNotices(tx, { companyId, issueId });
+      const [heldBack] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, wakeId),
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"), heldByPersonSql));
       await tx
         .update(agentWakeupRequests)
         .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)));
+      // Fork: a message that waited for the task to be open again. Its run can have taken the server's own next step.
+      if (heldBack) await serverGoesOnWithoutMessage(tx, { companyId, issueId, agentId: wakeAgentId }, now);
     },
 
     async cancelQueueRun({ queueRunId, reason, now }) {
@@ -181,6 +186,8 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .where(and(eq(heartbeatRuns.id, queueRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")))
         .returning({ id: heartbeatRuns.id })
         .then((rows) => rows[0] ?? null);
+      // Fork: on a task that was set aside this run would have been held back. Without its message it is no attempt either.
+      if (row) await queuedRunTakenBack(tx, { companyId, issueId, agentId: wakeAgentId }, row.id, now);
       return row;
     },
 

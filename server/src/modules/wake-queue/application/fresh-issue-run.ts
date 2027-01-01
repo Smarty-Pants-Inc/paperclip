@@ -2,6 +2,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import {
   CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
+  givenToRun,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -57,6 +58,8 @@ export type FreshIssueRunStore<Run> = {
     receiptScope: { kind: "all" } | { kind: "exact"; wakeId: string } | null;
     checkExecutionBlocker: boolean;
     conversationResetCommentId?: string | null;
+    /** Fork: leave out the messages from before the task was set aside. */
+    leaveHeldMessages?: boolean;
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
   notifyRunMilestones(issueId: string): Promise<void>;
@@ -106,6 +109,10 @@ type FreshIssueRunInput = {
   /** A model correction repeats the saved turn, not newly queued input. */
   retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
+  /** Fork: the task is set aside, and no person asked for this run. */
+  leaveHeldMessages?: boolean;
+  /** Admission already changed the task for this run: without a run, nothing of it stays. */
+  rollBackWithoutRun?: boolean;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledActionId?: string | null;
@@ -206,6 +213,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       handoffRunId,
       receiptScope: commentScope,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
+      ...(input.leaveHeldMessages ? { leaveHeldMessages: true } : {}),
       ...(input.conversationResetCommentId ? { conversationResetCommentId: input.conversationResetCommentId } : {}),
     });
 
@@ -259,6 +267,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const childReports = candidates.filter(wake => adopted.includes(wake) || takenReports.includes(wake)).map(childReportOf).filter(report => report !== null);
     // What waits for its own turn is no history of this one yet (execution-continuation.ts).
     if (afterCrash) Object.assign(contextSnapshot, { leavesWaitingMessages: true });
+    // Fork: a message can come back from a run that was refused before it started, with what that run had been given
+    // (person-set-aside.fork.ts). The run that takes it along goes on the same way.
+    const given = contextSnapshot.explicitUserContinuation ? undefined : adopted
+      .map(wake => parseObject(wake.payload)).map(payload => ({ held: payload.heldByPerson === true, context: parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]) }))
+      .find(({ held, context }) => context.explicitUserContinuation || held && context.previousRunId)?.context;
+    if (given) Object.assign(contextSnapshot, givenToRun(given));
 
     const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);
     const canOverlapMilestoneNotify = !promotedPrimary && !savedId && !durableReceipt && !needsLegacyCommentFilter;
@@ -268,7 +282,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt }),
       canOverlapMilestoneNotify ? store.notifyRunMilestones(issue.id) : Promise.resolve(),
       input.resolveResponsibleUserId(),
-      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+      input.explicitContinuationRunId || given ? Promise.resolve(null) : input.resolveSessionIdBefore(),
     ]);
     if (primaryRes.status === "rejected") throw primaryRes.reason;
     const primary = primaryRes.value;
@@ -276,7 +290,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (milestoneRes.status === "rejected") throw milestoneRes.reason;
     if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
     if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
-    let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    // A saved request promoted in place keeps its own dispatch slot among the adopted requests, so the
+    // latest message stays last.
+    const slotted = savedId && adopted.length
+      ? candidates.filter((wake) => wake.id === savedId || adoptedWakeIds.includes(wake.id)) : adopted;
+    let adoptedCommentIds = slotted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
     // receipts in their dispatch slots, including a person's reordered chat queue.

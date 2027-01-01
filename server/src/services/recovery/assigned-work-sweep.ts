@@ -64,6 +64,7 @@ import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
+import { notHeldBackSql } from "../native-runtime/person-block.fork.js";
 import {
   continuationActivityMessage,
   continuationAllowance,
@@ -407,7 +408,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               'connectionFailure', r.result_json->'connectionFailure') || case when r.result_json ? 'cancellation'
                 then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
           from heartbeat_runs r
-          where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
+          where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id and ${notHeldBackSql("r")}
           order by r.created_at desc, r.id desc limit 1
         ) latest`),
       database.select({ issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'`, count: sql<number>`count(*)::int` })
@@ -781,6 +782,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and lr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
         and ${setupFailureBeforeProviderWorkSql("lr")}
       from heartbeat_runs lr where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text
+        and ${notHeldBackSql("lr")}
       order by lr.created_at desc, lr.id desc limit 1), false)`;
   }
 

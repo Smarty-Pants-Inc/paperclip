@@ -74,7 +74,7 @@ import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
-import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
+import { handedBackStatusVersion, restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
@@ -139,6 +139,7 @@ import { RunDispatchApplicationError } from "../application/types.js";
 import { parkWorkspaceBusyRetryInTx } from "./workspace-busy-wait.js";
 import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js";
 import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
+import { markHeldRun, personHoldsRun, returnHeldMessages } from "../../../services/person-set-aside.fork.js";
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 import { saveRefusedAgentDirection } from "../../../services/agent-direction.fork.js";
 
@@ -1261,6 +1262,11 @@ export function createPostgresRunDispatchAdapter(
           issueId: gate.issueId,
           details: gate.details,
         });
+        // Fork: no attempt follows this one, so a person's messages wait on their own requests until the block is gone, or the
+        // tasks it names are done.
+        const blocked = errorCode === "issue_blocked" || (errorCode === "issue_dependencies_blocked" && !removalWait);
+        if (cancelled.applied && gate.issueId && blocked && await personHoldsRun(tx, run))
+          await returnHeldMessages(tx, cancelled.run, gate.issueId, now);
         return cancelled.applied
           ? {
               outcome: {
@@ -1512,10 +1518,14 @@ export function createPostgresRunDispatchAdapter(
 
       const restored = await restoreSavedReceipt(tx, row, now);
       if (restored) {
-        await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
+        await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({
+          savedReceiptReturned: true, savedReceiptStatusVersion: await handedBackStatusVersion(tx, row) })}::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
+        // Fork: or setting the task aside counts as a change of the task, and the message then waits for new input for good.
+        if (await personHoldsRun(tx, row)) await markHeldRun(tx, row, restored, issueId);
       }
+      if (!restored && decision.details.heldByPerson === true) await returnHeldMessages(tx, row, issueId, now);
       const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         // Fork: or the comment by which another agent broke the last turn off.
         ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
@@ -1603,6 +1613,8 @@ export function createPostgresRunDispatchAdapter(
     now: Date,
     publications?: ActivityPublication[],
     prefetchedIssue?: StalenessIssueRow | null,
+    /** Fork: the run has not started yet. A block that comes after its start keeps its own rules. */
+    starting = true,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(contextSnapshot.issueId);
@@ -1652,6 +1664,7 @@ export function createPostgresRunDispatchAdapter(
       errorCode: "execution_reconciliation_required" as const, reason: recovery.nextAction,
       details: { issueId, recoveryActionId: recovery.recoveryActionId },
     } };
+    if (starting && (facts.issueStatus === "blocked" || facts.issueStatus === "backlog")) facts.heldByPerson = await personHoldsRun(tx, run);
     return { issueId, facts, executionBlocker: null, decision: decideQueuedRunStaleness(facts, now) };
   }
 
@@ -1915,6 +1928,8 @@ export function createPostgresRunDispatchAdapter(
           run,
           input.now,
           publications,
+          undefined,
+          false,
         );
         const decision =
           !initialDecision.stale && issueId && facts?.issueExecutionRunId !== run.id

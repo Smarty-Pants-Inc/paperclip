@@ -87,6 +87,8 @@ import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, noBlockedDecisionSql, noNewerTaskRunSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { askPersonDecision, HELD_BY_PERSON, heldByPersonSql, heldMessageWaits, heldRetryWaits, holdRequest, isHeldStart, personHoldsRun, setAsideWait } from "../person-set-aside.fork.js";
+import { keepsStartRefusal, liftForSavedStopMessage, rebuildStoppedRunLog, savedStopMessageMayStart, type SavedStopMessage } from "../saved-stop-message.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -425,9 +427,11 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       scope.agentId ? eq(agentWakeupRequests.agentId, scope.agentId) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
+      // A message whose hold is settled and that only waits for its start keeps that mark when a gate names itself instead.
       // Fork: a hold that turned out to hold nothing also releases a message that waited for the stopped run's proof or its box.
       // No other pass would: those look at messages behind a hold that still stands. So does a Stop that ended the start the server owed after a crash.
       sql`(coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') in ('execution_recovery', 'task_blocked')
+        or ${agentWakeupRequests.payload}->'executionWait'->'awaitsStart' = 'true'::jsonb
         or (${agentWakeupRequests.payload}->'executionWait'->>'reason' in (${sql.join(WAITS_FOR_ITS_END.map(reason => sql`${reason}`), sql`, `)})
           and ${issueRecoveryActions.evidence}->>'savedPersonWakeNoticeCommentId' is null)
         or (${issueRecoveryActions.outcome} = 'cancelled' and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = ${sql.raw(`'${CRASH_START_WAIT}'`)})
@@ -649,6 +653,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
         dependencyResolvedWakePayloadSql,
         assignmentWakePayloadSql,
+        heldByPersonSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
@@ -2519,7 +2524,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             monitorWakeVerified,
           ) &&
           // A removal restores a new wait at the locked claim instead of dropping the run.
-          !savedDecision(run) && !await removalForRun(db, run)
+          !savedDecision(run) && !await removalForRun(db, run) &&
+          // Fork: a person's block that names those tasks hands the run's messages back. The staleness check below does that.
+          !await personHoldsRun(db, run, true)
         ) {
           await cancelQueuedRunForBlockedDependencies(
             run,
@@ -3808,6 +3815,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (action.outcome === "cancelled" && parseObject(wake.payload?.executionWait).reason === CRASH_START_WAIT
         && !await mayStartAfterStoppedStart(db, { companyId: hinted.companyId, issueId, runId: action.evidence.runId }, wake)) continue;
       try {
+        const awaitsStart = parseObject(wake.payload?.executionWait).awaitsStart === true;
+        // While another hold blocks the task, admission would only refuse the message and name that hold in its wait.
+        // The drain below still releases the task's latest run, which can hold the task's checkout after a hand-back.
+        const held = awaitsStart && await stillHeldByRecovery(db, wake, issueId);
+        if (held) resolvedPersonQueues.delete(key);
+        // A message that waits for its person after a hand-back holds nothing else back: the stranded-queue drain passes it over.
+        const stopMessage = awaitsStart && !held
+          ? await db.transaction(tx => savedStopMessageMayStart(tx as unknown as Db, { companyId: wake.companyId, issueId, wake })) : null;
+        if (stopMessage && !stopMessage.start && stopMessage.reason === "changed_since_hand_back") { resolvedPersonQueues.delete(key); continue; }
         // Fork: a person's later Blocked holds a message whose wait names no hold. Nothing else would ask, and the page says so.
         const wait = parseObject(wake.payload?.executionWait);
         const unconfirmedStop = action.outcome === "false_positive" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED;
@@ -3821,7 +3837,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const foundBehindIt = decided || typeof wait.recoveryActionId !== "string" && hinted.id === wake.id;
         const endlessTurn = action.outcome === "blocked" && (foundBehindIt
           || typeof endedRunId === "string" && isUuidLike(endedRunId) && await stoppedTurnNeverEnded(db, { companyId: hinted.companyId, runId: endedRunId }));
-        const checkDecision = (unconfirmedStop || endlessTurn || !named);
+        // Fork: savedStopMessageMayStart has compared this one with the person's decision already.
+        const checkDecision = !stopMessage && (unconfirmedStop || endlessTurn || !named);
         if (!predatesStop && checkDecision && (task?.status === "blocked" || task?.status === "backlog")) {
           const decision = await messageWaitForPersonDecision(db, { companyId: hinted.companyId, issueId }, messageAt);
           if (decision) {
@@ -3834,10 +3851,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // whoever took the task over or closed it since has the last word. An unconfirmed Stop left the task open: if it is blocked or in the backlog
         // now, somebody put it there after that, and the message waits, also when its wait names that hold. This pass comes by for as long as that lasts, so it looks here first, without
         // the lock, and asks the queue only when the message could start. A stopped turn that never ended had worked on the task, so a backlog came after that too.
-        const startsOn = unconfirmedStop ? ["todo", "in_progress", "in_review"] : named && !endlessTurn ? null
+        const startsOn = stopMessage ? null : unconfirmedStop ? ["todo", "in_progress", "in_review"] : named && !endlessTurn ? null
           : ["todo", "in_progress", "in_review", ...(task?.status === "blocked" ? ["blocked"] : [])];
         if (!predatesStop && startsOn && !startsOn.includes(task?.status ?? "")) continue;
-        if (!predatesStop) await enqueueWakeup(wake.agentId, {
+        if (!predatesStop && !held) await enqueueWakeup(wake.agentId, {
           source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
           reason: wake.reason ?? undefined, payload: wake.payload ?? undefined,
           contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
@@ -3950,7 +3967,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
               ), sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
-              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
+              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, heldByPersonSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               noActiveRunOnDeferredTask,
@@ -3963,7 +3980,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
       // message: it owns that close, which is no answer the response reader names.
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
-        || wake.payload?.mutation === "annotation_reaction" || returnedWakeCardClose(wake.payload) !== null;
+        || wake.payload?.mutation === "annotation_reaction" || returnedWakeCardClose(wake.payload) !== null || isHeldStart(wake.payload);
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
           !await readQueuedInteractionResponse(db, wake.companyId, String(wake.payload?.issueId), wake.payload)) continue;
       const issueIdStr = String(wake.payload?.issueId);
@@ -6129,6 +6146,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
       let newlyQueuedRun: typeof heartbeatRuns.$inferSelect | null = null;
+      let stopMessage: SavedStopMessage | null = null;
       const reportDeferred = opts.onDeferredIssueWake;
       const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
       let directClaimedRun: typeof heartbeatRuns.$inferSelect | null = null;
@@ -6154,6 +6172,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await insertDeferredMessage(tx, issue.id, "company.inactive", "Company is not active", { status: "paused" });
             return true;
           },
+          keepsRefusal: tx => keepsStartRefusal(tx as unknown as Db, agent.companyId, issueId!, stopMessage),
         },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
@@ -6200,7 +6219,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // An execution wait without a named hold still needs ordinary
             // explicit-continuation admission and comment adoption below.
             const wait = parseObject(pending?.payload?.executionWait);
-            if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
+            // A person's message saved behind a stopped run's workspace hold, whichever caller sends it (a Pause's
+            // Resume names no request). Its own request is promoted, so its run carries the decision dispatch rechecks.
+            stopMessage = pending && !durableRequest && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+              ? await savedStopMessageMayStart(tx as unknown as Db, { companyId: agent.companyId, issueId, wake: pending }) : null;
+            if (stopMessage) {
+              if (!stopMessage.start) {
+                if (stopMessage.reason === "set_aside") await holdRequest(tx as unknown as Db, { companyId: agent.companyId, requestId: executionWaitRequestId }, lockedIssue!.status);
+                return { kind: "deferred" as const };
+              }
+              savedPerson = stopMessage.decision;
+              opts = { ...opts, queuedCommentRequestId: executionWaitRequestId };
+            } else if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
                 wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null
                 // Fork: a message that came back from a start that fell or was stopped follows its own rule, also when that start left a hold.
                 && !(typeof pending.payload?.crashStartReturned === "string" && await returnedMessageMayStart(tx as unknown as Db,
@@ -6325,7 +6355,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // the resolved-hold sweep, without a queuedCommentRequestId.
             if (lockedIssue && pending.requestedByActorType === "user" && wakeCommentId) {
               const session = await savedInputSessionDecision(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission", pending.id);
-              if (session === "wait") return { kind: "deferred" as const };
+              if (session === "wait") {
+                // That answer may just have handed the message back and told the person why, once. Unlike a gate's
+                // refusal it is not repeated, so it stays also when the task did not change.
+                stopMessage = null;
+                return { kind: "deferred" as const };
+              }
               afterSessionHandback = session === "fresh";
             }
             if (savedPerson || savedResultAnswerId || cameBackAnswerId) {
@@ -6887,6 +6922,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let continuationWait: { reason: string; message: string } | null = null;
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
+            mark: object = {},
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
@@ -6899,7 +6935,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               coalesce: coalesceExecutionWait,
               publications: issueActivityPublications,
               request: {
-                requestedAt: incomingRequestedAt, ...durableReceiptFields, agentId, source, triggerDetail, reason, payload,
+                requestedAt: incomingRequestedAt, ...durableReceiptFields, agentId, source, triggerDetail, reason, payload: { ...payload, ...mark },
                 requestedByActorType: opts.requestedByActorType ?? null,
                 requestedByActorId: opts.requestedByActorId ?? null,
                 idempotencyKey: opts.idempotencyKey ?? null,
@@ -6939,6 +6975,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: (continuationWait ?? unnamedExecutionWait(null)).message,
           };
+          // Fork: a task that was set aside after what this request brings keeps the request waiting. Ask here: the
+          // steps below settle a stopped run's hold for it.
+          const personDecision = await askPersonDecision(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId,
+            context: enrichedContextSnapshot, requestId: executionWaitRequestId, request: { reason, payload,
+              requestedByActorType: opts.requestedByActorType ?? null, requestedAt: incomingRequestedAt } });
+          if (personDecision === "holds") {
+            // A saved request stays as it is: its wait already says how it is found again.
+            if (executionWaitRequestId) return { kind: "deferred" as const };
+            continuationWait = setAsideWait(issue.status);
+            return deferBlockedExecution(continuationHold(), HELD_BY_PERSON);
+          }
+          if (reason === "issue_status_changed" && opts.requestedByActorType === "user" && !wakeCommentId
+            && await (isConversation(issue) ? heldMessageWaits : heldRetryWaits)(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId }))
+            return { kind: "skipped" as const };
           // Only system continuation wakes (sweeps, monitors, timers) reach
           // the fresh-continuation fallback. A person's Retry, message or
           // queued send keeps its own exact admission; the disposition worker
@@ -7776,6 +7826,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
               if (issue.status !== "blocked") await notifyChatResponseAvailability(tx, { companyId: issue.companyId, issueId: issue.id });
               await notifyRoutineExecutionStatus(tx, issue.id, issue.companyId);
+              // This block is a new decision. Lift the stopped run's first, so that the new one is not taken for it:
+              // the periodic pass would otherwise send the message here again, and repeat this notice, every time.
+              if (stopMessage?.start && stopMessage.lift) await liftForSavedStopMessage(tx as unknown as Db, stopMessage);
               if (issue.status === "done") {
                 const blocked = await issuesSvc.updateForCompany(issue.id, issue.companyId,
                   { status: "blocked", executionState: null }, tx, issueActivityPublications, issuePostCommitActions);
@@ -7785,6 +7838,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .update(issues)
                   .set({
                     status: "blocked",
+                    // Fork: a new block has a time, as everywhere else. In a chat a message from after it goes on.
+                    blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then ${issues.blockedTransitionAt} else ${now.toISOString()}::timestamptz end`,
                     checkoutRunId: null,
                     executionRunId: null,
                     executionAgentNameKey: null,
@@ -8514,6 +8569,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
           const authorizedRetryRunId = failedChatRetry ? durableRequest!.failedRunRetry!.failedRunId : opts.failedRunId;
+          // Every gate has passed: the hold's block is lifted here, with the run it is lifted for. A gate that refused
+          // above left the task as it was, or blocked it itself. A refusal below rolls the lift back.
+          const liftsBlock = Boolean(savedPerson && stopMessage?.start && stopMessage.lift);
+          if (stopMessage?.start && liftsBlock) {
+            savedPerson = await liftForSavedStopMessage(tx as unknown as Db, stopMessage);
+            if (!savedPerson) return { kind: "deferred" as const };
+          }
           const runContext = savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
             : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot;
           // Fork: messages stay saved until a turn takes them, so none is lost when this start falls too.
@@ -8549,6 +8611,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
+            rollBackWithoutRun: liftsBlock,
+            leaveHeldMessages: personDecision === "not_asked",
             retryOfRunId: authorizedRetryRunId ?? automaticParentRunId,
             authorizedRetryRunId,
             reconciledActionId: reconciledRecoveryActionId,
@@ -8859,6 +8923,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               expectedStatus: "running", finishRecordedStop: true, errorCode: CAP_START_REFUSED,
             });
             await executeIssuePostCommitActions(db, issuePostCommitActions);
+            // The recovery callback tries once to make the stopped run's log final, and nothing calls it again for certain.
+            // So a saved message refused for that log asks for it here, whoever sent it, and the next pass starts it.
+            if (stopMessage && !stopMessage.start && stopMessage.reason === "stopped_log_not_final")
+              await rebuildStoppedRunLog(db, agent.companyId, stopMessage.stoppedRunId);
             // Agent-authored comments from either HTTP or plugin callers use
             // one post-commit door. admitIssueWake awaits its transaction before
             // executing these effects; comment creation has already committed.

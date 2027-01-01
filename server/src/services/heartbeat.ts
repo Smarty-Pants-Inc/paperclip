@@ -2725,6 +2725,13 @@ export function heartbeatService(
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));
+      if ("superseded" in preparedConversation && preparedConversation.superseded) {
+        // As at checkout: the dispatch check cancels the run and hands its saved message back.
+        const staleness = await runDispatch.cancelStaleQueuedRun({ runId: run.id, companyId: run.companyId, expectedStatus: "running" });
+        if (staleness.outcome !== "cancelled") throw conflict("The chat changed before its saved message could start.");
+        applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+        return;
+      }
       run = { ...run, contextSnapshot: preparedConversation.context };
       if (preparedConversation.reset) {
         const contextSnapshot = { ...preparedConversation.context, conversationReset: true };
@@ -3214,13 +3221,22 @@ export function heartbeatService(
               agent.id,
               harnessCheckoutStatuses(context),
               run.id,
-              { companyId: agent.companyId, includeLabels: false },
+              { companyId: agent.companyId, includeLabels: false, startingRun: run },
             ));
             context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
           } catch (error) {
             if (!isCheckoutConflictError(error)) {
               await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
               throw error;
+            }
+            // Fork: the task was set aside first. The run ends here, and its messages wait again.
+            if (((error as HttpError).details as { heldByPerson?: boolean } | undefined)?.heldByPerson) {
+              const staleness = await runDispatch.cancelStaleQueuedRun({ runId: run.id, companyId: run.companyId, expectedStatus: "running" });
+              if (staleness.outcome === "cancelled") {
+                applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+                await Promise.allSettled([checkoutOverlappedPrefetch.drain(), earlyWarmFingerprintPrefetch?.drain()]);
+                return;
+              }
             }
             context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;
           }

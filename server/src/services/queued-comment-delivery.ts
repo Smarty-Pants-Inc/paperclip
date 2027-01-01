@@ -31,11 +31,18 @@ export async function undeliveredLegacyUserCommentIds(
 
 export async function undeliveredPersonCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+  /** Runs that had these messages and never handed them to the provider, as the caller knows. */
+  unstartedRunIds: string[] = [],
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, sql`(${signedInAuthorSql()}
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, personAuthorSql(companyId, issueId), undefined, unstartedRunIds);
+}
+
+/** A signed-in person wrote the comment, or a person in an external chat. */
+export function personAuthorSql(companyId: string, issueId: string) {
+  return sql`(${signedInAuthorSql()}
     or (${issueComments.authorType} = 'system' and exists (select 1 from chat_actions inbound
       where inbound.company_id = ${companyId} and inbound.kind = 'inbound_wakeup'
-        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`);
+        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`;
 }
 
 function signedInAuthorSql() {
@@ -44,6 +51,7 @@ function signedInAuthorSql() {
 
 async function undeliveredCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL, alsoOwed?: (ids: string[]) => Promise<string[]>,
+  unstartedRunIds: string[] = [],
 ): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -80,6 +88,7 @@ async function undeliveredCommentIds(
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
       and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
       and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      and not (${heartbeatRuns.id} = any(${sql.param(unstartedRunIds)}::uuid[]))
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb, false)
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'

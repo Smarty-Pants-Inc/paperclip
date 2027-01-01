@@ -252,6 +252,7 @@ import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
+import { notHeldBackSql } from "../native-runtime/person-block.fork.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
   deliverPendingRecoveryWakesForKinds,
@@ -310,6 +311,7 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
       and(
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notHeldBackSql(),
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -373,6 +375,7 @@ const latestIssueRunSinceStatement = preparedStatement((db: Db) =>
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notHeldBackSql(),
         or(
           gte(heartbeatRuns.createdAt, columnPlaceholder("since", heartbeatRuns.createdAt)),
           gte(heartbeatRuns.finishedAt, columnPlaceholder("since", heartbeatRuns.finishedAt)),
@@ -1524,6 +1527,7 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notHeldBackSql(),
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -2231,6 +2235,7 @@ export function recoveryService(
           and(
             eq(heartbeatRuns.companyId, issue.companyId),
             sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+            notHeldBackSql(),
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -2604,6 +2609,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notHeldBackSql(),
           or(
             gte(heartbeatRuns.createdAt, since),
             gte(heartbeatRuns.finishedAt, since),

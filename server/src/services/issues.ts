@@ -37,6 +37,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
 import { PERSON_BLOCKED_ACTION, personBlockMark } from "./native-runtime/person-block.fork.js";
+import { askForHeldRequests, personHoldsRun } from "./person-set-aside.fork.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -14955,6 +14956,12 @@ export function issueService(db: Db) {
           );
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
+        // Fork: a person's messages can wait for the task to be open again. They go out now, not at the next pass over saved requests.
+        if (["blocked", "backlog"].includes(receiptExisting.status) && !["blocked", "backlog"].includes(updated.status)) {
+          const { continueOnTaskOpenAgain } = await import("./fresh-continuation-fallback.js");
+          await continueOnTaskOpenAgain(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id });
+          await askForHeldRequests(tx, { companyId: updated.companyId, issueId: updated.id });
+        }
         // Fork: a run that is still working on the task reads this when it ends, and leaves the person's block in place. A run that
         // waits in the queue reads it before it starts, also when the person said Blocked, or what the task waits for, once more.
         const newBlockAt = personBlockedAt ? updated.blockedTransitionAt : null;
@@ -15321,6 +15328,8 @@ export function issueService(db: Db) {
         statusVersion?: number;
         continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
         savedRun?: typeof heartbeatRuns.$inferSelect;
+        /** Fork: the run that starts with this checkout. It is refused when the task was set aside after everything it carries. */
+        startingRun?: typeof heartbeatRuns.$inferSelect;
         removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
@@ -15429,6 +15438,9 @@ export function issueService(db: Db) {
         });
         if (options.savedRun && !await savedRunCurrent(tx as unknown as Db, options.savedRun, "checkout")) {
           throw conflict("Issue checkout conflict", { issueId: id });
+        }
+        if (options.startingRun && await personHoldsRun(tx as unknown as Db, options.startingRun)) {
+          throw conflict("Issue checkout conflict", { issueId: id, heldByPerson: true });
         }
         if (options.removal) {
           // Never adopt another checkout or undo a park between claim and start.

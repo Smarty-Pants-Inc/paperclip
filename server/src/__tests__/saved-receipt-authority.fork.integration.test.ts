@@ -11,7 +11,9 @@ import { errorHandler } from "../middleware/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
+import { PERSON_BLOCK_WAIT } from "../services/native-runtime/person-block.fork.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { HELD_BY_PERSON } from "../services/person-set-aside.fork.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-dependency-wakeups.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
@@ -249,10 +251,14 @@ describe("authority for a saved recovery request", () => {
     expect((await f.runs()).filter(run => run.status !== "cancelled").map(r => [r.contextSnapshot?.wakeReason, r.status])).toEqual([]);
     // The Stop holds an answer that had no run of its own yet. An answer whose own run was waiting keeps its wait.
     const held = change === "Stop" && (stage === "before promotion" || order === "comment first");
-    for (const original of f.saved) expect(rows.find(row => row.id === original.id)).toMatchObject({
-      status: "deferred_issue_execution", runId: null, idempotencyKey: original.idempotencyKey,
-      payload: held && original.payload?.interactionId ? { ...original.payload, executionWait: savedAnswerWait } : original.payload,
-    });
+    for (const [index, original] of f.saved.entries()) {
+      const row = rows.find(row => row.id === original.id);
+      expect(row).toMatchObject({ status: "deferred_issue_execution", runId: null, idempotencyKey: original.idempotencyKey });
+      // A person's request whose run was stopped by the block says so: that is what its writer reads. Nothing else of it changes.
+      if (index === 0 && order !== "dependency" && change === "board block" && stage !== "before promotion")
+        expect(row!.payload).toEqual({ ...original.payload, ...HELD_BY_PERSON, executionWait: { ...original.payload!.executionWait as object, ...PERSON_BLOCK_WAIT } });
+      else expect(row!.payload).toMatchObject(held && original.payload?.interactionId ? { ...original.payload, executionWait: savedAnswerWait } : original.payload!);
+    }
     if (held && f.card) await heldUntilItsAuthorGoesOn(f);
     if (change === "board block") expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
       .toMatchObject({ status: "blocked", unblockDescriptor: descriptor });

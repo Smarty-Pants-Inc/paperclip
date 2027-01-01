@@ -158,6 +158,125 @@ request resumes through normal admission and current repository access checks.
 Unknown execution, operator Stop, changed ownership and missing receipts keep
 the request held. Preservation alone does not authorize automatic replay.
 
+A person can stop a Pi run before any provider turn and write again while that
+run's files are still being saved. The comment route does not reopen a task
+whose workspace repair is unverified, so the message is saved behind the stopped
+run's no-replay hold. Once the save is verified and the stopped run's log is
+final, `savedStopMessageMayStart` decides whether the message may start a run.
+The recovery callback, admission and the release drain all ask it, under the
+task lock:
+
+- The message may start while the task is Todo, In progress or In review, or
+  while it is blocked only by that hold. Any newer block, and Done, Cancelled or
+  Backlog, keep the message saved.
+- When a person blocked the task or moved it to Backlog, a message written
+  after that step lets the saved ones go on: admission reopens the task with the
+  run, and the oldest message starts first. A message written before the step does
+  not count. A task that waits for another open task stays blocked. Nobody else
+  reopens a chat for a new message, so there a gate's block gives way as well.
+- The hold is the one the message's wait names, also under a Pause. It stays
+  locked until the decision commits. A message is matched to a hold by time only
+  when its wait names none.
+- Admission lifts the hold's block as its last step, together with the run it
+  queues. When a gate refuses (a daily limit, a budget, a paused agent, another
+  run of the task), the task keeps its block and the message stays saved. A gate
+  that blocks the task itself, for workspace settings that cannot run, replaces
+  the hold's block with its own, and the message then waits for a person.
+- Once the save is verified, the message's wait carries `awaitsStart`. The
+  periodic pass over resolved holds sends the message by that mark until it
+  starts, also when a gate has written its own reason into the wait. The first
+  refusal stays as the record. A later one that leaves the task as it was is
+  rolled back, so trying again adds no request, activity or comment.
+- The recovery callback makes the stopped run's log final once the save is
+  verified, whatever else refuses the message then. If that fails, admission asks
+  for the log again after each refusal for it, outside the task lock, and the next
+  pass starts the message. A failed repair pauses first, for 30 seconds up to ten
+  minutes, so the message can start that much later.
+  Each try is written down before the storage is asked, and without that record
+  there is no try. After 24 tries since the person's latest message nobody asks by
+  itself any more: their next message, or a read of the log, asks again.
+- A saved conversation that cannot be verified is not such a refusal. The message
+  is handed back once, with one notice, and that stays also when the task did not
+  change. The owner's next message then starts it, in a new conversation.
+- The run carries the task version it was admitted at, and dispatch checks it
+  until the first turn. If dispatch hands the message back, the run records the
+  version it still owned, its own checkout included. The message starts again by
+  itself only while the task is still at that version. After any other change it
+  waits for new input from a person: their next message, a Retry, or a move that
+  starts a run of its own, which takes the message along. A message that was held
+  back because the task was set aside goes out as soon as the task is open again.
+- A chat's turn moves the chat to In progress itself, before any checkout. Under
+  the same task lock it first asks whether the saved decision still holds. If a
+  person changed the chat since the claim, it writes nothing, and dispatch hands
+  the message back. Otherwise the run's decision moves to the version that the
+  turn's own step made, so no later check takes that step for a person's change.
+  That step also clears the text of the block it ends. A text left on an open chat
+  would make the next hold's block look like a person's, and nothing would lift it.
+  A block that already took such a text over is lifted all the same, while the chat
+  is still at the version that the hold's receipt names and nobody has written a new
+  text since the block was set.
+- A newer message that already waits is such input, whether it was written before
+  or after the change. The older message then starts first, so a newer one never
+  overtakes it.
+
+The hold keeps refusing replay of the stopped work.
+
+### A task that is set aside after a message
+
+A person writes, the run for it has to wait, and then a person blocks the task or
+moves it to Backlog. The newer word wins: the run does not start, the task and the
+block's text stay, and the message waits. `askPersonDecision` compares the times,
+under the task lock:
+
+- Blocked counts from the person's own record of it, which is saved with the block,
+  also when they only change its text or name a task to wait for. The task's page
+  saves the history entry of a move to Backlog together with the move.
+- A person's word is a message the run carries, a Retry, an answer to a card, a
+  decision on an approval, Send on a waiting message, or Run now. A message counts
+  by the time it was written, not by the time of its request. A message that still
+  waits counts too.
+- The check before a queued run is claimed, the checkout, a chat's start, admission,
+  the release drain and the adoption of saved messages all ask it. The server's own retry of a
+  start that failed before any provider work repeats the words it was asked with.
+- A run that failed behind the block keeps its message. When the task is open again,
+  recovery looks at it at once, not at the next hourly check.
+- A refused run gives each person's message back on that person's own request, or on
+  a new one in that person's name, never on somebody else's, and
+  records that no provider work began. What admission had given the run goes back
+  with it: the permission to go on after an ended run, and the order to begin a new
+  conversation. The next run that takes the message along gets both. The message
+  goes out when the task is open again. A refused Retry of the task waits in the
+  same way, a person's and the one that the server makes after a lost run. A click
+  on Retry joins it and lets it go at once. A Retry from the page of one run gives
+  nothing back; it can be pressed again.
+- A refused run that gave something back is no attempt at the task. When the person
+  takes the message back and moves the task on, the recovery passes look past that
+  run at the one before it (`notHeldBackSql`).
+- The message's run can have taken what the server had begun after a run that failed
+  or was lost (`serverGoesOnWithoutMessage`). When the message is taken back, the
+  Retry of that run waits again. Without one, the server's own next try, which the
+  message had joined, counts as the refused try that it is, and recovery repeats it
+  without the message. A next try that carried no message is never marked as held
+  back, so recovery repeats it like any other refused start. The same holds when the
+  person takes the message back while its run still waits for a busy agent.
+- After a person's Stop neither comes back by itself. Only a Retry that a person
+  pressed later does.
+- The page says under the waiting message that the task is set to Blocked or in the
+  backlog, from that step on, also while the message's run is still queued.
+- A block, or a move to Backlog, by the server or an agent keeps its own rules. A
+  person's block that names the assigned agent as the one to clear it holds nothing
+  back, and one that only names other tasks ends with them.
+- A review or an issue that GitHub sends by itself is nobody's message. It keeps its
+  own rules, and it does not open the task for an older message.
+- Another agent's comment, or the server's own wake on such a task, still starts a
+  run. That run does not take the held message along: not with its wake, not into
+  its first turn or a live one, and not as history either. It does take the task
+  out of Blocked, as before, so the held message then goes out in a run of its own. In a chat, the move out of
+  Blocked or Backlog starts no run of its own while a held message waits: the
+  message is what goes on.
+- When a run ends without a result on a task that a person moved to Backlog since
+  the run was made, the task stays in Backlog and is not set to Blocked.
+
 Preparation can initialize an object run log before provider dispatch. A finalized
 log with zero bytes and the SHA-256 digest of empty content is compatible with
 the no-output proof when its reference binds the exact company, agent and run.
