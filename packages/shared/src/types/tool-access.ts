@@ -1446,6 +1446,8 @@ export interface ConnectToolAppResult {
   };
   suggestedDefaults: Record<string, unknown>;
   auth?: ConnectToolAppAuthChallenge | null;
+  /** Fork: only the key of an app in use was changed. The setup's last step says so with `keepSavedAccess`. */
+  keepsSavedAccess?: boolean;
 }
 
 export interface ToolAppMetadataPreflightAttempt {

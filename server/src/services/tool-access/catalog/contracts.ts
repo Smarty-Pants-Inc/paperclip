@@ -7,6 +7,8 @@ export type RefreshConnectionCatalog = (connectionId: string, actor?: ActorInfo,
   restoreDraftDefaults?: boolean;
   quarantineManagedOAuthDraft?: boolean;
   skipDefaultProfileSync?: boolean;
+  /** Fork: add new actions to saved access that is in force when they are written, and never make or restore any. */
+  extendSavedAccessOnly?: boolean;
   credentialHeaders?: Record<string, string>;
 }) => Promise<ToolCatalogRefreshResult>;
 export type CheckConnectionHealth = (connectionId: string, actor?: ActorInfo) => Promise<ToolConnectionHealthCheckResult>;

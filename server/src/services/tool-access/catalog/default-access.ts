@@ -49,6 +49,7 @@ export function createCatalogDefaultAccess(db: Db) {
     newCatalogEntryIds: string[];
     activeCatalogEntryIds: string[];
     restoreDraftDefaults?: boolean;
+    extendSavedAccessOnly?: boolean;
     actor?: ActorInfo;
   }, dbClient: ToolAccessMutationDb = db) {
     // Catalog discovery also runs while the setup wizard is still a draft.
@@ -72,6 +73,7 @@ export function createCatalogDefaultAccess(db: Db) {
         ),
       )
       .limit(1);
+    if (input.extendSavedAccessOnly && profile?.status !== "active") return;
     // Fork: a person who archived or deleted this profile took the access away. Only adding the app again restores the
     // defaults. An ordinary refresh leaves the access off; opening an old action list starts one by itself.
     if (!input.restoreDraftDefaults && await savedConnectionAccess(dbClient, input.connection) === "taken_away") return;
