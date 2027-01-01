@@ -1,0 +1,132 @@
+name: Repeat selected files
+
+# Caller: the Vitest groups of Count start. Keeping these machines on the
+# pull_request event gives them read access to the base branch's build caches.
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'future-line' &&
+      github.workflow == 'Count start'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      start: ${{ steps.clock.outputs.start }}
+      control: ${{ steps.control.outputs.commit }}
+    steps:
+      - id: clock
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: control
+        with:
+          ref: refs/heads/master
+          path: control
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/future-line
+          path: line
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          trap 'printf "\n::%s::\n" "$marker"' EXIT
+          node control/.github/scripts/plan-repeats.mjs
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.matrix != ''
+    name: Vitest ${{ matrix.target.side }} ${{ matrix.trial }} batch ${{ matrix.group.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      START: ${{ needs.plan.outputs.start }}
+    steps:
+      - name: Leave room for the worker timeout within the shared budget
+        run: |
+          if (( $(date +%s) - START >= 180 )); then
+            echo 'Not enough time left in the 20 minute budget. Read this count by hand.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.plan.outputs.control }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - run: cp .github/scripts/selected-vitest.py "$RUNNER_TEMP/selected-vitest.py"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.target.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          cache: false
+      - name: Restore Runner Rust dependencies (read only)
+        if: matrix.group.rust
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: packages/paperclip-runner/runner -> target
+          shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
+          # Mirror the master writer: these also feed the cache key.
+          cache-workspace-crates: false
+          cache-bin: false
+          # Restore only. Never let a pull request evict master's entry.
+          save-if: false
+
+      - name: Compute the Runner debug crate cache key
+        id: runner_debug_crate_key
+        if: matrix.group.rust && hashFiles('scripts/runner-debug-crate-cache.mjs') != ''
+        run: node scripts/runner-debug-crate-cache.mjs plan
+
+      - name: Restore the Runner debug crate (read only)
+        id: runner_debug_crate
+        if: matrix.group.rust && hashFiles('scripts/runner-debug-crate-cache.mjs') != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.runner_debug_crate_key.outputs.paths }}
+          key: ${{ steps.runner_debug_crate_key.outputs.key }}
+
+      - name: Mark the restored Runner debug crate current
+        if: ${{ steps.runner_debug_crate.outputs.cache-hit == 'true' }}
+        run: node scripts/runner-debug-crate-cache.mjs mark-current
+
+      - name: Run the selected Vitest files without retries
+        env:
+          SIDE: repeat
+          REQUEST: ${{ toJSON(matrix.group) }}
+          EXPECTED: ${{ matrix.target.sha }}
+        run: |
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          trap 'printf "\n::%s::\n" "$marker"' EXIT
+          export REQUEST="$(jq -c '. + {sha: env.EXPECTED}' <<< "$REQUEST")"
+          python3 -I "$RUNNER_TEMP/selected-vitest.py"
