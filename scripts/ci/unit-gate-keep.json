@@ -333,6 +333,8 @@
   "packages/adapters/cursor-local/src/server/test.test.ts",
   "packages/adapters/pi-local/src/server/models.test.ts",
   "packages/db/src/response-capture-bundle.test.ts",
+  "packages/paperclip-runner/scripts/materialize-opencode-binary.test.mjs",
+  "packages/paperclip-runner/scripts/provision-pi-inputs-concurrency.test.mjs",
   "packages/paperclip-runner/src/cli/opencode-proxy-finish-diagnostics.test.ts",
   "packages/paperclip-runner/src/drivers/acpx/acp-session-update-event.test.ts",
   "packages/paperclip-runner/src/drivers/muse/runnerd-muse-driver.test.ts",
