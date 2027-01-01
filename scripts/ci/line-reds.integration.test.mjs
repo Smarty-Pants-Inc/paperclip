@@ -175,6 +175,17 @@ test('reds that were all green when run again stay in the list, and call nobody'
   assert.doesNotMatch(text, /::error/);
 });
 
+test('a comment names 20 cases in full, and the others stay open', () => {
+  const titles = Array.from({ length: 23 }, (_, index) => `case ${'x'.repeat(200)} ${String.fromCharCode(97 + index)}`);
+  const [green, red] = [titles.map((only) => ['broken', '', '', { only }]), titles.map((title) => named(title))];
+  const { status, posted, open } = play({ now: red, commits: [green, green, red, red] });
+  assert.deepEqual([status, posted.length, open.length], [1, 1, 3]);
+  const told = titles.filter((title) => posted[0].body.includes(`- pkg/src/broken.test.ts > ${title}\n`));
+  assert.equal(told.length, 20);
+  assert.ok(open.every((entry) => !told.some((title) => entry.name.endsWith(title))));
+  assert.match(open[0].why, /one of 23 cases, and the comment on #12 names only 20/);
+});
+
 test('when the landings are too many to run each, all stay open', () => {
   const many = Array.from({ length: 25 }, (_, index) => named('works', `many${index}`));
   const { posted, open, state } = play({ edit: (index, write) => { if (index === 0) many.forEach(([name]) => write(name, '')); }, now: many, commits: [] });
