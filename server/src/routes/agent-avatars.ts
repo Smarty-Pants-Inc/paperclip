@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Router, type Response } from "express";
 import { z } from "zod";
-import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
+import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, CHARACTER_VERSIONS, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
 import { AvatarAdmissionError, avatarCacheKey, createAgentAvatarService, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import { logger } from "../middleware/logger.js";
 
@@ -24,7 +24,7 @@ function setAvatarSuccessHeaders(res: Response, etag: string): void {
 }
 
 const requestSchema = z.object({
-  version: z.literal("cap-v1"),
+  version: z.string().refine(version => CHARACTER_VERSIONS.includes(version)),
   palette: z.enum([...AGENT_PALETTE_IDS, "muted-dream"]),
   pose: z.enum(CHARACTER_STATES),
   size: z.string().regex(/^\d+$/).default("512").transform(Number).refine(n => (AGENT_AVATAR_SIZES as readonly number[]).includes(n)),
@@ -66,9 +66,9 @@ export function agentAvatarRoutes(
       res.setHeader("Cache-Control", "no-store");
       res.status(400).json({ error: "Unsupported avatar version, palette, pose, size, or scale" }); return;
     }
-    const { palette, pose, size, scale, background, view } = parsed.data;
+    const { version, palette, pose, size, scale, background, view } = parsed.data;
     const avatarRequest: AgentAvatarRequest = {
-      appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette),
+      appearance: { ...appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette), characterVersion: version },
       muted: palette === "muted-dream",
       pose,
       size: size as AgentAvatarSize,

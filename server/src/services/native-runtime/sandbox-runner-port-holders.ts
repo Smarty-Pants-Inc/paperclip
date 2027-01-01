@@ -397,23 +397,44 @@ export async function sandboxSessionRunnerExited(input: {
   return holder !== undefined && await checkHolder(input.runner, holder, "paperclip-runner-exit-check") === 45;
 }
 
+// Fork: whether this run's Runner has ended: the one its marker names, and any twin. A launch that ran twice leaves two
+// Runners and one marker, so no process of the box may carry this Runner's id, which the server knows without the marker. A box that was just woken can hide files
+// or give no answer while its disk loads. That is asked again within the bound, and is never read as an end.
+export async function sandboxRunRunnerGone(input: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">; runtimeRoot: string; sessionDirectory: string; runId: string; runnerInstanceId: string;
+}): Promise<boolean> {
+  const runner = input.runner as CommandManagedRuntimeRunner;
+  for (const deadline = Date.now() + 10_000; ;) {
+    const { holders } = await listSandboxRunnerHolders(runner, input.runtimeRoot, "");
+    const holder = holders?.find(candidate => holderSessionDirectory(candidate) === input.sessionDirectory);
+    if (holder?.runId && holder.runId !== input.runId) return false;
+    if (holder?.runId && await probeHolder(runner, holder) === "gone") {
+      const box = await inspectSandboxSessionRunner({ runner, stateDirectory: posix.dirname(holder.identityPath),
+        runnerInstanceId: input.runnerInstanceId });
+      if (box?.procfs && box.unreadableProcesses === 0 && !box.processes.some(process => process.carriesRunnerId && process.state !== "Z")) return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise(done => setTimeout(done, 500));
+  }
+}
+
 export const SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT = [
   "const fs=require('fs'),path=require('path');",
-  "const dir=process.argv[1];",
+  "const dir=process.argv[1],known=process.argv[2]||null;",
   "const readSafe=f=>{try{if(fs.lstatSync(f).isSymbolicLink())return null;return fs.readFileSync(f,'utf8')}catch{return null}};",
   "let state=null;try{const v=JSON.parse(readSafe(path.join(dir,'runner-state.json')));if(v&&typeof v==='object'&&!Array.isArray(v))state=v}catch{}",
   "const marker=(readSafe(path.join(dir,'runner-process.identity'))||'').split(String.fromCharCode(10));",
-  "const runnerId=marker[3]||null,markerPid=/^[1-9][0-9]*$/.test(marker[1]||'')?Number(marker[1]):null;",
+  "const runnerId=marker[3]||null,ids=[runnerId,...(process.argv[2]||'').split(',')].filter(Boolean),markerPid=/^[1-9][0-9]*$/.test(marker[1]||'')?Number(marker[1]):null;",
   "const str=v=>typeof v==='string'?v:null;",
   "const out={state:state&&{lifecycle:str(state.lifecycle),runId:str(state.runId),normalizedSessionId:str(state.normalizedSessionId),",
   "runnerInstanceId:str(state.runnerInstanceId),settled:Array.isArray(state.outbox)&&state.outbox.length===0&&state.pendingTerminalDelivery==null",
-  "&&state.pendingProviderCleanup==null&&state.warmTransition==null},markerPid,",
+  "&&state.pendingProviderCleanup==null&&state.warmTransition==null},markerPid,...(process.argv[2]?{knownRunnerIds:ids.length}:{}),",
   "markerRunnerIdMatchesState:runnerId!==null&&state!==null&&state.runnerInstanceId===runnerId,procfs:false,unreadableProcesses:0,processes:[]};",
   "let entries=null;try{entries=fs.readdirSync('/proc')}catch{}",
   "if(entries&&fs.existsSync('/proc/self/cmdline')){out.procfs=true;for(const d of entries){",
   "if(String(Number(d))!==d||Number(d)===process.pid||Number(d)===process.ppid)continue;",
   "let a;try{a=fs.readFileSync('/proc/'+d+'/cmdline','utf8').split(String.fromCharCode(0))}catch(e){if(e.code!=='ENOENT'&&e.code!=='ESRCH')out.unreadableProcesses++;continue}",
-  "const carries=runnerId!==null&&a.includes('--runner-id')&&a.includes(runnerId);",
+  "const carries=a.includes('--runner-id')&&ids.some(id=>a.includes(id));",
   "if(!carries&&(a[0]||'').split('/').pop()!=='paperclip-runnerd')continue;",
   "let st=null;try{const s=fs.readFileSync('/proc/'+d+'/stat','utf8');st=s.slice(s.lastIndexOf(')')+2).split(' ')[0]||null}catch{}",
   "out.processes.push({pid:Number(d),state:st,carriesRunnerId:carries})}}",
@@ -424,6 +445,8 @@ export type SandboxSessionRunnerInspection = {
   state: { lifecycle: string | null; runId: string | null; normalizedSessionId: string | null;
     runnerInstanceId: string | null; settled: boolean } | null;
   markerPid: number | null;
+  /** Fork: how many Runner ids the processes were compared with, when the caller named some. */
+  knownRunnerIds?: number;
   markerRunnerIdMatchesState: boolean;
   procfs: boolean;
   unreadableProcesses: number;
@@ -433,11 +456,15 @@ export type SandboxSessionRunnerInspection = {
 export async function inspectSandboxSessionRunner(input: {
   runner: CommandManagedRuntimeRunner;
   stateDirectory: string;
+  /** Fork: the Runner to look for, also when its marker is out of sight. */
+  runnerInstanceId?: string;
+  /** Fork: ids of this session's Runners, for a sandbox in which the files that name them can be gone. */
+  runnerIds?: readonly string[];
 }): Promise<SandboxSessionRunnerInspection | null> {
   const result = await input.runner.execute({
     command: "sh",
-    args: ["-c", 'exec node -e "$1" "$2"', "paperclip-runner-session-inspect", SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT,
-      input.stateDirectory],
+    args: ["-c", 'exec node -e "$1" "$2" "$3"', "paperclip-runner-session-inspect", SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT,
+      input.stateDirectory, [input.runnerInstanceId, ...input.runnerIds ?? []].filter(Boolean).join(",")],
     bypassSession: true,
     timeoutMs: 5_000,
   }).catch(() => null);

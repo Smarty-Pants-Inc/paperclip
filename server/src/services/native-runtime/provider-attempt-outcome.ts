@@ -2,6 +2,7 @@ import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents } from "@paperclipai/db";
 import { PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
+import { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 /**
  * Work-based attempt budgets (durable-ownership plan, section F).
@@ -28,8 +29,7 @@ export type ProviderAttemptOutcome =
   | "provider_started_without_progress"
   | "provider_progressed";
 
-export const PROVIDER_TURN_ACCEPTED_EVENT_TYPES = ["turn.accepted", "turn.started"] as const;
-export const PROVIDER_PROGRESS_EVENT_TYPES = ["tool.execution.completed", "item.completed"] as const;
+export { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES };
 
 /**
  * Uncharged restarts are still bounded: from this controller generation on

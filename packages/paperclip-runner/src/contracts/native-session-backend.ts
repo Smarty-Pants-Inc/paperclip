@@ -221,6 +221,20 @@ export function isNativeProviderRecoveryDeadlineError(error: unknown): error is 
   return error instanceof Error && "code" in error && error.code === "native_provider_recovery_deadline";
 }
 
+/**
+ * Fork: a person's Stop while a provider is being started. The driver ends the start as soon as its Runner can be told, and notes
+ * here whether what the Runner left can be opened by the next one: it settled its state, or it was never launched.
+ */
+export class ProviderStartStoppedError extends Error {
+  readonly code = "native_provider_start_stopped";
+  conversationSettled = false;
+
+  constructor() {
+    super("native_session_cancelled");
+    this.name = "ProviderStartStoppedError";
+  }
+}
+
 /** An authenticated, exactly bound runner event failed permanent integrity checks. */
 export class NativeSessionProtocolIntegrityError extends Error {
   readonly code = "native_event_replay_conflict";
@@ -443,6 +457,14 @@ export class NativeProviderProcessCrashedError extends Error {
   }
 }
 
+/** Fork: a Stop was delivered, and within its limit the Runner didn't say that the turn has ended. */
+export class NativeStoppedTurnUnansweredError extends Error {
+  constructor() {
+    super("native_stopped_turn_unanswered");
+    this.name = "NativeStoppedTurnUnansweredError";
+  }
+}
+
 export class NativeGovernedWaitSettlementPendingError extends Error {
   readonly code = "native_governed_wait_settlement_pending";
   constructor(options?: ErrorOptions) {
@@ -457,8 +479,8 @@ export type NativeNotificationTransportFailureCode = typeof NATIVE_ADOPTED_RUNNE
 
 /** A notification-transport failure carrying a typed code alongside its human message. */
 export class NativeNotificationTransportFailure extends Error {
-  constructor(readonly code: NativeNotificationTransportFailureCode, message: string) {
-    super(message);
+  constructor(readonly code: NativeNotificationTransportFailureCode, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "NativeNotificationTransportFailure";
   }
 }

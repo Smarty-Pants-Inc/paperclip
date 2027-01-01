@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -10,6 +10,8 @@ import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, RUN_END_CLOCK_DIFFERENCE, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
+import { savedInputFollowsStops } from "../saved-receipt-authority.js";
+import { standingPersonBlock } from "./person-block.fork.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
@@ -77,20 +79,31 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   const delivered = person ? await tx.selectDistinctOn([issueComments.id], { id: issueComments.id, runId: heartbeatRuns.id })
     .from(heartbeatRuns).innerJoin(issueComments, and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
-      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
     )).where(and(
-      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-      eq(heartbeatRuns.responsibleUserId, person), isNotNull(heartbeatRuns.finishedAt),
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), isNotNull(heartbeatRuns.finishedAt),
       // Fork: see above, for each message by its own time.
       sql`${heartbeatRuns.id} = any(${sql.param(ended)}::uuid[])`, sql`${heartbeatRuns.finishedAt} >= ${issueComments.createdAt} - ${RUN_END_CLOCK_DIFFERENCE}`,
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
         ${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' = ${issueComments.id}::text)`,
-      sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
-        or ${readAndCitedCommentSql(heartbeatRuns)})`,
+      or(
+        and(eq(issueComments.authorUserId, person), eq(heartbeatRuns.responsibleUserId, person),
+          sql`((${acceptedFirstTurnCommentIdsSql(heartbeatRuns)}) ? ${issueComments.id}::text
+            or ${readAndCitedCommentSql(heartbeatRuns)})`),
+        // Fork: a colleague's Retry can finish before the automatic steer. Settle its actual objective
+        // before releasing the other writer's input, not a message merely quoted in the task history.
+        !issue.conversationAgentId && issue.originKind !== "chat_channel" ? and(
+          eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "succeeded"), ne(issueComments.authorUserId, person),
+          sql`${heartbeatRuns.contextSnapshot}#>>'{executionContinuation,objectiveSource,kind}' = 'comment'`,
+          sql`${heartbeatRuns.contextSnapshot}#>>'{executionContinuation,objectiveSource,id}' = ${issueComments.id}::text`,
+          sql`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'->>(${issueComments.id}::text) =
+            to_char(${issueComments.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+        ) : undefined,
+      ),
     )).orderBy(issueComments.id, heartbeatRuns.id) : [];
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
   const steered = await steeredInputDeliveryRecords(tx, { companyId: run.companyId, issueId: issue.id,
@@ -128,6 +141,29 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   }
 }
 
+/**
+ * Fork: a message whose start failed waits for new input, and only a turn of its own person takes it. When another person's turn
+ * went well in between, nothing else would ever send it. It becomes an ordinary waiting message, which this very release sends as
+ * that person's own request. If its start fails again it waits as before: only another turn that goes well sends it once more.
+ */
+async function sendParkedInputOfOthers(tx: Db, issue: typeof issues.$inferSelect,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "createdAt">) {
+  if (issue.conversationAgentId || issue.originKind === "chat_channel" || issue.assigneeAgentId !== run.agentId ||
+      issue.status === "cancelled" || issue.status === "backlog") return;
+  const blocked = await standingPersonBlock(tx, issue);
+  for (const wake of await pendingParkedReceipts(tx, issue, run).for("update")) {
+    if (blocked && blocked > wake.requestedAt) continue;
+    const sourceRunId = String(wake.payload?.preDispatchSourceRunId);
+    if (wake.requestedByActorType !== "user" || wake.requestedByActorId === run.responsibleUserId) continue;
+    const [earlier] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, sourceRunId), lt(heartbeatRuns.createdAt, run.createdAt)));
+    // A Stop since then holds this message back, too.
+    if (!earlier || !await savedInputFollowsStops(tx, issue, run.agentId, wake.requestedAt, sourceRunId)) continue;
+    await tx.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'preDispatchInputOnly'`, updatedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
+  }
+}
+
 // Recovery must recognize the same receipts the next opening can take. An
 // intervening failed opening does not transfer an older receipt to its run.
 export function pendingParkedInputCondition(
@@ -161,7 +197,11 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         context.conversationSessionGeneration != null && context.conversationSessionGeneration !== issue.conversationSessionGeneration)) return null;
   await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
-  const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
+  const receipts = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
+  // Fork: a turn that went well can have had a task's message in its history. Such a request can still lie here from an older server.
+  const delivered = issue.conversationAgentId ? new Set<string>() : await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId: issue.id,
+    agentId: run.agentId, commentIds: receipts.filter(isUuidLike) });
+  const parked = receipts.filter(id => !delivered.has(id))
     .filter(isUuidLike);
   const copiedTake = parseObject(context.parkedInputTaken);
   const recorded = (key: string) => Array.isArray(copiedTake[key])
@@ -340,7 +380,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // decide it and read the whole row, under the same lock, only for a failed or cancelled one.
     const [locked] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, run: {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      responsibleUserId: heartbeatRuns.responsibleUserId,
+      responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["conversationSessionGeneration"]),
     }, config: agents.adapterConfig }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
@@ -348,6 +388,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .for("update", { of: heartbeatRuns });
     if (!locked || locked.config.provider !== "pi_rpc") return;
     if (locked.finishedAt) await settlePassiveInput(tx, issue, locked.run);
+    if (locked.status === "succeeded") await sendParkedInputOfOthers(tx as unknown as Db, issue, locked.run);
     // A pause stop is a cancelled run (isGovernancePauseStop), so no other status reaches the checks below.
     if (locked.status !== "failed" && locked.status !== "cancelled") return;
     const [row] = await tx.select({ run: heartbeatRuns }).from(heartbeatRuns)

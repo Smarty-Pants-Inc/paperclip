@@ -45,9 +45,9 @@ function noDispatchEvidence(alias: "heartbeat_runs" | "waiter" | "prior") {
     and ${r}.session_id_after is null and ${r}.result_json->'firstTurnDispatchCommitted' is null
     and ${r}.runner_profile_json->'sessionCheckpoint' is null
     and ${r}.usage_json#>'{budgetDispatch,handedOffAt}' is null
-    and not exists (select 1 from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.runId} = ${r}.id)
-    and not exists (select 1 from ${nativeRunResults} where ${nativeRunResults.runId} = ${r}.id)
-    and not exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${r}.id
+    and not exists (select 1 from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.companyId} = ${r}.company_id and ${nativeRunnerCheckpoints.runId} = ${r}.id)
+    and not exists (select 1 from ${nativeRunResults} where ${nativeRunResults.companyId} = ${r}.company_id and ${nativeRunResults.runId} = ${r}.id)
+    and not exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${r}.company_id and ${heartbeatRunEvents.runId} = ${r}.id
       and (${executionStartedEventPredicate()} or ${heartbeatRunEvents.eventType} in ('turn.completed', 'turn.failed')
         or ${heartbeatRunEvents.eventType} like 'item.%'))`;
 }
@@ -98,6 +98,13 @@ export function isAgentDirectoryPreparationWait(run: Pick<typeof heartbeatRuns.$
   return run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "agent_directory_busy"
     && evidence?.kind === "agent_directory_wait" && evidence.providerWorkStarted === false
     && cancellation?.source === "control_plane" && cancellation.expected === true;
+}
+
+/** Fork: the same for a run that found the task's folder still held. */
+export function isWorkspacePreparationWait(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  const cancellation = run.resultJson?.cancellation as Record<string, unknown> | undefined;
+  return run.errorCode === "workspace_busy" && isPreDispatchResourceWait(run) && cancellation?.source === "control_plane" && cancellation.expected === true;
 }
 
 export function agentDirectoryPreparationWaitPredicate() {

@@ -53,6 +53,7 @@ export interface AdapterModel {
   label: string;
   /** Pi chat: the reasoning levels the pinned pack offers this model. */
   levels?: string[];
+  access?: string;
 }
 
 export interface DetectedAdapterModel {
@@ -105,6 +106,23 @@ export interface AgentWakeRequest {
   idempotencyKey?: string | null;
   forceFreshSession?: boolean;
   debug?: { providerTrace: "raw" };
+}
+
+export type AgentPrewarmSource = "composer" | "onboarding";
+export type AgentPrewarmMode = "memory_only" | "full";
+
+export interface AgentPrewarmRequest {
+  source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
+  previousAgentId?: string;
+  projectId?: string | null;
+  issueId?: string | null;
+  mentionedSkillKeys?: string[];
+}
+
+export interface AgentPrewarmResponse {
+  status: "accepted" | "debounced" | "skipped";
+  agentId?: string;
 }
 
 function withCompanyScope(path: string, companyId?: string) {
@@ -420,6 +438,20 @@ export const agentsApi = {
     ),
   availableSkills: () =>
     api.get<{ skills: AvailableSkill[] }>("/skills/available"),
+  prewarm: async (
+    id: string,
+    body?: AgentPrewarmRequest,
+    companyId?: string,
+  ): Promise<AgentPrewarmResponse | null> => {
+    try {
+      return await api.post<AgentPrewarmResponse>(
+        agentPath(id, companyId, "/prewarm"),
+        body ?? {},
+      );
+    } catch {
+      return null;
+    }
+  },
 };
 
 export interface AvailableSkill {

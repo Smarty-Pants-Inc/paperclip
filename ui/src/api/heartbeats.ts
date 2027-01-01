@@ -75,6 +75,8 @@ export interface LiveRunForIssue {
   triggerDetail: string | null;
   contextCommentId?: string | null;
   contextWakeCommentId?: string | null;
+  /** When a person pressed Stop on this live run (server time). */
+  personStopRequestedAt?: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;

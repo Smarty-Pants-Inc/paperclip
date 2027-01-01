@@ -10,11 +10,13 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { z } from "zod";
 import { type PublicMcpEvents } from "../services/public-mcp/events.js";
 import type { PublicMcpToolExtension } from "../services/public-mcp/dot-runner.js";
+import { withAgentMcpSpan } from "../services/public-mcp/agent-mcp-timing.js";
 import { McpEventError } from "../services/public-mcp/event-webhooks.js";
 import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, mcpConsentSchema, mcpInvitation, mcpSetupUrl } from "@paperclipai/shared";
 import { renderMcpSetup, mcpSetupMarkdown } from "../services/public-mcp/setup.js";
 import { McpOAuthError, type PublicMcpOAuth } from "../services/public-mcp/oauth.js";
 import { McpApiError, McpCapabilityError, publicMcpCapabilities, type createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
+import type { Capability } from "../services/public-mcp/contracts.js";
 
 const oauthErrors: ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) { next(error); return; }
@@ -42,7 +44,8 @@ function authRateLimit(): RequestHandler {
   };
 }
 
-export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnType<typeof createPublicMcpExecutor>, events?: PublicMcpEvents, extension?: PublicMcpToolExtension) {
+export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnType<typeof createPublicMcpExecutor>, events?: PublicMcpEvents, extension?: PublicMcpToolExtension,
+  offered: () => Promise<readonly Capability[]> = async () => publicMcpCapabilities) {
   const router = Router();
   const endpoint = new URL(oauth.config.resource).pathname;
   const agentConnection = endpoint === DOT_RUNNER_MCP_PATH;
@@ -93,7 +96,15 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
   router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/device_authorization", async (req, res) => {
     try {
-      const mint = verifyMcpDeviceMintContext(req, oauth.config.resource, req.body);
+      const brokerInstanceId = agentConnection && typeof oauth.resolveBrokerInstanceId === "function"
+        ? await oauth.resolveBrokerInstanceId()
+        : undefined;
+      const mint = verifyMcpDeviceMintContext(
+        req,
+        oauth.config.resource,
+        req.body,
+        brokerInstanceId !== undefined ? { instanceId: brokerInstanceId } : undefined,
+      );
       res.json(await oauth.deviceAuthorize(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown", mint));
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
@@ -112,24 +123,38 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     if (req.headers.origin && req.headers.origin !== oauth.config.origin) { res.status(403).json({ error: "Invalid origin" }); return; }
     const token = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
     let principal;
-    try { if (!token) throw new Error(); principal = await oauth.authenticate(token); }
+    try {
+      if (!token) throw new Error();
+      principal = agentConnection
+        ? await withAgentMcpSpan("authenticate", () => oauth.authenticate(token))
+        : await oauth.authenticate(token);
+    }
     catch {
       res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadata()}", scope="${agentConnection ? DOT_RUNNER_MCP_SCOPES.join(" ") : "paperclip:read paperclip:write paperclip:configure"}", error="invalid_token"`);
       res.status(401).json({ error: "invalid_token" }); return;
     }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); res.status(405).end(); return; }
     const listTools = async () => ({
-      tools: [...(agentConnection ? [] : publicMcpCapabilities).map((c) => ({
+      tools: [...(agentConnection ? [] : await offered()).map((c) => ({
         name: c.name, description: c.description, inputSchema: z.toJSONSchema(c.schema) as { type: "object"; properties: Record<string, unknown> },
         annotations: { readOnlyHint: !c.write && !c.configure, destructiveHint: !!c.destructive, idempotentHint: true, openWorldHint: !!c.write || !!c.configure },
       })), ...await extension?.listTools(principal!) ?? []],
     });
     const callTool = async (request: z.infer<typeof CallToolRequestSchema>) => {
       try {
-        const extensionTools = await extension?.listTools(principal!) ?? [];
-        const result = extensionTools.some(t => t.name === request.params.name)
-          ? await extension!.callTool(principal!, request.params.name, request.params.arguments ?? {})
-          : agentConnection ? (() => { throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection."); })() : await execute(token!, request.params.name, request.params.arguments ?? {});
+        const { name, arguments: args = {} } = request.params;
+        const resolveTool = async () => {
+          if (agentConnection && extension?.resolveAgentTool) {
+            return withAgentMcpSpan("resolve", () => extension.resolveAgentTool!(principal, name), principal.grant.agentId);
+          }
+          if (extension && (await extension.listTools(principal)).some(t => t.name === name)) {
+            return (input: unknown) => extension.callTool(principal, name, input);
+          }
+          return null;
+        };
+        const call = await resolveTool();
+        if (!call && agentConnection) throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection.");
+        const result = call ? await call(args) : await execute(token, name, args);
         return { isError: result.outcome === "unknown" || result.outcome === "rejected", content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
       } catch (error) {
         if (error instanceof z.ZodError) {

@@ -35,6 +35,7 @@ export async function callProjectTool(input: {
   else if (page) {
     const query = new URLSearchParams({ view: "summary", limit: String(page.limit) });
     if (page.cursor) query.set("cursor", page.cursor);
+    if (page.includeArchived) query.set("includeArchived", "true");
     path += `?${query}`;
   }
   else if (input.name === "create_project") {

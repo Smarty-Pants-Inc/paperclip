@@ -62,7 +62,7 @@ const COLD_PACK_CHECK_MS = 90_000;
 const PACK_CHECK_MARGIN_MS = 5_000;
 const PACK_CHECK_UNFINISHED = "paperclip-pack-check=unfinished";
 
-export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal, sandbox = false, signal }: {
+export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal, limitMs = PACK_CHECK_MS, sandbox = false, signal }: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   packRoot: string;
@@ -83,6 +83,8 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
   sandbox?: boolean;
   /** A Stop of the start this check belongs to. */
   signal?: AbortSignal;
+  /** Fork: how long each of these reads may take. */
+  limitMs?: number;
 }): Promise<T> {
   if (installation) {
     if (!provider) throw new Error("runner_remote_provider_artifact_incompatible: provider interface is required");
@@ -100,7 +102,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     const current = await runner.execute({
       command: providerNodeCommand,
       args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\n')`, packRoot],
-      cwd, bypassSession: true, timeoutMs: 30_000,
+      cwd, bypassSession: true, timeoutMs: limitMs,
     }).catch(() => null);
     if (current && current.exitCode === 0 && !current.timedOut && reportedIdentity(current.stdout) === sealed.identity) {
       return structuredClone(sealed.manifest) as T;
@@ -111,7 +113,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     canonicalProviderPackJson(manifest),
     "utf8",
   ).toString("base64");
-  const checkTime = (attempt: number) => sandbox && attempt > 1 ? COLD_PACK_CHECK_MS : PACK_CHECK_MS;
+  const checkTime = (attempt: number) => Math.max(limitMs, sandbox && attempt > 1 ? COLD_PACK_CHECK_MS : PACK_CHECK_MS);
   const verifyScript = (readFor: number | null) => [
     ...(sealKey ? [PROVIDER_PACK_IDENTITY_FUNCTION, "let identityBefore=null;try{identityBefore=packIdentity(process.argv[1])}catch{}"] : []),
     "const fs=require('node:fs')",

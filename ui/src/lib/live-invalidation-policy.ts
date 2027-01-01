@@ -496,8 +496,9 @@ export function shouldRefreshOnboardingFirstTask(
   queryClient: QueryClient,
   companyId: string,
   action: string | null,
+  entityId?: string | null,
 ): boolean {
-  const cached = queryClient.getQueryData<Array<{ originKind?: string | null; status?: string | null }>>(
+  const cached = queryClient.getQueryData<Array<{ id: string; originKind?: string | null; status?: string | null }>>(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
@@ -506,6 +507,7 @@ export function shouldRefreshOnboardingFirstTask(
   }
   const hasUnfinished = cached.some(
     (issue) =>
+      (!entityId || issue.id === entityId) &&
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
       issue.status !== "done" &&
       issue.status !== "cancelled",
@@ -917,6 +919,11 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
+    // No live event carries Slack's workspace list (two queries read it), so the gap before the first
+    // subscription cannot hide a change. Reading it again would replace the setup's controls while a
+    // person starts to use them.
+    startsWithQueryKey(queryKey, ["slack-managed-workspaces", companyId]) ||
+    startsWithQueryKey(queryKey, ["slack-setup-options", companyId]) ||
     startsWithQueryKey(queryKey, ["tools", companyId]) ||
     startsWithQueryKey(queryKey, ["tools", "connection"]) ||
     startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||

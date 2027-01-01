@@ -53,7 +53,7 @@ export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
    * No deferred check is returned. Omitting lockIssue throws before dispatch.
    * The opaque transaction must not escape or perform provider I/O. */
   configurationFence?: (transaction: unknown, ownershipIssueId: string | null, lockIssue: () => Promise<void>) => Promise<void>;
-  dispatch: (markDispatchStarted: () => void) => Promise<T>;
+  dispatch: (markDispatchStarted: () => void, answers?: string) => Promise<T>;
 };
 
 /** A guarded admission, after the dispatch handoff, for a recovery that must launch a replacement Runner
@@ -70,7 +70,8 @@ export type AdmitReplacementRunnerLaunchInput = {
 
 export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string;
   /** Fork: the run gave way to waiting input before its turn. That is an intended end, not a failed launch. */
-  withdrawn?: boolean };
+  withdrawn?: boolean;
+  /** Fork: a Stop is on the run's record. */ stopped?: boolean };
 
 export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }

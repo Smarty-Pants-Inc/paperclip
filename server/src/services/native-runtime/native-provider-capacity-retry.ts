@@ -15,6 +15,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATI
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { NATIVE_RESUME_REFUSAL_REASONS, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
   NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS, type NativeResumeRefusalReason, nativeResumeRefusedHint, nativeResumeRefusedMessage,
@@ -220,5 +221,6 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     error: lane.message, errorCode: lane.reason,
     contextSnapshot,
   });
+  await answerCustody.inherit(input.tx, { ...input, runId: retryId }, run.id);
   return retryId;
 }

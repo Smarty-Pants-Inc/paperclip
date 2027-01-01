@@ -37,6 +37,8 @@ import type {
 } from "./ports.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
+import { answerContinuation } from "./fresh-issue-run.js";
+import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -185,12 +187,36 @@ async function runReleaseDrain(
     if (!rechecked) continue;
     const candidate = rechecked;
 
+    // Fork: a review whose text a model refused is held for a person. A message that waited for this turn was written before
+    // anybody knew of the refusal: it stays in the task, and does not ask the refused text again. Anything else, such as the
+    // report of a child that is done, goes on waiting for the turn that the person starts.
+    if (candidate.agentId === run.agentId && !candidate.authorizedFailedChatRetry &&
+        await ports.transaction.isHeldAfterRefusedReview?.({ companyId: run.companyId, issueId: issue.id, runId: run.id })) {
+      const seed = candidate.deferredContextSeed, reasons = [candidate.wakeReason ?? candidate.reason, ...(Array.isArray(seed.wakeReasons) ? seed.wakeReasons : [])];
+      // Messages and reports that waited together are one wake.
+      const onlyMessages = candidate.queuedCommentIds.length > 0 && !candidate.preservesIndependentContinuation && !readNonEmptyString(seed.nativeChildCompletionDecisionId)
+        && reasons.every(reason => ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(String(reason)));
+      if (!onlyMessages) {
+        preservedWakeIds.push(candidate.id);
+        continue;
+      }
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "A model refused the text of this review. The message stays in the task until a person starts it again.", now: input.now });
+      continue;
+    }
+
     if (candidate.authorizedRunRetryId === null) {
       await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
         reason: "The selected failed run can no longer be retried on this task.", now: input.now });
       continue;
     }
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
+    // Never promote a Stop-held answer by itself. A promoted Send or Continue
+    // adopts it when the new run is bound, regardless of receipt order.
+    if (isPersonStopHeldAnswer(candidate.payload)) {
       preservedWakeIds.push(candidate.id);
       continue;
     }
@@ -201,8 +227,11 @@ async function runReleaseDrain(
     // A card read is not delivery proof for its person's source comment.
     const sourceCommentId = readNonEmptyString(candidate.payload.sourceCommentId);
     const interactionIds = candidate.payload.interactionIds;
+    // An answer steered into an earlier run is proven against that run, whatever this run's outcome.
+    const steeredTarget = parseObject(parseObject(candidate.payload.queuedSteeringReservations)[
+      String(candidate.payload.interactionId)]).targetRunId;
     if (
-      run.status === "succeeded" &&
+      (run.status === "succeeded" || (typeof steeredTarget === "string" && steeredTarget !== run.id)) &&
       run.agentId === issue.assigneeAgentId && candidate.agentId === run.agentId &&
       run.contextSnapshot.issueId === issue.id && !candidate.authorizedFailedChatRetry &&
       candidate.payload.mutation === "interaction" &&
@@ -637,6 +666,8 @@ async function promoteDeferredWake(
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
     payload: promotedPayload,
+    answerContinuation: answerContinuation(workingCandidate, promotedContextSnapshot,
+      promotedReason === "task_retry" ? workingCandidate.id : undefined),
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
@@ -1029,8 +1060,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
-      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (shouldDeferFollowupWake &&
-        isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
+      // Fork: a run that this server doesn't work on itself can still be another one's. A person's message waits behind it, and so does their answer.
+      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (isSameExecutionAgent && input.activeExecutionRun.status === "running" &&
+        (interactionReceipt || (shouldDeferFollowupWake && Boolean(input.wakeCommentId)))),
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };

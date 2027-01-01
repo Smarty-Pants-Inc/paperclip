@@ -1,5 +1,8 @@
 import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { textAsUuid } from "../../database-id-filter.js";
+import { setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
+import { REFUSED_INPUT_ERRORS } from "../provider-input-codes.fork.js";
 import { runOfTaskSql } from "./task-runs.fork.js";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
@@ -7,6 +10,8 @@ export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
 export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";
 export const AUTOMATIC_RETRY_REASONS = [SCHEDULER_TRANSIENT_RETRY_REASON, "server_restart", "interrupted_preparation"];
 export const SHARED_CONTINUATION_WINDOW_MS = 60 * 60_000;
+/** Fork: how long continuations that could not even be set up are tried again before a person is asked. */
+export const UNSTARTED_CONTINUATION_PATIENCE_MS = 24 * 60 * 60_000;
 export const FRESH_CONTINUATION_SCHEMA = "paperclip.fresh-continuation.v1" as const;
 
 export function startedOrPendingAutomaticRetry() {
@@ -67,12 +72,18 @@ function toValidDate(value: unknown): Date | null {
  * recent real progress or explicit human intervention (a succeeded run, a user
  * comment, or a user-initiated retry/wakeup). Bounded by `limit` so the query
  * remains O(1) on long-lived issues.
+ *
+ * Fork: a continuation whose run failed in setup, before any provider work,
+ * says nothing about the task: a shortage of machines fails every try. It
+ * counts only once it is a day old, so a setup that stays broken still reaches
+ * a person. Input that the server refuses to send counts at once: no later try can send it.
  */
 export async function consecutiveFreshContinuationCount(
   db: Db,
   companyId: string,
   issueId: string,
   limit: number,
+  now = new Date(),
 ): Promise<number> {
   if (limit <= 0) return 0;
   // Fork: the caller holds the task's row. The newest records come first: without one there is nothing to count, and only what came
@@ -83,6 +94,11 @@ export async function consecutiveFreshContinuationCount(
     eq(issueRecoveryActions.sourceIssueId, issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     sql`${recordedAt} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'`,
+    sql`not ((${recordedAt})::timestamptz > ${new Date(now.getTime() - UNSTARTED_CONTINUATION_PATIENCE_MS).toISOString()}::timestamptz
+      and exists (select 1 from ${heartbeatRuns} unstarted where unstarted.company_id = ${companyId}
+        and unstarted.id = ${textAsUuid(sql`${issueRecoveryActions.evidence}->>'continuationRunId'`)}
+        and unstarted.status = 'failed' and ${setupFailureBeforeProviderWorkSql("unstarted")}
+        and coalesce(unstarted.error, '') not in (${sql.join(REFUSED_INPUT_ERRORS.map(code => sql`${code}`), sql`, `)})))`,
   )).orderBy(sql`${recordedAt} desc`).limit(limit)).map(row => Date.parse(row.recordedAt)).filter(Number.isFinite);
   if (!records.length) return 0;
   let lastResetMs = -Infinity;

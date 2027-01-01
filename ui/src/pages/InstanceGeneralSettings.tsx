@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { UI_THEMES, applyUiThemeToDocument, offeredUiTheme } from "@/lib/ui-themes";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
 import {
@@ -8,12 +9,15 @@ import {
   DEFAULT_BACKUP_RETENTION,
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
+import { detachInflightGet } from "@/api/client";
+import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
@@ -27,6 +31,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
+  const [nameDraft, setNameDraft] = useState<string | null>(null); // null: the field shows the server's answer
 
   const signOutMutation = useSignOut();
 
@@ -41,6 +46,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const generalQuery = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
+    // What a reload restored from the browser can be minutes old: read that again. A read of this page load stays fresh.
+    refetchOnMount: () => (isRestoredSavedRead(queryClient, queryKeys.instance.generalSettings) ? "always" : true),
   });
   const generalView = useQueryView(generalQuery);
   const healthQuery = useQuery({
@@ -61,9 +68,14 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       setActionError(null);
       signOutMutation.reset();
     },
-    onSuccess: async () => {
+    onSuccess: async (general, patch) => {
       setActionError(null);
       signOutMutation.reset();
+      // The server's answer, not the button, decides the look: an operator default can outlast a reset.
+      if ("uiTheme" in patch) applyUiThemeToDocument(offeredUiTheme(general.uiTheme));
+      // Show this answer at once, and let no read that left before the write answer for it.
+      detachInflightGet("/instance/settings/general");
+      queryClient.setQueryData(queryKeys.instance.generalSettings, general);
       await queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings });
     },
     onError: (error) => {
@@ -96,6 +108,12 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
+  const showUiTheme = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.uiTheme");
+  const uiTheme = offeredUiTheme(generalQuery.data?.uiTheme);
+  // The server writes a name only into a page it marked with themes.
+  const showProductName = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.productName");
+  const productName = nameDraft ?? generalQuery.data?.productName ?? "";
+  const nameTooLong = [...productName.trim()].length > 40; // as the server counts; an input's maxLength would cut names that fit
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
@@ -104,9 +122,11 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const topicSummary = visibleTopics.length > 2
     ? `${visibleTopics.slice(0, -1).join(", ")}, and ${visibleTopics[visibleTopics.length - 1]}`
     : visibleTopics.join(" and ");
+  // A refused name is said beside its field, which on a phone is a screen below the top of the section.
+  const nameRefusal = updateGeneralMutation.variables?.productName !== undefined ? actionError : null;
   const visibleActionError = signOutMutation.error
     ? describeError(signOutMutation.error).body
-    : actionError;
+    : nameRefusal ? null : actionError;
 
   return (
     <div className={embedded ? "space-y-8" : "max-w-4xl space-y-8"}>
@@ -161,6 +181,60 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             />
           </div>
         </div>
+      </section>
+      )}
+
+      {showUiTheme && (
+      <section>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Theme</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              The colours and fonts everyone sees on this instance. Default is the server's own choice. Other open pages change at their next load.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {[{ id: null as string | null, label: "Default" }, ...UI_THEMES].map((option) => (
+              <button
+                key={option.id ?? "~default"}
+                type="button"
+                disabled={updateGeneralMutation.isPending}
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                  uiTheme === option.id ? "border-foreground bg-accent text-foreground" : "border-border bg-background hover:bg-accent/50",
+                )}
+                onClick={() => updateGeneralMutation.mutate({ uiTheme: option.id })}
+              >
+                <div className="text-sm font-medium">{option.label}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+      )}
+
+      {showProductName && (
+      <section>
+        <form
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            // Once saved, show the server's answer (it can be an operator default), unless more was typed meanwhile.
+            updateGeneralMutation.mutate({ productName: productName.trim() || null }, { onSuccess: () => setNameDraft((draft) => (draft === productName ? null : draft)) });
+          }}
+        >
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Product name</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              The name this instance shows for itself. Leave it empty for the default name. Open pages change at their next load.
+            </p>
+          </div>
+          <div className="flex max-w-md gap-2">
+            <Input aria-label="Product name" value={productName} onChange={(event) => setNameDraft(event.target.value)} />
+            <Button type="submit" size="sm" disabled={nameDraft === null || nameTooLong || updateGeneralMutation.isPending}>Save</Button>
+          </div>
+          {(nameTooLong || nameRefusal) && <p role="alert" className="text-sm text-destructive">{nameTooLong ? "Use at most 40 characters." : nameRefusal}</p>}
+        </form>
       </section>
       )}
 

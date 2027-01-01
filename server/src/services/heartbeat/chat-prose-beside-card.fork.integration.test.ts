@@ -144,8 +144,9 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     expect(settled.notices).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("leaves commentary in the run log by default", async () => {
-    expect((await liveRun(undefined, "commentary")).posted).toEqual([]);
+  it("posts what was written before the card by default, and leaves it in the run log only when the deployment says so", async () => {
+    expect((await liveRun(undefined, "commentary")).posted).toEqual([answer]);
+    expect((await liveRun("0", "commentary")).posted).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("posts only the fixed notice for a card alone", async () => {
@@ -155,9 +156,9 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     expect(settled.notices[0]).toContain("Waiting for you:");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("leaves the response with the card by default", async () => {
-    const settled = await liveRun(undefined);
-    expect(settled.posted).toEqual([]);
-    expect(settled.decision).toMatchObject({ chosenSource: "none", commentAction: "none" });
+  it.each([undefined, "0"])("posts the answer written after the card also without the setting (%j)", async setting => {
+    const settled = await liveRun(setting);
+    expect(settled.posted, JSON.stringify(settled.decision)).toEqual([answer]);
+    expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

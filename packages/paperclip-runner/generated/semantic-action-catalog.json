@@ -66,7 +66,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Fallback only: discover Paperclip API operations when the available dedicated tools cannot express the task. Prefer dedicated tools for common operations; do not search before using them. Set limit to an integer from 1 to 10 results per page (default 5). To get more results, pass nextCursor as cursor with the same query. For a persistent hire, first list_agents to reuse a suitable teammate. Search agent-hires for the hiring schema and agent-configurations for compatible adapter/runtime settings, then use call_api with the returned operationId. Supply role-specific instructionsBundle.files as a filename-to-content record. Use the returned agent.id for delegation and obey any pending approval. Provider helper threads are temporary workers, not Paperclip hires. If a hire response is uncertain, reconcile with list_agents before retrying.",
+    "description": "Fallback only: discover Paperclip API operations when the available dedicated tools cannot express the task. Prefer dedicated tools for common operations; do not search before using them. Set limit to an integer from 1 to 10 results per page (default 5). To get more results, pass nextCursor as cursor with the same query. Hits are short: each gives the operation's description, authorization, allowed modes, parameter names and request body field names, without schemas. Search an exact operationId to get that operation's full schema. For a persistent hire, first list_agents to reuse a suitable teammate. Search agent-hires for the hiring schema and agent-configurations for compatible adapter/runtime settings, then use call_api with the returned operationId. Supply role-specific instructionsBundle.files as a filename-to-content record. Use the returned agent.id for delegation and obey any pending approval. Provider helper threads are temporary workers, not Paperclip hires. If a hire response is uncertain, reconcile with list_agents before retrying.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -112,7 +112,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Fallback only: call a discovered Paperclip API operation when dedicated tools lack the required operation or parameters. Uses the same route permissions as agent REST access. Prefer dedicated tools for common workflows; route denials still apply. Request fields go only in body. To save a non-sensitive GET response as an artifact for a local helper, use save_api_response. To read a large text response, make one download_artifact call if you have that tool and the artifact is at most 10 MiB. Otherwise read pages with GET /api/assets/{assetId}/content and responseText; follow nextOffsetBytes until null.",
+    "description": "Fallback only: call a discovered Paperclip API operation when dedicated tools lack the required operation or parameters. Uses the same route permissions as agent REST access. Prefer dedicated tools for common workflows; route denials still apply. Request fields go only in body. To save a non-sensitive GET response as an artifact for a local helper, use save_api_response. Small JSON responses return parsed JSON in result.data. Large ones read without responseText usually return result.artifact (with artifactId) and result.preview, no data; sensitive ones (secrets, credentials, exports) stay in result.data and are not saved as response artifacts. Use result.data whenever it is present. To read a large text response, make one download_artifact call if you have that tool and the artifact is at most 10 MiB. Otherwise, for large text responses only (JSON or text/*), read the artifact with GET /api/assets/{assetId}/content and responseText, in pages of at most 24576 bytes: each page is a string in result.data; continue at result.responseText.nextOffsetBytes until null and join the pages. Parse the joined text as JSON only when result.contentType is JSON; other text stays text.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -202,7 +202,7 @@
         },
         "responseText": {
           "additionalProperties": false,
-          "description": "GET only: return a bounded UTF-8 text window inline, including JSON as text, without saving another artifact. Offsets and limits are bytes. Use the returned nextOffsetBytes to continue; null means complete. Prefer reading a saved artifact for a stable snapshot. New live responses have a 1 GiB capture limit and a 4 GiB per-run capture budget. Existing larger assets remain readable in bounded pages. If a live response returns an artifact, continue on its content operation for a stable snapshot.",
+          "description": "GET only, for text content only (JSON or text/*; binary is refused): return one UTF-8 page inline as a string in result.data, without saving another artifact. Offsets and limits are bytes: limitBytes 4 to 24576 (default 24576; larger is refused), offsetBytes default 0. result.responseText has offsetBytes, nextOffsetBytes and totalBytes: continue at nextOffsetBytes until null and join the pages. Parse the joined text as JSON only when result.contentType is JSON. Prefer a saved artifact for a stable snapshot. New live responses have a 1 GiB capture limit and a 4 GiB per-run budget. Existing larger assets stay readable in pages. If a live response returns an artifact, continue on its content operation.",
           "properties": {
             "limitBytes": {
               "default": 24576,
@@ -2417,7 +2417,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "List company project summaries (IDs, names, status, and up to 1,000 characters of description). Returns up to 50 projects and nextCursor; continue with cursor until it is null. Read a project's API resource for full details. Project descriptions and goal links supply defaults for newly admitted tasks. Updating a project's defaults does not rewrite existing tasks or running context; backfill existing task properties only when the user asks, and explain that scope when reporting a defaults change.",
+    "description": "List company project summaries (IDs, names, status, and up to 1,000 characters of description). Returns up to 50 projects and nextCursor; continue with cursor until it is null. Set includeArchived to include archived projects; each row has taskCount and archivedAt. Read a project's API resource for full details. Project descriptions and goal links supply defaults for newly admitted tasks. Updating a project's defaults does not rewrite existing tasks or running context; backfill existing task properties only when the user asks, and explain that scope when reporting a defaults change.",
     "effect": "read",
     "inputSchema": {
       "additionalProperties": false,
@@ -2426,6 +2426,10 @@
           "description": "The nextCursor returned by the previous page.",
           "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
           "type": "string"
+        },
+        "includeArchived": {
+          "description": "Include archived projects (default false).",
+          "type": "boolean"
         },
         "limit": {
           "description": "Page size (default 50).",

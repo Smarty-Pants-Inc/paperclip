@@ -14,7 +14,8 @@ const REFERENCE = "v1.27Obf7nNGUsxNRKJyfCpqre9sFOr6Y6hTzQw3LkVbXc";
 const CALLS: { name: string; input: Record<string, unknown>; line: string; raw: string; provider?: true }[] = [
   { name: "read_tool_result", input: { ref: REFERENCE }, line: "Reading a saved result", raw: `ref: ${REFERENCE}` },
   { name: "call_api", input: { operationId: "GET /api/assets/{assetId}/content", data: "***REDACTED***", apiPayloadRedacted: true },
-    line: "Calling the Paperclip API", raw: "***REDACTED***" },
+    // The list says in words what a masked call did: its mask is nothing that was sent.
+    line: "Calling the Paperclip API", raw: "Calling the Paperclip API" },
   { name: "bash", input: { command: "cd \"$PWD\"/.paperclip-runtime/paperclip-runner/sessions/made-up && ls" }, line: "Running a command", raw: ".paperclip-runtime/" },
   { name: "bash", input: { command: "ls -la .paperclip-runtime" }, line: "Running a command", raw: ".paperclip-runtime" },
   { name: "paperclip_call_assigned_tool", input: { name: "app_google_sheets_get_values_v0123456789ab", arguments: { range: "A1:B2" } },

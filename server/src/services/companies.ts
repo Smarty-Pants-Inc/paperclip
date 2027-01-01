@@ -11,6 +11,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { deleteCompany } from "./company-deletion.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { recordUnsetGoogleSignInCreditsOff } from "./ai-billing-policy.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
@@ -89,7 +90,7 @@ async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
     .where(and(
       eq(agentWakeupRequests.companyId, id),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
-      isNull(agentWakeupRequests.runId),
+      isNull(agentWakeupRequests.runId), notStopHeldAnswer,
     ));
 
   return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
@@ -431,6 +432,18 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           }
           if (nextLogoAsset.companyId !== existing.id) {
             throw unprocessable("Logo asset must belong to the same company");
+          }
+          const normalizedLogoContentType = (nextLogoAsset.contentType || "").split(";")[0]!.trim().toLowerCase();
+          const allowedLogoTypes = new Set([
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/webp",
+            "image/gif",
+            "image/svg+xml",
+          ]);
+          if (!allowedLogoTypes.has(normalizedLogoContentType)) {
+            throw unprocessable(`Unsupported logo image content type: ${normalizedLogoContentType || "unknown"}`);
           }
         }
 

@@ -1,18 +1,29 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { expect } from "vitest";
+import { afterEach, expect, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agentWakeupRequests, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
 
 // The continuation has opened its Runner and resumed the conversation, and no turn is reserved yet. Input that comes now
 // takes its place: that input's own run must be able to start, with the real Runner and its clean-up.
 describeEmbeddedPostgres("a continuation withdrawn while it opens", () => {
   const open = piConversationFixture();
+  let leave: (() => Promise<void>) | undefined;
+  afterEach(async () => { await leave?.(); leave = undefined; vi.unstubAllEnvs(); });
 
-  realProcessIt.each(["a sub-task's report", "a person's comment"])("lets the run of %s start", async kind => {
+  // Servers that share their work ask who still owns a run before they settle its Stop. A start that is over has no owner.
+  realProcessIt.each(["one server", "shared work"].flatMap(servers => ["a sub-task's report", "a person's comment"].map(kind => [kind, servers] as const)))(
+    "lets the run of %s start: %s", async (kind, servers) => {
     const t = await open();
+    if (servers === "shared work" && !crossProcessWorkEnabled()) {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      const { host, port, user, pass, database } = (t.db as unknown as { $client: { options: { host: string[]; port: number[]; user: string; pass: string; database: string } } }).$client.options;
+      leave = await joinSplitServers(t.db, `postgres://${user}:${pass}@${host[0]}:${port[0]}/${database}`);
+    }
     await writeFile(t.mode, "cap");
     await t.wake();
     await writeFile(t.mode, "ok");

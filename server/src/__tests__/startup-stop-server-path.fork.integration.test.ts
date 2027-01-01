@@ -12,7 +12,7 @@ import { startServer, terminal, until, type Server } from "./helpers/real-server
 // in and drive everything through the server's HTTP routes, as people would:
 // - a task's first run ends (the agent keeps a warm Runner, as by default); Avery comments, and presses Stop while the
 //   run that comment started is still starting, before the executor claims it;
-// - once the stopped run's hold has settled, Avery comments again: that comment's run continues the same conversation
+// - after release, the next message gets the conversation it would get without the Stop
 //   (the first run's session, the provider's thread resumed, no "New session" line).
 // Controls: (b) a Stop after the turn started, and (c) a Stop while starting followed by another person's comment.
 // Where the Stop lands is read, not timed: the test reads the run's coordinator row in the server's own database (read
@@ -23,7 +23,7 @@ const providerWork = /^(harness|session|turn|item|provider)\./;
 type Case = "own_before_claim" | "after_turn_started" | "other_person_before_claim";
 
 /** One try on a new task: its first run; Avery's comment; Avery's Stop (before the executor's claim, or after the turn
- * started); then, once the stopped run's hold has settled, the next comment (Avery's, or Blake's) and its run. */
+ * started); then the next comment and its run. */
 async function stopThenComment(server: Server, kind: Case) {
   const { avery, blake, db, companyId, agents, providerDir, providerLog } = server;
   const runsOf = async (taskId: string) => (await avery<Array<{ runId: string; status: string }>>("list task runs", "GET",
@@ -80,7 +80,18 @@ async function stopThenComment(server: Server, kind: Case) {
   const logBefore = providerLog().length;
   await (kind === "other_person_before_claim" ? blake : avery)("post comment", "POST", `/api/issues/${taskId}/comments`,
     { body: "Only April, please." });
-  const third = await finished(taskId, (await nextRun(taskId, afterStop)).runId);
+  const thirdId = (await nextRun(taskId, afterStop)).runId;
+  const third = await finished(taskId, thirdId);
+  // Reply publication can finish after the run. Wait for the reply, not
+  // a specific count: two replies must fail even on the first read.
+  const replies = await until("the next run's answer", async () => {
+    const comments = await avery<Array<{ createdByRunId: string | null; authorAgentId: string | null }>>(
+      "read replies", "GET", `/api/issues/${taskId}/comments`);
+    const answers = comments.filter(row => row.createdByRunId === thirdId && row.authorAgentId === agentId);
+    return answers.length ? answers : null;
+  });
+  expect(replies).toHaveLength(1);
+  expect((await runsOf(taskId)).filter(row => !afterStop.has(row.runId))).toHaveLength(1);
   return {
     kind,
     stopped: { atStop, status: stopped.status, startupCancellation: Boolean(result.startupCancellation),
@@ -112,7 +123,7 @@ describe("a person's Stop while a run is still starting keeps that person's conv
   realProcessIt("(a) after Avery's Stop before the executor's claim, Avery's next comment continues the same conversation", async () => {
     const observed = await observe("own_before_claim");
     expect(observed.stopped).toEqual(beforeClaim);
-    expect(observed.next).toEqual({ status: "succeeded", explicitContinuation: true, forceFreshSession: false, sameNativeSession: true,
+    expect(observed.next).toEqual({ status: "succeeded", explicitContinuation: false, forceFreshSession: false, sameNativeSession: true,
       sessionIdBeforeIsPrevious: true, providerCalls: ["thread/resume"], newSessionLines: 0 });
   }, 900_000);
 
@@ -123,10 +134,10 @@ describe("a person's Stop while a run is still starting keeps that person's conv
       sessionIdBeforeIsPrevious: true, providerCalls: ["thread/resume"], newSessionLines: 0 });
   }, 900_000);
 
-  realProcessIt("(c) control: after Avery's Stop before the executor's claim, Blake's next comment still starts a new conversation", async () => {
+  realProcessIt("(c) another writer gets the conversation an ordinary message would use on this account", async () => {
     const observed = await observe("other_person_before_claim");
     expect(observed.stopped).toEqual(beforeClaim);
-    expect(observed.next).toEqual({ status: "succeeded", explicitContinuation: true, forceFreshSession: true, sameNativeSession: false,
-      sessionIdBeforeIsPrevious: false, providerCalls: ["thread/start"], newSessionLines: 1 });
+    expect(observed.next).toEqual({ status: "succeeded", explicitContinuation: false, forceFreshSession: false, sameNativeSession: true,
+      sessionIdBeforeIsPrevious: true, providerCalls: ["thread/resume"], newSessionLines: 0 });
   }, 900_000);
 });

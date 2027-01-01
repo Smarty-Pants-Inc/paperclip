@@ -13,6 +13,8 @@ interface TaskChatComposerTakeoverActions {
   dismiss: () => void;
   headerSlot: HTMLElement | null;
   controlsSlot: HTMLElement | null;
+  /** The phone's question actions stay below the scrolling choices. */
+  questionFooterSlot?: HTMLElement | null;
   setHeaderClaimed: (claimed: boolean) => void;
 }
 

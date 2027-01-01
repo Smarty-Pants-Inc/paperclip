@@ -157,7 +157,7 @@ ${options.brokerFile ? String.raw`
       if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|PAPERCLIP_GIT_(TOKEN|REPOSITORY)|GIT_AUTHOR_.*|GIT_COMMITTER_.*|GIT_CONFIG_.*|GIT_ASKPASS|SSH_ASKPASS|SSH_AUTH_SOCK|GIT_SSH.*)$/.test(key)) delete env[key];
     }
     Object.assign(env, {
-      GH_CONFIG_DIR: configDirectory, SSH_AUTH_SOCK: '',
+      GH_CONFIG_DIR: configDirectory, GH_PROMPT_DISABLED: '1', SSH_AUTH_SOCK: '',
       GIT_CONFIG_GLOBAL: authorReady ? path.join(configDirectory, 'gitconfig') : '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
       GIT_CONFIG_COUNT: '5', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
@@ -228,7 +228,9 @@ ${options.brokerFile ? String.raw`
           if (arg === '--' || arg.startsWith('-')) continue;
           remote = arg; break;
         }
-        const result = spawnSync(git, [...prefix, 'remote', 'get-url', ...(command === 'push' ? ['--push'] : []), remote], { env, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
+        // Marked like the command's own child, so a PATH shim that calls this launcher back is refused at once.
+        const result = spawnSync(git, [...prefix, 'remote', 'get-url', ...(command === 'push' ? ['--push'] : []), remote],
+          { env: { ...env, PAPERCLIP_GITHUB_OPERATION_ACTIVE: '1' }, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
         return result.status === 0 ? normalizeRepo(result.stdout.trim()) : undefined;
       };
       if (program === 'gh') {
@@ -687,6 +689,7 @@ export function githubBrokerEnvironment(input: Record<string, unknown>, broker: 
   env.GIT_CONFIG_SYSTEM = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_TERMINAL_PROMPT = "0";
+  env.GH_PROMPT_DISABLED = "1";
   env.GIT_ASKPASS = "";
   env.SSH_ASKPASS = "";
   env.GIT_SSH_COMMAND = "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=none -o BatchMode=yes";

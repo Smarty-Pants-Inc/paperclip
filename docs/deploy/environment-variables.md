@@ -17,6 +17,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_CONNECTION_CONTENT_DELETION` | (off) | Deletion of what agents read through connections. Off unless set to the exact text `on`. While it is off nothing is deleted and no deletion is queued: Delete data is refused and its button is hidden, and no run log, run record, run event or saved response is touched. If a Google Workspace connection's access ends (grant revoked, connection removed, member removed, instance removed, or Google reports access ended), or a user asks for a deletion, a task is raised at once for the agent named in `PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS`, and that agent takes the case to the product owner the same hour. There is one task per connection and start while it is open: the same start again for that connection (another request, another grant revoked, the enrollment page read again) is recorded on the connection as repeated and raises no second task; a different start raises its own task; instance removal is raised once per connection. The task names the connection only by the first 8 characters of its id. The case is recorded in the same transaction as the access change (if that record cannot be written, the access change fails and reports the error), and the connection content deletion queue's worker writes its task; a task whose write fails, or waits more than 10 seconds on a lock, is tried again once 30 seconds have passed since its failure (a pass may take longer, so this is not an exact interval), without holding back other cases, and on the next start. The task-content deletion queue stays paused, and work recorded for it earlier waits; a removed task's content cleanup is still recorded, and it waits. Ordinary storage cleanup keeps running for stored files queued as files (a removed attachment's file, a deleted company's or removed task's stored files); run logs, saved responses, and stored objects queued before this change (whose kind cannot tell a file from a saved response) wait. Not covered by this setting: Google technical information retention keeps running. After 30 days it clears the error text of Google tool calls, of their tool-call events and of the task interaction results linked to them. It clears Google connections' health text and strips their catalog entries after 30 days, or at once for a removed connection, and it drops a revoked Google grant's OAuth details at once. Set `on` on every API and controller and restart them all to delete; starting any controller with `on` can process earlier waiting work, including deleting run logs. Nobody turns this on, on any server of ours, without the product owner's word in the register. Turning it on is an exception to the product owner's rule that a trace is never deleted or altered. Nobody removes or revokes the Google Workspace connection 34fa0e0f without the product owner's word. |
 | `PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS` | (unset) | Comma-separated agent ids. While `PAPERCLIP_CONNECTION_CONTENT_DELETION` is off, a deletion that was asked for or that access ending would have started is raised as a task assigned to the first listed agent that belongs to the connection's company and can be assigned work and run now (not terminated, pending approval or paused). Ids match whatever their letter case. Name exactly one agent for each company that has connections, and check that before rollout: with none there, the task is left unassigned and the server logs a warning, and naming an agent later does not reassign it, so assign it by hand. |
 | `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. It requires the heartbeat scheduler, the same rule as `PAPERCLIP_SERVER_MAX_RUNNING_RUNS`: a run-owning process with `HEARTBEAT_SCHEDULER_ENABLED=false` refuses to start. |
+| `PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE` | (off) | On with the exact text `true`, off otherwise; read at every pass. It does something only under `PAPERCLIP_SERVER_MAX_RUNNING_RUNS` or `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS`. On: a free place goes to the agent with the fewest runs at work, among equals to the one whose oldest startable run has waited longest, also when another agent's run has just ended or was just made; it is one place a turn while anybody else waits. Runs of critical tasks, runs that carry a broken-off one on, and runs that a person asked for (a comment in the task, a mention, Retry, a new task that the person made) go before that line, a person's first, but together they get every second place at most while others wait in it (each process counts the places that it gives); a message from outside does not. A person here is an active member who has an agent of their own. A person's own agent and own chat never wait for it. Off: an agent may stay in front by an old run that cannot start, and an ended or new run asks for its own agent first. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
 | `HOST` | `127.0.0.1` | Legacy host override; prefer `PAPERCLIP_BIND` for new setups |
@@ -206,9 +207,9 @@ Daytona snapshot for future leases.
   `instance.experimental` floors every experimental toggle write.
 - Any Instance → General section: `instance.general.censorUsernameInLogs`,
   `instance.general.backupRetention`,
-  `instance.general.feedbackDataSharingPreference` (each also rejects
-  value-changing writes via `PATCH /api/instance/settings/general`), plus the
-  UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
+  `instance.general.feedbackDataSharingPreference`, `instance.general.uiTheme`,
+  `instance.general.productName` (each also rejects value-changing writes via
+  `PATCH /api/instance/settings/general`), plus the UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
   `instance.experimental.enableSmokeLab`) — the card disappears and
   value-changing writes are rejected.
@@ -261,6 +262,16 @@ Daytona snapshot for future leases.
   not at all, and a failed request on these routes is logged and reported without
   its text. The log also keeps only the type, code and stack frames of a database
   error, except where a log line quotes the error in words of its own.
+  An archived private project is closed while the key is set: it takes no new
+  task, no task moved into it, and no sub-task of a task in it. Such a request
+  gets the same `403`, and an import that would file a task there is refused
+  before it saves anything. An agent at work on an old task there cannot make a
+  task that names no parent, because that task would be private too. It can still
+  make one under an open task elsewhere, and that one is open. The old tasks there
+  can still be read, changed, closed and moved out, and the project takes tasks
+  again once it is out of the archive. What files there by itself stops and says
+  so: a routine's run fails with the reason, a scheduled post is cancelled, and an
+  email is not tried again.
 
 Unknown keys are logged and ignored, so one list can be rolled across a fleet
 of mixed app versions, and retired keys (like `instance.heartbeats`, whose
@@ -292,7 +303,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference` and `reasoningDisplayDefault`). The operator value substitutes for the
+`feedbackDataSharingPreference`, `reasoningDisplayDefault`, `uiTheme` and `productName`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -305,6 +316,16 @@ Example: `PAPERCLIP_SETTING_DEFAULTS='{"feedbackDataSharingPreference":"allowed"
 defaults AI feedback sharing to allowed; pairing it with
 `instance.general.feedbackDataSharingPreference` in `PAPERCLIP_HIDDEN_SETTINGS`
 also hides the control and floors value-changing writes.
+
+`uiTheme` is the id of a theme listed in the served page's `<meta name="paperclip-ui-themes" content="id:Label,id:Label">`
+tag (the build supplies it). The server reads that tag and writes the list on `<html>` for the web app. A page without the
+tag, or without an `<html>` tag, shows no Theme section and is served unchanged. A theme the page does not list counts as
+none. Choosing Default in the Theme section stores no choice, so an operator `uiTheme` keeps applying.
+
+`productName` is the name the instance shows for itself, 1 to 40 characters, with no control characters. A page that lists
+themes (above) gets it in `<meta name="paperclip-product-name">`, right before the list tag, for the build to read, and
+`/site.webmanifest` carries it (not in development mode). Any other page and its manifest are served unchanged. Saving an
+empty field stores no name, so an operator `productName` keeps applying.
 
 Example: `PAPERCLIP_SETTING_DEFAULTS='{"reasoningDisplayDefault":"folded"}'`
 folds agents' reasoning in chats for everyone who has not set "Show reasoning"

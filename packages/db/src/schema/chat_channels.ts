@@ -403,6 +403,11 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    // The GitHub response sweeps search by pull request or issue number with this
+    // expression. It is the leading key, for statements that name the number.
+    index("chat_conversations_github_number_idx").on(sql`(substring(${table.externalThreadId} from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)(?::rc:[1-9][0-9]*)?$'))`,
+      table.endpointId)
+      .concurrently(),
     index("chat_conversations_company_active_issue_idx")
       .on(table.companyId, table.issueId, table.endpointId, table.state)
       .where(sql`${table.state} IN ('active', 'waiting')`)
@@ -507,6 +512,19 @@ export const chatDeliveries = pgTable(
       )
       .where(
         sql`${table.eventKind} in ('message_updated', 'message_deleted', 'message_restored')`,
+      )
+      .concurrently(),
+    // Lifecycle edit/delete/restore lookups by conversation and provider message id
+    // (avoids scanning every delivery in a conversation during attachment reuse checks).
+    index("chat_deliveries_lifecycle_provider_message_idx")
+      .on(
+        table.companyId,
+        table.endpointId,
+        table.conversationId,
+        sql`(${table.normalizedEvent}->'message'->>'providerMessageId')`,
+      )
+      .where(
+        sql`${table.state} = 'processed' and ${table.eventKind} in ('message_updated', 'message_deleted', 'message_restored')`,
       )
       .concurrently(),
     // Conversation-scoped delivery chronology lookups (run preparation, stop cutoffs, reviews).
@@ -791,6 +809,10 @@ export const chatActions = pgTable(
         and ${table.status} = 'cancelled' and ${table.result}->>'code' = 'stale_head'`),
     index("chat_actions_github_check_work_idx").on(table.id).where(sql`${table.kind} = 'github_review_check'
       and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`),
+    index("chat_actions_github_check_company_work_idx")
+      .on(table.companyId, table.id)
+      .where(sql`${table.kind} = 'github_review_check' and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`)
+      .concurrently(),
     index("chat_actions_github_task_publications_idx")
       .on(table.companyId, table.endpointId, sql`(${table.payload}->'session'->>'issueId')`, table.updatedAt)
       .where(sql`${table.kind} = 'github_review_publication' and ${table.status} = 'processed'`)
@@ -813,9 +835,28 @@ export const chatActions = pgTable(
     index("chat_actions_github_terminal_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
       and ${table.status} = 'processed' and ${table.deliveryId} is not null
       and coalesce(${table.result}->>'final', 'false') <> 'true'`),
+    index("chat_actions_github_terminal_company_work_idx")
+      .on(table.companyId, table.conversationId, table.id)
+      .where(sql`${table.kind} = 'github_response_comment' and ${table.status} = 'processed' and ${table.deliveryId} is not null and coalesce(${table.result}->>'final', 'false') <> 'true'`)
+      .concurrently(),
+    // Every GitHub response request the terminal sweep can still act on: not yet
+    // final, or settled by a status notice that a later run may replace. The
+    // sweep's statement repeats this condition so that it can use the index.
+    index("chat_actions_github_response_open_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
+      and ${table.status} = 'processed' and ${table.deliveryId} is not null
+      and (coalesce(${table.result}->>'final', 'false') <> 'true'
+        or (coalesce(${table.result}->>'statusNotice', 'true') <> 'false' and ${table.result}->>'versionAt' is not null))`)
+      .concurrently(),
+    index("chat_actions_github_response_conversation_idx").on(table.conversationId)
+      .where(sql`${table.kind} = 'github_response_comment'`)
+      .concurrently(),
     index("chat_actions_github_ack_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
       and ${table.deliveryId} is not null and coalesce(${table.result}->>'final', 'false') <> 'true'
       and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`),
+    index("chat_actions_github_ack_company_work_idx")
+      .on(table.companyId, table.conversationId, table.id)
+      .where(sql`${table.kind} = 'github_response_comment' and ${table.deliveryId} is not null and coalesce(${table.result}->>'final', 'false') <> 'true' and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`)
+      .concurrently(),
     foreignKey({
       columns: [table.companyId, table.deliveryId],
       foreignColumns: [chatDeliveries.companyId, chatDeliveries.id],

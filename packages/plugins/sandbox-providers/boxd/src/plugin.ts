@@ -295,12 +295,15 @@ async function stopMachine(client: Boxd, machineId: string): Promise<PluginEnvir
   return { providerLeaseId: machineId, state: confirmed ? "stopped" : "destroyed" };
 }
 
-async function pauseOrDestroy(client: Boxd, machineId: string): Promise<PluginEnvironmentTerminationReceipt | void> {
+async function pauseOrDestroy(client: Boxd, machineId: string, savedConversation: boolean): Promise<PluginEnvironmentTerminationReceipt | void> {
   try {
     const machine = await client.machines.get(machineId);
     if (machine.status === "running") await client.machines.pause(machineId);
   } catch (error) {
     if (error instanceof NotFoundError) return;
+    // Fork: this sandbox can hold the only copy of a saved conversation that anybody ever opened. The server decides: its
+    // cleanup opens the save, then asks for the delete.
+    if (savedConversation) throw error;
     console.warn(`Failed to suspend boxd machine ${machineId} for reuse: ${formatErrorMessage(error)}. Deleting it instead.`);
     return await destroyMachine(client, machineId);
   }
@@ -596,7 +599,7 @@ const plugin = definePlugin({
     }
     if (config.reuseLease) {
       if (params.cancelActiveWork) return await stopMachine(client, params.providerLeaseId);
-      return await pauseOrDestroy(client, params.providerLeaseId);
+      return await pauseOrDestroy(client, params.providerLeaseId, Boolean(params.leaseMetadata?.nativeHarnessBackup));
     }
     return await destroyMachine(client, params.providerLeaseId);
   },

@@ -5,7 +5,7 @@ import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeComm
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
+import { deliverOwnedPersonStops, personStopsHeldHere, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseTtlMs, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
@@ -120,7 +120,7 @@ export async function waitForRecordedNativeCancellation(db: Db, runId: string, t
 /** Reconcile only this controller's live executions. Intent lives on the run;
  * no idle scan, new command table, or competing execution claim is introduced. */
 export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  options: { personStopRunCancellation?: PersonStopRunCancellation } = {}) {
+  options: { personStopRunCancellation?: PersonStopRunCancellation; onlyHeldStops?: boolean } = {}) {
   let personStopRecheck = false;
   const worker = coordinator.register(DELIVERY_QUEUES.nativeCancellation, {
     retryMs: 1000, runDuringDrain: true,
@@ -129,7 +129,7 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
       const identity = await currentNativeControllerIdentity();
-      const rows = await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      const rows = options.onlyHeldStops ? [] : await db.select({ id: heartbeatRuns.id, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
         .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
           inArray(heartbeatRuns.id, ids), eq(nativeRunFinalizations.controllerBootId, identity.bootId),
           gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
@@ -148,7 +148,9 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
         });
       }
       // A person's Stop interrupts the live turn only; its attempt lives on the run.
-      if (crossProcessWorkEnabled()) personStopRecheck = await deliverOwnedPersonStops(db, ids, identity.bootId, signal, options.personStopRunCancellation);
+      // Fork: a server of its own waits for the turn in its own memory. A Stop that the server before it had taken is only written on the run.
+      const stopped = crossProcessWorkEnabled() ? ids : ids.filter(id => !personStopsHeldHere.has(id));
+      if (stopped.length) personStopRecheck = await deliverOwnedPersonStops(db, stopped, identity.bootId, signal, options.personStopRunCancellation);
     },
     // A held Stop waits for its turn to be published, or an owed run cancellation
     // failed; recheck until it binds or is requested.

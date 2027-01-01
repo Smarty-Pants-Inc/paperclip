@@ -39,6 +39,7 @@ import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { isReplacedPreparation } from "./server-replacement-interruption.js";
+import { PRE_DISPATCH_SUPPRESSED_REPAIR_CODE } from "./task-retry-eligibility.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
@@ -147,6 +148,9 @@ export function legacyExecutionNeedsReconciliation(
   // provider action happened, so there is nothing to reconcile. Its
   // continuation is bounded by the server-restart lane, not the failure count.
   if (isReplacedPreparation({ ...run, controllerBootId: run.controllerBootId ?? null })) return false;
+  // Fork: the server took its own repair run back before it handed it to the agent, because something else already waits
+  // for the task. What waits must start now; nothing of the repair ever ran.
+  if (run.status === "cancelled" && run.errorCode === PRE_DISPATCH_SUPPRESSED_REPAIR_CODE) return false;
   // The process ran to its end and exited with an error code: nothing is left
   // in flight to reconcile. The run simply failed; the person's Retry runs it again.
   if (isUnclassifiedExitFailure(run)) return false;
@@ -281,13 +285,14 @@ export async function terminalizeLegacyExecution(input: {
     if (issueId) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: current.companyId, issueId });
     await notifyInstructionCollection(tx, { companyId: current.companyId, runId: current.id });
     await notifyExecutionRunWork(tx, { companyId: current.companyId, runId: current.id });
+    const updatedStatus = input.recordRestoreFailureOnly ? current.status : status;
     let [updated] = await tx
       .update(heartbeatRuns)
       .set({
-        status: input.recordRestoreFailureOnly ? current.status : status,
+        status: updatedStatus,
         ...patch,
-        ...(status === "failed" && patch?.resultJson !== undefined ? {
-          resultJson: preservePersonStopResultSql(sql`${JSON.stringify(patch.resultJson)}::jsonb`),
+        ...(patch?.resultJson !== undefined ? {
+          resultJson: preservePersonStopResultSql(updatedStatus, sql`${JSON.stringify(patch.resultJson)}::jsonb`),
         } : {}),
         executionStatusDeliveryId: input.recordRestoreFailureOnly || current.status !== status || Object.keys(patch ?? {}).length > 0
           ? randomUUID() : current.executionStatusDeliveryId,

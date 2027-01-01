@@ -215,6 +215,45 @@ export function looksLikeCredentialJwt(value: string): boolean {
   }
 }
 
+/**
+ * Words and token prefixes the credential maskers look for: the one list both this masker and the server's use, and
+ * what streamed output is held back for until the masker can see it whole.
+ */
+export const COMMAND_SECRET_HINTS = [
+  "api",
+  "key",
+  "token",
+  "auth",
+  "bearer",
+  "secret",
+  "pass",
+  "credential",
+  "jwt",
+  "private",
+  "cookie",
+  "connectionstring",
+  "sk-",
+  "sk_live_",
+  "sk_test_",
+  "rk_live_",
+  "rk_test_",
+  "ghp_",
+  "gho_",
+  "ghu_",
+  "ghs_",
+  "ghr_",
+  "github_pat_",
+  "xoxb-",
+  "xoxp-",
+  "xoxa-",
+  "xoxr-",
+  "xoxs-",
+  "akia",
+  "asia",
+  "aiza",
+  "glpat-",
+] as const;
+
 function maybeContainsSecretText(command: string) {
   return COMMAND_SECRET_WORD_OR_TOKEN_HINT_RE.test(command) || hasTwoDots(command);
 }
