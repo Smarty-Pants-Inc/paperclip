@@ -173,22 +173,10 @@ export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlyS
 }
 type SlotLine = ReturnType<typeof lineUpForSlots>;
 
-/** After repeated refusals try the other ranks first, without putting low
- * work ahead of high or better work that hasn't been tried. */
-export function tryAnotherRank(line: SlotLine, refused: number) {
-  const order = (rank: number) => {
-    if (refused <= priorityRank("high") && rank === priorityRank("low")) return 2;
-    return rank === refused ? 1 : 0;
-  };
-  line.sort((a, b) => order(a.rank) - order(b.rank));
-}
-
-/** On the age slot, age beats the usual lifts, never a better effective
- * rank. Scan the remaining line: refusals can move a whole rank to the back. */
+/** Takes the next run out of the line. Every `share`th place given goes to the longest wait, whoever took the others. */
 export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: number) {
   const longestWait = memory.given.size >= share - 1;
-  const next = longestWait ? line.reduce((best, run) =>
-    run.rank < best.rank || (run.rank === best.rank && run.age < best.age) ? run : best) : line[0]!;
+  const next = longestWait ? line.reduce((oldest, run) => run.age < oldest.age ? run : oldest) : line[0]!;
   line.splice(line.indexOf(next), 1);
   return { ...next, longestWait };
 }

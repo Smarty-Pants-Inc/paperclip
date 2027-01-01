@@ -273,7 +273,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, tryAnotherRank, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
+import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
 import { chooseCodingProvider, readCoders } from "./coding-provider-choice.js";
 import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
@@ -4194,7 +4194,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A full agent may have hundreds of waiting runs. Check a borrowed rank
       // only if the run can take a place, possibly with a different provider.
       // A withdrawal can change many ranks and the idle-agent tie break at once.
-      if (run.borrowed && !run.person && run.issueId
+      if (run.borrowed && !run.person && !run.longestWait && run.issueId
         && (await waitingPriorities(db, [run.issueId])).get(run.issueId) !== run.priority) {
         return giveRunSlots(asks);
       }
@@ -4215,7 +4215,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A run that another look at the line has just started was not refused.
       if (started || claimed === NOT_ASKED || claimed === GONE || await readRunForSlot(db, run.id) === "gone") continue;
       passOver(memory, run);
-      if (++refused % 20 === 0 && !run.person) tryAnotherRank(line, run.rank);
+      // Twenty refusals before one place: it goes to the next priority now. The others keep their rank for the next place. What
+      // persons asked for never goes behind.
+      if (++refused % 20 === 0 && !run.person) line.sort((a, b) => Number(a.rank === run.rank) - Number(b.rank === run.rank));
     }
     // An unrestricted pass for a coder could also pick up a held or refused transfer.
     if (isRunAdmissionClosed() || memory.open.size >= RUN_SLOT_OPEN_STARTS) return;

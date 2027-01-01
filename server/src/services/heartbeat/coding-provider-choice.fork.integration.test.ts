@@ -258,11 +258,11 @@ describe("coding provider choice at slot admission", () => {
     await limits(1, 0, 0);
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
     const secondGroup = { metadata: { codingGroup: "review" } };
-    const a = await queue(await agent(claude)), b = await queue(await agent(claude, { metadata: { ...secondGroup.metadata, readsFinishedWork: true } }));
+    const a = await queue(await agent(claude)), b = await queue(await agent(claude, secondGroup), { priority: "critical" });
     await agent(gpt);
     await agent(gpt, secondGroup);
     const other = createDb(database.connectionString, { maxConnections: 6 });
-    runSlotMemory(other).given.add(randomUUID()); // oldest vs finished-work reader
+    runSlotMemory(other).given.add(randomUUID()); // oldest vs highest priority
     let drains: Promise<void[]> | undefined;
     try {
       const one = server(), two = server(other);
