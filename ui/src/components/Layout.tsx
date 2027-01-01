@@ -57,6 +57,7 @@ import {
 import { queryKeys } from "../lib/queryKeys";
 import { scheduleMainContentFocus } from "../lib/main-content-focus";
 import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
+import { isFloat } from "../float/float";
 import {
   classifyShellRoute,
   getCompanyPathSegments,
@@ -746,6 +747,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               }
               className={cn(
                 "flex-1 p-(--main-content-gutter) outline-none",
+                // Float: the stylesheet's page rules stop at a chat and a task.
+                isFloat() && !isTaskDetailRoute && !isAgentChatRoute && "float-shared",
                 desktopAgentChat && "min-w-0",
                 // The task thread owns its scrollable top spacing. Leaving the
                 // page shell's top padding in place creates a stationary dark
