@@ -30,8 +30,9 @@ const VIEWPORTS = [
 ] as const;
 
 const PIN_SETS = [
-  { label: "7 pins", pins: ["new-task", "/search", "/issues", "/decisions", "/projects", "/apps", "/settings"] },
-  { label: "3 pins", pins: ["/issues", "/decisions", "/apps"] },
+  // More omits pinned destinations. Pinning Settings leaves Audit last.
+  { label: "7 pins", pins: ["new-task", "/search", "/issues", "/decisions", "/projects", "/apps", "/settings"], last: "Audit", route: "activity" },
+  { label: "3 pins", pins: ["/issues", "/decisions", "/apps"], last: "Settings", route: "company/settings" },
 ] as const;
 
 test.describe("phone daily path faults", () => {
@@ -39,7 +40,7 @@ test.describe("phone daily path faults", () => {
     test.describe(`${viewport.width}x${viewport.height}`, () => {
       test.use({ viewport, isMobile: true, hasTouch: true });
 
-      for (const { label, pins } of PIN_SETS) {
+      for (const { label, pins, last, route } of PIN_SETS) {
         test(`More workspace pages flyout scrolls to its last destination with ${label}`, async ({ page, request }) => {
           const company = await workspace(request, `Daily path phone more ${randomUUID()}`);
           await json(await request.put(`/api/companies/${company.id}/sidebar-preferences/me`, {
@@ -76,7 +77,8 @@ test.describe("phone daily path faults", () => {
           expect(await flyout.evaluate(el => el.scrollTop), "scroll moved the flyout to its end").toBeGreaterThan(0);
 
           const lastDestination = flyout.getByRole("link").last();
-          await expect(lastDestination).toHaveAccessibleName("Settings");
+          await expect(flyout.getByRole("link", { name: "Settings", exact: true })).toHaveCount(last === "Settings" ? 1 : 0);
+          await expect(lastDestination).toHaveAccessibleName(last);
           await expect(lastDestination).toBeVisible();
           await expect(lastDestination).toBeInViewport({ ratio: 1 });
           const lastBox = (await lastDestination.boundingBox())!;
@@ -88,7 +90,7 @@ test.describe("phone daily path faults", () => {
           expect(lastBox.y + lastBox.height, "last destination bottom is inside the flyout").toBeLessThanOrEqual(box.y + box.height);
 
           await lastDestination.tap();
-          await expect(page).toHaveURL(new RegExp(`/${company.prefix}/company/settings$`));
+          await expect(page).toHaveURL(new RegExp(`/${company.prefix}/${route}$`));
         });
       }
     });
