@@ -1,14 +1,15 @@
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
+import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { reservedPlaceFreeSql, reservedRunSql, serverRunLimit } from "./run-slot-admission.js";
 
 export const QUEUED_RUN_STALLED_CODE = "queued_run_stalled";
 export const QUEUED_RUN_STALLED_MESSAGE =
   "Paperclip replaced this run with a new one: it had waited over an hour to start while its agent started other work.";
 
-export type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
-  "setRunStatusFromLive" | "setWakeupStatus" | "appendRunEvent" | "releaseIssueExecutionAndPromote">;
+export type StalledRunLifecycle = Pick<HeartbeatQueueDependencies, "setWakeupStatus" | "appendRunEvent" | "releaseIssueExecutionAndPromote">
+  & Pick<ReturnType<typeof createHeartbeatLifecycle>, "setRunStatusFromLive">;
 
 // Under a server limit another run's start is not an offer to a run the limit holds, so only a run the limit
 // does not hold (a reserved run: reservedRunSql) can be passed over. The same clause guards detection and cancellation.
@@ -24,11 +25,15 @@ export function stalledRunUnchangedCondition(fence: { version: string; attachedW
       and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}${stalledRunServerLimitClause(sql`"heartbeat_runs".id`)}`;
 }
 
+type QueuedCancellation = NonNullable<NonNullable<Parameters<StalledRunLifecycle["setRunStatusFromLive"]>[6]>["onQueuedCancellation"]>;
+
 /** Ends a run that still waits for its place, if nothing about it has changed since the caller looked. What waits behind it goes on. */
 export function createQueuedRunCancel(lifecycle: StalledRunLifecycle) {
-  return async function cancelQueuedRun(runId: string, errorCode: string, error: string, unchanged: SQL): Promise<boolean> {
+  return async function cancelQueuedRun(runId: string, errorCode: string, error: string, unchanged: SQL,
+    onQueuedCancellation?: QueuedCancellation): Promise<boolean> {
     const finishedAt = new Date();
-    const write = await lifecycle.setRunStatusFromLive(runId, "cancelled", ["queued"], { finishedAt, errorCode, error }, undefined, unchanged);
+    const write = await lifecycle.setRunStatusFromLive(runId, "cancelled", ["queued"], { finishedAt, errorCode, error }, undefined, unchanged,
+      { onQueuedCancellation });
     if (!write.updated || !write.run) return false;
     const cancelled = write.run;
     await lifecycle.setWakeupStatus(cancelled.wakeupRequestId, "cancelled", { finishedAt, error });

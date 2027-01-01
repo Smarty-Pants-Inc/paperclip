@@ -6,9 +6,8 @@ import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, beforeAll, expect, vi } from "vitest";
-import { agentWakeupRequests, heartbeatRunEvents, issues, nativeRunFinalizations, personStopReceipts } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, issues, nativeRunFinalizations, personStopReceipts, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { heldWrites } from "../../__tests__/helpers/held-writes.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -19,6 +18,20 @@ import { createStorageService } from "../../storage/service.js";
 import { currentProcessStartedAtMs } from "../controller-process-identity.js";
 import { settleCommittedResultNativeTerminalHolds } from "../execution-recovery-resolution.js";
 import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
+
+/** Stops the server in the middle of a transaction of its own: each write that matches waits in the database until `meanwhile` is over.
+ * `write` is the head of a trigger for each row. `waits` says when such a write stands there. */
+async function heldWrites(db: Db, write: string, meanwhile: (waits: () => Promise<void>) => Promise<void>) {
+  await db.execute(sql.raw(`create or replace function wait_for_test() returns trigger language plpgsql as $$
+    begin perform pg_advisory_xact_lock(78442); return new; end $$; create trigger wait_for_test ${write} execute function wait_for_test()`));
+  try {
+    await db.transaction(async gate => {
+      await gate.execute(sql`select pg_advisory_xact_lock(78442)`);
+      await meanwhile(() => expect.poll(async () => (await gate.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+        and objid = 78442 and not granted`)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0));
+    });
+  } finally { await db.execute(sql.raw(`drop trigger wait_for_test on ${/ on (\w+)/.exec(write)![1]}`)); }
+}
 
 describeEmbeddedPostgres("a turn that its provider cuts off beside a person's Stop", () => {
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -280,6 +293,35 @@ describeEmbeddedPostgres("a turn that its provider cuts off beside a person's St
     if (when === "before the press") expect(taken).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { personStop: { returned: [said.id.toLowerCase()] } } });
     expect(await t.heard("And April.")).toBe(when === "before the press" ? 0 : 1);
     expect(await t.turns()).toHaveLength(when === "before the press" ? 1 : 2);
+  }, 300_000);
+
+  boxIt("leaves the turn of a message alone that was written after the press and has begun with the restart", async () => {
+    const { finished, stop } = await begin(false);
+    await t.answersStop();
+    let pressed!: Promise<number>, going!: Promise<unknown>;
+    t.heartbeat.startTaskDrain();
+    try {
+      await t.cutTurn();
+      await finished;
+      await t.endlessTurns(true);
+      await heldWrites(t.db, "before insert on person_stop_receipts for each row", async waits => {
+        pressed = stop();
+        await waits();
+        await t.say("And April.");
+        t.heartbeat.stopTaskDrain();
+        going = t.drain();
+        await expect.poll(async () => (await t.turns()).length, wait).toBe(2);
+      });
+      expect(await pressed).toBe(200);
+    } finally { t.heartbeat.stopTaskDrain(); }
+    const begun = (await t.runs())[1]!;
+    expect({ status: begun.status, stopped: begun.resultJson?.personStop }).toEqual({ status: "running", stopped: undefined });
+    expect(await t.heard("And April.")).toBe(1);
+    // It goes on until the person stops this one.
+    await t.endlessTurns(false);
+    await post(`heartbeat-runs/${begun.id}/cancel`);
+    await going;
+    expect(await t.turns()).toHaveLength(2);
   }, 300_000);
 
   boxIt("resumes a task Pause even though it left a Stop mark", async () => {

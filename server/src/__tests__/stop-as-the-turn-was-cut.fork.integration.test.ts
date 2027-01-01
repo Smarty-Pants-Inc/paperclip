@@ -5,12 +5,25 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it, vi } from "vitest";
-import { agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, personStopReceipts } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, personStopReceipts, type Db } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
-import { heldWrites } from "./helpers/held-writes.fork.js";
+
+/** Stops the server in the middle of a transaction of its own: each write that matches waits in the database until `meanwhile` is over.
+ * `write` is the head of a trigger for each row. `waits` says when such a write stands there. */
+async function heldWrites(db: Db, write: string, meanwhile: (waits: () => Promise<void>) => Promise<void>) {
+  await db.execute(sql.raw(`create or replace function wait_for_test() returns trigger language plpgsql as $$
+    begin perform pg_advisory_xact_lock(78442); return new; end $$; create trigger wait_for_test ${write} execute function wait_for_test()`));
+  try {
+    await db.transaction(async gate => {
+      await gate.execute(sql`select pg_advisory_xact_lock(78442)`);
+      await meanwhile(() => expect.poll(async () => (await gate.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+        and objid = 78442 and not granted`)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0));
+    });
+  } finally { await db.execute(sql.raw(`drop trigger wait_for_test on ${/ on (\w+)/.exec(write)![1]}`)); }
+}
 
 describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its provider cut off", () => {
   const h = createAttentionServiceHarness();
@@ -88,6 +101,24 @@ describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its p
       expect(await h.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
         .toEqual([{ status: "cancelled" }]);
     } finally { heartbeat.stopTaskDrain(); vi.unstubAllEnvs(); }
+  });
+
+  it("has the receipt of the Stop on the restart the moment that is taken back", async () => {
+    const live = await liveRun(), { companyId, runId } = live;
+    await h.db.update(heartbeatRuns).set({ status: "cancelled", resultJson: cut(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const next = await restart(h.db, live), heartbeat = heartbeatService(h.db);
+    let pressed!: Promise<number>;
+    heartbeat.startTaskDrain();
+    try {
+      // The restart has ended, and nothing of what follows is written yet. A server that fell here, or another one that looks now, finds the Stop.
+      await heldWrites(h.db, "before insert on heartbeat_run_events for each row when (new.payload->>'reason' = 'recovery_no_longer_needed')", async waits => {
+        pressed = stop(companyId, runId).then(response => response.status);
+        await waits();
+        expect(await h.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, next))).toEqual([{ status: "cancelled" }]);
+        expect(await h.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, next))).toHaveLength(1);
+      });
+      expect(await pressed).toBe(200);
+    } finally { heartbeat.stopTaskDrain(); }
   });
 
   it("gives back a pending claim even if the receipt write fails", async () => {
