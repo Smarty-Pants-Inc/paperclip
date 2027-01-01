@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { runnerApiCatalog, searchRunnerApi } from "./runner-api-catalog.js";
 
 // The agent's search_api tool, run through the runner tool authority against
@@ -51,6 +52,34 @@ describe("search_api hits through the runner tool authority", () => {
     expect(exact.results[0]!.requestBody?.content["application/json"]).toHaveProperty("schema");
     expect(exact.results[0]!.responses).toEqual(expect.any(Object));
     expect(exact.nextCursor).toBeNull();
+  });
+
+  it("shows an agent the fields of a new task and does not ask for a status", async () => {
+    for (const operationId of [createIssue, "POST /api/issues/{id}/children"]) {
+      const schema = (await search({ query: operationId })).results[0]!.requestBody?.content["application/json"].schema;
+      expect(Object.keys(schema.properties ?? {}), operationId).toEqual(expect.arrayContaining([
+        "title", "description", "status", "priority", "assigneeAgentId", "projectId",
+      ]));
+      // The server fills in the status. Listed as required, it leads an agent to
+      // send the first value, backlog, and an assigned task then never starts.
+      expect(schema.required ?? [], operationId).not.toContain("status");
+    }
+  });
+
+  // The API document comes from a hand-written converter that answers {} for a
+  // schema type it does not know. search_api reads that document, so an agent
+  // then sees a body without one field and cannot tell what to send.
+  it("serves no JSON request body with an empty schema", async () => {
+    const token = createLocalAgentJwt(fixture.agentId, fixture.companyId, "paperclip_runner", fixture.runId);
+    const response = await fetch(`${fixture.apiUrl}/api/openapi.json`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(response.status).toBe(200);
+    const document = await response.json() as { paths: Record<string, Record<string, any>> };
+    const bodies = Object.entries(document.paths).flatMap(([path, methods]) => Object.entries(methods).flatMap(([method, operation]) => {
+      const json = operation?.requestBody?.content?.["application/json"];
+      return json ? [{ operationId: `${method.toUpperCase()} ${path}`, schema: json.schema ?? {} }] : [];
+    }));
+    expect(bodies.map(body => body.operationId)).toContain(createIssue);
+    expect(bodies.filter(body => Object.keys(body.schema).length === 0).map(body => body.operationId)).toEqual([]);
   });
 
   it("keeps each hit's authorization, caveats and skill reference", async () => {
