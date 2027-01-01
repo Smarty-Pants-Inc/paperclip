@@ -204,10 +204,11 @@ async function press() {
   await new Promise<void>((up, failed) => { server.on('error', failed).listen(port + 1, '127.0.0.1', up); });
   return () => { server.closeAllConnections(); server.close(); };
 }
-// Connects a company to it. `askFirst` are the actions that wait for a person's yes, `agents` who may use it (everybody when left out).
-export async function connectApp(by: Api, companyId: string, how: { askFirst?: string[]; agents?: string[] } = {}): Promise<{ id: string; applicationId: string }> {
+// Connects a company to it. `askFirst` are the actions that wait for a person's yes, `agents` who may use it (everybody when left out),
+// `gives` the actions that come with the app itself (all when left out); a profile can add others.
+export async function connectApp(by: Api, companyId: string, how: { askFirst?: string[]; agents?: string[]; gives?: string[] } = {}): Promise<{ id: string; applicationId: string }> {
   const made = await by.post(`/api/companies/${companyId}/tools/apps/connect`, { link: `${PRESS}/${companyId}`, name: 'Leaflet press' }), actions: any[] = [...made.actions.readOnly, ...made.actions.canMakeChanges];
-  await by.post(`/api/companies/${companyId}/tools/apps/${made.connectionId}/finish`, { enabledCatalogEntryIds: actions.map((a) => a.catalogEntryId), askFirstCatalogEntryIds: actions.filter((a) => how.askFirst?.includes(a.title)).map((a) => a.catalogEntryId), access: how.agents ? { agentIds: how.agents } : 'all_agents' });
+  await by.post(`/api/companies/${companyId}/tools/apps/${made.connectionId}/finish`, { enabledCatalogEntryIds: actions.filter((a) => how.gives?.includes(a.title) ?? true).map((a) => a.catalogEntryId), askFirstCatalogEntryIds: actions.filter((a) => how.askFirst?.includes(a.title)).map((a) => a.catalogEntryId), access: how.agents ? { agentIds: how.agents } : 'all_agents' });
   return { id: made.connectionId, applicationId: made.application.id };
 }
 
