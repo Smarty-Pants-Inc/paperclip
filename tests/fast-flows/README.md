@@ -39,6 +39,9 @@ machine creates its own administrator, signs out after setup and signs back in t
 no accounts or sessions. Only the number of worlds is carried forward between rounds of `try`. Each machine runs a few flows
 to warm up, and then the time is taken.
 
+The workflow reports on pull requests, including drafts. **Which flows to run** uses the base revision's rules. It explains
+when only docs, CI or unrelated tests changed. Uncertain changes run everything. Each landing gets its own full run.
+
 ```sh
 node run.ts make /tmp/state --machines 150                      # prints RUN and the run's number
 node run.ts share /tmp/state /tmp/out --run ID --share 7

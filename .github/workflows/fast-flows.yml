@@ -8,23 +8,53 @@ on:
   push:
     branches: [future-line]
   pull_request:
-    paths: ["tests/fast-flows/**", ".github/workflows/fast-flows.yml"]
+    branches: [future-line, test/fast-user-flows]
 
 permissions:
   contents: read
 
 concurrency:
-  group: fast-flows-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: fast-flows-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  E2E_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
   STATE: /tmp/fast-flows-state
   PLAYWRIGHT_BROWSERS_PATH: /tmp/fast-flows-browser
 
 jobs:
+  scope:
+    name: Which flows to run
+    if: github.repository == 'Smarty-Pants-Inc/paperclip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      skip: ${{ steps.choice.outputs.skip }}
+    steps:
+      # Only the merge's first parent supplies the program. Never run code from the change to decide what to omit.
+      - name: Read the merge and the base rules
+        if: github.event_name == 'pull_request'
+        id: choice
+        continue-on-error: true
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git init -q --bare .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
+          git archive "$GITHUB_SHA^1" .github/scripts | tar -x -C "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/.github/scripts/fast-flows.mjs"
+      - name: Full run
+        if: steps.choice.outcome != 'success'
+        run: |
+          echo "All flows: a landing or no reliable comparison with the base." | tee -a "$GITHUB_STEP_SUMMARY"
+
   prepare:
     name: Build and start once
-    if: github.repository == 'Smarty-Pants-Inc/paperclip'
+    needs: scope
+    if: needs.scope.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
