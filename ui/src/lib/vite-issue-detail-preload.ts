@@ -7,11 +7,15 @@ import {
   EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import {
   MINE_ROUTE_EVALUATION_CONSTANTS,
   evaluateMineRouteDecision,
 } from "./task-views";
 
+// Keep a local copy so the build config needs no workspace packages. If this
+// differs from the shared key, the operator's first visit reads health and session twice.
+const LOCAL_OPERATOR_FRAGMENT_KEY = "paperclip-local-operator";
 const LAZY_EDITOR_CHUNK_FILE_RE =
   /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
 const LAZY_EDITOR_MODULE_RE =
@@ -79,6 +83,25 @@ export function preloadIssueDetail(): Plugin {
             if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
             return null;
           };
+          const publicRoute = pathname => {
+            const parts = pathname.split("/").filter(Boolean);
+            // The app's router ignores letter case, so this does too.
+            const first = (parts[0] ?? "").toLowerCase();
+            return [
+              "auth",
+              "sign-in",
+              "sign-up",
+              "login",
+              "invite",
+              "board-claim",
+              "cli-auth",
+              "mcp-connect",
+              "dot-connect",
+              "mcp-device",
+              "assistant-connections",
+              "oauth-handoff",
+            ].includes(first);
+          };
           const evaluateMineRoute = ${evaluateMineRouteDecision.toString()};
           const mineRouteConstants = ${JSON.stringify(MINE_ROUTE_EVALUATION_CONSTANTS)};
           const minePrefix = (pathname, search) => evaluateMineRoute(pathname, search, undefined, mineRouteConstants).minePrefix;
@@ -102,7 +125,16 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
+          // Only the app can attach the operator's token or simulate an outage, so then leave health and session to it.
+          const onlyTheAppMayAsk = () => {
+            try {
+              return Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.outageSimulator)}))
+                || Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}))
+                || new URLSearchParams((location.hash || "").replace(/^#/, "")).has(${JSON.stringify(LOCAL_OPERATOR_FRAGMENT_KEY)});
+            } catch { return false; }
+          };
           const startEarlyShellBootstrap = () => {
+            if (onlyTheAppMayAsk()) return;
             const startedAt = Date.now();
             const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
             window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {
@@ -157,7 +189,9 @@ export function preloadIssueDetail(): Plugin {
             }
           } else {
             const currentCollection = collectionRoute(location.pathname);
-            if (currentCollection) {
+            // Keep collections (even /invite/inbox) and include every other
+            // address outside the public list, whether signed in or not.
+            if (currentCollection || !publicRoute(location.pathname)) {
               startEarlyShellBootstrap();
             }
             if (currentCollection === "inbox") {
