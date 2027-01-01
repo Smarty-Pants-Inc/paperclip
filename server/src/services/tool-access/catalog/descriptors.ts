@@ -216,6 +216,11 @@ export function classifyRisk(
   // silently treated as reads; provider annotations can opt known reads in.
   if (sourceTemplateKey === "posthog")
     return annotations.readOnlyHint === true ? "read" : "write";
+  // GitHub write tools may use verbs the generic classifier does not recognise
+  // (for example push_files). When the provider omits annotations, an unknown
+  // tool must fail closed to write; a read-only hint can still opt reads in.
+  if (sourceTemplateKey === "github")
+    return annotations.readOnlyHint === true ? "read" : "write";
   return "read";
 }
 
