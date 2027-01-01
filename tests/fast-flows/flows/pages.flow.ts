@@ -25,13 +25,15 @@ const oldAccess: Steps = async (x) => {
   await x.step('says what is missing', () => title(x, NAME.permissions));
   await x.step('leads to the members', async () => { await x.main.getByRole('link', { name: NAME.members }).first().click(); await x.browser.waitForURL(/\/company\/settings\/members/); await expect(x.main).toContainText(x.me.name); });
 };
+// What the server does by itself for a new agent, it does side by side: further down, the order is chance.
+const EARLIER = 'main li:nth-child(n+6)';
 // Everybody reads who made the two tasks, and the way from there to a task.
 const activity: Steps = async (x) => {
   await x.go('/activity');
   for (const task of [x.task, x.other]) await x.step(`${task === x.task ? 'the first' : 'the second'} task was made`, async () => {
     const row = x.main.getByRole('listitem', visible).filter({ has: x.screen.getByRole('link', { name: `${task.identifier} · ${task.title}`, exact: true }) });
     await expect(row).toHaveCount(1); await expect(row).toContainText(/Person\s*created/);
-  });
+  }, EARLIER);
 };
 
 export default [

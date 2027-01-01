@@ -82,6 +82,24 @@ Change one file, `flows/<area>.flow.ts`. Its default export is a list; a flow is
 - Never a fixed wait, never a retry. A step ends when the page is at rest; `expect` and `expect.poll` wait for what is stored.
 - `x.out(path)` opens a page outside the company, `signedOut(x, path)` does so as somebody who has to sign in first.
 - Every step is photographed twice, light and dark. The checks run once: the second picture is for comparing.
+- The pictures of two runs of one build have to be the same. While one is taken, the page stands still, and fixed words stand where a time, a
+  date or an id stands (`moving` in `product.ts`): so a wrong time doesn't show in a picture, only in a check. Let a step end in a state that
+  lasts: wait for the last thing that comes. What the server does side by side, or what belongs to other flows, is chance; name it as third
+  argument, `x.step(what, does, 'a selector')`, and the picture leaves it out.
+
+## What looks different
+
+In CI the job "Pictures" puts each step's picture beside the one of the last run on the main line. Its summary lists the steps that look
+different, and links a page with before and after side by side. It only reports. The same change on many steps (a menu) is shown once.
+
+```sh
+node run.ts pictures /tmp/out /tmp/before/album /tmp/new    # results, what they are compared with, where the page and the new album go
+```
+
+- A step is known by its words. With other words it's a new one, with nothing to compare.
+- Fewer than 100 pixels, none of them by more than 8 of 255 shades, count as equal: the browser itself doesn't always round an edge the same way.
+- A flow that is red in a run on the line keeps its older pictures.
+- Notes that go away by themselves are left out of every picture.
 
 ## When a flow is red
 
