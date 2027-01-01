@@ -1986,6 +1986,7 @@ async function emitInteractionResolvedTelemetry(
         sourceId: interaction.id,
         action: "resolved",
         fallbackTitle: interaction.title,
+        actedAt: new Date(interaction.resolvedAt ?? Date.now()),
       })
       .catch(() => {});
   }

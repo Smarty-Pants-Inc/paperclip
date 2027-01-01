@@ -744,6 +744,7 @@ export function decisionQueueService(db: Db) {
       authActor: AuthorizationActor;
       actor: DecisionMutationActor;
     }) => {
+      const actedAt = new Date();
       await requireSourceRead(db, input.authActor, input.companyId, input.sourceKind, input.sourceId);
       const triage = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -825,6 +826,7 @@ export function decisionQueueService(db: Db) {
               sourceKind: input.sourceKind,
               sourceId: input.sourceId,
               action: "decide_by_today",
+              actedAt,
             })
             .catch(() => {});
         } else if (input.snoozedUntil) {
@@ -835,6 +837,7 @@ export function decisionQueueService(db: Db) {
               sourceKind: input.sourceKind,
               sourceId: input.sourceId,
               action: "snoozed",
+              actedAt,
             })
             .catch(() => {});
         }

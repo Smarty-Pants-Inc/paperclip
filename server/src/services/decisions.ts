@@ -830,6 +830,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     userActor: AuthorizationActor; dismissed?: boolean; dismissReason?: string | null;
     /** Extra activity details, e.g. the receipt for the person the card was for (PAP-749 plan §6). */
     activityDetails?: Record<string, unknown> }) {
+    const actedAt = new Date();
     const current = await get(input.id); if (!current) throw notFound("Decision not found");
     const metadata = current.metadata as Record<string, unknown>;
     if (!verifyDecisionSpec(spec({ id: current.id, options: current.options, targetSnapshots: current.targetSnapshots as Record<string, Snapshot> }), current.signedSpec)) throw forbidden("Decision signature verification failed");
@@ -871,6 +872,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           sourceId: claimed.id,
           action: "resolved",
           fallbackTitle: claimed.title,
+          actedAt,
         })
         .catch(() => {});
     }
