@@ -46,6 +46,8 @@ import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
 import { turnEndKeepingEnded, type CloseJournal, type TurnEndBackup } from "./native-turn-end-backup.js";
 
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
+/** The status of a row whose upload failed. Every reader of saves asks for "current" or "superseded", and both were whole in the store. */
+export const UPLOAD_FAILED = "upload_failed";
 type Binding = NativeHarnessObjectBinding;
 type Reference = NativeHarnessObjectReference;
 type Row = typeof nativeHarnessBackups.$inferSelect;
@@ -349,8 +351,9 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     return { id: ref.id, companyId: ref.companyId, scopeDigest: ref.scopeDigest, manifestSha256, objectKey: ref.objectKey,
       byteSize: ref.byteSize, versionId, etag };
   } catch (error) {
-    // A failed attempt can no longer publish. Leave other uploads and any already committed copy alone.
-    await input.db.update(nativeHarnessBackups).set({ status: "superseded", updatedAt: new Date() })
+    // A failed attempt can no longer publish. Leave other uploads and any already committed copy alone. It was never whole in
+    // the store, so it doesn't get the mark of a save that a newer one followed: whoever asks for a save would find one.
+    await input.db.update(nativeHarnessBackups).set({ status: UPLOAD_FAILED, updatedAt: new Date() })
       .where(and(eq(nativeHarnessBackups.id, binding.id), eq(nativeHarnessBackups.status, "pending"))).catch(() => {});
     throw error;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }

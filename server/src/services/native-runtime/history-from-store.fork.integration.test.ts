@@ -155,7 +155,8 @@ describe("a verified save after a cut", () => {
 
   it("opens the original save after a fallen step back and publishes the cut's sealed end once", async () => {
     const s = await scene("retry");
-    expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: s.openingIds });
+    expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: s.openingIds,
+      retry: { failedRunId: s.openingIds[0], manifestSha256: "fixture" } });
     await s.restore();
     await expect(s.restore()).rejects.toThrow("runner_harness_state_mismatch");
     expect(s.writer).toHaveBeenCalledOnce();
