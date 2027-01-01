@@ -634,7 +634,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             await ownership.assertHeld();
             if (remoteCapture) {
               // An unproven writer may still write. This sandbox is opened once more then, after its stop.
-              if (proof !== "needs_recapture") await recordConversation();
+              if (proof !== "needs_recapture") {
+                await leaveSandboxWithTakenPort(db, input, lease);
+                await recordConversation();
+              }
               clearInterval(keepalive); await renewal;
               const dispatch = { deadlineAt: performance.now() + 60_000 };
               const { pending, next } = await bookSavedStop(db, input, current!, source, cleanupLease, ownership.token, saved, proof);
