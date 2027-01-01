@@ -55,7 +55,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   // In 3 parts: the files with ".part-2" and so on in their names play the other cases.
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 5);
   let t: Task, endWork = async () => {}, working: Promise<unknown> = Promise.resolve();
   let clockBack = () => {};
   /** A process that looks like a Runner at work on this folder. All stand-in sandboxes share this machine's process table. */
