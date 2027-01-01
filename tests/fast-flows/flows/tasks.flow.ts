@@ -1,6 +1,6 @@
 // Tasks: the list, one task, a new one.
 import { expect } from 'e2e';
-import { button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type Task, type X } from '../product.ts';
+import { RECENT, button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type Task, type X } from '../product.ts';
 
 const NAME = {
   newTask: 'New Task', create: /^Create task$/i, send: 'Send', message: 'editable markdown', search: /Search tasks/,
@@ -30,7 +30,7 @@ const make: Steps = async (x) => {
     await expect.poll(() => titles(x)).toContain(TITLE);
     await expect(x.screen.getByRole('dialog')).toHaveCount(0);
     await expect(x.screen.getByText(TITLE, visible).first()).toBeVisible();
-  });
+  }, RECENT);
 };
 const makeRefused: Steps = async (x) => {
   await fillIn(x);
@@ -139,7 +139,7 @@ const handOver: Steps = async (x) => {
 };
 const agentDoes: Steps = async (x) => {
   await handOver(x);
-  await x.step('stands, and the agent answers', async () => { await send(x).click(); await x.see('Please do it by the plan.'); await x.see('Execution finished with its initial plan.'); });
+  await x.step('stands, and the agent answers', async () => { await send(x).click(); await x.see('Please do it by the plan.'); await x.see('Execution finished with its initial plan.'); await x.see('output.md'); }, RECENT);
   await expect.poll(async () => { const t = await one(x); return [t.assigneeAgentId, t.status]; }).toEqual([x.agent.id, 'done']);
 };
 const agentRefused: Steps = async (x) => {
@@ -152,7 +152,7 @@ const rename: Steps = async (x) => {
   const editor = (group: string) => x.main.getByRole('group', { name: group }).getByRole('textbox', visible).first();
   await open(x);
   await x.step('a new name', async () => { await button(x.main, NAME.edit).click(); await x.screen.getByRole('menuitem', { name: NAME.subject }).click(); await editor('Task subject').fill(NEW_NAME); await editor('Task subject').press('Enter'); await expect.poll(async () => (await one(x)).title).toBe(NEW_NAME); await x.see(NEW_NAME); });
-  await x.step('a text', async () => { await button(x.main, NAME.body).first().click(); await x.main.getByRole('textbox', { name: 'Task body' }).fill(NEW_TEXT); await expect.poll(async () => (await one(x)).description).toBe(NEW_TEXT); });
+  await x.step('a text', async () => { await button(x.main, NAME.body).first().click(); await x.main.getByRole('textbox', { name: 'Task body' }).fill(NEW_TEXT); await expect.poll(async () => (await one(x)).description).toBe(NEW_TEXT); }, 'main [role=status]');
   await x.step('both after a reload', async () => { await x.browser.reload(); await x.see(NEW_NAME); await x.see(NEW_TEXT); });
 };
 const rest = (x: X) => x.stored(`/api/issues/${x.task.id}/tree-control/state`);

@@ -1,6 +1,6 @@
 // The search page.
 import { expect } from 'e2e';
-import { visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { LOOKS, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = { search: /search/i, tabs: ['Tasks', 'Comments', 'Documents', 'Artifacts', 'Agents', 'Projects', 'All'] };
 const COVERS = ['pages/Search.tsx', 'components/search/SearchResultRow.tsx'];
@@ -36,7 +36,7 @@ const oneOfEach = async ({ maker, world }: Make) => {
   await maker.post(`/api/issues/${world.task.id}/comments`, { body: found.Comments });
   await maker.put(`/api/issues/${world.other.id}/documents/plan`, { title: 'Plan', format: 'markdown', body: found.Documents });
   await maker.post(`/api/issues/${holder.id}/work-products`, { type: 'artifact', provider: 'paperclip', title: found.Artifacts, metadata: { attachmentId: file.id } });
-  await maker.post(`${c}/agents`, { name: found.Agents, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false } } });
+  await maker.post(`${c}/agents`, { name: found.Agents, appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false } } });
   await maker.post(`${c}/projects`, { name: found.Projects });
   return { found };
 };

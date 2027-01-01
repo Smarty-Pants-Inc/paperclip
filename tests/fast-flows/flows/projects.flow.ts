@@ -1,6 +1,6 @@
 // Projects: the list, one project, a new one.
 import { expect } from 'e2e';
-import { button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { BAR, button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = {
   create: /Create project/, search: /Search projects/, pin: (p: string) => `Pin ${p}`, unpin: (p: string) => `Unpin ${p}`,
@@ -111,7 +111,7 @@ const board: Steps = async (x) => {
 };
 const archive: Steps = async (x) => {
   await x.go(`/projects/${x.project.id}/configuration`);
-  await x.step('asks first', async () => { await button(x.main, NAME.archive).click(); await x.see(new RegExp(`Archive .${x.project.name}.\\?`)); expect((await x.stored(`/api/projects/${x.project.id}`)).archivedAt).toBe(null); });
+  await x.step('asks first', async () => { await button(x.main, NAME.archive).click(); await x.see(new RegExp(`Archive .${x.project.name}.\\?`)); expect((await x.stored(`/api/projects/${x.project.id}`)).archivedAt).toBe(null); }, BAR);
   await x.step('archived, and on the dashboard', async () => { await button(x.main, NAME.confirm).click(); await x.browser.waitForURL(/\/dashboard$/); expect(!!(await x.stored(`/api/projects/${x.project.id}`)).archivedAt).toBe(true); });
   await x.step('gone from the projects', async () => { await x.go('/projects'); await expect(button(x.main, NAME.create).first()).toBeVisible(); await gone(x, x.project.name); });
   await x.step('its task is still there', async () => { await x.go('/issues?view=all'); await x.see(x.task.title); });
@@ -119,7 +119,7 @@ const archive: Steps = async (x) => {
 const unarchive: Steps = async (x) => {
   await x.go('/projects');
   await x.step('not among the projects', async () => { await expect(button(x.main, NAME.create).first()).toBeVisible(); await gone(x, x.project.name); });
-  await x.step('taken back', async () => { await x.go(`/projects/${x.project.id}/configuration`); await button(x.main, NAME.unarchive).click(); await button(x.main, NAME.confirm).click(); await expect.poll(async () => (await x.stored(`/api/projects/${x.project.id}`)).archivedAt).toBe(null); });
+  await x.step('taken back', async () => { await x.go(`/projects/${x.project.id}/configuration`); await button(x.main, NAME.unarchive).click(); await button(x.main, NAME.confirm).click(); await expect.poll(async () => (await x.stored(`/api/projects/${x.project.id}`)).archivedAt).toBe(null); }, BAR);
   await x.step('among the projects again', async () => { await x.go('/projects'); await x.see(x.project.name); });
 };
 const archived = async ({ admin, world }: Make) => { await admin.patch(`/api/projects/${world.project.id}`, { archivedAt: new Date().toISOString() }); return {}; };
