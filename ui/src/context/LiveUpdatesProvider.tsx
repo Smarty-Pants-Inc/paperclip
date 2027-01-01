@@ -109,7 +109,7 @@ const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
 /** Reads that can miss a change made before the socket subscribed while they were in flight. */
-const READ_AGAIN_AFTER_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
+const READ_AGAIN_AFTER_OPEN = [["issues", "detail"], ["issues", "runs"], ["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
@@ -343,7 +343,8 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     // A frozen page may retain its socket but miss delivery. Re-read on wake.
     epoch: state.epoch + resumeEpoch,
-  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
+    wakes: resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch, wakes: resumeEpoch };
 }
 
 function shortId(value: string) {
@@ -2829,9 +2830,6 @@ function invalidateActivityQueries(
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
         }
-        if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
-          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
-        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
@@ -3132,6 +3130,8 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
+    // An emergency stop or its end changes what each agent waits for, not only the company.
+    if (action?.startsWith("company.emergency_")) queryClient.invalidateQueries({ queryKey: ["agents"] });
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }
 }

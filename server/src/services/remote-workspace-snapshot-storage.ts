@@ -16,8 +16,10 @@ import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
+import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
+import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
-  WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
+  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
 
 const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
@@ -134,20 +136,28 @@ export async function retireWorkspaceSnapshot(db: Db, input: {
 
 /** Never use a cached restore to prove that the replacement still exists.
  * The normal download verifies size, ciphertext digest, authentication and
- * the bound plaintext digest before its scratch files are discarded. */
+ * the bound plaintext digest before its scratch files are discarded. That
+ * proves the stored object; "restore" also proves that its files come back. */
 export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
-  role: "candidate" | "successor", signal?: AbortSignal) {
-  // Until cleanup can prove a compressed save restores, reject it as both candidate and successor.
-  if (row.format !== WORKSPACE_ARCHIVE_FORMAT) failure("format_invalid");
+  role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
+  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
   const ref = reference(row);
   await verifyStoredSize(storage, ref, signal);
   const wrapped = await snapshotKey(ref);
   if (role === "candidate") return;
-  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retention-"));
+  // Both restores stage under .workspace-restore-XXXXXX in the target's parent.
+  // Give the proof at least as long a parent as a standard sandbox's <root>.restoring-XXXXXX.
+  // Leave six bytes for mkdtemp in a 255-byte component. Locked reads need no padding.
+  const prefix = "pc-retention-";
+  const scratch = await mkdtemp(path.join(os.tmpdir(), role === "restore" ? prefix.padEnd(255 - 6, "-") : prefix));
   try {
-    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: path.join(scratch, "archive"), signal });
+    const archivePath = path.join(scratch, "archive");
+    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
+    if (role === "restore") await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(scratch, "files"),
+      expectedManifestDigest: ref.manifestDigest, signal });
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    // A restored folder can be read-only, which a plain removal cannot empty.
+    await removeTaskDirectoryTree(scratch);
   }
 }
 
@@ -371,6 +381,11 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // bytes, on a worker thread so the server's thread stays free. An unchanged
     // file identity across that read replaces the separate digest pass.
     const before = await lstat(input.archivePath);
+    // The archive itself says its format and its expanded size. A compressed one past the limit is refused before
+    // it is encrypted or anything is sent. The identity check below covers this read too.
+    const archive = await inspectWorkspaceArchiveFile(input.archivePath);
+    const compressed = archive.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT;
+    if (compressed && archive.expandedBytes > COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES) failure("expanded_too_large");
     const sealed = await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () => encryptFileOffThread({
       source: input.archivePath, target: encrypted, prefix: Buffer.concat([MAGIC, iv]), key: dataKey, iv, aad: aad(identity),
     }, input.signal));
@@ -389,9 +404,8 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     if (input.timing) input.timing.bytes = content.byteSize;
     const attempt: UploadAttempt = { objectKey: `${identity.companyId}/workspace-snapshots/${identity.workspaceId}/${identity.id}/${randomUUID()}.pcws`,
       ...content, key: material, manifestDigest: input.manifestDigest,
-      // The archive itself says its format. Publishing the attempt records it on the row.
-      ...((await inspectWorkspaceArchiveFile(input.archivePath)).format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT
-        ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
+      // Publishing the attempt records the archive's format on the row.
+      ...(compressed ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
     // Recheck after encryption, then bind admission to the unchanged ledger.
     // Remote I/O stays outside the row lock. An older upload completing after
     // this check can still win the pending-to-uploaded publication below.

@@ -127,6 +127,7 @@ export const SELECTED_ENVIRONMENT_SESSION_INPUTS = {
 export const ENVIRONMENT_SELECTION_SESSION_INPUTS = {
   selectedEnvironmentId: kept("A different environment is a different machine."),
   selectedEnvironment: kept("Hashed by field, as classified in SELECTED_ENVIRONMENT_SESSION_INPUTS."),
+  // Fork: a turned `managedSandboxOnly` alone ends no conversation: session-preparation.ts compares it both ways.
   executionPolicy: kept("Execution policy."),
   selectionSource: excluded("Records how the environment was chosen; nothing reads it to run."),
 } as const satisfies Record<string, SessionFingerprintClassification>;

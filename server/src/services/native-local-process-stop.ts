@@ -8,7 +8,7 @@ import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cl
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-runtime/native-session-resume.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-runtime/native-session-provider-events.js";
 import os from "node:os";
 import { currentProcessSpaceHash, UNKNOWN_PROCESS_SPACE } from "./controller-process-identity.js";
 import { proveOwnerGone } from "./owner-proof.js";

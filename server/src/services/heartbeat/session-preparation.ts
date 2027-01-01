@@ -8,8 +8,9 @@ import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, pr
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
-import { managedAiTaskSessionCompatible, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
+import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
@@ -28,8 +29,9 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
-import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
+import { savedSandboxChange } from "./sandbox-settings.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
@@ -46,7 +48,10 @@ export interface HeartbeatSessionPreparationInput {
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
+    /** Fork: the server itself asks for a new conversation, because the saved one can't go on. The person is told so. */
+    freshByServer?: boolean;
     issueRef: (Pick<typeof issues.$inferSelect, "id"> & { projectId?: string | null }) | null;
+    excludedHistoryIds?: ReadonlySet<string>;
     issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
     taskProjectContext: (Pick<typeof projects.$inferSelect, "env"> & { id?: string }) | null;
     workspaceProjectContext: (Pick<typeof projects.$inferSelect, "updatedAt"> & { id?: string }) | null;
@@ -60,6 +65,8 @@ export interface HeartbeatSessionPreparationInput {
     explicitResumeSessionParams: Record<string, unknown> | null;
     explicitResumeSessionDisplayId: string | null;
     sessionCodec: SessionCodec;
+    /** Fork: assignedToAnotherPerson of the keep rule. */
+    assignedToAnother?: boolean;
   };
   config: {
     runtimeConfig: Record<string, unknown>;
@@ -76,6 +83,8 @@ export interface HeartbeatSessionPreparationInput {
     routineEnvContext: { env: unknown };
     /** Connections whose guidance this run's identity cannot use (resolveConnectionInstructionsForRun). */
     connectionInstructionOmissions?: ReadonlyArray<ConnectionInstructionOmission>;
+    /** Fork: the server moved this conversation to another connection after a refusal; the grants it ran on before. */
+    movedFromGrants?: readonly string[];
   };
   workspace: Pick<WorkspaceInput["policy"], "requestedExecutionWorkspaceMode" | "effectiveExecutionWorkspaceMode" | "projectExecutionWorkspacePolicy" | "issueExecutionWorkspaceSettings" | "executionPolicy"> & {
     requestedReusableExecutionWorkspaceConfig: NonNullable<WorkspaceInput["reuse"]["reusableExistingExecutionWorkspace"]>["config"] | null;
@@ -133,11 +142,17 @@ async function readProjectPrimaryWorkspaceId(db: Db, companyId: string, projectI
   return readNonEmptyString(workspace?.id);
 }
 
+/** Fork: the same inputs with the switch "only managed sandboxes" the other way round. */
+function switchBefore<Input extends SessionMetadataInput>(candidate: Input): Input {
+  const environment = parseObjectValue(candidate.environment), policy = parseObjectValue(environment.executionPolicy);
+  return { ...candidate, environment: { ...environment, executionPolicy: { ...policy, managedSandboxOnly: policy.managedSandboxOnly !== true } } };
+}
+
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
 export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPreparationInput) {
   const { run, agent, getLatestAgentConfigRevision } = input;
   const { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision } = input.task;
-  const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec } = input.session;
+  const { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec, assignedToAnother = false } = input.session;
   const { runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides, managedAiRuntime, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext } = input.config;
   // A run that resumes a session it named (a Resume of an earlier run) is judged on that exact source, never on the row's record.
   const explicitResume = explicitResumeSessionParams || explicitResumeSessionDisplayId
@@ -148,7 +163,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     companyId: agent.companyId, responsibleUserId: input.config.responsibleUserId ?? null,
     sessionParams: taskSession.sessionParamsJson, lastRunId: taskSession.lastRunId, managedAiRuntime, explicitResume,
     portableTask: runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver),
-    readsCounted: readsAreCounted(agent.adapterType),
+    readsCounted: readsAreCounted(agent.adapterType), movedFromGrants: input.config.movedFromGrants,
     // Every run that ran the session this row resumes is checked, not only the row's record (nativeSessionLineage).
     agentId: agent.id, nativeSessionId: readNonEmptyString(taskSessionDecodedParams?.sessionId),
   }) : null;
@@ -187,7 +202,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||
-    willForceFreshForToolRefresh ||
+    willForceFreshForToolRefresh || assignedToAnother ||
     shouldResetTaskSessionForWake(resetContext);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
@@ -201,7 +216,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   ]);
   const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
   const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
-  const sessionConfigMetadataInput = {
+  let sessionConfigMetadataInput = {
       retainPiModel: !piModelSelection,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
@@ -278,11 +293,27 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   };
   // Fork: older servers compare the complete catalog. Keep their exact writer;
   // list-free fingerprints are read candidates only.
-  const primary = sessionConfigMetadataInput;
-  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
+  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
-  const settingsDiffer = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  // Fork: the switch "only managed sandboxes" decides where an agent may run, before its environment is chosen. The chosen one
+  // is compared by its own id, driver and settings, so a turned switch alone ends no conversation: when the saved environment
+  // is this one with the switch as it stood before, everything below is compared with that. What is saved keeps its form, so a
+  // server from before this change and this one read each other's sessions.
+  const environmentSaved = storedConfig && storedConfig.version === sessionConfigMetadata.version ? storedConfig.categoryFingerprints.environment : undefined;
+  let comparedMetadata = sessionConfigMetadata;
+  if (environmentSaved && environmentSaved !== sessionConfigMetadata.categoryFingerprints.environment) {
+    const before = switchBefore(sessionConfigMetadataInput), poolKeys = { retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION };
+    // Also as each earlier writer saved the environment.
+    const turned = await Promise.all([{}, { retainPiEnvironmentLifecycle: true }, poolKeys, { ...poolKeys, retainPiEnvironmentLifecycle: true }, { legacyComposition: true }]
+      .map(writer => buildEffectiveRunSessionConfigMetadata({ ...before, ...writer })));
+    if (turned.some(candidate => candidate.categoryFingerprints.environment === environmentSaved)) {
+      sessionConfigMetadataInput = before;
+      comparedMetadata = turned[0]!;
+    }
+  }
+  const primary = sessionConfigMetadataInput;
+  const settingsDiffer = Boolean(taskSession) && storedConfig?.fingerprint !== comparedMetadata.fingerprint;
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
@@ -310,7 +341,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // closed list and the reasons). The exact-match replays below are asked only when this rule does not keep the session.
   const account = { managed: managedAiRuntime !== undefined, routing: runtimeConfig.managedAiRouting, env: runtimeConfig.env, manifest: secretManifest };
   if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
+  const sandboxChange = piSession && conversationKeepRuleIsOn() && taskSession?.lastRunId && issueRef && environmentSaved
+    && environmentSaved !== comparedMetadata.categoryFingerprints.environment
+    ? await savedSandboxChange(db, { companyId: agent.companyId, issueId: issueRef.id, lastRunId: taskSession.lastRunId,
+      selection: sessionConfigMetadataInput.environment, saved: environmentSaved, secretManifest }) : null;
   const keepRule = piSession && taskSession ? await decideConversationKeep(db, {
+    sandboxChange: sandboxChange !== null,
     companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer,
     storedModel: storedModel ?? null, configuredModel: configuredModel ?? null,
     sameModelRule: piModelMaySwitch || (storedModel ?? null) === (configuredModel ?? null),
@@ -318,9 +354,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     credentialCompatible: taskSessionCredentialCompatible,
     savedIdentity: taskSession.sessionParamsJson?.[SESSION_CONVERSATION_IDENTITY_KEY],
     storedManagedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity != null,
+    movedByServer: movedByServer(taskSession.sessionParamsJson?.paperclipAiCredentialIdentity, input.config.movedFromGrants, input.config.responsibleUserId ?? null),
     current: sessionConfigMetadata.conversationIdentity!, ...account, agentEnv: parseObjectValue(agent.adapterConfig).env,
   }) : null;
-  const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, sessionConfigMetadata) : [];
+  const changedSettings = settingsDiffer ? knownSessionConfigChanges(storedConfig, comparedMetadata) : [];
   const keptByRule = settingsDiffer && keepRule !== null && conversationKeepRuleIsOn() && changedSettings !== null && changedSettings.length > 0
     && changedSettings.every(category => (keepRule.keptCategories as readonly string[]).includes(category));
   const differsFromPrimary = settingsDiffer && !keptByRule;
@@ -435,6 +472,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
+  // Fork: a session saved without a fingerprint for each category does not say whether the switch was turned: try both.
+  if (storedFingerprintDiffers && !environmentSaved) compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(switchBefore));
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
@@ -459,6 +498,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
   compatibleCandidateInputs.push(...expandedWriters);
   compatibleConfigMetadata.push(...expandedMetadata);
+  if (comparedMetadata !== sessionConfigMetadata) {
+    compatibleCandidateInputs.push(primary);
+    compatibleConfigMetadata.push(comparedMetadata);
+  }
   if (alternate && priorRouting) {
     const replays = compatibleInputs.map(withoutCatalog);
     compatibleCandidateInputs.push(alternate, ...replays);
@@ -509,8 +552,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     || (omissions.length > 0 && keptCandidate !== null && instructionsDigest(keptCandidate) !== instructionsDigest(sessionConfigMetadataInput));
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
   const resetForWake = shouldResetTaskSessionForWake(resetContext);
-  let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset || keepRule?.trustReset === true || keepRule?.providerReset === true;
+  let resetTaskSession = workspaceSelectionChanged || resetForWake || assignedToAnother || sessionConfigFreshness.reset || keepRule?.trustReset === true || keepRule?.providerReset === true;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
+  if (assignedToAnother) sessionResetReasons.push(PERSON_RESET_REASON);
   if (keepRule?.trustReset) sessionResetReasons.push(TRUST_RESET_REASON);
   if (keepRule?.providerReset) sessionResetReasons.push(PROVIDER_RESET_REASON);
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
@@ -528,10 +572,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: what the person is told in the "New session" line. Without one the line names no reason, as before.
   const personResetReason = keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
     wake: { forceFresh: context.forceFreshSession === true,
-      byServer: Boolean(run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
+      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
-    modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null),
-  }) : null;
+    modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null), assignedToAnother,
+  }) : assignedToAnother ? PERSON_RESET_REASON : null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
@@ -620,7 +664,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const settingsKept = keepRule !== null && conversationKeepRuleIsOn() && !resetTaskSession && taskSessionCredentialCompatible
     && keepRule.samePerson && (keptByRule || !settingsDiffer)
     && sessionConfigMetadata.conversationIdentity?.trust === "standard";
-  const settingsLines = settingsKept && taskSession ? boundedLines([...readSettingsNoticeOwed(taskSession.sessionParamsJson),
+  const settingsLines = settingsKept && taskSession ? boundedLines([
+    ...(sandboxChange === "settings" ? ["Your sandbox was recreated with new settings. Files outside your work and home folders are gone",
+      "nothing you started is still running. Check what you installed before relying on it"] : []),
+    ...readSettingsNoticeOwed(taskSession.sessionParamsJson),
     ...(settingsDiffer ? settingsChangeLines({ changed: changedSettings ?? [], lastRun: keepRule.lastRun, skills: runtimeSkillEntries,
       connectionInstructions: runtimeConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined,
       manifest: secretManifest, agentEnv: parseObjectValue(agent.adapterConfig).env }) : []),
@@ -633,11 +680,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
-    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt, responsibleUserId: run.responsibleUserId,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
+      // A chat has no execution continuation to supply the exclusions.
+      ...(input.task.excludedHistoryIds ?? await historyExclusions(db, { companyId: agent.companyId, issueId: issueRef.id,
+        agentId: agent.id, runId: run.id, leavesWaitingMessages: context.leavesWaitingMessages === true })),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
+    notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

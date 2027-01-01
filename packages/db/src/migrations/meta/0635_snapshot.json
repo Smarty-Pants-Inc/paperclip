@@ -12160,6 +12160,38 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "chat_actions_github_response_open_idx": {
+          "name": "chat_actions_github_response_open_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment'\n      and \"chat_actions\".\"status\" = 'processed' and \"chat_actions\".\"delivery_id\" is not null\n      and (coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'\n        or (coalesce(\"chat_actions\".\"result\"->>'statusNotice', 'true') <> 'false' and \"chat_actions\".\"result\"->>'versionAt' is not null))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_github_response_conversation_idx": {
+          "name": "chat_actions_github_response_conversation_idx",
+          "columns": [
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -12533,6 +12565,27 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_conversations_github_number_idx": {
+          "name": "chat_conversations_github_number_idx",
+          "columns": [
+            {
+              "expression": "(substring(\"external_thread_id\" from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)(?::rc:[1-9][0-9]*)?$'))",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },

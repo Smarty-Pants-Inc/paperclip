@@ -318,6 +318,8 @@ export async function withSingleAdvisoryLock<T>(
     tryOnly?: boolean;
     onBusy?: () => T | Promise<T>;
     dedicatedOptions?: DedicatedDbConnectionOptions;
+    /** Fork: the action writes nothing through `lock`, so the transaction that keeps the lock behind a pooler can be read only. */
+    readOnly?: boolean;
   },
   action: (context: { lock: Db; assertHeld: () => Promise<boolean> }) => Promise<T>,
 ): Promise<T> {
@@ -346,7 +348,7 @@ export async function withSingleAdvisoryLock<T>(
               },
             }),
           );
-        }),
+        }, options.readOnly ? { accessMode: "read only" } : undefined),
       options.dedicatedOptions,
     );
   }

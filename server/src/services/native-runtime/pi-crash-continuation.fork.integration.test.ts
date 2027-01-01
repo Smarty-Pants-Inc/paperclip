@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { readFile, writeFile } from "node:fs/promises";
 import { expect } from "vitest";
 import { agentWakeupRequests, issueComments, issues, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { issueService } from "../issues.js";
 import { contextCompactionService } from "../context-compaction.js";
@@ -42,13 +44,10 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
       contextSnapshot: { wakeReason: "retry_failed_run", requireSameSession: true } });
     expect(next.contextSnapshot?.forceFreshSession === true).toBe(carrier === "/new");
     if (carrier === "move_forward") {
-      // Retry on this projectless task selects an isolated workspace. With the implicit reset
-      // cleared, the workspace check still refuses the rebind; it must not start a fresh thread.
-      expect(next.contextSnapshot?.taskRetryRequestId).toBeTruthy();
-      expect(next.errorCode).toBe("native_checkpoint_resume_refused");
-      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-      expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
-      return;
+      // It goes with the server's own start. As a start of its own it chose an isolated workspace, and the saved conversation was refused.
+      expect(next.contextSnapshot?.taskRetryRequestId).toBeUndefined();
+      expect((await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.reason, "task_retry"))))
+        .map(wake => [wake.status, wake.runId])).toEqual([["coalesced", next.id]]);
     }
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, carrier === "/new" ? "thread/start:-" : t.resume]);
     expect(next.status, next.error ?? "reply").toBe("succeeded");
@@ -57,6 +56,52 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
     if (carrier === "/new") expect(next.nativeSessionId).not.toBe(t.first.nativeSessionId);
     else expect(next).toMatchObject({ nativeSessionId: t.first.nativeSessionId, runnerProfileJson: { sessionCheckpoint: {
       sessionId: t.checkpoint.sessionId, providerSessionId: t.checkpoint.providerSessionId } } });
+  }, 120_000);
+
+  realProcessIt.each([
+    ["cap", "pi_tool_call_limit_reached"],
+    ["environment blocker", "native_environment_blocker"],
+    ["agent blocker", "native_agent_blocker_continuation"],
+  ] as const)("%s: %s resumes the recovered turn's session without its crash receipt", async (mode, reason) => {
+    const t = await task();
+    const [, , recovered, planned] = await t.recover(mode);
+    const [hold] = await t.holds();
+    expect(hold).toMatchObject({ evidence: { continuationRunId: recovered!.id } });
+    expect(recovered).toMatchObject({ status: "succeeded", retryOfRunId: t.crashed.id, nativeSessionId: t.first.nativeSessionId,
+      contextSnapshot: { requireSameSession: true, recoveryActionId: hold!.id } });
+    expect(planned).toMatchObject({ status: "scheduled_retry", retryOfRunId: recovered!.id, scheduledRetryReason: reason });
+    const [wake] = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, planned!.wakeupRequestId!));
+    expect(wake).toMatchObject({ runId: planned!.id, reason });
+    for (const context of [planned!.contextSnapshot, wake!.payload]) {
+      expect(context).toMatchObject({ wakeReason: reason, livenessContinuationSourceRunId: recovered!.id });
+      expect.soft(context).not.toHaveProperty("requireSameSession");
+      expect.soft(context).not.toHaveProperty("recoveryActionId");
+      expect(context).not.toHaveProperty("forceFreshSession");
+    }
+    await writeFile(t.mode, "ok");
+    await t.heartbeat.promoteDueScheduledRetries(planned!.scheduledRetryAt!);
+    const next = (await t.drain()).find(run => run.id === planned!.id);
+    expect(next, next?.error ?? "planned follow-up").toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume]);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\nturn\n");
+    expect(await t.status()).not.toBe("blocked");
+  }, 120_000);
+
+  realProcessIt("a recovery that fails before its turn retries on the same saved conversation", async () => {
+    const t = await task();
+    const [hold] = await t.holds();
+    t.edits.beforeDispatch = async () => {
+      delete t.edits.beforeDispatch;
+      throw new ManagedProjectAuthCheckUnavailableError("timeout");
+    };
+    const [, , failed, retry] = await t.recover("ok");
+    const receipt = { requireSameSession: true, recoveryActionId: hold!.id };
+    expect(failed).toMatchObject({ status: "failed", contextSnapshot: receipt,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    // This preparation failure retries immediately, using the pre-turn writer pin.
+    expect(retry).toMatchObject({ status: "succeeded", retryOfRunId: failed!.id, nativeSessionId: t.first.nativeSessionId,
+      contextSnapshot: { preTurnRetrySession: { receivingRunId: retry!.id, lastRunId: t.crashed.id } } });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 120_000);
 
   realProcessIt("Agent Chat with unchanged ownership still resumes the task conversation", async () => {

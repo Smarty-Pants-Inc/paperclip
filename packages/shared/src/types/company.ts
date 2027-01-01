@@ -106,6 +106,8 @@ export interface CompanyStopStatus {
   activeControllerLeases: number;
   liveProviderSandboxes: number;
   terminationReceipts: number;
+  /** Unanswered requests past the grace period with no unfinished run. These do not block verification. */
+  olderPendingCreationCount?: number;
   unconfirmedLeaseCount?: number;
   unconfirmedLeases: CompanyStopUnconfirmedLease[];
   verifiedStopped: boolean;

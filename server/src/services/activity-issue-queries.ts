@@ -10,7 +10,29 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { WORKSPACE_SAVE_EVENT_TYPE } from "./native-runtime/workspace-save-event.fork.js";
 import { preparedStatement } from "./prepared-statements.js";
+
+/**
+ * Fork: the most entries of one task's history in one answer, the newest ones. The history itself has no end.
+ */
+export const MAX_ISSUE_ACTIVITY_ROWS = 5000;
+
+/**
+ * Fork: an activity entry as the server reads it. Older entries still hold the list of every task ever named on theirs,
+ * which nobody reads, so the database leaves it out. Only details that are an object can have it.
+ */
+export const activityColumns = {
+  ...getTableColumns(activityLog),
+  details: sql<Record<string, unknown> | null>`case when jsonb_typeof(${activityLog.details}) = 'object'
+    then ${activityLog.details} - 'currentReferencedIssues' else ${activityLog.details} end`,
+};
+
+/** Fork: the same for entries found by a comment id in their details. Those are objects, and the check would unpack them twice. */
+export const commentFactColumns = {
+  ...getTableColumns(activityLog),
+  details: sql<Record<string, unknown> | null>`${activityLog.details} - 'currentReferencedIssues'`,
+};
 
 export async function queryActivityInputFactsForIssues(
   db: Db,
@@ -44,7 +66,7 @@ export async function queryActivityInputFactsForIssues(
     const singleIssueId = nonEmptyIssueIds[0]!;
     const floor = options.minCreatedAtByIssue?.get(singleIssueId) ?? options.minCreatedAt ?? null;
     rows = await db
-      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], getTableColumns(activityLog))
+      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], commentFactColumns)
       .from(activityLog)
       .where(
         and(
@@ -95,7 +117,7 @@ export async function queryActivityInputFactsForIssues(
       ) r
     ) as matched`;
     rows = await db
-      .select(getTableColumns(activityLog))
+      .select(commentFactColumns)
       .from(activityLog)
       .innerJoin(
         matchedSubquery,
@@ -514,8 +536,8 @@ const livenessEventStatsForRunsStatement = preparedStatement((db: Db) =>
   db
     .select({
       runId: heartbeatRunEvents.runId,
-      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))::int`,
+      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))`,
     })
     .from(heartbeatRunEvents)
     .where(
@@ -575,8 +597,8 @@ export async function queryActivityLivenessEventStatsForRuns(
   for (const runId of runIds) {
     const [stats] = await db
       .select({
-        count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+        count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))::int`,
+        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))`,
       })
       .from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId)));

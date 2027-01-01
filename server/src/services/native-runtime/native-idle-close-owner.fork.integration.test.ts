@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { completionContracts, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { completionContracts, controllerInstances, createDb, environmentLeases, environments, heartbeatRunEvents,
+  heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { proveControllerInstance } from "../controller-instance-lease.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -13,16 +17,87 @@ import { deferNativeControllerRecovery } from "./native-controller-recovery.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { assertNativeHarnessBackupOwner, nativeHarnessBackupOwner } from "./native-harness-backup-storage.js";
 import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import { claimNativeRestartRecoveries, recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
 
 describeEmbeddedPostgres("settled warm owner's idle close", () => {
   const environment = nativeRestartFixture();
   afterEach(() => { vi.unstubAllEnvs(); });
 
+  it.each([["no mark", "close"], ["boot only", "stop"], ["boot and run", "fence"],
+    ["boot and run", "absence"], ["boot only", "deadline"]] as const)(
+    "keeps a borrowed sandbox while the expired owner renews (%s) until %s", async (mark, end) => {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "false");
+      const { companyId, agentId, temporary } = environment.current;
+      const { db, issueId, runId } = await environment.seedRun(randomUUID());
+      const bootId = randomUUID(), environmentId = randomUUID(), providerLeaseId = randomUUID();
+      const borrower = randomUUID(), leaseId = randomUUID();
+      const past = new Date(0), since = new Date(Date.now() - WARM_CLOSE_HOLD_MS / 2).toISOString();
+      await db.insert(controllerInstances).values({ bootId, processSpace: "peer", pid: 1,
+        leaseExpiresAt: past, dispatchingAt: past, dispatchLeaseExpiresAt: past });
+      await db.update(nativeRunFinalizations).set({ controllerBootId: bootId, phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: past, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.started" });
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      await db.insert(heartbeatRuns).values({ companyId, agentId, id: borrower, status: "cancelled", finishedAt: new Date(),
+        invocationSource: "assignment", contextSnapshot: { issueId } });
+      await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "sandbox" });
+      const box = { companyId, issueId, environmentId, provider: "test-only", providerLeaseId, leasePolicy: "reuse_by_environment" };
+      const owed = { leaseId, since, failedCloses: 0, borrowedCloseBootId: bootId,
+        ...(mark === "boot and run" ? { borrowedCloseRunId: runId } : {}) };
+      await db.insert(environmentLeases).values([
+        { ...box, heartbeatRunId: runId, status: "released", createdAt: past, metadata: { warmSandboxIdleTimeoutMs: WARM_CLOSE_HOLD_MS } },
+        { ...box, heartbeatRunId: borrower, id: leaseId, metadata: { driver: "sandbox", pluginId: randomUUID(), agentId,
+          ...(mark === "no mark" ? {} : { warmCloseOwed: owed }) } },
+      ]);
+      const runtime = environmentRuntimeService(db), peer = createDb(temporary.connectionString, { maxConnections: 1 });
+      const target = eq(environmentLeases.id, leaseId);
+      const lease = async () => (await db.select().from(environmentLeases).where(target))[0]!;
+      const proof = () => proveControllerInstance(db, bootId, past, { readOnly: true });
+      const errors: unknown[] = [];
+      let releasing!: Promise<void>;
+      let finished = false;
+      await peer.transaction(async tx => {
+        // The release reads expiry, but any write to the borrower must wait for renewal to commit.
+        await tx.select().from(environmentLeases).where(target).for("update");
+        await tx.update(controllerInstances).set({ dispatchLeaseExpiresAt: new Date(Date.now() + 60_000) })
+          .where(eq(controllerInstances.bootId, bootId));
+        expect(await proof()).toBe("expired");
+        releasing = runtime.releaseRunLeases(borrower, "expired", (_, error) => errors.push(error))
+          .then(() => { finished = true; }, error => { errors.push(error); finished = true; });
+        await expect.poll(async () => finished || (await tx.execute(sql`select 1 from pg_locks
+          where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length > 0, { timeout: 10_000 }).toBe(true);
+      });
+      await releasing;
+      expect(await proof()).toBe("live");
+      const held = await lease();
+      expect(held.status).toBe("active");
+      expect(held.metadata?.sandboxStopAndRetain).toBeUndefined();
+      expect(errors).toEqual([]);
+      if (mark === "no mark") {
+        expect(held.metadata?.warmCloseOwed).toMatchObject({ leaseId, borrowedCloseBootId: bootId, borrowedCloseRunId: runId });
+      } else expect(held.metadata?.warmCloseOwed).toEqual(owed);
+
+      if (end === "close") await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: bootId });
+      if (end === "stop" || end === "fence") await db.update(controllerInstances)
+        .set(end === "stop" ? { stoppedAt: new Date() } : { fencedAt: new Date() }).where(eq(controllerInstances.bootId, bootId));
+      if (end === "absence" || end === "deadline") {
+        const change = end === "absence" ? { ownerAbsentAt: new Date().toISOString() } : { since: past.toISOString() };
+        await db.update(environmentLeases).set({ metadata: { ...held.metadata, warmCloseOwed: { ...owed, ...change } } }).where(target);
+      }
+      // No provider installed: observe the durable intent, not a successful provider stop.
+      await runtime.releaseRunLeases(borrower, "expired");
+      expect(await lease()).toMatchObject({ status: "pending_cleanup", metadata: { sandboxStopAndRetain: { runId: borrower, leaseId, providerLeaseId } } });
+    }, 30_000);
+
   // A peer waiting for this controller to close reclaims the wait. A restart scan may then
   // append its observation of the live peer without changing who owns either run.
+  // After a turn that failed, the follow-up names the turn before it: an earlier run of the same conversation, on this controller.
   it.each(["idle", "first wait", "peer claim", "peer claim then restart scan",
+    "first wait names the turn before", "peer claim then restart scan names the turn before",
+    "names the turn before on another server", "names a later turn", "names a turn of another conversation",
+    "stopped, names the turn before",
     "other owner", "successor starting", "new work", "replaced",
     "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"] as const)(
     "allows only close commands while an untouched follow-up waits for this owner: %s", async scenario => {
@@ -68,8 +143,16 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
         if (scenario !== "idle" && scenario !== "replaced") {
           const id = randomUUID();
+          const named = scenario.includes("names") ? randomUUID() : runId;
+          if (named !== runId) {
+            const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+            const startedAt = new Date((source!.startedAt ?? source!.createdAt).getTime() + (scenario === "names a later turn" ? 60_000 : -60_000));
+            await db.insert(heartbeatRuns).values({ id: named, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
+              invocationSource: "assignment", startedAt, finishedAt: startedAt,
+              nativeSessionId: scenario === "names a turn of another conversation" ? randomUUID() : native.normalizedSessionId });
+          }
           const waitingForOwner = scenario === "unnamed wait after scan" ? undefined
-            : { runId, controllerBootId: scenario === "other owner" ? randomUUID() : bootId };
+            : { runId: named, controllerBootId: ["other owner", "names the turn before on another server"].includes(scenario) ? randomUUID() : bootId };
           await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
             status: "running", invocationSource: "assignment", nativeSessionId: native.normalizedSessionId,
             runnerProfileJson: profile(id) });
@@ -77,7 +160,9 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
           await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: id, phase: "observed" });
           await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId: id,
             retryAt: new Date(), waitingForOwner });
-          if (scenario !== "first wait") {
+          // A person stopped the follow-up, and the task still points at it: it waits for nothing any more.
+          if (scenario === "stopped, names the turn before") await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+          else if (!scenario.startsWith("first wait")) {
             const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "peer", runIds: [id] });
             expect(claim).toMatchObject({ runId: id, attempt: 0 });
             const scanned = scenario !== "peer claim" && scenario !== "new work";
@@ -111,7 +196,8 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
         const before = (await loadNativeRunnerCheckpoint(db, binding))!;
         authority.queueCommand(scenario === "new work" ? "turn.start" : "runner.drain", {}, "idle-close");
-        if (["other owner", "successor starting", "new work", "replaced",
+        if (["other owner", "names the turn before on another server", "names a later turn", "names a turn of another conversation",
+          "stopped, names the turn before", "successor starting", "new work", "replaced",
           "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"].includes(scenario)) {
           await expect(authority.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
           expect((await loadNativeRunnerCheckpoint(db, binding))!.records).toEqual(before.records);

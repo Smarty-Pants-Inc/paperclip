@@ -7,6 +7,7 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure,
   supportsAiConnectionUsage, type AiConnectionBinding, type AiConnectionUsage } from "@paperclipai/shared";
+import { taskProviderReset } from "./provider-reset.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import {
@@ -30,6 +31,8 @@ type Agent = typeof agents.$inferSelect;
 type DispatchCooldown = AgentProviderLimitCooldown & { accountSha256?: string; maxAttempts?: number };
 
 export interface ProviderLimitWaitDependencies {
+  /** Fork: only the prepared run can tell which account it uses. The check after its preparation decides then (accountKnown). */
+  accountUndecided?: (agent: Agent, run: HeartbeatRun) => Promise<boolean>;
   setRunStatusIfRunning: (runId: string, status: "cancelled", patch: {
     error: string; errorCode: string; finishedAt: Date; resultJson: Record<string, unknown>;
   }) => Promise<{ updated: boolean; run?: HeartbeatRun | null }>;
@@ -139,6 +142,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       resumingAdmittedRun: boolean; conversation: boolean;
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
+      /** Fork: the run is prepared, and `agent` has the connection that it will use. */
+      accountKnown?: boolean;
     },
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
@@ -157,6 +162,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
     }).then(async limited => {
       if (!limited && !probeBinding) return null;
+      if (!options.accountKnown && await deps.accountUndecided?.(agent, run)) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
       const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
         : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
@@ -175,6 +181,13 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       return null;
     });
     if (!cooldown) return false;
+    const pacing = !isAntigravityAgent(agent) && cooldown.sourceRunId
+      ? await taskProviderReset(db, run, cooldown.grantId, quotaScope).catch((err: unknown) => {
+        // The slower wait only spares the provider. Without its history the reset alone decides.
+        logger.warn({ ...boundedErrorFields(err), runId: run.id }, "provider limit history unavailable before dispatch");
+        return null;
+      }) : null;
+    const delayMs = Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000, (pacing?.notBefore?.getTime() ?? 0) - now.getTime());
     const resetAt = cooldown.resetAt.toISOString();
     // The native wait caps its deadline at one day. Never present that cap as
     // Google's weekly reset, or mistake a former provider's cooldown for Gemini.
@@ -207,6 +220,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       resultJson: {
         executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
         providerLimitWait: {
+          ...(pacing ? { missedResets: pacing.misses, recheckAt: new Date(now.getTime() + delayMs).toISOString() } : {}),
           ...episode, resetAt: episode?.parked ? null : resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
           sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, actionUrl: `/agents/${agent.id}/runtime`,
           ...(quotaScope !== null ? { quotaScope } : {}),
@@ -253,7 +267,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
             now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: cooldown.maxAttempts ?? (run.scheduledRetryAttempt ?? 0) + 1,
-            delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
+            delayMs,
           });
           parked = retry.outcome === "parked";
           scheduled = retry.outcome === "scheduled";

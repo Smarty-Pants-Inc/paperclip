@@ -11,9 +11,11 @@ export type PreparedPin =
   | "assigned-work.issue-list"
   | "chat.native-progress-page"
   | "chat.run-origin-walk"
+  | "heartbeat.settled-hold-wakes"
   | "execution-blocker.verify-candidate"
   | "github.response-run-state"
-  | "native.response-presentation";
+  | "native.response-presentation"
+  | "native.run-projection";
 
 /** The mark itself, for a statement that is written out: right after its first SELECT, WITH or WITH RECURSIVE. */
 export function pinned(name: PreparedPin): SQL {

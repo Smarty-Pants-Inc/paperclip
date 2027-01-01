@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
+import { createNativeSshCommandRunner, NATIVE_SSH_MAX_BUFFER_BYTES } from "./native-ssh-command-runner.js";
 import { MAX_REMOTE_DELIVERABLE_BYTES, readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 
 describe("native SSH deliverable output budget", () => {
@@ -31,18 +31,26 @@ describe("native SSH deliverable output budget", () => {
     defaultCwd: "/workspace",
   });
 
-  it.each([64, MAX_REMOTE_DELIVERABLE_BYTES])("returns exact verified bytes for a %i-byte file through the SSH adapter", async (byteSize) => {
-    const body = Buffer.alloc(byteSize, 65);
-    await writeFile(join(root, "response"), body.toString("base64"));
+  const smallFileBytes = Math.min(64, Math.ceil(MAX_REMOTE_DELIVERABLE_BYTES / 2));
+  it.skipIf(process.platform !== "linux").each([smallFileBytes, MAX_REMOTE_DELIVERABLE_BYTES])("returns exact verified bytes for a %i-byte file through the SSH adapter", async (byteSize) => {
+    // The reader sends one command for each piece, so this host runs what it
+    // receives. Its login profile exposes node, as on a real operator host.
+    await writeFile(join(root, "ssh"), '#!/bin/sh\nfor command; do :; done\nexec sh -c "$command"\n');
+    await writeFile(join(root, ".bash_profile"), `export PATH='${dirname(process.execPath)}':"$PATH"\n`);
+    vi.stubEnv("HOME", root);
+    const workspaceRoot = join(await realpath(root), "workspace");
+    await mkdir(workspaceRoot);
+    const body = randomBytes(byteSize);
+    await writeFile(join(workspaceRoot, "result.md"), body);
     const result = await readVerifiedRemoteWorkspaceFile({
-      runner: createRunner(), workspaceRoot: "/workspace", contentRef: "result.md",
+      runner: createRunner(), workspaceRoot, contentRef: "result.md",
       byteSize, sha256: createHash("sha256").update(body).digest("hex"),
     });
     expect(result.equals(body)).toBe(true);
   });
 
   it("stops a remote command that exceeds the maximum encoded envelope", async () => {
-    await writeFile(join(root, "response"), Buffer.alloc(4 * Math.ceil(MAX_REMOTE_DELIVERABLE_BYTES / 3) + 1, 65));
+    await writeFile(join(root, "response"), Buffer.alloc(NATIVE_SSH_MAX_BUFFER_BYTES + 1, 65));
     const result = await createRunner().execute({ command: "node", args: ["unused"], timeoutMs: 10_000 });
     expect(result.exitCode).not.toBe(0);
   });
@@ -51,7 +59,8 @@ describe("native SSH deliverable output budget", () => {
     await writeFile(join(root, "ssh"), `#!${process.execPath}\nprocess.exit(${exitCode});\n`);
     const result = await createRunner().execute({
       command: "node", args: ["unused"], timeoutMs: 5000,
-      stdin: "A".repeat(4 * Math.ceil(MAX_REMOTE_DELIVERABLE_BYTES / 3)),
+      // Exceed the pipe capacity even with a tiny configured attachment limit.
+      stdin: "A".repeat(4 * Math.ceil((10 * 1024 * 1024) / 3)),
     });
     expect(result.exitCode).not.toBe(0);
     expect(result.timedOut).toBe(false);

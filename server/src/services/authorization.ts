@@ -67,6 +67,7 @@ import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isIssueWithinLowTrustBoundary,
   isProjectWithinLowTrustBoundary,
+  agentPermissionsAreLowTrust,
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
@@ -2353,6 +2354,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
+    // Instance-wide writes hold the live grant through commit, so revocation and a concurrent change serialize.
+    if (permissionKey === "run_slots:manage") {
+      const g = principalPermissionGrants;
+      const [grant] = await db.select().from(g).where(and(eq(g.companyId, companyId), eq(g.principalType, principalType),
+        eq(g.principalId, principalId), eq(g.permissionKey, permissionKey))).for("share");
+      return grant ?? null;
+    }
     const retained = readSnapshot?.boardPermission;
     if (retained?.permissionKey === permissionKey && retained.membership.companyId === companyId &&
         retained.membership.principalType === principalType && retained.membership.principalId === principalId) {
@@ -2417,11 +2425,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (
-      !(await scopeAllows(db, input.companyId, grant.scope, input.scope, {
+    // Generic grant metadata is advisory. This permission instead requires explicit, exact consent to
+    // affecting every company. An unscoped grant or an unknown scope must never give that authority.
+    const covered = input.permissionKey === "run_slots:manage"
+      ? input.principalType === "agent" && grant.scope?.instanceWide === true && Object.keys(grant.scope).length === 1
+      : await scopeAllows(db, input.companyId, grant.scope, input.scope, {
         requireStructuredScope: input.permissionKey === "tasks:assign_scope",
-      }))
-    ) {
+      });
+    if (!covered) {
       return deny({
         action: input.action,
         reason: "deny_scope",
@@ -2621,8 +2632,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     actor: AuthorizationActor;
     companyId: string;
     resource: AuthorizationResource;
+    action: AuthorizationAction;
   }): Promise<TrustPresetResolution> {
-    const runIssueId = input.resource.type === "connection_management"
+    const runIssueId = input.resource.type === "connection_management" || input.action === "run_slots:manage"
       ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
       : null;
     const { issue, project } = await loadResourceContext(runIssueId
@@ -2775,6 +2787,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "skill_config:update" ||
       input.action === "inbox:manage" ||
       input.action === "inbox:read" ||
+      input.action === "run_slots:manage" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
       input.action === "secrets:propose"
@@ -3839,7 +3852,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       if (taskBridgeDecision) return taskBridgeDecision;
     }
 
+    if (input.action === "run_slots:manage" && (agentPermissionsAreLowTrust(companyId, actorAgent.permissions)
+        || (input.actor.keyScope && input.actor.keyScope.kind !== "standard")
+        || ["pending_approval", "terminated", "paused"].includes(actorAgent.status))) {
+      return deny({ action: input.action, reason: "deny_policy_restricted", explanation: "Run slots require an active standard-trust agent." });
+    }
     const trustResolution = await resolveActorTrust({
+      action: input.action,
       actorAgent,
       actor: input.actor,
       companyId,
@@ -4376,6 +4395,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return agentDecision;
     }
 
+    // The instance admin delegated to this agent, not to the people whose tasks it runs. As for an agent's
+    // direct skill grant, a responsible user must still be active and not a viewer.
+    if (input.action === "run_slots:manage" && agentDecision.reason === "allow_explicit_grant" &&
+        snapshot.activeMembership && snapshot.activeMembership.membershipRole !== "viewer") return agentDecision;
+
     if (
       activeResponsibleUserCanAuthorizeAgentGrantedSkillChange(
         input.action,
@@ -4443,7 +4467,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }, "responsible-user authorization intersection denied");
 
     // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
-    const alwaysEnforced = input.action === "agent_instructions:update" || isConnectionManagementAction(input.action)
+    const alwaysEnforced = input.action === "agent_instructions:update" || input.action === "run_slots:manage" || isConnectionManagementAction(input.action)
       || userDecision.reason === "deny_primary_agent_owner";
     return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }

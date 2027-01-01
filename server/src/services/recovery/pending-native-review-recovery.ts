@@ -1,3 +1,4 @@
+import { readProviderFailure } from "@paperclipai/shared";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, agents, companies, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -6,6 +7,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { enqueueWake } from "../native-runtime/status-decision-committer.js";
 import { nativeReviewRepairKey } from "../deferred-execution-notifications.js";
 import { getNativeReviewAssignment } from "../native-runtime/native-review-participant.js";
+import { isOpenAiFlagRefusal, isPiPolicyRefusal } from "../native-runtime/native-provider-failure.js";
 
 export const NATIVE_REVIEW_REPAIR_GRACE_MS = 10 * 60 * 1000;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -37,6 +39,11 @@ export function decideLostNativeReview(input: {
       ["user", "board"].includes(String((run.resultJson as { cancelledByActorType?: unknown } | null)?.cancelledByActorType)))))) {
     return { kind: "leave" };
   }
+  // The provider refused this review by its own rules: only a person asks it again. OpenAI's flag keeps its one more try.
+  // Only the latest run counts: a review that a person asked again and that was then lost is repaired as any other.
+  const latest = input.runs.reduce<ReviewRun | null>((last, run) => !last || run.createdAt > last.createdAt ? run : last, null);
+  const failure = readProviderFailure((latest?.resultJson as { providerFailure?: unknown } | null | undefined)?.providerFailure);
+  if (isPiPolicyRefusal(failure) && !isOpenAiFlagRefusal(failure)) return { kind: "leave" };
   if (input.issueExecutionHeld) return { kind: "wait", until: input.now.getTime() + graceMs };
   const until = Math.max(input.interactionCreatedAt.getTime(), ...input.runs.map(run => (run.finishedAt ?? run.createdAt).getTime()),
     ...input.wakes.map(wake => wake.createdAt.getTime())) + graceMs;
@@ -62,12 +69,16 @@ async function nativeReviewRepairSpent(db: Db, scope: { companyId: string; issue
   return Boolean(current);
 }
 
+function reviewRunCondition(companyId: string, reviewerId: string, interactionId: string) {
+  return and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, reviewerId),
+    sql`${heartbeatRuns.contextSnapshot}->>'nativeReviewInteractionId' = ${interactionId}`);
+}
+
 /** Every run and wake the reviewer has had for this card. */
 async function readReviewDelivery(db: Db, companyId: string, reviewerId: string, interactionId: string) {
   const runs = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson,
-    createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, reviewerId),
-    sql`${heartbeatRuns.contextSnapshot}->>'nativeReviewInteractionId' = ${interactionId}`));
+    createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(reviewRunCondition(companyId, reviewerId, interactionId));
   const wakes = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status,
     idempotencyKey: agentWakeupRequests.idempotencyKey, createdAt: agentWakeupRequests.createdAt }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, reviewerId),
@@ -92,7 +103,14 @@ export async function repairLostNativeReviews(db: Db, scope: {
       sql`${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'`,
     ));
   for (const candidate of pending) {
-    // A cheap look without the task's lock first: a run or wake still live for the card, or a turn already taken, leaves it.
+    // One live or successful turn proves 'leave'. Try the indexed task key before opening every run
+    // of this reviewer. A miss proves nothing: a run can carry the card without this issueId.
+    const [turn] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      reviewRunCondition(scope.companyId, candidate.reviewerId!, candidate.id),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`,
+      inArray(heartbeatRuns.status, [...LIVE_RUN_STATUSES, "succeeded"]),
+    )).limit(1);
+    if (turn) continue;
     if (decideLostNativeReview({ interactionId: candidate.id, interactionCreatedAt: candidate.createdAt, issueExecutionHeld: false, now,
       ...await readReviewDelivery(db, scope.companyId, candidate.reviewerId!, candidate.id) }).kind === "leave") continue;
     const publications: ActivityPublication[] = [];

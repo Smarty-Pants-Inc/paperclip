@@ -19,6 +19,8 @@ import {
 import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
+import { personRetryOwedQuestionIds } from "../services/fresh-continuation-retry-fold.js";
+import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { buildPaperclipWakePayload, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -350,6 +352,15 @@ const support = await getEmbeddedPostgresTestSupport();
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
   const owners = (d: { live: number; runs: number }) => (d.runs > 0 ? d.runs : d.live);
 
+  it("leaves the acknowledged message to its restored wake when the worker dies before replying", async () => {
+    const f = await ended({ status: "failed" });
+    const owed = () => personRetryOwedQuestionIds(db, { ...f, sourceRunId: f.runId, unstopped: true });
+    expect(await owed()).toEqual([f.alphaId, f.kiwiId]);
+    expect(await releaseUncoveredSteeredWakes(db, f)).toContain(f.kiwiId);
+    expect(await f.deliveries()).toMatchObject({ live: 1, runs: 0 });
+    expect(await owed()).toEqual([f.alphaId]);
+  });
+
   it.each(["succeeded", "failed", "cancelled"] as const)("a %s run with the message acknowledged and no reply leaves exactly one delivery for it", async status => {
     const f = await ended({ status, reply: "none" });
     await f.end();
@@ -404,13 +415,15 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it.each(["two finals", "exact receipt", "batch", "no combined instruction", "later turn", "failed", "cancelled"] as const)(
-    "does not extend KIWI's credit to ALPHA for %s", async shape => {
+    "extends KIWI's credit to ALPHA only where the steered copy asked for one answer with the opening: %s", async shape => {
     const f = await ended({ status: shape === "failed" || shape === "cancelled" ? shape : "succeeded",
       reply: "after_ack", attribution: "steer_only", duringTool: true, noNote: shape === "no combined instruction",
       laterTurn: shape === "later turn", secondFinal: shape === "two finals", receipt: shape === "exact receipt", batch: shape === "batch" });
-    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual([f.alphaId]);
+    // A batch opening is named whole by its wake message (ALPHA), so the joint reply answers ALPHA too.
+    const owed = shape === "batch" ? [] : [f.alphaId];
+    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual(owed);
     await f.end();
-    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([1, 0]);
+    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([owed.length, 0]);
   }, 60_000);
 
   it("a final naming only KIWI without an opening entry leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {

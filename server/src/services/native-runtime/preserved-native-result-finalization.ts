@@ -3,6 +3,8 @@ import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js
 import { completionContracts, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
   nativeRunResults, type Db } from "@paperclipai/db";
 import { z } from "zod";
+import { isCompanyEmergencyStop } from "../governance-pause-stop.js";
+import { readRunCancellation } from "../run-cancellation.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
@@ -31,10 +33,37 @@ export type PreservedNativeResultFinalization = {
 export function preservedResultHasStop(result: Record<string, unknown> | null) {
   if (!result) return false;
   const cancellation = result.cancellation as { source?: unknown } | undefined;
-  const personStop = result.personStop as { requestedAt?: unknown } | undefined;
-  return personStop?.requestedAt !== undefined || result.nativeCancellation != null || typeof result.cancelledByUserId === "string"
+  const personStop = result.personStop as { requestedAt?: unknown; afterResult?: unknown } | undefined;
+  // Fork: a Stop pressed after the answer was accepted cut no turn, so it takes nothing back from that answer.
+  return (personStop?.requestedAt !== undefined && personStop.afterResult !== true) || result.nativeCancellation != null || typeof result.cancelledByUserId === "string"
     || ["user", "board", "agent"].includes(String(result.cancelledByActorType ?? result.interruptedByActorType))
     || result.reassignmentStopRequested === true || ["operator", "queued_message"].includes(String(cancellation?.source));
+}
+
+/** Emergency STOP cancels the execution, not an answer already accepted. Only its
+ * own run-scoped cancellation may accompany that answer, never a task or user Stop. */
+export function stoppedByCompanyOnly(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "nativeIssueId" | "status" | "errorCode" | "resultJson">) {
+  if (!isCompanyEmergencyStop(run)) return false;
+  const result = run.resultJson ?? {};
+  const cancellation = readRunCancellation(result);
+  const startup = result.startupCancellation as Record<string, unknown> | undefined;
+  const native = result.nativeCancellation as Record<string, unknown> | undefined;
+  return (!result.cancellation || (cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system"))
+    && !result.personStop && !result.personStopHeld && !result.pauseTurnStop && !result.treeHoldTurnStop
+    && !result.executionCancellation && !result.issueMutationStopId && !result.queuedCommentInterruptQueueId
+    && !result.operatorInterrupted && !result.cancelledByAgentId && !result.cancelledIssueId
+    && !startup?.budgetEnforcement && !startup?.cancellationRequestId && (!startup || ["company_emergency_stop", "cancelled"].includes(String(startup.errorCode)))
+    && (!native || (native.schema === "paperclip.native-cancellation.v1" && native.scope === "run" && native.reasonCode === "cancellation_run_only"
+      && native.runId === run.id && native.companyId === run.companyId && native.issueId === run.nativeIssueId))
+    && !preservedResultHasStop({ ...result, nativeCancellation: null });
+}
+
+/** After success the projection keeps the original error beside the Stop receipts. */
+export function savedAcrossCompanyStop(run: Pick<typeof heartbeatRuns.$inferSelect, "status" | "resultJson">) {
+  const prior = run.resultJson?.recoveredExecutionFailure as { errorCode?: string } | undefined;
+  return run.status === "succeeded" && !!prior && isCompanyEmergencyStop({ status: "cancelled",
+    errorCode: prior.errorCode, resultJson: run.resultJson });
 }
 
 export async function readPreservedNativeResultFinalization(db: Db, binding: {
@@ -42,21 +71,23 @@ export async function readPreservedNativeResultFinalization(db: Db, binding: {
 }, lockProof = false): Promise<PreservedNativeResultFinalization | null> {
   const query = db.select({
     issue: { status: issues.status, statusVersion: issues.statusVersion, decisionId: issues.lastStatusDecisionId,
+      conversationAgentId: issues.conversationAgentId,
       assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId },
     run: { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId,
-      issueId: heartbeatRuns.issueId, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
+      issueId: heartbeatRuns.issueId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, createdAt: heartbeatRuns.createdAt,
       identityContextId: heartbeatRuns.activeIdentityContextId, responsibleUserId: heartbeatRuns.responsibleUserId,
       contractSha256: heartbeatRuns.completionContractSha256,
       contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`,
-      resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+      resultJson: sql<Record<string, unknown>>`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.resultJson}
+        else jsonb_build_object('personStop', ${heartbeatRuns.resultJson}->'personStop',
         'nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
         'executionCancellation', ${heartbeatRuns.resultJson}->'executionCancellation',
         'cancellation', ${heartbeatRuns.resultJson}->'cancellation',
         'cancelledByUserId', ${heartbeatRuns.resultJson}->'cancelledByUserId',
         'cancelledByActorType', ${heartbeatRuns.resultJson}->'cancelledByActorType',
         'interruptedByActorType', ${heartbeatRuns.resultJson}->'interruptedByActorType',
-        'reassignmentStopRequested', ${heartbeatRuns.resultJson}->'reassignmentStopRequested')`,
+        'reassignmentStopRequested', ${heartbeatRuns.resultJson}->'reassignmentStopRequested') end`,
       runnerProfileJson: sql<Record<string, unknown>>`jsonb_build_object(
         'nativeWorkspaceSync', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync',
         'remoteWorkspace', ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace',
@@ -99,13 +130,16 @@ export async function readPreservedNativeResultFinalization(db: Db, binding: {
       eq(heartbeatRuns.runtimeMode, "native"), ne(nativeRunFinalizations.phase, "terminal_failure")))
     .orderBy(sql`${issueRecoveryActions.createdAt} desc`).limit(1);
   const [row] = await (lockProof ? query.for("share", { noWait: true }) : query);
-  if (!row || !["failed", "succeeded"].includes(row.run.status) || preservedResultHasStop(row.run.resultJson)
-    || row.issue.assigneeAgentId !== binding.agentId || row.issue.assigneeUserId
+  if (!row) return null;
+  if (row.run.status === "cancelled" ? !stoppedByCompanyOnly(row.run)
+    : !["failed", "succeeded"].includes(row.run.status) || preservedResultHasStop(row.run.resultJson)) return null;
+  if (row.issue.assigneeAgentId !== binding.agentId || row.issue.assigneeUserId
     || ["done", "cancelled"].includes(row.issue.status) || row.issue.executionRunId || row.issue.checkoutRunId
     || row.run.runnerProfileJson.nativeWorkspaceFinalizationOwner || !row.hasRecoveryHistory
-    || row.run.contractSha256 !== row.contract.sha256 || row.result.disposition !== "yielded"
-    || row.result.terminalDisposition !== "yielded" || row.result.terminalState !== "succeeded"
-    || row.result.continuation !== "response_wake") return null;
+    || row.run.contractSha256 !== row.contract.sha256 || row.result.terminalState !== "succeeded"
+    || row.result.terminalDisposition !== row.result.disposition
+    || !(row.result.disposition === "yielded" && row.result.continuation === "response_wake"
+      || row.issue.conversationAgentId === binding.agentId && ["done", "yielded"].includes(row.result.disposition))) return null;
   const recovery = readSystemRecovery(row.evidence), workspace = readWorkspaceRecovery(row.evidence);
   if (recovery?.state !== "complete" || recovery.sourceRunId !== binding.runId || !recovery.preservationOperationIds.length
     || workspace?.status !== "recovered" || workspace.runId !== binding.runId) return null;

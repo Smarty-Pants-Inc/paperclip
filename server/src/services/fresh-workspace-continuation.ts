@@ -1,9 +1,11 @@
 import { NATIVE_TURN_START_REFUSED } from "./native-runtime/native-turn-start-refusal.js";
+import { startCouldNotReadSave } from "./native-runtime/unread-saved-conversation.fork.js";
+import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
 import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
@@ -16,7 +18,8 @@ import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { isBoundIsolatedTaskDirectory } from "./isolated-task-directory.js";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -121,6 +124,13 @@ export function recoveryGenerationSettled(evidence: Record<string, unknown> | nu
   return Boolean(recovery && recovery.sourceRunId === sourceRunId && ["complete", "exhausted"].includes(recovery.state));
 }
 
+export async function savedConversationUntouched(db: Db, companyId: string, issueId: string, sourceRunId: string) {
+  const [row] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
+    eq(nativeRunFinalizations.runId, sourceRunId), sql`${nativeRunFinalizations.failureDetail}->'savedConversationUntouched' = 'true'::jsonb`));
+  return !!row;
+}
+
 /** R2: a Retry that would otherwise start a fresh attempt keeps the task's own
  * local workspace when that is provably safe, so uncommitted files and Git
  * history stay with the task. Admission has already proven that the source
@@ -146,7 +156,9 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   if (!terminalRunStatuses.includes(input.source.status) || !input.source.finishedAt ||
       adapterExecutionControls.has(input.source.id) ||
       (input.source.controllerLeaseExpiresAt && input.source.controllerLeaseExpiresAt > new Date())) return keepFresh("source_not_settled");
-  if (sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson)) return keepFresh("workspace_repair_required");
+  // An unanswered start can keep its conversation only in the task's own folder. Check the save below.
+  if (sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson) &&
+      !await savedConversationUntouched(db, input.companyId, input.issueId, input.source.id)) return keepFresh("workspace_repair_required");
   // Remote storage: Retry continues the task's own workspace at its next epoch, as a
   // person's message does. Preparation keeps the saved root when the sandbox that holds it
   // resumes; otherwise it restores the last committed save into a root on the new sandbox.
@@ -279,6 +291,19 @@ export async function canSelectFreshWorkspace(input: {
   // Saved input can use the automatic fallback only after maintenance settled.
   // A pending export keeps its current attempt; it cannot spawn another agent.
   return ["complete", "exhausted"].includes(system.state) ? wake.id : null;
+}
+
+/** Fork: a start that ended before the task's saved folder was its own: the store or the sandbox provider refused, say. A start records
+ * the folder and marks it dirty in one step, before anything can change it. Without that record nothing of it is in the folder, and
+ * there is nothing to keep apart from it. */
+async function endedBeforeItsFolder(db: Db, source: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const recovery = source.resultJson?.executionRecovery as Record<string, unknown> | undefined, profile = source.runnerProfileJson;
+  if (source.runtimeMode !== "legacy" || recovery?.kind !== "bootstrap" || recovery.providerWorkStarted !== false
+    || profile?.adapterDispatch == null || profile.remoteWorkspace != null || profile.nativeWorkspaceSync != null) return false;
+  const [bound] = await db.select({ metadata: executionWorkspaces.metadata }).from(issues).innerJoin(executionWorkspaces, and(
+    eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, source.companyId), eq(issues.id, issueId)));
+  return Boolean(readRemoteWorkspaceAuthority(bound?.metadata)?.snapshotId);
 }
 
 async function reusableDirectoryAfterPreparationFailure(db: Db, source: typeof heartbeatRuns.$inferSelect, issueId: string) {
@@ -463,9 +488,19 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     )).limit(1);
     if (!source) throw new Error("Fresh retry source changed");
+    // Fork: this run takes the place of the one start after a crash, which was cancelled while it waited. The saved conversation can be
+    // opened in the task's own workspace only, so that is chosen as for a person's message.
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "cancelled" && !source.startedAt && run.contextSnapshot?.requireSameSession === true) {
+      await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)` })
+        .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id), sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`));
+      return null;
+    }
     // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart: the task goes on in its own
-    // workspace, chosen as for a person's message.
-    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" && source.errorCode === NATIVE_TURN_START_REFUSED) {
+    // workspace, chosen as for a person's message. So does a start that ended because its saved folder was missing, or before it had it.
+    // And one that could not read the saved conversation: in the folder it only restored and compared.
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed"
+      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error) || await endedBeforeItsFolder(db, source, issueId)
+        || await startCouldNotReadSave(db, source))) {
       await db.update(agentWakeupRequests).set({
         payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
       }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),
@@ -615,7 +650,8 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
 async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot">,
   issueId: string, person: string | null, readiness: Extract<ContinuationReadiness, { mode: "fresh_isolated_workspace" }>) {
   const pin = run.contextSnapshot?.preTurnRetrySession as { receivingRunId?: string; driverKind?: string } | undefined;
-  if (!person || pin?.receivingRunId !== run.id || pin.driverKind !== "pi_rpc" || run.contextSnapshot?.forceFreshSession || run.contextSnapshot?.requireSameSession ||
+  const pinned = pin?.receivingRunId === run.id && pin.driverKind === "pi_rpc" && !run.contextSnapshot?.forceFreshSession;
+  if (!person || run.contextSnapshot?.requireSameSession ||
       run.contextSnapshot?.previousRunId !== readiness.sourceRunId || readiness.retainedSourceIds.length !== 1) return null;
   const { companyId, agentId } = run, runId = readiness.sourceRunId;
   return db.transaction(async tx => {
@@ -630,10 +666,13 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
     const { preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } = await import("./native-runtime/pre-turn-session.js");
     const binding = { companyId, issueId, agentId, runId };
     const source = await preTurnFailure(tx, binding);
-    if (!source || source.person !== person || !("retiredLeases" in source) || source.retiredLeases.length !== 1 ||
+    // Fork: another person's message begins a conversation of its own. The folder is the task's all the same: every proof
+    // about the folder counts for it, and none about the conversation.
+    const anotherPerson = source !== null && source.person !== person;
+    if (!source || (!anotherPerson && !pinned) || !("retiredLeases" in source) || source.retiredLeases.length !== 1 ||
         source.retiredLeases[0]!.id !== readiness.retainedSourceIds[0]) return null;
     const writer = await preTurnRetrySession(tx, binding, true);
-    if (!writer || !samePreTurnWriter(pin, writer)) return null;
+    if (!anotherPerson && (!writer || !samePreTurnWriter(pin, writer))) return null;
     const [action] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${runId} and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`));
@@ -642,14 +681,15 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
     const released = await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, runId,
       workspaceId: task.executionWorkspaceId, retiredAttachmentOnly: true });
     if (!released?.authority.location || !released.authority.snapshotId) return null;
-    const spentSignIn = source.detail?.piSignInWait === "await_remote_stop" && await repeatedSignInMiss(tx, binding, writer, run.id);
+    // Fork: a box that no Runner answered from at two starts is not taken again, whoever writes next.
+    const spentSignIn = source.detail?.piSignInWait === "await_remote_stop" && (!writer || await repeatedSignInMiss(tx, binding, writer, run.id));
     if (!spentSignIn && source.detail?.piSignInWait === "await_remote_stop") {
       const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
       await settleRecoveredWorkspaceRestoreHolds(tx as unknown as Db, { ...binding, actionId: action.id },
         { ...released.authority.location, snapshotId: released.authority.snapshotId });
     }
     return { mode: "reuse_issue_workspace" as const, retryIntentId: wake.id, sourceRunId: runId,
-      workspaceId: released.workspace.id, cwd: released.workspace.cwd, spentSignIn };
+      workspaceId: released.workspace.id, cwd: released.workspace.cwd, spentSignIn, anotherPerson };
   });
 }
 
@@ -706,6 +746,34 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
   });
 }
 
+/** Fork: another person's message never goes on in a new folder in silence. Once for each run. */
+async function sayNewFolder(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId">, issueId: string,
+  person: string | null, { sourceRunId }: { sourceRunId: string }) {
+  const { companyId } = run;
+  const [source] = await db.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceRunId)));
+  if (!source || !person || source.person === person) return;
+  const { issueService } = await import("./issues.js");
+  await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    const [said] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+      eq(issueComments.issueId, issueId), sql`${issueComments.metadata}->>'kind' = ${UNRECOVERED_FILES_NOTICE_KIND}
+        and ${issueComments.metadata}->>'successorRunId' = ${run.id}`)).limit(1);
+    if (said) return;
+    const body = "This message continues the task in a new folder. An earlier start failed, and it could not be proven that the task's folder "
+      + "is unchanged since. Files that exist only in that folder are not here. Comments, documents, attachments and pushed commits are.";
+    await issueService(tx as unknown as Db).addComment(issueId, body, {}, {
+      authorType: "system",
+      presentation: { ...systemNoticePresentation({ tone: "warning", title: "The task continues in a new folder" }), detailsDefaultOpen: true },
+      metadata: { version: 1, kind: UNRECOVERED_FILES_NOTICE_KIND, sourceRunId, successorRunId: run.id,
+        sections: [{ title: "Recovery", rows: [
+          { type: "run_link", label: "Stopped run", runId: sourceRunId, title: "Earlier work" },
+          { type: "run_link", label: "Continuing run", runId: run.id, title: "New folder" },
+        ] }] },
+    }, tx);
+  });
+}
+
 /** A running retry can retain its previous checkout after verifying a committed fresh fallback. */
 export async function verifyRetryWorkspace(
   db: Db,
@@ -717,11 +785,14 @@ export async function verifyRetryWorkspace(
   options?: {
     selectCandidate?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
   },
-): Promise<ContinuationReadiness & { spentSignIn?: boolean }> {
+): Promise<ContinuationReadiness & { spentSignIn?: boolean; anotherPerson?: boolean }> {
   if (readiness.mode !== "fresh_isolated_workspace") return readiness;
   const resumed = await retainedOpening(db, run, issueId, responsibleUserId, readiness);
   if (resumed) return resumed;
-  if (run.contextSnapshot?.taskRetryRequestId !== readiness.retryIntentId) return readiness;
+  if (run.contextSnapshot?.taskRetryRequestId !== readiness.retryIntentId) {
+    await sayNewFolder(db, run, issueId, responsibleUserId, readiness);
+    return readiness;
+  }
   const [source] = await db.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
     eq(heartbeatRuns.id, readiness.sourceRunId),

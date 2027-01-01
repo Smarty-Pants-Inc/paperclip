@@ -30,7 +30,7 @@ export function grantsFromDefaults(
     // A scope this loop cannot read would be stored as no scope, i.e. every member: drop the grant instead.
     // Invitation defaults never carry inbox:read (see stripInboxReadFromDefaults): a person with permission
     // management grants it one agent at a time.
-    if (record.permissionKey === INBOX_READ_PERMISSION) continue;
+    if (record.permissionKey === INBOX_READ_PERMISSION || record.permissionKey === "run_slots:manage") continue;
     result.push({
       permissionKey: record.permissionKey as (typeof PERMISSION_KEYS)[number],
       scope:

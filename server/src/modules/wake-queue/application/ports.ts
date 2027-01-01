@@ -158,6 +158,8 @@ export interface WakeQueueTransaction {
   handedBackInputRefusal?(input: {
     companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
   }): Promise<string | null>;
+  /** Fork: the provider refused the task's last turn and this start is not a person's. It stays saved, not promoted. */
+  waitsForPerson?(candidate: DeferredWakeCandidate): Promise<boolean>;
   /**
    * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
    * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
@@ -166,6 +168,8 @@ export interface WakeQueueTransaction {
   recheckSavedStoppedInput?(input: {
     companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
   }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
+  /** Fork: a model refused the text of this run, and that holds a review for a person. */
+  isHeldAfterRefusedReview?(input: { companyId: string; issueId: string; runId: string }): Promise<boolean>;
   /** Fork: why a saved text turn must not start (task-text-turn.fork.ts), or null while it is owed. */
   spentTaskTextTurn?(input: { companyId: string; issueId: string; agentId: string }): Promise<string | null>;
   getPauseHoldFacts(input: {
@@ -201,7 +205,8 @@ export interface WakeQueueTransaction {
     issueId: string;
     finishingRunId: string;
     commentIds: string[];
-  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean }>;
+    systemWakeId?: string;
+  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean; agentResumeIds?: string[] }>;
   /** Proves all candidate comments only report completed child work in the finishing parent's own run. */
   isCompletedDelegationMention(input: {
     companyId: string;
@@ -301,7 +306,7 @@ export interface WakeQueueTransaction {
  */
 export interface IssueLockWriter {
   withIssueExecutionLock(
-    input: { companyId: string; runId: string; now: Date; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string },
+    input: { companyId: string; runId: string; now: Date; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string; steeredWakesReleased?: boolean },
     fn: (
       locked: LockedIssueExecution,
       ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
@@ -443,6 +448,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** An agent's follow-up cannot take over a person's or a channel's turn. */
+      agentResume?: boolean;
       /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
       onePersonAuthorId?: string;
     },

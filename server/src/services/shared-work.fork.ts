@@ -1,0 +1,44 @@
+import { logger } from "../middleware/logger.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { DELIVERY_QUEUES as q, type DeliveryQueue } from "./delivery-work-notifications.js";
+import { readRunControllerReadiness, subscribeRunControllerReadiness, RUN_START_HANDOVER_RENEW_MS } from "./run-start-handover.js";
+import { readTaskDrain } from "./task-admission.js";
+
+// Fork: only queues reconstructible from committed rows, never an execution or timer owner.
+const shared = new Set<DeliveryQueue>([
+  q.externalConversationSettlement, q.nativeRecoveryNotices, q.nativeRunProjection,
+  q.nativeStatusReassessment, q.nativeReviewResponse, q.nativePendingEffects,
+  q.automaticCompletionReviews, q.obsoletePolicyReviews, q.instructionCommit, q.providerLimitResume,
+]);
+let count: number | undefined;
+function carriers() {
+  const value = process.env.PAPERCLIP_SERVER_SHARED_WORK;
+  if (value === undefined) return 0;
+  if (crossProcessWorkEnabled() && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0) return Number(value);
+  logger.warn("Ignoring PAPERCLIP_SERVER_SHARED_WORK");
+  return 0;
+}
+
+export function watchSharedWork(queue: DeliveryQueue, change: (active: boolean) => void) {
+  if (!shared.has(queue)) return;
+  const limit = count ??= carriers();
+  if (!limit) return;
+  let active: boolean | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+  function update(stable = false) {
+    const { self, peers } = readRunControllerReadiness();
+    // Before the first lease there is no evidence anyone else will serve.
+    const next = self ? peers.filter(p => p.epoch < self.epoch || p.epoch === self.epoch && p.bootId < self.bootId).length < limit
+      : active === undefined && !readTaskDrain(new Date());
+    // Take over immediately. Give a returning older peer one renewal before yielding.
+    if (active && self && !next && !stable) {
+      timer ??= setTimeout(() => update(true), RUN_START_HANDOVER_RENEW_MS + 250).unref();
+      return;
+    }
+    clearTimeout(timer);
+    timer = undefined;
+    if (active !== next) change(active = next);
+  }
+  update();
+  const unsubscribe = subscribeRunControllerReadiness(update);
+  return () => { clearTimeout(timer); unsubscribe(); };
+}

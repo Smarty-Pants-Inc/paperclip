@@ -2,7 +2,7 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, type Db } from "@paperclipai/db";
 import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
@@ -909,11 +909,14 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     // collection/cleanup operations in Postgres, without holding row locks over I/O.
     // Test instrumentation only (disarmed in production): restart chaos fails the Nth attempt with the lock's own conflict.
     crashPoint("agent_directory.operation_lock.before_acquire", { fail: () => new AgentDirectoryOperationBusyError() });
+    // Fork: read only, as in native-workspace-finalization-ownership.ts: it only keeps the advisory lock, and must not
+    // hold the lease row of the run whose server call it's opened in.
     return withSingleAdvisoryLock(
       db,
       `agent-directory:${row.companyId}:${row.agentId}`,
       {
         tryOnly: true,
+        readOnly: true,
         onBusy: () => {
           throw new AgentDirectoryOperationBusyError();
         },

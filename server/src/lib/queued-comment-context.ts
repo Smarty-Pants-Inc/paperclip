@@ -1,8 +1,16 @@
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** Fork: why a message waits while the server still owes the task a start after a crash (native-runtime/crash-start-owed.fork.ts). */
+export const CRASH_START_WAIT = "crash_continuation_pending";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
+/** Fork: marks a request that came along with its task from a former holder: whose words it carries. They get a turn of their own, on that
+ * person's access: no other start takes them in, and they join none. */
+export const HANDED_ON_FOR = "handedOnFor";
+/** Cancellation reasons that still carry a person's words, not discarded input. */
+export const KEPT_FOR_NEXT_HOLDER = "The task was handed on before this start began. What a person had written waits for the next agent.";
+export const NOT_ON_THEIR_ACCESS = "The new holder can't work on this person's access: they are no longer a member, or a key of theirs is missing. Their words stay on the task.";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

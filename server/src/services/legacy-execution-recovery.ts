@@ -39,6 +39,7 @@ import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
 import { isReplacedPreparation } from "./server-replacement-interruption.js";
+import { PRE_DISPATCH_SUPPRESSED_REPAIR_CODE } from "./task-retry-eligibility.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
@@ -124,10 +125,21 @@ export function legacyExecutionNeedsReconciliation(
   if (normalizeMaxTurnStopReason(run.resultJson?.stopReason) ?? normalizeMaxTurnStopReason(run.errorCode)) return false;
   const evidence = run.resultJson?.executionRecovery as
     Record<string, unknown> | undefined;
+  const stop = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
   if (run.status === "cancelled" && evidence?.kind === "interrupted"
       && evidence.providerStopped === true && evidence.sessionPreserved === true
-      && evidence.actionOutcomes === "settled"
-      && (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state === "acknowledged") return false;
+      && evidence.actionOutcomes === "settled" && stop?.state === "acknowledged") return false;
+  // The hand-over asks for a new assignment, not a replay. The caller supplies
+  // the intent before stopping the process; only its acknowledgement proves it stopped.
+  if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "issue_reassigned"
+      && run.resultJson?.reassignmentStopConfirmed === true && stop?.state === "acknowledged" && stop.forced !== true
+      // A person who presses Stop while the hand-over waits for the process keeps the task held.
+      && run.resultJson.cancelledByActorType == null && run.resultJson.cancelledByUserId == null && run.resultJson.personStop == null
+      && evidence === undefined && !hasWorkspaceRestoreFailure(run.resultJson) && !run.resultJson.workspaceRestoreRecovery
+      && run.resultJson.acpToolInventoryComplete !== false && (run.resultJson.acpPendingToolCount ?? 0) === 0) {
+    const cancellation = readRunCancellation(run.resultJson);
+    if (cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system") return false;
+  }
   // Waiting for a subscription or workspace precedes provider execution. It is
   // a resource wait, not a failed provider attempt or permission to replay work.
   if (isPreDispatchResourceWait(run)) return false;
@@ -147,6 +159,9 @@ export function legacyExecutionNeedsReconciliation(
   // provider action happened, so there is nothing to reconcile. Its
   // continuation is bounded by the server-restart lane, not the failure count.
   if (isReplacedPreparation({ ...run, controllerBootId: run.controllerBootId ?? null })) return false;
+  // Fork: the server took its own repair run back before it handed it to the agent, because something else already waits
+  // for the task. What waits must start now; nothing of the repair ever ran.
+  if (run.status === "cancelled" && run.errorCode === PRE_DISPATCH_SUPPRESSED_REPAIR_CODE) return false;
   // The process ran to its end and exited with an error code: nothing is left
   // in flight to reconcile. The run simply failed; the person's Retry runs it again.
   if (isUnclassifiedExitFailure(run)) return false;
@@ -281,13 +296,14 @@ export async function terminalizeLegacyExecution(input: {
     if (issueId) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: current.companyId, issueId });
     await notifyInstructionCollection(tx, { companyId: current.companyId, runId: current.id });
     await notifyExecutionRunWork(tx, { companyId: current.companyId, runId: current.id });
+    const updatedStatus = input.recordRestoreFailureOnly ? current.status : status;
     let [updated] = await tx
       .update(heartbeatRuns)
       .set({
-        status: input.recordRestoreFailureOnly ? current.status : status,
+        status: updatedStatus,
         ...patch,
-        ...(status === "failed" && patch?.resultJson !== undefined ? {
-          resultJson: preservePersonStopResultSql(sql`${JSON.stringify(patch.resultJson)}::jsonb`),
+        ...(patch?.resultJson !== undefined ? {
+          resultJson: preservePersonStopResultSql(updatedStatus, sql`${JSON.stringify(patch.resultJson)}::jsonb`),
         } : {}),
         executionStatusDeliveryId: input.recordRestoreFailureOnly || current.status !== status || Object.keys(patch ?? {}).length > 0
           ? randomUUID() : current.executionStatusDeliveryId,

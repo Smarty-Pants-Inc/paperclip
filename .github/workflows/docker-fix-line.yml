@@ -1,9 +1,9 @@
 name: Docker fix-line
 
 on:
-  # Images are built by hand only, for a named candidate or a dated test, never
-  # at every landing: each build stores another image. Dispatch only works for a
-  # workflow file on the default branch, so this file lives there too.
+  push:
+    branches: [daily]
+  # Dispatch also requires this workflow on the default branch.
   workflow_dispatch:
     inputs:
       ref:
@@ -12,43 +12,169 @@ on:
         required: true
 
 jobs:
+  # Resolve a manual ref once, before locking the tag. A push already supplies
+  # the exact commit: never resolve the moving branch in a queued run.
+  resolve:
+    if: >-
+      github.repository == 'Smarty-Pants-Inc/paperclip' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/daily' && !github.event.deleted))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Checkout manual ref
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve source commit
+        id: source
+        env:
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          sha="$AFTER"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then sha="$(git rev-parse HEAD)"; fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve a full commit SHA."; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build-and-push:
-    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch'
+    needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Each dispatch keeps its own group.
+    # Different commits build independently. Serialize all writers of the
+    # same tag (including manual refs) from lookup through verification.
     concurrency:
-      group: docker-fix-line-dispatch-${{ github.run_id }}
+      group: docker-fix-line-${{ needs.resolve.outputs.sha }}
+      queue: max
       cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
       packages: write
+    env:
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      STORE: ${{ vars.FIX_LINE_IMAGE_STORE || 'ecr' }}
     steps:
-      - name: Checkout event commit
+      - name: Configure AWS credentials
+        if: env.STORE == 'ecr'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.FIX_LINE_ECR_ROLE_ARN }}
+          aws-region: ${{ vars.FIX_LINE_ECR_REGION }}
+
+      - name: Login to private Amazon ECR
+        id: ecr-login
+        if: env.STORE == 'ecr'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Log in to the GitHub container registry
+        id: ghcr-login
+        # Optional only when the image and fallback cache are on ECR.
+        continue-on-error: ${{ env.STORE == 'ecr' }}
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select image and check package visibility
+        id: registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOGIN: ${{ steps.ghcr-login.outcome }}
+          ECR_REGISTRY: ${{ vars.FIX_LINE_ECR_REGISTRY }}
+          ECR_LOGIN: ${{ steps.ecr-login.outputs.registry }}
+          GHCR: ghcr.io
+        run: |
+          set -euo pipefail
+          # Both packages must already exist before use. Never bootstrap
+          # a package with a push whose visibility we cannot yet verify.
+          package_is_private() {
+            local response status
+            response="$(gh api --include "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$1" 2>/dev/null)" || return 1
+            status="$(printf '%s\n' "$response" | awk 'NR == 1 {print $2}')"
+            [[ "$status" == 200 ]] || return 1
+            printf '%s\n' "$response" | awk 'body { print } /^\r?$/ { body = 1 }' |
+              jq -se 'length == 1 and .[0].visibility == "private"' >/dev/null
+          }
+
+          ghcr="$GHCR/${GITHUB_REPOSITORY_OWNER,,}"
+          case "$STORE" in
+            ecr)
+              [[ -n "$ECR_REGISTRY" && "$ECR_REGISTRY" == "$ECR_LOGIN" ]] || {
+                echo "::error::Configured registry does not match the ECR login."
+                exit 1
+              }
+              image="$ECR_REGISTRY/paperclip-v2"
+              ;;
+            ghcr)
+              [[ "$LOGIN" == success ]] || { echo "::error::GitHub registry login failed."; exit 1; }
+              package_is_private paperclip-v2 || {
+                echo "::error::Image package paperclip-v2 is not private or could not be read."
+                exit 1
+              }
+              image="$ghcr/paperclip-v2"
+              ;;
+            *) echo "::error::FIX_LINE_IMAGE_STORE must be ecr or ghcr."; exit 1 ;;
+          esac
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          package=paperclip-fix-line-buildcache
+          if [[ "$LOGIN" == success ]] && package_is_private "$package"; then
+            echo "cache=$ghcr/$package" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check for the full-SHA tag
+        id: lookup
+        env:
+          IMAGE: ${{ steps.registry.outputs.image }}
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:$SOURCE_SHA"
+          # --format can resolve the tag twice and report a later 404 as a
+          # miss even after a hit. Resolve once and hash the exact manifest
+          # bytes. A later lookup can fail verification, never enable a push.
+          manifest="$(mktemp)"
+          trap 'rm -f "$manifest"' EXIT
+          if error="$(docker buildx imagetools inspect --raw "$tag" 2>&1 > "$manifest")"; then
+            checksum="$(sha256sum < "$manifest")"
+            echo "digest=sha256:${checksum%% *}" >> "$GITHUB_OUTPUT"
+            echo "::notice::$tag already exists; verifying without rebuilding."
+            echo "Image already exists; no build or push." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ ! -s "$manifest" && "$error" == "ERROR: $tag: not found" ]]; then
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not inspect the full-SHA tag; refusing to publish."
+            exit 1
+          fi
+
+      - name: Checkout resolved commit
+        if: steps.lookup.outputs.missing == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 2
           persist-credentials: false
 
-      # The full SHA of what was checked out: the resolved dispatch ref.
-      # Everything below tags and labels with it.
-      - name: Resolve source commit
-        id: source
+      - name: Verify checkout
+        id: checkout-sha
+        if: steps.lookup.outputs.missing == 'true'
         run: |
-          set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve a full commit SHA."; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || { echo "::error::Wrong checkout."; exit 1; }
 
-      # Only a build of the current fix-line tip refreshes the shared cache, as
-      # the landing build did; a branch or older commit never writes it.
+      # Daily builds only import the shared cache. A manual build of the
+      # current fix-line tip remains its sole writer.
       - name: Check for the fix-line tip
         id: tip
+        if: github.event_name == 'workflow_dispatch' && steps.lookup.outputs.missing == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           tip="$(gh api "repos/${GITHUB_REPOSITORY}/branches/fix-line" --jq .commit.sha)" || tip=
@@ -56,9 +182,11 @@ jobs:
 
       - name: Compute tool cache epoch
         id: tools-epoch
+        if: steps.lookup.outputs.missing == 'true'
         run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
       - name: Free runner disk
+        if: steps.lookup.outputs.missing == 'true'
         run: |
           set -euo pipefail
           # The full cold build is estimated at 86.5 GiB. Keep headroom for
@@ -102,88 +230,36 @@ jobs:
             echo '::warning::Docker disk still has less than the 96 GiB cleanup target; the build may run out of space.'
           fi
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ vars.FIX_LINE_ECR_ROLE_ARN }}
-          aws-region: ${{ vars.FIX_LINE_ECR_REGION }}
-
-      - name: Login to private Amazon ECR
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
-
-      # The build cache holds the whole image, so it lives in a PRIVATE GitHub
-      # container package. A GitHub-hosted runner reads it without AWS data-out
-      # charges; reading the ECR cache pulled ~7.8 GB out of AWS per build. The
-      # cache is used only once the package reads back private. Until it holds a
-      # cache, the build reads ECR once and writes the GitHub cache (seed). If
-      # privacy cannot be shown, the build keeps the ECR cache as before.
-      - name: Log in to the GitHub container registry
-        id: ghcr-login
-        # Optional: if it fails, the next step keeps the ECR cache.
-        continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Choose the build cache
         id: cache
+        if: steps.lookup.outputs.missing == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ECR_CACHE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
-          PACKAGE: paperclip-fix-line-buildcache
-          LOGIN: ${{ steps.ghcr-login.outcome }}
+          IMAGE: ${{ steps.registry.outputs.image }}
+          PRIVATE_CACHE: ${{ steps.registry.outputs.cache }}
         run: |
-          # This step never stops the image build: every path ends in a cache
-          # choice, and any GitHub registry problem keeps the ECR cache.
-          set -uo pipefail
-          ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$PACKAGE"
-          from="$ECR_CACHE"; to="$ECR_CACHE"; seen=unchecked
-          # Prints private, public or internal (HTTP 200), absent (HTTP 404) or
-          # unreadable-<status>. An error body is never taken for a visibility.
-          package_visibility() {
-            local response status
-            response="$(gh api --include "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$PACKAGE" 2>/dev/null)"
-            status="$(printf '%s\n' "$response" | head -n 1 | awk '{print $2}')"
-            case "$status" in
-              200) printf '%s\n' "$response" | awk 'body { print } /^\r?$/ { body = 1 }' | jq -r '.visibility // "unreadable-200"' 2>/dev/null || echo unreadable-200 ;;
-              404) echo absent ;;
-              *) echo "unreadable-${status:-none}" ;;
-            esac
-          }
-          if [[ "$LOGIN" != success ]]; then
-            seen=login-failed
-          else
-            seen="$(package_visibility)"
-            if [[ "$seen" == absent ]]; then
-              # First use: create the package with a one-file image, so its
-              # visibility reads back before any cache layer is written to it.
-              probe="$(mktemp -d)"
-              echo 'visibility probe' > "$probe/probe"
-              printf 'FROM scratch\nCOPY probe /probe\nLABEL org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" > "$probe/Dockerfile"
-              if docker build -q -t "$ghcr:visibility-probe" "$probe" >/dev/null && docker push -q "$ghcr:visibility-probe" >/dev/null; then
-                seen="$(package_visibility)"
-              else
-                seen=probe-failed
-              fi
-            fi
-          fi
-          if [[ "$seen" == private ]]; then
-            if docker buildx imagetools inspect "$ghcr:buildcache" >/dev/null 2>&1; then
-              from="$ghcr"; to="$ghcr"
+          set -euo pipefail
+          if [[ "$STORE" == ghcr ]]; then
+            # No AWS access, even for a cold cache.
+            [[ -n "$PRIVATE_CACHE" ]] || { echo "::error::Cannot verify private build cache."; exit 1; }
+            from="$PRIVATE_CACHE"; to="$PRIVATE_CACHE"
+          elif [[ -n "$PRIVATE_CACHE" ]]; then
+            to="$PRIVATE_CACHE"
+            if docker buildx imagetools inspect "$PRIVATE_CACHE:buildcache" >/dev/null 2>&1; then
+              from="$PRIVATE_CACHE"
             else
-              echo "::notice::Seeding the private GitHub build cache from ECR once."
-              to="$ghcr"
+              echo "::notice::Seeding the private GitHub build cache from ECR."
+              from="$IMAGE"
             fi
           else
-            echo "::warning::Build cache package $PACKAGE reads '$seen', not private; keeping the ECR cache."
+            echo "::warning::Cannot verify private GitHub build cache; keeping the ECR cache."
+            from="$IMAGE"; to="$IMAGE"
           fi
           printf 'from=%s\nto=%s\n' "$from" "$to" >> "$GITHUB_OUTPUT"
-          printf 'Build cache: read %s, write %s (package %s)\n' "$from" "$to" "$seen"
+          printf 'Build cache: read %s, export target %s\n' "$from" "$to"
 
       - name: Set up Docker Buildx
         id: builder
+        if: steps.lookup.outputs.missing == 'true'
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
         with:
           # The BuildKit image itself is pulled by the Docker daemon, outside the
@@ -237,6 +313,7 @@ jobs:
 
       - name: Build and push
         id: build
+        if: steps.lookup.outputs.missing == 'true'
         uses: *build-action
         with:
           builder: *build-instance
@@ -244,21 +321,21 @@ jobs:
           target: &build-target production
           platforms: *build-platforms
           build-args: &build-args |
-            PAPERCLIP_BUILD_COMMIT=${{ steps.source.outputs.sha }}
+            PAPERCLIP_BUILD_COMMIT=${{ env.SOURCE_SHA }}
             CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
           push: true
-          tags: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2:${{ steps.source.outputs.sha }}
+          tags: ${{ steps.registry.outputs.image }}:${{ env.SOURCE_SHA }}
           labels: &build-labels |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
           cache-from: *cache-import
 
       - name: Verify and report published image
+        id: verify
         shell: bash
         env:
-          IMAGE: ${{ vars.FIX_LINE_ECR_REGISTRY }}/paperclip-v2
-          DIGEST: ${{ steps.build.outputs.digest }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          IMAGE: ${{ steps.registry.outputs.image }}
+          DIGEST: ${{ steps.lookup.outputs.digest || steps.build.outputs.digest }}
         run: |
           set -euo pipefail
 
@@ -267,9 +344,9 @@ jobs:
             exit 1
           }
 
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Build digest is missing or invalid.'
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Expected digest is missing or invalid.'
           published_digest="$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$IMAGE:$SOURCE_SHA")" || fail 'Could not inspect the full-SHA tag.'
-          [[ "$published_digest" == "$DIGEST" ]] || fail 'Full-SHA tag does not match the build digest.'
+          [[ "$published_digest" == "$DIGEST" ]] || fail 'Full-SHA tag does not match the expected digest.'
 
           printf 'Commit: `%s`\n\nVerified image: `%s@%s`\n' "$SOURCE_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
           printf '::notice title=Fix-line image verified::%s %s\n' "$SOURCE_SHA" "$DIGEST"

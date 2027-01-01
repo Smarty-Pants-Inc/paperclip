@@ -149,6 +149,8 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
+  /** Looks only: in a chat with an owner, the owner wrote it, whoever looks. Unset: isCurrentUser decides. Rights stay with isCurrentUser. */
+  ownSide?: boolean;
   actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
@@ -227,7 +229,8 @@ export interface TaskChatWorkHistory {
    * ends it (absent on the last span). Only set when the run's compactions divide this work.
    */
   spans?: Array<{ label?: string; divider?: TaskChatMarkerItem }>;
-  inspect: () => void;
+  runId: string;
+  inspect: (runId: string) => void;
   message?: string;
   /** The run wrote no answer (it yielded to a card): its work opens from the disclosure on its own. */
   withoutAnswer?: boolean;

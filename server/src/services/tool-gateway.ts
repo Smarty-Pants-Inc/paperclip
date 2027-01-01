@@ -1,4 +1,5 @@
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
+import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { textAsUuid } from "../database-id-filter.js";
 import { failedToolCallDecision } from "./tool-call-refusals.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
@@ -75,6 +76,7 @@ import { isBrowserUseConnection } from "./browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee-connection.js";
 import { HttpError } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
+import { sessionReadableTasks } from "./session-tasks.fork.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
@@ -699,7 +701,11 @@ type RunCatalogCandidate = { id: string; connectionId: string; toolName: string 
 type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
+  | { runTarget: RunToolBinding & {
+      ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void;
+      /** A background read cannot initiate an approval on the person's behalf. */
+      allowOnly?: true;
+    }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -5502,6 +5508,7 @@ export function createToolGatewayService(
           and(
             eq(issues.companyId, session.companyId),
             eq(issues.assigneeAgentId, session.agentId),
+            await sessionReadableTasks(db, session), // Fork: as the task's own page.
           ),
         )
         .orderBy(desc(issues.updatedAt))
@@ -5541,7 +5548,7 @@ export function createToolGatewayService(
         })
         .from(issues)
         .where(
-          and(eq(issues.companyId, session.companyId), eq(issues.id, issueId)),
+          and(eq(issues.companyId, session.companyId), eq(issues.id, issueId), await sessionReadableTasks(db, session)), // Fork: the same.
         )
         .limit(1);
       if (!issue) {
@@ -7906,6 +7913,27 @@ export function createToolGatewayService(
           catch { throw new ToolGatewayHttpError(502, "Cognee Cloud returned invalid JSON.", "cognee_api_error"); }
         },
       });
+    }
+    const trustedRuntimeHost =
+      options.trustedLocalStdioRuntimeHost ??
+      process.env.PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ??
+      process.env.PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST ??
+      null;
+    if (
+      (options.deploymentMode === "authenticated" &&
+        options.deploymentExposure === "public" &&
+        !trustedRuntimeHost) ||
+      (await hostProcessesRestricted())
+    ) {
+      throw new ToolGatewayHttpError(
+        403,
+        "Local stdio MCP connections are not allowed in this deployment",
+        "local_stdio_host_disallowed",
+        {
+          connectionId: input.connection.id,
+          templateId: input.template.templateId,
+        },
+      );
     }
     if (!input.template.command) {
       throw new ToolGatewayHttpError(
@@ -16484,7 +16512,8 @@ export function createToolGatewayService(
       const previous = readKey ? await policyService.findInvocationByKey(session.companyId, readKey) : null;
       const completedRead = previous?.status === "succeeded" && matchesRequest(previous) ? previous : null;
       if (!input.approvedActionRequestId) {
-        const replay = await replayMatchingAgentAction({
+        // Prior approval of an agent call is not permission for an automatic read.
+        const replay = input.runTarget?.allowOnly ? null : await replayMatchingAgentAction({
           runDigest,
           idempotencyKey: input.idempotencyKey,
           session,
@@ -16937,6 +16966,12 @@ export function createToolGatewayService(
             reasonCode: "github_repo_outside_app_installations",
             explanation: unreachableGitHubTarget.message,
           };
+        }
+        // Discovery includes ask-first tools. Use the actual invocation decision, before recording
+        // an awaiting-approval invocation or creating the question, even if policy just changed.
+        if (input.runTarget?.allowOnly && accessDecision.decision === "require_approval") {
+          await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
+          throw new ToolGatewayHttpError(403, accessDecision.explanation, accessDecision.reasonCode);
         }
         if (input.serverRead && accessDecision.decision === "require_approval") {
           // A server read on the run's behalf never asks anyone: it is refused, recorded as refused, with no request.

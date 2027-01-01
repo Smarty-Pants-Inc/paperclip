@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import postgresJs from "postgres";
+import { openTransactions, runAfterCommitCallback, type OpenTransaction } from "./after-transaction-commit.js";
 import { connectPostgres as postgres } from "./postgres-connection.js";
 import { resolveProcessDatabasePoolBudget, resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
@@ -10,6 +11,8 @@ import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
 import { drizzleWithLazyTransactionQueries } from "./lazy-transaction-queries.js";
 import * as schema from "./schema/index.js";
+
+export { afterTransactionCommit } from "./after-transaction-commit.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
 const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
@@ -378,8 +381,6 @@ export type DedicatedDbConnectionStats = { limit: number; inUse: number; peakInU
 const dedicatedConnectionSets = new WeakMap<object, DedicatedConnectionSet>();
 type DedicatedConnectionHold = { set: DedicatedConnectionSet; active: boolean };
 const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnectionHold[]>();
-type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
-const openTransactions = new AsyncLocalStorage<OpenTransaction>();
 
 function dedicatedConnectionSet(create: DedicatedConnectionSet["create"], resolved: DatabaseClientOptions): DedicatedConnectionSet {
   const limit = resolved.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
@@ -429,16 +430,6 @@ async function admitDedicatedConnection(set: DedicatedConnectionSet, nested: boo
     set.waiters.push(waiter);
     set.stats.waiting = set.waiters.length;
   });
-}
-
-export function afterTransactionCommit(callback: () => void): void {
-  const open = openTransactions.getStore();
-  if (open?.active) open.afterCommit.push(callback);
-  else runAfterCommitCallback(callback);
-}
-
-function runAfterCommitCallback(callback: () => void) {
-  try { callback(); } catch (error) { void error; }
 }
 
 type TransactionRunner = { transaction: (...args: unknown[]) => Promise<unknown> };
@@ -1130,10 +1121,12 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0601_human_assignment_wake_index.sql",
   "0606_onepassword_pointer_index.sql",
   "0612_company_retry_of_index.sql",
+  "0615_github_response_indexes.sql",
   "0632_narrow_jasper_sitwell.sql",
   "0633_busy_stephen_strange.sql",
   "0634_tan_loners.sql",
   "0635_messy_celestials.sql",
+  "0652_response_reservation_transactions.sql",
 ]);
 
 async function applyPendingMigrationsManually(

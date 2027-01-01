@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { agentDirectionCommentIds } from "./agent-direction.fork.js";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
@@ -20,17 +21,26 @@ export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
 export async function undeliveredLegacyUserCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], authorUserId?: string,
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds,
-    authorUserId ? and(signedInAuthorSql(), eq(issueComments.authorUserId, authorUserId))! : signedInAuthorSql());
+  if (authorUserId) {
+    return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, and(signedInAuthorSql(), eq(issueComments.authorUserId, authorUserId))!);
+  }
+  // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is.
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(),
+    others => agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }));
 }
 
 export async function undeliveredPersonCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, sql`(${signedInAuthorSql()}
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, personAuthorSql(companyId, issueId));
+}
+
+/** A person wrote the comment: signed in, or from a chat channel without an account of theirs here. */
+export function personAuthorSql(companyId: string, issueId: string) {
+  return sql`(${signedInAuthorSql()}
     or (${issueComments.authorType} = 'system' and exists (select 1 from chat_actions inbound
       where inbound.company_id = ${companyId} and inbound.kind = 'inbound_wakeup'
-        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`);
+        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`;
 }
 
 function signedInAuthorSql() {
@@ -38,7 +48,7 @@ function signedInAuthorSql() {
 }
 
 async function undeliveredCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL,
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], author: SQL, alsoOwed?: (ids: string[]) => Promise<string[]>,
 ): Promise<string[]> {
   if (!commentIds.length) return [];
   const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -48,9 +58,11 @@ async function undeliveredCommentIds(
     sql`nullif(trim(${issueComments.body}), '') is not null`,
   ));
   const valid = new Set(comments.map(comment => comment.id));
+  const others = alsoOwed ? commentIds.filter(id => !valid.has(id)) : [];
+  if (others.length) for (const id of await alsoOwed!(others)) valid.add(id);
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
-  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown; givenBack: Record<string, unknown> | null }>(sql`
     with candidate_runs as materialized (
       select
         id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
@@ -67,7 +79,8 @@ async function undeliveredCommentIds(
     )
     select
       ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
-      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds",
+      ${heartbeatRuns.resultJson}->'steeredWakeReleases' as "givenBack"
     from candidate_runs as heartbeat_runs
     where ${heartbeatRuns.companyId} = ${companyId}::uuid
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
@@ -78,6 +91,8 @@ async function undeliveredCommentIds(
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
       and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+      -- Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
+      and not coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)
       -- A run a manual Pause stopped before provider work sent no prompt: its input waits on the
       -- Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
       -- receipt by its identity, not its wait reason: a later admission may rewrite the reason.
@@ -88,9 +103,9 @@ async function undeliveredCommentIds(
           and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
   `);
   for (const row of previous) {
-    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
-    if (Array.isArray(row.wakeCommentIds)) {
-      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+    // Fork: a message that this run gave back is still owed (steered-wake-release.ts), as in deliveredQueuedCommentIds.
+    for (const id of [row.wakeCommentId, ...(Array.isArray(row.wakeCommentIds) ? row.wakeCommentIds : [])]) {
+      if (typeof id === "string" && !row.givenBack?.[id]) valid.delete(id);
     }
   }
   if (valid.size === 0) return [];
@@ -136,7 +151,12 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and delivered_run.started_at >= ${issueComments.updatedAt}
         and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
-          or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
+          or (delivered_run.retry_of_run_id is not null
+            /* An older worker may have opened the retry before the new author's wake arrived.
+               Seeing that message in history did not give it a turn for its author. */
+            and (${issueComments.createdAt} < delivered_run.created_at or ${issueComments.authorUserId} is null
+              or delivered_run.responsible_user_id = ${issueComments.authorUserId})
+            and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
             /* A native turn bounds its history and keeps the complete envelope
                on the run. Only a message its sent prompt delivered whole counts. */
@@ -477,7 +497,7 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
  * run in the same chat and session after it took the message. That reply
  * answers the run's opening, and nothing is steered into a report run that
- * took a message (queued-comment-board-postgres.ts waitsForCarriedOpening).
+ * took a message (queued-comment-board-postgres.ts heldFromRun).
  * A progress note (report_progress) and a failed run's result summary are
  * never an answer (conversation-owed-input.ts). A report run that fails, or
  * ends with its final reply refused (a superseded report saves none), leaves
@@ -506,7 +526,7 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
       join ${issueComments} report_reply on report_reply.company_id = answered.company_id
         and report_reply.id = answered.response_comment_id
       join ${issues} chat on chat.company_id = report_reply.company_id and chat.id = report_reply.issue_id
-      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status = 'delivered'
+      where answered.company_id = ${run.companyId} and answered.target_run_id = ${run.id} and answered.status in ('delivered', 'superseded')
         and report_reply.created_by_run_id = ${run.id} and report_reply.author_agent_id = ${run.agentId}
         and report_reply.deleted_at is null
         and report_reply.issue_id::text = coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')

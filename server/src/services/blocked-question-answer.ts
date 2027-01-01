@@ -4,12 +4,13 @@ import { queuedInteractionId } from "./queued-interaction-response.js";
 import { ordinaryQuestionCondition } from "./issue-question-context.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-runtime/native-environment-blocker.js";
+import { refusedTaskAwaitsPerson } from "./refused-task-hold.fork.js";
 
 const BOARD_BOUND_BLOCKER_REASON_CODES = [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE];
 const AGENT_REPORTED_BLOCKER_REASON_CODES = ["current_track_blocker_waiting", "task_wide_blocker_bound", ...BOARD_BOUND_BLOCKER_REASON_CODES];
 const PERSON_RESOLVED_BLOCKER_OWNER_KINDS = ["user", "board", "external", "unspecified"];
 
-export type AgentBlockingQuestionState = { lastStatusDecisionId: string; statusVersion: number };
+export type AgentBlockingQuestionState = { lastStatusDecisionId: string | null; statusVersion: number };
 
 export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string | null | undefined; reasonCode: string | null;
@@ -35,7 +36,7 @@ export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: 
   companyId: string; issueId: string; agentId: string; context: unknown;
 }): Promise<AgentBlockingQuestionState | null> {
   const interactionId = queuedInteractionId(input.context);
-  if (!interactionId) return null;
+  if (!interactionId) return personAnswerAfterRefusal(db, input);
   const interactionStatus = (input.context as Record<string, unknown>).interactionStatus;
   const [row] = await db
     .select({ lastStatusDecisionId: statusDecisions.id, statusVersion: issues.statusVersion })
@@ -71,5 +72,34 @@ export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: 
       eq(heartbeatRuns.agentId, input.agentId),
     ))
     .limit(1);
-  return row ? { lastStatusDecisionId: row.lastStatusDecisionId, statusVersion: Number(row.statusVersion) } : null;
+  return row ? { lastStatusDecisionId: row.lastStatusDecisionId, statusVersion: Number(row.statusVersion) } : personAnswerAfterRefusal(db, input);
+}
+
+/** Fork: any answer from a person continues a task the provider refused, whether or not the task was waiting for it. */
+async function personAnswerAfterRefusal(db: Pick<Db, "select">, input: Parameters<typeof agentBlockingQuestionState>[1]):
+  Promise<AgentBlockingQuestionState | null> {
+  const context = input.context as Record<string, unknown> | null;
+  // An answer given in a connected chat counts too.
+  const interactionId = queuedInteractionId({ ...context, externalChatContinuation: false });
+  if (!interactionId) return null;
+  const [task] = await db
+    .select({ id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+      conversationAgentId: issues.conversationAgentId, lastStatusDecisionId: issues.lastStatusDecisionId, statusVersion: issues.statusVersion })
+    .from(issueThreadInteractions)
+    .innerJoin(issues, and(
+      eq(issues.id, issueThreadInteractions.issueId),
+      eq(issues.companyId, issueThreadInteractions.companyId),
+    ))
+    .where(and(
+      eq(issueThreadInteractions.id, interactionId),
+      eq(issueThreadInteractions.companyId, input.companyId),
+      eq(issueThreadInteractions.issueId, input.issueId),
+      eq(issueThreadInteractions.status, String(context?.interactionStatus)),
+      isNotNull(issueThreadInteractions.resolvedByUserId),
+      isNotNull(issueThreadInteractions.resolvedAt),
+      eq(issues.assigneeAgentId, input.agentId),
+    ))
+    .limit(1);
+  return task && await refusedTaskAwaitsPerson(db, task)
+    ? { lastStatusDecisionId: task.lastStatusDecisionId, statusVersion: Number(task.statusVersion) } : null;
 }

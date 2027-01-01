@@ -355,6 +355,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
   }
   if (targets.length === 0) return { ...input.config };
 
+  const group = { environmentId: input.context.consumerId, refs: targets };
   const resolvedValues = await Promise.all(
     targets.map(({ path, secretId }) =>
       input.readOnlyInspection
@@ -372,7 +373,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
             issueId: input.context.issueId ?? null,
             heartbeatRunId: input.context.heartbeatRunId ?? null,
             configPath: path,
-          }),
+          }, group),
     ),
   );
 
@@ -761,12 +762,14 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     issueId?: string | null;
     heartbeatRunId?: string | null;
     leaseId?: string | null;
+    /** Fork: the log of the secrets read leaves the run out. */
+    secretLogNamesNoRun?: boolean;
     // Force applying the active custom-image template even without a run/issue
     // context so operator Test probes reflect prepared runtime configuration.
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
-    /** A resolved sandbox carrying secret inputs cannot be reused as a later grant. */
+    /** Called when the sandbox settings name a secret, before it is read. */
     onSandboxSecretInput?: () => void;
     onResolvedCustomImageTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },
@@ -839,7 +842,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
         context: {
           consumerId: environmentId!,
           issueId: context?.issueId ?? null,
-          heartbeatRunId: context?.heartbeatRunId ?? null,
+          heartbeatRunId: context?.secretLogNamesNoRun ? null : context?.heartbeatRunId ?? null,
         },
       });
       runtimeConfig = (await hydrateAzureFoundryLinkedConnectionConfig({

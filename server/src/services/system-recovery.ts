@@ -1,9 +1,13 @@
-import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
-import { and, eq, sql } from "drizzle-orm";
+import { notifyIssueGraphRecovery, notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { logRecoveryAssignment } from "./issue-recovery-actions.js";
+import { isSupersededConversationRun } from "./agent-conversations.js";
+import { NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { and, desc, eq, inArray, ne, sql, not } from "drizzle-orm";
 import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
+import { saveWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
 import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
@@ -69,7 +73,15 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
     attempt: next.attempts, attemptLimit: 6, retryable: true, retryAt: next.nextAttemptAt ?? undefined,
     ...(handoff ? { message: handoff } : {}),
   };
-  return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+  // Fork: saved input can wait on this save alone. Its end wakes the pass that lets the input go on without the files.
+  return writeExecutionControl(db, exhausted ? [DELIVERY_QUEUES.workspaceRecovery, DELIVERY_QUEUES.executionDisposition]
+    : DELIVERY_QUEUES.workspaceRecovery, async tx => {
+    // An exhausted save also decides its sibling hold below. Lock the task, then the run, before any hold: the
+    // order of every pass that decides a task. The save's own row first would deadlock with them.
+    const [task] = exhausted ? await tx.select().from(issues).where(and(
+      eq(issues.companyId, source.companyId), eq(issues.id, source.issueId))).for("update") : [];
+    const [run] = task ? await tx.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, next.sourceRunId))).for("update") : [];
     const [updated] = await tx.update(issueRecoveryActions).set({
       ownerType: exhausted && !stopProofRearmPending(next, evidence) ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
@@ -86,6 +98,36 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${previous.generationId}`,
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`))
       .returning({ id: issueRecoveryActions.id });
+    if (updated && exhausted) {
+      // The save just handed back to the board. Its same-run continuation hold
+      // (or restart hold) was only covered while the save could still act; hand
+      // the newest one to the board once, with the assignment activity a person
+      // is told by. A task that moved on is not handed a stale hold. The CAS on
+      // owner_type keeps a replay from telling twice.
+      if (task) {
+        const [sibling] = await tx.select().from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, source.companyId),
+          eq(issueRecoveryActions.sourceIssueId, source.issueId),
+          eq(issueRecoveryActions.kind, "active_run_watchdog"),
+          // Fork: not a crash. Its message goes on by itself, and its own bound of 30 minutes tells a person.
+          inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES.filter(cause => cause !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE)),
+          sql`${issueRecoveryActions.evidence}->>'runId' = ${next.sourceRunId}`,
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+          eq(issueRecoveryActions.ownerType, "system"),
+          ne(issueRecoveryActions.id, source.actionId),
+          sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+        )).orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
+        if (sibling && run && holdStillCurrent(task, run, sibling)) {
+          const now = new Date();
+          const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+            .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
+          if (assigned) {
+            await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
+            await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
+          }
+        }
+      }
+    }
     return Boolean(updated);
   }, { companyId: source.companyId });
 }
@@ -112,6 +154,17 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
     sql`jsonb_typeof(${issueRecoveryActions.evidence}->'workspaceRecovery') = 'object'`))
     .returning({ id: issueRecoveryActions.id });
   return Boolean(updated);
+}
+
+/** Same currency rule as handOffAgedNativeTerminalHolds: the stopped run still owns its task. */
+function holdStillCurrent(task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
+  action: typeof issueRecoveryActions.$inferSelect) {
+  return !isSupersededConversationRun(task, run) &&
+    !(run.status === "cancelled" && run.errorCode === "github_review_superseded") &&
+    action.returnOwnerAgentId !== null && task.assigneeAgentId === action.returnOwnerAgentId &&
+    !["done", "cancelled"].includes(task.status) &&
+    (!task.executionRunId || task.executionRunId === run.id) &&
+    (!task.checkoutRunId || task.checkoutRunId === run.id);
 }
 
 async function loadActionEvidence(db: Db, source: WorkspaceRecoverySourceIdentity) {
@@ -172,7 +225,7 @@ export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
       eq(heartbeatRuns.id, recoveryCandidates.runId),
       sql`${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out', 'cancelled', 'succeeded')`,
     )).where(and(
-      workspaceRecoverySourceEligible(true),
+      workspaceRecoverySourceEligible(true), not(saveWaitsOnEmergencyStop()),
       sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
         or ${retainedSourceFallbackPendingCondition()}
         or ${stopProofRearmPendingCondition()}

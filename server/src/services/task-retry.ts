@@ -12,7 +12,11 @@ import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
-import { persistActivity } from "./activity-log.js";
+import { logActivity, persistActivity, type ActivityPublication } from "./activity-log.js";
+import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../modules/run-dispatch/index.js";
+import { REMOTE_WORKSPACE_WRITER_PENDING_CODE } from "./remote-workspace-writer-hold.js";
+import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { notifyChatActionWork } from "./chat-work-notifications.js";
@@ -33,10 +37,11 @@ import { parseObject } from "../adapters/utils.js";
 import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
   resolvePiChatModelCorrection, type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
 import { normalizePiIssueModelSelection } from "../adapters/pi-model-selection.js";
-import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
+import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
+import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
 import {
@@ -73,6 +78,8 @@ const taskRetryIntentSchema = z.object({
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
   restartWithoutSavedInput: z.literal(true).optional(),
+  /** Fork: the person goes on without the saved files that the source run didn't find. */
+  withoutSavedFiles: z.literal(true).optional(),
   wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
@@ -97,6 +104,34 @@ export function isDeclinedTaskRetry(payload: Record<string, unknown> | null | un
 export function readTaskRetryIntent(payload: Record<string, unknown> | null | undefined): TaskRetryIntent | null {
   const result = taskRetryIntentSchema.safeParse(payload?.taskRetry);
   return result.success ? result.data : null;
+}
+
+/** The canonical receipt of a click or the Retry a person's message
+ * requested. Restart and limit recovery also record a user as their actor,
+ * but neither is a new request from that person. Channel replay, model
+ * changes and accepted confirmations have their own admission checks. */
+export async function waitingPersonRetry(db: Pick<Db, "select">, wake: typeof agentWakeupRequests.$inferSelect) {
+  if (wake.reason !== "task_retry" || wake.source !== "on_demand" || wake.triggerDetail !== "manual" ||
+      wake.requestedByActorType !== "user" || !wake.idempotencyKey?.startsWith("task-retry:") || wake.runId) return null;
+  const intent = readTaskRetryIntent(wake.payload);
+  if (!intent || intent.generationId !== wake.id || intent.canonicalIntentId || intent.actorId !== wake.requestedByActorId ||
+      !["evaluate", "continue"].includes(intent.strategy) || intent.chatActionId || intent.queuedChatRequestId ||
+      intent.boardMessageOrigin || intent.acceptedConfirmationOrigin || intent.modelCorrection) return null;
+  if (!intent.initiatedBy || intent.initiatedBy === "person_comment") return intent;
+
+  // A click can join an earlier automatic request. Only that same person's
+  // click for this exact source gives the shared receipt permission to reopen.
+  const [joined] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+    eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "coalesced"), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, intent.actorId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${wake.payload?.issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${intent.sourceRunId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' = ${wake.id}`,
+    sql`coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}', 'person_comment') = 'person_comment'`,
+  )).limit(1);
+  const click = readTaskRetryIntent(joined?.payload);
+  return click?.generationId === wake.id && click.actorId === intent.actorId ? click : null;
 }
 
 /** A board message has its own accepted user identity, not an external inbound
@@ -219,22 +254,79 @@ async function readBoardMessageRetrySource(db: Db, input: {
     ? { commentId: parent.commentId, identityContextId: identity.id } : null;
 }
 
-/** Caller holds the issue dispatch lock. Newer work supersedes an unadmitted
- * Retry; retiring its authority does not acknowledge or discard saved input. */
+/** Under the task lock, before consuming the click or selecting a fresh workspace.
+ * Cleanup and receipt recovery both come back through this same admission. */
+export async function deferRetryDuringSetupCleanup(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  wake: typeof agentWakeupRequests.$inferSelect, input: { issueId: string; workspaceId: string; runId: string }, publications: ActivityPublication[]) {
+  const { companyId, agentId, id: requestId } = wake;
+  const { issueId, workspaceId, runId } = input;
+  const [source] = await tx.select({ finishedAt: heartbeatRuns.finishedAt, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.agentId, agentId), eq(boundRunIssueIdSql(), issueId), eq(heartbeatRuns.status, "failed"),
+      eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.errorCode, "setup_failed"),
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' = ${workspaceId}`));
+  if (!source) return false;
+  const db = tx as unknown as Db;
+  const now = new Date();
+  const settling = !source.finishedAt || adapterExecutionControls.has(runId) ||
+    (source.controllerLeaseExpiresAt && source.controllerLeaseExpiresAt > now);
+  if (!settling) {
+    // Cleanup may wake us before the file worker. Use its proof, not the end of the
+    // lease, to release an unchanged folder. Normal workspace selection still decides.
+    if (parseObject(wake.payload?.executionWait).reason === "setup_workspace_settling" && await remoteExecutionHasReleased(db, companyId, runId)) {
+      const { releaseUnchangedRemoteWorkspaceWriterById } = await import("./remote-workspace-unchanged-release.js");
+      await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, workspaceId, runId });
+    }
+    return false;
+  }
+  const { preTurnRetrySession } = await import("./native-runtime/pre-turn-session.js");
+  const saved = await preTurnRetrySession(tx, { companyId, issueId, agentId, runId, retry: "task" }, true);
+  if (saved?.driverKind !== "pi_rpc") return false;
+  if (now.getTime() - (source.finishedAt ?? wake.requestedAt).getTime() < WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS) {
+    await writeDeferredExecutionWait(db, { companyId, issueId, agentId, requestId }, { reason: "setup_workspace_settling",
+      message: "Waiting for the previous setup to finish cleanup. Your message is saved." }, { replace: true, publications });
+    return true;
+  }
+  // Expire only this click. Leave the failed setup and its unanswered input visible for Retry.
+  await notifyStrandedAgentStatus(db, { companyId, agentId });
+  await notifyExternalConversationSettlement(db, { companyId, issueId });
+  const [expired] = await tx.update(agentWakeupRequests).set({ status: "failed", error: REMOTE_WORKSPACE_WRITER_PENDING_CODE,
+    finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+  if (expired) await logActivity(db, { companyId, actorType: "system", actorId: "task-retry", action: "issue.retry_expired",
+    entityType: "issue", entityId: issueId, agentId, runId, details: { requestId, reason: REMOTE_WORKSPACE_WRITER_PENDING_CODE } }, publications);
+  return true;
+}
+
+/** Caller holds the issue dispatch lock. True means this earlier receipt is
+ * not available for dispatch or for a new click to join. A live intervening
+ * turn takes that decision away from admission, not the person's question:
+ * its release checks which inputs it actually answered. */
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId),
-    or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.companyId),
+      or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
+    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
-  const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
   )).for("update");
   if (!wake) return false;
+  if (latest && latest.agentId === wake.agentId && wake.status === "deferred_issue_execution" &&
+      wake.payload?.issueId === input.issueId && (await waitingPersonRetry(db, wake))?.sourceRunId === input.sourceRunId) {
+    const [issue] = await db.select({ originKind: issues.originKind, executionRunId: issues.executionRunId,
+      status: issues.status, conversationAgentId: issues.conversationAgentId }).from(issues).where(and(
+      eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), eq(issues.assigneeAgentId, wake.agentId)));
+    // A queued run has no executionRunId yet. Conversely, an ended turn may
+    // still hold the task between recording its answer and draining the queue.
+    if (issue && issue.originKind !== "chat_channel" && (latest.status === "queued" || latest.status === "running" ||
+        (issue.executionRunId === latest.id && (issue.status === "done" || issue.conversationAgentId)))) return true;
+  }
   await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: wake.agentId });
   await notifyExternalConversationSettlement(db, input);
   const retired = await db.update(agentWakeupRequests).set({ status: "skipped", error: "task_retry_superseded",
@@ -268,6 +360,7 @@ type TaskRetryRequest = {
   idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
   modelCorrection?: TaskRetryModelCorrection;
+  withoutSavedFiles?: true;
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
@@ -386,6 +479,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       if ((input.modelCorrection || intent?.modelCorrection) && (intent?.sourceRunId !== input.observedRunId ||
           input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort))
         throw conflict("This Retry request already names a different model choice or run.");
+      if (intent && intent.withoutSavedFiles !== input.withoutSavedFiles)
+        throw conflict("This Retry request already says whether the task goes on without its saved files.");
       const [coalescedRun] = sameRequest.status === "coalesced" && sameRequest.runId
         ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sameRequest.runId)))
@@ -584,6 +679,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
+      ...(input.withoutSavedFiles ? { withoutSavedFiles: true } : {}),
       ...(input.initiatedBy === "restart_recovery" && !input.restartCommentIds?.length && !await restartHasSavedInput(db, issue.companyId, issue.id, key)
         ? { restartWithoutSavedInput: true } : {}),
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
@@ -616,7 +712,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
         };
       }
     }
-    if (chat && !active && latest.status === "succeeded") {
+    // Fork: a review that the system stopped for a newer version is history too. Its Retry is for the newest saved request.
+    if (chat && !active && (latest.status === "succeeded" || isSupersededReviewStop(latest))) {
       const [savedInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.runId} is null`,
@@ -686,13 +783,17 @@ function admitTaskRetry(input: TaskRetryRequest) {
       for (const action of records) {
         const previous = readSystemRecovery(action.evidence);
         if (!previous || previous.sourceRunId !== action.evidence.runId) continue;
-        const bindsOnly = previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous)
+        // The look at the saved files left this hold to the interrupted start, which goes on in the old folder by itself. A new
+        // generation would send the task into an empty one.
+        const leftToInterruption = previous.state === "exhausted"
+          && (action.evidence.retainedSourceFallbackCheck as { reason?: unknown } | undefined)?.reason === "interruption_owns_retired_attach";
+        const bindsOnly = leftToInterruption || previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous)
           || (previous.state === "exhausted" && previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId);
         if (!bindsOnly && (recoveryOwner.get(String(action.evidence.runId)) !== action.id || renewedSources.has(previous.sourceRunId))) continue;
         // A completed preservation still owns its snapshot evidence. Bind the
         // new intent so sibling holds can select that same continuation, without
         // repeating recovery or renewing its attempt budget.
-        if (previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous) || (previous.state === "exhausted"
+        if (leftToInterruption || previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous) || (previous.state === "exhausted"
             && previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId)) {
           await updateSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id, runId: previous.sourceRunId,
             actionId: action.id }, previous, { ...previous, intentId: active?.id ?? id });

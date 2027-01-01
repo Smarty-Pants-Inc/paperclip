@@ -38,11 +38,13 @@ import {
   DEFERRED_INTENT_NOT_PROMOTED,
   USER_COMMENT_DROPPED_BY_STALE_RUN,
   USER_COMMENT_WITHOUT_WAKE,
+  userCommentStillWithoutWake,
   ownershipReportFingerprint,
   recheckSettlingKinds,
   runOwnershipReconciliationPass,
   type OwnershipReport,
 } from "../recovery/ownership-invariant-report.js";
+import { readTaskClaudeCodeRetryBlock } from "../claude-code-version-failure.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
@@ -101,7 +103,7 @@ import {
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
-import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
+import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -140,11 +142,13 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
 }
 
 /** A refused waiter the claim could otherwise take (no live lease, no process, no result, due): past the bound of the
- * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed. */
+ * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed.
+ * Fork: so does a person's run on a blocked task that carries its wait through a failed preparation. */
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
+    && coordinator.phase === "retryable_failure"
+    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)))
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -247,7 +251,7 @@ export async function claimNativeSessionResumptions(input: {
       // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
       const endRefusedWaiterAtBound = async () => {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now, carriedWait: carriedOwnerWait(coordinator) });
         if (!ended) return false;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
@@ -262,9 +266,9 @@ export async function claimNativeSessionResumptions(input: {
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
-      // A blocked task's stall notification, and a comment on one, need the original admission check again.
+      // A blocked task's stall notification, and a comment or an answered card on one, need the original admission check again.
       const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
-        || (answersCommentOnBlockedTask(run) && carriedOwnerWait(coordinator)));
+        || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)));
       if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
@@ -311,8 +315,8 @@ export async function claimNativeSessionResumptions(input: {
         // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
         // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
         // keeps its own revalidation and its own end when obsolete.
-        // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
-        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
+        // Fork: such a person's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersPersonOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
         waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
@@ -1091,13 +1095,18 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
     if (!violation.companyId || !violation.issueId) continue;
     const lost = violation.reason === USER_COMMENT_WITHOUT_WAKE;
     try {
-      const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
-        .where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
+      const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId })
+        .from(issues).where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
       if (!issue?.assigneeAgentId) continue;
       const saved = await saveUndeliveredUserComments(db, { companyId: violation.companyId, issueId: violation.issueId,
         agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "done"] : ["done"],
-        ...(lost ? { executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."),
-          reopenAgentClosedDone: true } : {}) });
+        executionWait: lost ? deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now.") : undefined,
+        reopenAgentClosedDone: lost,
+        stillEligible: lost ? async (tx, locked) => {
+          if (await readTaskClaudeCodeRetryBlock(tx, locked)) return false;
+          return userCommentStillWithoutWake(tx, locked.companyId, locked.id, violation.recordId);
+        } : undefined,
+      });
       if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: violation.companyId!,
         trigger: "reconciler_backstop", issueId: violation.issueId }));
     } catch (error) {

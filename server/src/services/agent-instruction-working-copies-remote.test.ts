@@ -88,6 +88,8 @@ function makeMockDb(input: {
 
   const db = {
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
+    // The gate that a copy shares with a waiting change of its agent.
+    execute: async () => [],
     select: () => ({
       from: (table: unknown) => {
         if (table === agentInstructionWorkingCopies) {

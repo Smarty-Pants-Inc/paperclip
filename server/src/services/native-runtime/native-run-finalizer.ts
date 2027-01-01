@@ -1,3 +1,4 @@
+import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -6,14 +7,17 @@ import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import {
+  isWorkspaceGitObjectMissing,
   isWorkspaceGitOperationInProgress,
   workspaceGitSettingRefusal,
   readWorkspaceFailureCause,
   workspaceSaveRestCause,
 } from "./native-workspace-failure.js";
+import { refusedGitRepositoryInWords } from "../remote-workspace-snapshot-archive.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
+import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, recoveredFailedLivenessFields, settleNativeTerminalWake } from "./native-run-projection.js";
@@ -31,7 +35,7 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -39,14 +43,17 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
+import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { wentBackUnheard } from "./last-saved-turn-pin.fork.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
-import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { isOpenAiFlagRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { readRefusedTurn, refusalRuleCovers } from "./model-after-refusal.fork.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
@@ -90,6 +97,7 @@ import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/
 import {
   arbitrateNativeStatus,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
+  NATIVE_RUN_FAILED_CONTINUED_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   nativeFinishRefusedContinuationKey,
   supersedeHandedOffDecision,
@@ -106,10 +114,14 @@ import {
 } from "./status-decision-committer.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
-import { preservedResultHasStop, readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
+import { preservedResultHasStop, readPreservedNativeResultFinalization, savedAcrossCompanyStop, stoppedByCompanyOnly } from "./preserved-native-result-finalization.js";
+import { hasNewerIssueRun } from "./native-run-ownership.js";
+import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
+import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { issueService } from "../issues.js";
 import { publishChatPublicationCommitSignal } from "../chat-publication-reconciliation.js";
 import { nativeSha256 } from "./canonical.js";
+import { recordedWorkAt, workedAfter } from "./native-run-order.fork.js";
 import { beginRunPhase, measureRunPhase, withRunResponsePresentationTiming } from "../execution-preparation-timing.js";
 import {
   readNativeBoardResponseWaitOrigin,
@@ -140,7 +152,8 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
-import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
+import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
+import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -363,6 +376,16 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
     return "Saving the workspace stopped because a Git operation is still in progress in the workspace. "
       + "The agent's result is kept; finish or abort the Git operation before saving the workspace. "
       + `Last cause: ${failureCause}`;
+  }
+  if (saveRestCause === "git_object_missing") {
+    return `Saving the workspace stopped because a Git object is missing from ${refusedGitRepositoryInWords(failureCause)}. `
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; restore the missing object "
+      + `from a trusted copy of the repository, then follow the run's recovery action. Refused: ${failureCause}`;
+  }
+  if (saveRestCause === "git_repository_unreadable") {
+    return `Saving the workspace stopped because Git cannot read ${refusedGitRepositoryInWords(failureCause)}. `
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; repair the repository from a trusted copy, "
+      + `or remove it if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
   if (saveRestCause === "unsupported_git_setting") {
     return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
@@ -631,26 +654,21 @@ async function recordRetryableFailure(input: {
           .limit(1)
           .then((rows) => rows[0] ?? null)
       : null;
-    const latestDecisionRun =
-      latestDecision?.runId && latestDecision.runId !== input.run.id
-        ? await tx
-            .select({ createdAt: heartbeatRuns.createdAt })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.id, latestDecision.runId),
-                eq(heartbeatRuns.companyId, input.run.companyId),
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null)
-        : null;
     // A finalizer belongs to one immutable run result. If a later run already
     // committed the issue's authoritative decision, this older coordinator is
     // audit-only: retrying or escalating it must never reopen the newer result.
-    const supersededByNewerRun = Boolean(
-      latestDecisionRun && latestDecisionRun.createdAt > input.run.createdAt,
-    );
+    // Fork: later is the run that worked later. A run made earlier can wait and run last; its result still has to be applied.
+    // If neither result has a delivered turn, the two claims alone need not be in work order. Keep the
+    // original creation order then, as when the deciding run has no recorded work at all.
+    const decidingRunId = latestDecision?.runId && latestDecision.runId !== input.run.id ? latestDecision.runId : null;
+    const [deciding] = decidingRunId ? await tx.select({ createdAt: heartbeatRuns.createdAt,
+      recorded: sql<boolean>`${recordedWorkAt()} is not null and exists (
+        select 1 from ${heartbeatRunEvents} delivery where delivery.company_id = ${input.run.companyId}
+          and delivery.run_id in (${input.run.id}, ${decidingRunId}) and delivery.event_type in ('turn.started', 'turn.accepted'))` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, decidingRunId), eq(heartbeatRuns.companyId, input.run.companyId))).limit(1) : [];
+    const supersededByNewerRun = Boolean(deciding && (deciding.recorded
+      ? await workedAfter(tx, { companyId: input.run.companyId, runId: input.run.id, otherRunId: decidingRunId! })
+      : deciding.createdAt > input.run.createdAt));
     const priorFailureDetail = record(input.coordinator.failureDetail);
     const workspaceFinalizeAttempt =
       input.failureScope === "workspace"
@@ -685,6 +703,8 @@ async function recordRetryableFailure(input: {
       && input.failureScope !== "workspace" && Boolean(input.coordinator.resultId)
       && acceptedRunTerminalState === "succeeded" && input.run.status !== "cancelled"
       && !preservedResultHasStop(input.run.resultJson)
+      // Fork: nor after any Stop of a person, also one that came after the answer.
+      && record(input.run.resultJson?.personStop).requestedAt === undefined
       && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)
       ? NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[automaticBackoffsUsed] ?? null
       : null;
@@ -818,7 +838,10 @@ async function recordRetryableFailure(input: {
       // Stop ends the turn, not the task. Workspace and secret protections
       // still require a block even if the person stopped the turn.
       const mustBlock = input.failureScope === "workspace" || withheld;
-      const preserve = !mustBlock && record(input.run.resultJson?.personStop).requestedAt !== undefined;
+      // A delayed export may still owe files after the task was closed or handed on.
+      const preserve = (!mustBlock && record(input.run.resultJson?.personStop).requestedAt !== undefined)
+        || (input.failureScope === "workspace" && !!issue && (issue.status === "cancelled" || issue.status === "done"
+          || issue.assigneeAgentId !== input.run.agentId || !!issue.assigneeUserId));
       const blocked = preserve ? issue : await issueService(tx as unknown as Db).update(
         input.coordinator.issueId, { status: mustBlock ? "blocked" : "in_review" }, tx,
       );
@@ -832,7 +855,7 @@ async function recordRetryableFailure(input: {
       if (input.failureScope === "workspace" && issue && blocked?.status === "blocked"
         && !["blocked", "done", "cancelled"].includes(issue.status)
         && issue.assigneeAgentId === input.run.agentId && !issue.assigneeUserId
-        && input.run.status !== "cancelled" && !preservedResultHasStop(input.run.resultJson)
+        && updatedRun && (stoppedByCompanyOnly(updatedRun) || (updatedRun.status !== "cancelled" && !preservedResultHasStop(updatedRun.resultJson)))
         && input.coordinator.resultId && input.run.completionContractId && input.run.completionContractSha256) {
         const [accepted] = await tx.select({ id: nativeRunResults.id, sha256: nativeRunResults.canonicalSha256 })
           .from(nativeRunResults).where(and(eq(nativeRunResults.companyId, input.run.companyId),
@@ -953,6 +976,10 @@ export async function recordNativeFinalizationFailure(input: {
             ? "Restore the exact sandbox containing the unexported workspace changes, or resolve the task manually from durable evidence."
             : isWorkspaceGitOperationInProgress(readWorkspaceFailureCause(input.failureCause))
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
+            : isWorkspaceGitObjectMissing(readWorkspaceFailureCause(input.failureCause))
+              ? `Restore the Git object missing from ${refusedGitRepositoryInWords(input.failureCause)}, from a trusted copy, then retry saving the workspace; do not submit another provider turn.`
+            : workspaceSaveRestCause(readWorkspaceFailureCause(input.failureCause)) === "git_repository_unreadable"
+              ? `Repair or remove ${refusedGitRepositoryInWords(input.failureCause)}, which Git cannot read, then retry saving the workspace; do not submit another provider turn.`
             : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
               ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
               // No page offers a separate export-retry control (paperclipai/paperclip#15824): name the task's own recovery path.
@@ -1301,6 +1328,10 @@ async function recoverCommittedNativeChatResponseInScope(
         !run.finishedAt
       )
         return false;
+      // The task can change hands between committing a rescued turn and posting its reply.
+      const savedAfterStop = savedAcrossCompanyStop(run);
+      if ((savedAfterStop || coordinator.recoveryHistory.some(entry => entry.kind === "preserved_result_finalization"))
+        && (issue.status === "cancelled" || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId)) return false;
       // An existing selected answer, including a subsequently deleted one, must
       // never be replaced or resurrected by a background presentation repair.
       const recordedPresentation = record(record(run.resultJson).presentationDecision);
@@ -1310,6 +1341,8 @@ async function recoverCommittedNativeChatResponseInScope(
         record(run.contextSnapshot).skipIssueComment === true
       )
         return false;
+      // Asked only where an answer that isn't in the thread yet is about to be posted.
+      const tooLateToPost = async () => !input.steeredRepliesOnly && await leavesOldReopenedAnswer(tx, run);
       if (input.onlyWhenDue) {
         if (coordinator.nextAttemptAt && coordinator.nextAttemptAt.getTime() > Date.now()) return false;
         const [pendingEffect] = await tx.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
@@ -1372,7 +1405,7 @@ async function recoverCommittedNativeChatResponseInScope(
           !await hasChatRunOwnedProviderInteraction(tx, input)) {
         const authorizationReason = await resolveChatRunPresentationAuthorizationReason(tx, input);
         const resolved = resolveHeartbeatRunResponse({ resultJson: monitorResult });
-        if (!resolved.text) return false;
+        if (!resolved.text || await tooLateToPost()) return false;
         await notifyChatRunMilestones(tx, input);
         // The masked response goes through addComment, which reuses a note of this run with the same text and queues
         // its chat delivery. A note holding the summary as written with a secret is not reused: its text would be
@@ -1442,6 +1475,18 @@ async function recoverCommittedNativeChatResponseInScope(
         isExternalChatPresentationContext(run.contextSnapshot, replyAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
       if (taskReplyEligible && replyAuthorization &&
           (blockedTaskReply || externalChatTaskReply || replyAuthorization === "internal_agent_write")) {
+        // Status commits before presentation. Recheck the saved task's answer under the issue and run locks,
+        // even when a later attempt ended without making a decision of its own.
+        const savedTaskAnswer = savedAfterStop && !conversation && !externalChatContext && result.reportedWorkDisposition === "done";
+        if (savedTaskAnswer) {
+          if (issue.status !== "done" || issue.lastStatusDecisionId !== decision.id ||
+              decision.applicationState !== "applied" || decision.toStatus !== "done") return false;
+          if (agentRunWritesRevoked(run) || nativeRunTurnStopRequested(run.resultJson) ||
+              run.errorCode === "native_run_secret_protection_failed" || record(run.resultJson?.responsePublication).state === "failed" ||
+              run.resultJson?.[RUN_CONTENT_DELETED_MARKER] || run.resultJson?.[RUN_ANSWER_COPIES_DELETED_MARKER] ||
+              envelope[RUN_CONTENT_DELETED_MARKER]) return false;
+          if (await hasNewerIssueRun(tx, input)) return false;
+        }
         const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload,
           sourceEventId: heartbeatRunEvents.sourceEventId, protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion })
           .from(heartbeatRunEvents).where(and(
@@ -1471,27 +1516,34 @@ async function recoverCommittedNativeChatResponseInScope(
         });
         // A parked turn has no final. Only the accepted chat turn can supply display text for its own card.
         if (!finalAgentMessage && !input.steeredRepliesOnly && currentConversation && accepted.turnId && run.nativeSessionId &&
-            result.reportedWorkDisposition === "yielded" && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
+            result.reportedWorkDisposition === "yielded" && chatCommentaryBeforeCardEnabled() &&
+            (await runHasOwnWaitingCard(tx, input) || await hasChatRunOwnedProviderInteraction(tx, input))) {
           finalAgentMessage = await findCommentaryBeforeOwnCard(tx, {
             companyId: input.companyId, runId: run.id, agentId: run.agentId, sessionId: run.nativeSessionId,
             turnId: accepted.turnId, resultJson: run.resultJson,
           });
         }
-        if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
+        // Like live completion, a done task can answer with its accepted summary alone. Never promote
+        // progress or a compatibility field from the interrupted run to the missing final message.
+        if (!finalAgentMessage && !savedTaskAnswer && !blockedTaskReply && !boardResponseTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, deletedAt: issueComments.deletedAt })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+        // Deletion clears the body, so a text comparison cannot rule out resurrecting this run's answer.
+        if (savedTaskAnswer && comments.some(c => c.authorAgentId === run.agentId && c.deletedAt)) return false;
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const responseInput = {
           // Chosen from the accepted result as written; the resolver masks the text it posts.
-          resultJson: { ...record(run.resultJson), nativeResult: result },
+          resultJson: savedTaskAnswer && !finalAgentMessage
+            ? { nativeResult: result } : { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
-          chatProseBesideCard: conversation && chatProseBesideCardEnabled(),
+          chatProseBesideCard: conversation && (chatProseBesideCardEnabled() || displayOnly ||
+            (finalAgentMessage !== null && await finalFollowsOwnCard(tx, { companyId: input.companyId, issueId: input.issueId, runId: run.id, finalSeq: finalAgentMessage.seq }))),
           nativeFinalAnswer: true,
           runComments: comments,
           // The same answered rule as live run completion.
@@ -1528,6 +1580,7 @@ async function recoverCommittedNativeChatResponseInScope(
             terminalSourceEventId: resolved.decision.sourceEventId, finals: rows, proposedItemIds, responseInput,
           });
           if (replies) {
+            if (replies.some(reply => !comments.some(c => c.authorAgentId === run.agentId && c.clientRequestId === reply.key)) && await tooLateToPost()) return false;
             await notifyChatRunMilestones(tx, input);
             const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
             let commentId: string | null = null;
@@ -1599,7 +1652,7 @@ async function recoverCommittedNativeChatResponseInScope(
           settledWithoutReply = true;
           return false;
         }
-        if (!resolved.text || resolved.decision.commentAction !== "create") return false;
+        if (!resolved.text || resolved.decision.commentAction !== "create" || await tooLateToPost()) return false;
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
@@ -1646,6 +1699,7 @@ async function recoverCommittedNativeChatResponseInScope(
         CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON
       )
         return false;
+      if (await tooLateToPost()) return false;
       await authorizeCommittedChatResponse(db, tx, {
         ...input,
         agentId: run.agentId,
@@ -1844,6 +1898,8 @@ export async function finalizeNativeRun(input: {
       })(),
       !input.skipNativeRecoveryNotices
         ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId })
+            // Fork: and the card of the failed start that this run went on from.
+            .then(() => settleAnsweredFailureNotice(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId }))
         : Promise.resolve(),
       input.projectRunStatus && !input.skipExternalAgentSettlement
         ? input.db.select({
@@ -2060,12 +2116,9 @@ export async function finalizeNativeRun(input: {
           })
         : Promise.resolve(null),
       issueService(input.db).getDependencyReadiness(authoritativeIssue.id, input.db),
-      acceptedInteractionFromRun({
-        db: input.db,
-        companyId: run.companyId,
-        issueId: authoritativeIssue.id,
-        runId: run.id,
-      }),
+      assessment.reportedDisposition === "needs_review" || assessment.reportedDisposition === "blocked"
+        ? acceptedInteractionFromRun({ db: input.db, companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id })
+        : Promise.resolve(null),
       (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
@@ -2082,7 +2135,7 @@ export async function finalizeNativeRun(input: {
         ? readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
         : Promise.resolve(null),
       acceptedOutcome
-        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false })
+        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false, piRefusal: null })
         : readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState),
       !reviewContext
         ? hasPendingNativeChildCompletion(input.db, childCompletionRecipient)
@@ -2118,8 +2171,7 @@ export async function finalizeNativeRun(input: {
         (!planWait || nativeSha256(planWait.result) !== nativeSha256(result))) {
       throw new Error("native_plan_wait_authority_lost");
     }
-    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal } = unwrapSettled(failureEvidenceSettled);
-    const policyRefusal = initialPiRefusal && !reviewContext && !isConversation(authoritativeIssue);
+    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal, piRefusal } = unwrapSettled(failureEvidenceSettled);
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
@@ -2180,6 +2232,7 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(false),
       terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
         ? isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id)
+          .then(async used => used && !await wentBackUnheard(input.db, { companyId: run.companyId, runId: run.id })) // Fork
         : Promise.resolve(false),
       assessment.reportedDisposition === "yielded" &&
         (externalChatResponseWaitAuthorization === "authorized" || monitorWaitAt !== null)
@@ -2189,6 +2242,14 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(false),
     ]);
     const { supersededReviews, governanceGate, boardResponseWaitOrigin, boardResponseWait } = unwrapSettled(governanceChainSettled);
+    // Look after the pending gate, not before it: an answer can arrive between the two reads.
+    const key = assessment.continuation?.idempotencyKey;
+    const responseId = resultRow.schemaStatus === "accepted" && terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+      assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "response_wake" &&
+      key?.startsWith("interaction-response:") && key === record(result.continuation).idempotencyKey
+      ? key.slice("interaction-response:".length) : null;
+    const responsePath = responseId && !governanceGate
+      ? await nativeInteractionResponsePath(input.db, authoritativeIssue, run.id, responseId) : null;
     const clearedMonitorWaitCandidate = clearedMonitorWaitBeforeGovernance && !governanceGate;
     unwrapSettled(cancelContinuationSettled);
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
@@ -2198,7 +2259,14 @@ export async function finalizeNativeRun(input: {
       await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
+    // Fork: a refusal after some work holds the task as one at the first call does. Only OpenAI's flag goes on once there.
+    // A refused review is held where a lost review is asked again (pending-native-review-recovery.ts).
+    const policyRefusal = Boolean(initialPiRefusal || (piRefusal && (failedTurnContinuationUsed || !isOpenAiFlagRefusal(providerExplanation))))
+      && !reviewContext && !isConversation(authoritativeIssue);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
+    // Fork: a refused turn, before or after some work (model-after-refusal.fork.ts).
+    const refusedTurn = piRefusal && !reviewContext && !stopRequested && ownsProviderFailureDecision && terminalState === "failed" && refusalRuleCovers(authoritativeIssue)
+      ? await readRefusedTurn(input.db, { run, issue: authoritativeIssue, failure: providerExplanation, refusal: piRefusal }) : null;
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
       executionStageApprovedByRun: executionStageApproved,
@@ -2216,11 +2284,16 @@ export async function finalizeNativeRun(input: {
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerPolicyRefused: policyRefusal,
+      refusedTurn,
+      blockNamesNoPerson: !authoritativeIssue.unblockDescriptor ||
+        (typeof authoritativeIssue.unblockDescriptor.owner === "object" && "agentId" in authoritativeIssue.unblockDescriptor.owner),
       providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
+      toolCallLimitUnbounded: capSequence !== null && (isConversation(authoritativeIssue)
+        || (await (await import("../authorization.js")).primaryAgentOwners(input.db, run.companyId, run.agentId)).length > 0),
       // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
       // rule as the environment-blocker lane, read from the Runner's own list.
       toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
@@ -2256,6 +2329,7 @@ export async function finalizeNativeRun(input: {
       hasUnresolvedIssueBlockers:
         dependencyReadiness.unresolvedBlockerCount > 0,
       governanceResolvedForRun: resolvedInteraction !== null,
+      interactionResponse: responseId && responsePath ? { id: responseId, path: responsePath } : null,
       externalChatResponseWaitAuthorization,
       hasUnprovenPreservedResultStatus: preservedResultFinalization?.statusRestoration === "unproven",
       publishedExternalReview,
@@ -2264,10 +2338,7 @@ export async function finalizeNativeRun(input: {
       isConversation: isConversation(authoritativeIssue),
       hasActivePauseHold: pauseHold !== null,
       contextCompactionRun: isContextCompactionRun(run.contextSnapshot),
-      reviewOwnerUserId:
-        authoritativeIssue.responsibleUserId ??
-        authoritativeIssue.createdByUserId ??
-        null,
+      reviewOwnerUserId: authoritativeIssue.responsibleUserId,
       agentId: run.agentId,
       priorIssueStatus: authoritativeStatus(authoritativeIssue.status),
     };
@@ -2297,7 +2368,7 @@ export async function finalizeNativeRun(input: {
     if (ownQuestion) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
-    } else if (capReport) {
+    } else if (capReport && !isConversation(authoritativeIssue)) {
       // A dismissal before the status commit cannot have released an applied
       // question wait. Do not manufacture that wait or continue past it.
       const [dismissed] = await input.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
@@ -2405,6 +2476,11 @@ export async function finalizeNativeRun(input: {
       workspaceFinalizeStatus: input.workspaceFinalizeStatus, hasGovernanceGate: !!governanceGate,
       priorStatus: authoritativeStatus(authoritativeIssue.status), decision: proposedDecision,
     });
+    // A finished chat preserves in_progress until its answer is posted. Do not
+    // preserve our temporary file block instead, or undo somebody else's block.
+    if (decision.reasonCode === "conversation_turn_finished" && preservedResultFinalization?.statusRestoration === "owned") {
+      decision = { ...decision, statusAction: "in_progress", toStatus: "in_progress" };
+    }
     const assessmentRow = await recordNativeWorkAssessment({
       db: input.db,
       companyId: run.companyId,
@@ -2422,6 +2498,7 @@ export async function finalizeNativeRun(input: {
       assessment,
       supersedesAssessmentId,
       workspaceFinalizeStatus: input.workspaceFinalizeStatus,
+      interactionResponsePath: responsePath,
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
       monitorWaitCleared: statusInput.monitorWaitCleared && proposedDecision.reasonCode === "scheduled_monitor_cleared",
@@ -2463,6 +2540,8 @@ export async function finalizeNativeRun(input: {
         priorDecisionId: authoritativeIssue.lastStatusDecisionId,
         decision,
         requirePreservedResultFinalization: preservedResultFinalization ?? undefined,
+        companyStoppedResultId: input.workspaceFinalizeStatus === "succeeded" && terminalState === "succeeded"
+          && stoppedByCompanyOnly(run) ? resultRow.id : undefined,
         supersededExternalReviewRequests: supersededReviews.length && !governanceGate &&
           ["completion_claim_policy_accepted", "completion_contract_satisfied", "external_chat_response_waiting", "scheduled_monitor_waiting"].includes(decision.reasonCode ?? "")
           ? { agentId: run.agentId, resultId: resultRow.id, interactionIds: supersededReviews.map(({ interaction }) => interaction.id) } : undefined,
@@ -2478,6 +2557,10 @@ export async function finalizeNativeRun(input: {
         requirePlanWaitSource:
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
+        requireInteractionResponse: responseId && (decision.reasonCode === "governance_response_continuation_queued" ||
+          decision.reasonCode === "completion_evidence_incomplete" || decision.reasonCode === "prior_status_preserved_no_live_path" ||
+          (decision.reasonCode === "governed_response_waiting" && governanceGate?.id === responseId))
+          ? { id: responseId, path: responsePath } : undefined,
         requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
         requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode) || stoppedCapRetry) && !reviewContext
           ? childCompletionRecipient : undefined,
@@ -2486,6 +2569,8 @@ export async function finalizeNativeRun(input: {
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === PROVIDER_POLICY_REFUSAL
+          // Fork: a refused turn that goes on, on the same model or another, takes the same locked owner check as the refusal.
+          || (refusedTurn !== null && decision.reasonCode === NATIVE_RUN_FAILED_CONTINUED_REASON)
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
@@ -2520,6 +2605,7 @@ export async function finalizeNativeRun(input: {
               }
             : undefined,
         externalChatResponseTurn: externalChatResponseWaitAuthorization !== "not_applicable",
+        refusedRunsBefore: refusedTurn?.before,
         failpoint: input.failpoint,
         ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
           stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),
@@ -2542,6 +2628,7 @@ export async function finalizeNativeRun(input: {
           effects: decision.effects.map(effect => effect.kind === "enqueue_continuation" ? { kind: "release_checkout" } : effect) };
         return commitDecision();
       });
+      decision = committed.appliedDecision;
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();
       const finalizationFailed = decision.effects.some(
@@ -2692,6 +2779,9 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
+      // Fork: a person pressed Stop after the decision above, on the run they still saw.
+      if (updatedRun && nativeRunTurnStopRequested(updatedRun.resultJson))
+        await withdrawContinuationOfStoppedRun(input.db, updatedRun, coordinator.issueId);
       // A run that left running wakes its workspace-busy waiters after the
       // commit, never under this transaction's run lock.
       if (input.projectRunStatus && projection?.before.status === "running")
@@ -2728,6 +2818,8 @@ export async function finalizeNativeRun(input: {
         })(),
         finalizationPhase === "committed" && !input.skipNativeRecoveryNotices
           ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId })
+            // Fork: and the card of the failed start that this run went on from.
+            .then(() => settleAnsweredFailureNotice(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId }))
           : Promise.resolve(),
         input.projectRunStatus && updatedRun && !input.skipExternalAgentSettlement
           ? reconcileMuseNativeTerminalRun(input.db, updatedRun)

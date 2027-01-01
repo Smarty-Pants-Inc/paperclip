@@ -29,6 +29,22 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     settlePrelaunchFailure, lostUpload, peerSend, sendAfterClaim,
   } = box;
 
+  realProcessIt("does not make a warned picture a new request on automatic recovery", async () => {
+    const { db, companyId, owner } = box.current();
+    const f = await interrupted({ actor: owner, writer: owner, hold: true, afterTurn: "native_session_interrupted" });
+    const [warning] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "system",
+      body: "Your agent may have missed a file." }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [f.commentId]: { status: "acknowledged" } },
+      fileReadNotices: { [f.commentId]: warning!.id } } }).where(eq(heartbeatRuns.id, f.runId));
+    const release = await occupySlot();
+    try {
+      await record(f);
+      const next = (await runs(f.issueId)).at(-1)!;
+      expect(next).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+      expect(next.contextSnapshot?.wakeCommentIds ?? []).not.toContain(f.commentId);
+    } finally { await release(); }
+  }, 60_000);
+
   realProcessIt.each(["system", "person"])(
     "a handover keep still resumes when a late message waits for %s delivery", async path => {
     const { db, companyId, agentId, commenter, heartbeat } = box.current();
@@ -186,7 +202,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/resume:thread-${f.prior.nativeSessionId}`]);
   }, 60_000);
 
-  realProcessIt("an agent comment on the interrupted source retains the source policy", async () => {
+  realProcessIt("an agent comment on the interrupted source keeps its conversation, also when the agent worked for somebody else", async () => {
     const { db, companyId, agentId, owner, heartbeat } = box.current();
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Keep the original opening", status: "in_progress",
@@ -209,9 +225,10 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await drain();
     const next = (await runs(issueId)).at(-1)!;
-    expect(next).toMatchObject({ status: "succeeded", contextSnapshot: { wakeCommentIds: [id], forceFreshSession: true } });
-    expect(next.nativeSessionId).not.toBe(first!.nativeSessionId);
-    expect(await opens()).toEqual([`thread/start:thread-${first!.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
+    expect(next).toMatchObject({ status: "succeeded", responsibleUserId: owner, contextSnapshot: { wakeCommentIds: [id] } });
+    expect(next.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect(next.nativeSessionId).toBe(first!.nativeSessionId);
+    expect(await opens()).toEqual([`thread/start:thread-${first!.nativeSessionId}`, `thread/resume:thread-${first!.nativeSessionId}`]);
   },60_000);
 
   realProcessIt.each(["same person", "second person"])(
@@ -248,7 +265,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect((await opens()).slice(1)).toEqual([`${author === owner ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
-  realProcessIt.each(["same person", "second person", "second person, personal accounts", "same person joins queued", "second person joins queued", "mixed authors"])(
+  realProcessIt.each(["same person", "second person", "second person, personal accounts", "same person joins queued", "mixed authors"])(
     "only the interrupted person's Send keeps a recorded restart: %s", async order => {
     const { db, companyId, agentId, owner, commenter, heartbeat } = box.current();
     let { grantId } = box.current();
@@ -314,6 +331,34 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect(next.nativeSessionId === f.prior.nativeSessionId).toBe(keep);
     expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`,
       `${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt("a second person's message waits behind a queued restart and starts a run of its own", async () => {
+    const { db, companyId, owner, commenter, heartbeat } = box.current();
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const browser = await openBoard(commenter, true);
+    const release = await occupySlot();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const waiting = (await runs(f.issueId)).at(-1)!;
+    expect(waiting).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+    const text = "Check the bronze ledger once.";
+    const sent = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: text }).expect(201);
+    await waitForCondition("the message waits for its own run", async () => (await taskWakes(f.issueId))
+      .some(w => w.payload?.commentId === sent.body.id && w.status === "deferred_issue_execution"));
+    await release();
+    await waitForCondition("the message's own run ends", async () => {
+      await drain();
+      return (await runs(f.issueId)).some(run => run.contextSnapshot?.wakeCommentId === sent.body.id && run.status === "succeeded");
+    });
+    const all = await runs(f.issueId), own = all.at(-1)!;
+    expect(all).toHaveLength(4);
+    expect(all.at(-2)).toMatchObject({ id: waiting.id, status: "succeeded", responsibleUserId: owner });
+    expect(own).toMatchObject({ responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [sent.body.id] } });
+    expect(await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`))).toEqual([{ id: own.id }]);
   }, 60_000);
 
   realProcessIt.each(["same account", "different account"])(

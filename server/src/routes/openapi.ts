@@ -5748,7 +5748,7 @@ registry.registerPath({
   path: "/api/issues/{id}/comments",
   tags: ["issues"],
   summary: "List issue comments",
-  description: "Lists discussion comments, not complete status or assignment history. For progress walkthroughs and handoff attribution, use GET /api/companies/{companyId}/timeline for the requested interval and GET /api/issues/{id}/activity for saved transitions and their recorded actors. Do not infer prior ownership from the current assignee or from successful runs.",
+  description: "Lists discussion comments, not complete status or assignment history. For progress walkthroughs and handoff attribution, use GET /api/companies/{companyId}/timeline for the requested interval and GET /api/issues/{id}/activity?view=recent for saved transitions and their recorded actors. Do not infer prior ownership from the current assignee or from successful runs.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
@@ -7391,6 +7391,7 @@ registry.registerPath({
   path: "/api/issues/{id}/activity",
   tags: ["activity"],
   summary: "List activity for an issue",
+  description: "view=recent gives the 50 newest rows. Without it the answer can be very large.",
   request: { params: z.object({ id: z.string() }), query: z.object({
     view: z.enum(["recent", "comment-inputs"]).optional().describe("Recent activity (at most 50 rows), or original comment/steering facts for selected comments."),
     commentIds: z.string().optional().describe("For comment-inputs: up to 100 comma-separated comment UUIDs. Returns at most two original facts per comment."),
@@ -11082,8 +11083,16 @@ registry.registerPath({
   path: "/api/environments/{id}/leases",
   tags: ["environments"],
   summary: "List leases for an environment",
-  request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  description:
+    "Lists leases for an environment. Instance admins and local implicit callers can inspect leases across companies; company-scoped callers see only leases belonging to companies they have access to and receive 403 if they request an unauthorized companyId.",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      status: z.string().optional(),
+      companyId: z.string().optional(),
+    }),
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -11091,6 +11100,8 @@ registry.registerPath({
   path: "/api/environment-leases/{leaseId}",
   tags: ["environments"],
   summary: "Get an environment lease",
+  description:
+    "Returns one environment lease. Company-scoped callers receive 404 when the lease does not exist or belongs to a company they cannot access.",
   request: { params: z.object({ leaseId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });

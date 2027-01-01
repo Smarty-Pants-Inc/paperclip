@@ -1,6 +1,8 @@
+import { CRASH_START_OWED, CRASH_START_OWED_TEXT, crashStartOwed, crashStoppedAfter } from "./native-runtime/crash-start-owed.fork.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { personStoppedAfterDirection, readAgentDirection } from "./agent-direction.fork.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
-import { isAgentDirectoryPreparationWait } from "./pre-dispatch-execution-evidence.js";
+import { isAgentDirectoryPreparationWait, isWorkspacePreparationWait } from "./pre-dispatch-execution-evidence.js";
 import { assertDurableChatWakeupRequest, assertDurableChatWakeupReceipt, type DurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
@@ -18,7 +20,7 @@ import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wai
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
-  savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
+  savedFilesUnrecoverable, spentProviderSave, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -34,7 +36,7 @@ import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeG
 import { completeTerminatedLocalNativeSessionCleanup, completeTerminatedRemoteNativeSessionCleanup, nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteLeaseCleanupScope } from "./remote-execution-termination.js";
 import { z } from "zod";
-import { and, desc, eq, gt, inArray, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
   agents, agentWakeupRequests, approvals, chatMessageLinks, issueApprovals, issueThreadInteractions,
   environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions,
@@ -51,12 +53,14 @@ import { historicalAdapterType, isConversationAdapter } from "./conversation-con
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
+import { isRunCutByPause } from "./governance-pause-stop.js";
+import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
 import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
-import { savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { ownStopOnMessage, savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { canonicalExecutionUuid, isCanonicalExecutionUuid } from "./execution-identity.js";
@@ -69,7 +73,8 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "issueId" | "nativeIssueId" | "nativeSessionId" | "runnerInstanceId" | "runtimeMode" |
   "runtimeModeResolvedAt" | "errorCode" | "error" | "resultJson" | "contextSnapshot" |
   "runnerProfileJson" | "processPid" | "processGroupId" | "processStartedAt" |
-  "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage">;
+  "sessionIdAfter" | "controllerBootId" | "controllerLeaseExpiresAt" | "executionStage" |
+  "responsibleUserId">; // Fork: whose run it was
 // `nativeQuestionCancellation` is read only as a requested stop's mark (hasRequestedStopMark).
 const continuationContextKeys = ["issueId", "wakeCommentId", "wakeCommentIds", "source", CHAT_CONVERSATION_ID_KEY,
   "connectionIntentResolution", "interactionKind", "interactionStatus", "mutation", "interactionId",
@@ -101,6 +106,7 @@ const continuationRunFields = {
   processStartedAt: heartbeatRuns.processStartedAt, sessionIdAfter: heartbeatRuns.sessionIdAfter,
   controllerBootId: heartbeatRuns.controllerBootId, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
   executionStage: heartbeatRuns.executionStage,
+  responsibleUserId: heartbeatRuns.responsibleUserId, // Fork
 };
 const terminal = ["failed", "interrupted", "timed_out", "cancelled"];
 const PREVIOUS_EXECUTION_UNVERIFIED = "Paperclip can't confirm that the previous attempt stopped before it started work, so Retry can't continue from it. Your message is saved.";
@@ -132,7 +138,7 @@ const isMarked = (value: unknown) => value != null && value !== false;
 /** Whether anyone asked this run to stop: a person's or an agent's cancellation, the operator interrupt, a recorded
  * person's Stop request, an acknowledged native Stop, a person's or a Pause's turn stop, or any mark a requested stop
  * leaves. It uses only helpers that every release branch has, so its code is the same on each. */
-function hasRequestedStopMark(run: Run): boolean {
+export function hasRequestedStopMark(run: Run): boolean {
   const result = run.resultJson, context = run.contextSnapshot;
   const cancellation = readRunCancellation(result);
   return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))
@@ -235,6 +241,17 @@ export async function pendingContinuationDecisionWaits(db: Db, companyId: string
   return new Set(rows.map(row => row.id));
 }
 
+/** Fork: messages that a question held come back when the person closes it. That is when they ask for them again, not when they wrote them. */
+async function givenBackByPersonAt(db: Db, companyId: string, issueId: string, payload: unknown, writtenAt: Date | undefined): Promise<Date | null> {
+  const card = readObject(payload)?.restoredFromCard;
+  if (!writtenAt || !z.string().guid().safeParse(card).success) return null;
+  const [closed] = await db.select({ at: sql<string | null>`coalesce(${issueThreadInteractions.dismissedAt}, ${issueThreadInteractions.resolvedAt})` }).from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, card as string),
+      or(isNotNull(issueThreadInteractions.dismissedAt), isNotNull(issueThreadInteractions.resolvedByUserId))));
+  const at = closed?.at ? new Date(closed.at) : null;
+  return at && at > writtenAt ? at : null;
+}
+
 /** Called under the issue lock, in the transaction that creates the new turn.
  * A user request authorizes a new conversation, not replay of the failed run.
  * Unknown action outcomes and all prior records stay intact.
@@ -250,6 +267,11 @@ export async function admitExplicitNativeContinuation(input: {
   queuedCommentRequestId?: string;
   /** Fork: only the locked, re-verified question receipt can take this path. */
   resumingSavedResultAnswer?: boolean;
+  /** Fork: the answer to a card waited for the server's own start after a crash (native-runtime/crash-start-returned.fork.ts), so the run can have
+   * ended after it. */
+  answerCameBack?: boolean;
+  /** Fork: the person asked for a new conversation. */
+  newConversation?: boolean;
   durableChatRequest?: DurableChatWakeupRequest;
   interactionPayload?: unknown;
   dryRun?: boolean;
@@ -260,13 +282,19 @@ export async function admitExplicitNativeContinuation(input: {
   const blocked = (reason: string, message: string) => { input.onBlocked?.(reason, message); return null; };
   let blocker: Awaited<ReturnType<typeof getExecutionBlocker>> = null;
   const refused = (reason: string, message: string) => blocker ? blocked(reason, message) : null;
-  if (input.actorType !== "user" || !actorId) return null;
+  // Fork: the agent that broke this one's turn off with a comment gave it a new direction. That one comment goes a person's message's way.
+  const direction = input.actorType === "agent" && actorId && commentId && isUserCommentContinuationReason(input.reason)
+    ? await readAgentDirection(db, { companyId, issueId, agentId, actorId, commentId }) : null;
+  if (!actorId || input.actorType !== "user" && !direction) return null;
   const retry = input.reason === "retry_failed_run" &&
     z.string().guid().safeParse(input.failedRunId).success;
   const decisionResponse = !retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId &&
-    !input.queuedCommentRequestId && !commentId && input.reason === "issue_commented" && input.interactionPayload
+    !input.queuedCommentRequestId && input.reason === "issue_commented" && input.interactionPayload
     ? await readQueuedInteractionResponse(db, companyId, issueId, input.interactionPayload) : null;
-  const decided = decisionResponse && decisionResponse.comment.authorType === "user" &&
+  // Fork: an answer's request also names the message its turn was asked with. The answer is the person's word here, unless that message is newer.
+  const [newerMessage] = decisionResponse && commentId && z.string().guid().safeParse(commentId).success ? await db.select({ id: issueComments.id }).from(issueComments)
+    .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId), gt(issueComments.createdAt, decisionResponse.comment.createdAt))) : [];
+  const decided = decisionResponse && !newerMessage && decisionResponse.comment.authorType === "user" &&
     decisionResponse.comment.authorUserId === actorId && !decisionResponse.toolActionOutcome ? decisionResponse : null;
   if (!retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId && !decided && (!commentId || !z.string().guid().safeParse(commentId).success ||
       !isUserCommentContinuationReason(input.reason))) return null;
@@ -334,7 +362,9 @@ export async function admitExplicitNativeContinuation(input: {
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
     const context = readObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
-    if (context?.source === "chat:github") savedGitHubConversationId = readWakeChatConversationId(context);
+    // Fork: a person's comment that joined this receipt renamed its source, but not its conversation. The stopped run must
+    // be the GitHub review of the same conversation (isSavedGitHubReviewReplacement).
+    if (context) savedGitHubConversationId = readWakeChatConversationId(context);
   }
   let partiallyDeliveredQueue = false;
   if (queuedRequest) {
@@ -345,7 +375,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (undelivered.at(-1) !== commentId) return null;
     partiallyDeliveredQueue = undelivered.length !== ids.length;
   }
-  const [comment] = retry || taskRetry || response ? [] : await db.select().from(issueComments).where(and(
+  const [comment] = direction ? [direction.comment] : retry || taskRetry || response ? [] : await db.select().from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.id, commentId!), eq(issueComments.authorType, "user"),
     queuedInterrupt ? undefined : eq(issueComments.authorUserId, actorId), isNull(issueComments.createdByRunId),
@@ -360,10 +390,26 @@ export async function admitExplicitNativeContinuation(input: {
   const nativeQueuedSend = queuedInterrupt && agentIsNative;
   if (nativeQueuedSend && (!interruptRequestedAt || !Number.isFinite(interruptRequestedAt.getTime())))
     return blocked("send_intent_missing", "Send the saved message again to continue.");
-  const authorizedAt = nativeQueuedSend ? interruptRequestedAt!
-    : response?.comment.createdAt ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
+  const requestedAt = nativeQueuedSend ? interruptRequestedAt!
+    : response?.comment.createdAt ?? await givenBackByPersonAt(db, companyId, issueId, input.interactionPayload, comment?.createdAt) ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
+  // The person's own message that a Pause saved. The Resume sends it: it is newer than the run that Pause cut, however old the message is.
+  // Until then the agent's own gate refuses every wake (heartbeat/queue.ts). A run's own saved input is not one (person-own-wake.ts).
+  const pauseSaved = commentId ? (await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), personMessageWakeRequestSql,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    // The company's Stop also keeps a message from a chat channel (pause-turn-before-cancel.ts), whose receipt has no such mark.
+    sql`(${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+      or ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%')`,
+  ))).some(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId)) : false;
   if (!input.dryRun) await preserveTaskRemoteWorkspaceWriter(db, companyId, issueId);
   blocker = await getExecutionBlocker(db, companyId, issueId);
+  // Fork: the server still owes this task a start in its saved conversation. This message or Retry waits for it, and goes with it.
+  if (agentIsNative && !input.newConversation && !retry && !input.durableChatRequest && !queuedInterrupt && !taskRetry?.modelCorrection
+      && await crashStartOwed(db, { companyId, issueId, agentId })) return blocked(CRASH_START_OWED, CRASH_START_OWED_TEXT);
+  if (agentIsNative && (queuedRequest || taskRetry || input.answerCameBack) && !queuedInterrupt && await crashStoppedAfter(db, { companyId, issueId, userId: input.actorId ?? null,
+    commentIds: queuedCommentIdsFromWakePayload(savedQueue?.payload) }, requestedAt))
+    return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   const [boundary] = await db.select({ createdAt: issueComments.createdAt }).from(issues).innerJoin(issueComments, and(
     eq(issueComments.companyId, issues.companyId), eq(issueComments.issueId, issues.id),
     eq(issueComments.id, issues.conversationBoundaryCommentId),
@@ -499,8 +545,13 @@ export async function admitExplicitNativeContinuation(input: {
     run = lockedRun;
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
-    const stoppedAt = userStopBoundaryAt(run)!;
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+    if (direction && await personStoppedAfterDirection(db, { companyId, issueId, agentId, comment: direction.comment }))
+      return blocked("message_predates_stop", "A person has stopped the task since. Send a message to continue.");
+    if (direction && run.id !== direction.runId && !(run.errorCode === "execution_reconciliation_required" && !run.startedAt))
+      return blocked("message_predates_stop", "Another run of this task has to settle first.");
+    const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
+    const authorizedAt = pauseSaved && isRunCutByPause(run) ? new Date() : requestedAt;
+    if (!queuedInterrupt && !queuedRequest && !(input.answerCameBack && decided && !recordedUserStop(run)) && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
       // final recovery write. It can never predate a person's Stop.
@@ -531,10 +582,13 @@ export async function admitExplicitNativeContinuation(input: {
     const legacyUserTurn = failedPreparation || run.runtimeMode === "legacy" &&
       action.cause === "legacy_execution_requires_reconciliation" &&
       (isConversationAdapter(agent.adapterType) ||
-        (agent.adapterType === "paperclip_runner" && (freshIntent || await hasVerifiedWorkspaceRepair(db, run))));
+        // Fork: a start that a person stopped while its folder was being set up changed nothing there. Its own proof below decides.
+        (agent.adapterType === "paperclip_runner" && (await hasVerifiedWorkspaceRepair(db, run)
+          ? !await isCancelledNativeStartup(db, run, coordinator) : Boolean(freshIntent))));
     // Saved input is a request for a new turn, never permission to undo an
     // operator Stop or redeliver a message already consumed by this run.
-    if (queuedRequest && !queuedInterrupt && (run.contextSnapshot?.wakeCommentId === commentId ||
+    // Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
+    if (queuedRequest && !queuedInterrupt && run.resultJson?.crashInputReturned !== true && (run.contextSnapshot?.wakeCommentId === commentId ||
         (Array.isArray(run.contextSnapshot?.wakeCommentIds) && run.contextSnapshot.wakeCommentIds.includes(commentId)))) return null;
     let historicalAdapter: string | null = null;
     if (legacyUserTurn && !failedPreparation) {
@@ -647,9 +701,15 @@ export async function admitExplicitNativeContinuation(input: {
     }
     const cancelledStartup = await isCancelledNativeStartup(db, run, coordinator);
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
+    // Fork: somebody else stopped this start before it gave the message to anybody, and the message came back. That Stop is not its author's.
+    // So it is for what somebody else wrote behind a stopped turn that never ended (native-runtime/native-session-executor.ts, confirmedStop).
+    const cameBack = queuedRequest && (savedQueue!.payload?.crashStartReturned === run.id
+      ? await (await import("./native-runtime/crash-start-returned.fork.js")).returnedMessageMayStart(db, run, issueId, savedQueue!)
+      : typeof run.resultJson?.turnStoppedAt === "string" && commentId !== null
+        && await ownStopOnMessage(db, run, issueId, actorId, commentId, queuedCommentIdsFromWakePayload(savedQueue!.payload)) === "free");
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
         !(queuedRequest && run.runtimeMode === "native" &&
-          (run.status !== "cancelled" || authorizedAt > stoppedAt)) &&
+          (run.status !== "cancelled" || authorizedAt > stoppedAt || cameBack)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
@@ -657,25 +717,28 @@ export async function admitExplicitNativeContinuation(input: {
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
+        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (authorizedAt > stoppedAt || cameBack)) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
       && !coordinator.leaseOwner && !coordinator.failureDetail?.successorRunId
       && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt <= new Date())
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date());
+    const saidAfterStop = !queuedInterrupt && authorizedAt > stoppedAt && (comment ? comment.authorUserId === actorId : Boolean(decided));
     const cancelledConversationTurn = committedCancelledNativeRun
       && task.conversationAgentId === agentId && task.conversationUserId === actorId
-      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+      && (retry && input.failedRunId === run.id || taskRetry?.sourceRunId === run.id || saidAfterStop);
     // A run cut without anyone's Stop (the runner lost its provider session) can still commit the accepted result
     // that records the cancellation. Its board hold never settles by itself, so a person's Retry of this run, or their
     // own message written after it ended, starts a new turn under the stop proofs below, as after a failed run.
     // A Stop someone asked for keeps its own rules above, and a chat task continues only for its own person.
     const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run, coordinator)
       && canActorRetryConversation(task, actorId)
-      && (taskRetry?.sourceRunId === run.id
-        || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+      && (taskRetry?.sourceRunId === run.id || saidAfterStop);
+    // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
+    // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
+    const supersededReviewTurn = committedCancelledNativeRun
+      && await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId);
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
@@ -706,7 +769,8 @@ export async function admitExplicitNativeContinuation(input: {
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn
+        || supersededReviewTurn)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
@@ -839,7 +903,7 @@ export async function admitExplicitNativeContinuation(input: {
     sources.push(run);
   }
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
-  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
+  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, requestedAt, null, input.actorId, queuedCommentIdsFromWakePayload(savedQueue?.payload)))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
@@ -901,7 +965,7 @@ export async function admitExplicitNativeContinuation(input: {
         ...(input.taskRetryRequestId ? { taskRetryRequestId: input.taskRetryRequestId } : {}) },
     });
   }
-  const authorization = { ...continuation, actorId, commentId, ...(response ? { interactionId: response.source.interactionId } : {}), ...(retry ? { failedRunId: input.failedRunId } : {}),
+  const authorization = { ...continuation, actorId, commentId, ...(direction ? { actorType: "agent" } : {}), ...(response ? { interactionId: response.source.interactionId } : {}), ...(retry ? { failedRunId: input.failedRunId } : {}),
     ...(comment ? { commentUpdatedAt: comment.updatedAt.toISOString(),
       commentBodyHash: createHash("sha256").update(comment.body).digest("hex") } : {}),
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId } : {}),
@@ -929,10 +993,14 @@ export async function admitExplicitNativeContinuation(input: {
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "explicit_user_continuation" })}::jsonb`,
     updatedAt: new Date(),
   }).where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, nativeSources.map(run => run.id))));
-  const unrecoverableSource = actions.find(action => freshSources.has(String(action.evidence.runId))
-    && unrecoverableSavedFilesFailure(readSystemRecovery(action.evidence)) !== null);
-  const unrecoverable = unrecoverableSource
-    ? unrecoverableSavedFilesFailure(readSystemRecovery(unrecoverableSource.evidence)) : null;
+  // Fork: a spent save of an answered turn leaves its files behind too, and the person reads that.
+  const filesLeftBehind = (action: (typeof actions)[number]) => {
+    const state = readSystemRecovery(action.evidence);
+    return unrecoverableSavedFilesFailure(state) ?? (action.cause === "native_workspace_sync_out_retry_exhausted"
+      && spentProviderSave(state) ? state?.failure ?? null : null);
+  };
+  const unrecoverableSource = actions.find(action => freshSources.has(String(action.evidence.runId)) && filesLeftBehind(action) !== null);
+  const unrecoverable = unrecoverableSource ? filesLeftBehind(unrecoverableSource) : null;
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
   for (const action of actions) {
@@ -953,7 +1021,10 @@ export async function admitExplicitNativeContinuation(input: {
       },
     }).where(eq(issueRecoveryActions.id, action.id));
   }
-  if (unrecoverable) {
+  // Fork: another person's start can still prove the task's folder and keep it. It says at its start what it had to leave.
+  const saidAtTheStart = !input.taskRetryRequestId && !retry && readiness?.mode === "fresh_isolated_workspace"
+    && sources.some(run => run.id === readiness.sourceRunId && run.responsibleUserId !== actorId);
+  if (unrecoverable && !saidAtTheStart) {
     const { issueService } = await import("./issues.js");
     await issueService(db).addComment(issueId, unrecoverableSavedFilesNotice(unrecoverable), {}, {
       authorType: "system",
@@ -969,7 +1040,7 @@ export async function admitExplicitNativeContinuation(input: {
     }, tx);
   }
   });
-  await persistActivity(db, { companyId, actorType: "user", actorId,
+  await persistActivity(db, { companyId, actorType: direction ? "agent" : "user", actorId,
     action: "issue.execution_recovery_settled", entityType: "issue", entityId: issueId,
     details: { continuation: retry ? "explicit_user_retry" : "explicit_user_message", ...authorization,
       recoveryActionIds: actions.map(action => action.id), previousRunIds: sources.map(run => run.id) },
@@ -998,10 +1069,12 @@ export async function admitExplicitNativeContinuation(input: {
 }
 
 type ContinuationRetryAuthority = {
-  continuation: { commentId: string } | { commentId: null; taskRetryRequestId: string };
+  continuation: { commentId: string } | { commentId: null; taskRetryRequestId: string } | { commentId: string | null; failedRunId?: string };
   actorId: string; sourceAuthorizationId: string; evidence: Record<string, unknown>;
   /** The workspace a fresh-workspace Retry selected, carried to the successor. */
   readiness?: CarriedRetryReadiness;
+  /** Fork: taken over from a start that could not read the saved conversation. */
+  unreadStart?: true;
 };
 
 type CarriedRetryReadiness = z.infer<typeof freshReadinessSchema>;
@@ -1032,6 +1105,31 @@ async function readCommentRetryAuthority(db: Db, input: {
   });
   return receipt ? { continuation: { commentId }, actorId: comment.authorUserId, sourceAuthorizationId: receipt.id,
     evidence: { commentUpdatedAt: comment.updatedAt.toISOString(), commentBodyHash } } : null;
+}
+
+/** Fork: every other request of a person, for the next try of a start that could not read the saved conversation (admitExplicitContinuationRetry): the
+ * Retry of a run, a message sent into a running turn, the answer to a card. That start did nothing with it. The request is the one that dispatch proves
+ * for that start; the next try takes its record over, and dispatch holds it to the same message (execution-continuation.ts). */
+async function readUnreadStartAuthority(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; parentRunId: string; explicit: Record<string, unknown>;
+}): Promise<ContinuationRetryAuthority | null> {
+  const { companyId, issueId, explicit, parentRunId } = input;
+  const receipts = await db.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "resolved"),
+    sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'->>'runId' = ${parentRunId}`));
+  // A message sent into a running turn has its record in its own request.
+  const queued = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, parentRunId),
+    eq(agentWakeupRequests.status, "coalesced"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{queuedCommentInterrupt,continuation,runId}' = ${parentRunId}`));
+  const found = [...receipts.map(({ id, evidence }) => ({ id, auth: readObject(evidence.explicitUserContinuation) ?? {} })),
+    ...queued.map(({ id, payload }) => ({ id, auth: readObject(readObject(payload?.queuedCommentInterrupt)?.continuation) ?? {} }))]
+    .find(({ auth }) => typeof auth.actorId === "string" && ["previousRunId", "commentId", "failedRunId", "queuedCommentInterruptId", "taskRetryRequestId"]
+      .every(key => (auth[key] ?? null) === (explicit[key] ?? null)));
+  if (!found || found.auth.taskRetryRequestId) return null;
+  const { actorId, actorType, commentId, commentUpdatedAt, commentBodyHash, failedRunId, interactionId } = found.auth;
+  return { continuation: { commentId: typeof commentId === "string" ? commentId : null, ...(typeof failedRunId === "string" ? { failedRunId } : {}) },
+    actorId: actorId as string, sourceAuthorizationId: found.id, unreadStart: true, evidence: { actorType, interactionId, commentUpdatedAt, commentBodyHash } };
 }
 
 async function readCoalescedTaskRetryWake(db: Db, input: {
@@ -1246,7 +1344,7 @@ export async function admitExplicitContinuationRetry(input: {
   db: Db; companyId: string; issueId: string; agentId: string;
   parentRunId: string; successorRunId: string; now: Date;
   allowNativeRetirementRenewal?: true;
-}): Promise<{ previousRunId: string; commentId: string | null; taskRetryRequestId?: string } | null> {
+}): Promise<{ previousRunId: string; commentId: string | null; taskRetryRequestId?: string; failedRunId?: string } | null> {
   const { db, companyId, issueId, agentId } = input;
   const [task] = await db.select().from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, issueId),
@@ -1257,26 +1355,32 @@ export async function admitExplicitContinuationRetry(input: {
   )).for("update");
   const shutdownInterrupted = Boolean(parent && isShutdownInterruptedPreparation(parent));
   const nativeRetirementRenewal = parent?.runtimeMode === "native" && input.allowNativeRetirementRenewal;
+  // Fork: a start that could not read the saved conversation ended before any provider work (unread-saved-conversation.fork.ts). What the person
+  // asked for still stands, whether they wrote or pressed Retry. Without its next try nobody would ever answer them.
+  const unreadStart = parent?.runtimeMode === "native" && await (await import("./native-runtime/unread-saved-conversation.fork.js")).unreadSaveOf(db, parent) !== null;
   const releasedClaim = Boolean(task && task.executionRunId === null && shutdownInterrupted);
   if (!task || task.assigneeAgentId !== agentId || (task.executionRunId !== input.parentRunId && !releasedClaim) ||
       ["done", "cancelled"].includes(task.status) || !parent ||
-      (!["failed", "timed_out"].includes(parent.status) && !isAgentDirectoryPreparationWait(parent) && !shutdownInterrupted) ||
+      (!["failed", "timed_out"].includes(parent.status) && !isAgentDirectoryPreparationWait(parent) && !isWorkspacePreparationWait(parent) && !shutdownInterrupted) ||
       !parent.finishedAt ||
-      (parent.runtimeMode !== "legacy" && !nativeRetirementRenewal) || parent.contextSnapshot?.issueId !== issueId ||
+      (parent.runtimeMode !== "legacy" && !nativeRetirementRenewal && !unreadStart) || parent.contextSnapshot?.issueId !== issueId ||
       (parent.nativeIssueId !== null && parent.nativeIssueId !== issueId) ||
       adapterExecutionControls.has(parent.id) ||
-      await getExecutionBlocker(db, companyId, issueId)) return null;
+      // Fork: what holds the folder can be the save of the run before, and that has a hold of its own. The next try waits for it. When it is
+      // due, dispatch asks for every hold again, and gives the message back to its wait if one still stands.
+      !isWorkspacePreparationWait(parent) && await getExecutionBlocker(db, companyId, issueId)) return null;
   const context = parent.contextSnapshot;
   const explicit = context.explicitUserContinuation as Record<string, unknown> | undefined;
-  if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
+  if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId && !unreadStart) return null;
   if (nativeRetirementRenewal && (task.assigneeUserId || explicit.commentId !== null ||
       !await canRenewNativeRetirementFallback(db, parent, issueId, explicit.previousRunId) ||
       !await nativeRetirementDependenciesReady(db, companyId, issueId))) return null;
-  const authority = explicit.commentId === null
+  const authority = (explicit.failedRunId ? null : explicit.commentId === null
     ? await readTaskRetryRetryAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit,
-      workspaceSelectionRenewable: shutdownInterrupted || nativeRetirementRenewal === true,
+      workspaceSelectionRenewable: shutdownInterrupted || nativeRetirementRenewal === true || unreadStart,
       ...(nativeRetirementRenewal ? { nativeRetirementTask: task } : {}) })
-    : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit });
+    : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit }))
+    ?? (unreadStart ? await readUnreadStartAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit }) : null);
   if (!authority) return null;
   const [superseding] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
@@ -1323,7 +1427,7 @@ export async function admitExplicitContinuationRetry(input: {
       ...continuation, actorId: authority.actorId, runId: input.successorRunId, ...authority.evidence,
       recordedAt: input.now.toISOString(), automaticRetry: {
         sourceRunId: parent.id, sourceAuthorizationId: authority.sourceAuthorizationId,
-        ...(authority.readiness ? { readiness: authority.readiness } : {}),
+        ...(authority.readiness ? { readiness: authority.readiness } : {}), ...(authority.unreadStart ? { unreadStart: true } : {}),
       },
     } },
   });

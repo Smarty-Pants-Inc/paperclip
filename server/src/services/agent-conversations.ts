@@ -4,7 +4,9 @@ import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { savedDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
 import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -18,7 +20,8 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   agentTaskSessions,
@@ -190,6 +193,12 @@ export async function prepareConversationTurn(
       return { context, reset: false, conversation: false };
     // Chat prepares before checkout. Check the automatic decision under this
     // same lock, before activating the chat or taking any of its saved input.
+    // Fork: do not activate a chat or take input over a later decision.
+    // Leave the status transition to the recorded run's versioned checkout.
+    const saved = savedDecision(run);
+    const recorded = saved?.kind === "recorded";
+    if (recorded && !await savedReceiptCurrent(tx as unknown as Db, issue, run.agentId, saved, run.id, true))
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
         issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
@@ -336,11 +345,14 @@ export async function prepareConversationTurn(
       .update(issues)
       .set({
         conversationState: "active",
-        status: "in_progress",
+        ...(recorded ? {} : { status: "in_progress" }),
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id));
-    const taken = await takeParked({ ...context, conversationSessionGeneration: generation });
+    const parked = await takeParked({ ...context, conversationSessionGeneration: generation });
+    // Fork: and what the person's fallen starts were given, also when something else has run in the chat since.
+    const taken = (reset ? null : await (await import("./native-runtime/unheard-chat-messages.fork.js"))
+      .withUnheardMessages(tx as unknown as Db, issue, run, parked ?? { ...context, conversationSessionGeneration: generation })) ?? parked;
     if (taken) for (const key of Object.keys(context)) if (!Object.hasOwn(taken, key)) delete context[key];
     const next = {
       ...context,
@@ -481,8 +493,12 @@ export async function settleConversationTurn(
           .limit(1)
       : [];
     const owedOpening = !pendingFollowup && wake ? await unansweredSteeredOpening(tx, run.companyId, run.id) : null;
-    const pending = pendingFollowup ?? (owedOpening && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
-      ? owedOpening : null);
+    // Fork: a turn that reached the per-run tool-call limit goes on by itself: the chat doesn't wait for the person.
+    const [goesOn] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE),
+      inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))).limit(1);
+    let pending = Boolean(pendingFollowup ?? goesOn);
+    for (const id of owedOpening?.commentIds ?? []) pending ||= !(await ownPendingCardHolds(tx, run.companyId, run.id, id));
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
@@ -808,6 +824,23 @@ async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: str
       and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`));
 }
 
+// A wake needs the main pool too. When PostgreSQL refuses new sessions, let only
+// one chat per pool borrow a lock connection; the rest wait outside the pool.
+const pooledDeliveryTurns = new WeakMap<Db, Promise<void>>();
+async function withPooledDeliveryTurn<T>(db: Db, attempt: (connection: Db) => Promise<T>) {
+  const previous = pooledDeliveryTurns.get(db);
+  let release!: () => void;
+  const turn = new Promise<void>(resolve => { release = resolve; });
+  pooledDeliveryTurns.set(db, turn);
+  await previous;
+  try {
+    return await attempt(db);
+  } finally {
+    if (pooledDeliveryTurns.get(db) === turn) pooledDeliveryTurns.delete(db);
+    release();
+  }
+}
+
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
@@ -841,8 +874,9 @@ export async function deliverConversationComments(
     if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
     return { invokable: false, reason: block.reason };
   };
-  const attemptDelivery = (lockDb: Db) => {
+  const attemptDelivery = (lockDb: Db, onBegin?: () => void) => {
     return lockDb.transaction(async (tx) => {
+      onBegin?.();
       const locks = await tx.execute(
         sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
       );
@@ -900,10 +934,24 @@ export async function deliverConversationComments(
     });
   };
   const useDedicatedConnection = dedicatedDbConnectionStats(db) !== null;
+  let refusedConnection = false;
+  const tryDelivery = async () => {
+    if (!useDedicatedConnection) return attemptDelivery(db);
+    if (!refusedConnection) {
+      // The driver connects lazily at BEGIN. Never replay a failure from inside
+      // the transaction (a wake may already have committed), or borrow the only slot.
+      let began = false;
+      try {
+        return await withDedicatedDbConnection(db, lockDb => attemptDelivery(lockDb, () => { began = true; }));
+      } catch (err) {
+        if (began || postgresErrorCode(err) !== "53300" || (db.$client.options.max ?? 1) < 2) throw err;
+        refusedConnection = true;
+      }
+    }
+    return withPooledDeliveryTurn(db, attemptDelivery);
+  };
   for (;;) {
-    const delivered = useDedicatedConnection
-      ? await withDedicatedDbConnection(db, attemptDelivery)
-      : await attemptDelivery(db);
+    const delivered = await tryDelivery();
     if (delivered !== "retry") {
       if (delivered === "delivered") {
         const { closeConversationResetHold, reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");

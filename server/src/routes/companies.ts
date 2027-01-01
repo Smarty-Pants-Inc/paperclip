@@ -79,8 +79,10 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
-import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess, maySetReservedRuns } from "./authz.js";
 import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
+import { readableTasks } from "./task-reader-gate.fork.js";
+import { exportReader } from "../services/export-reader.fork.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -576,18 +578,22 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       from: parseDateQuery(req.query.from, "from"),
       to: parseDateQuery(req.query.to, "to"),
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
+      readCondition: await readableTasks(db, req), // Fork: only of tasks the reader may open.
       // The payload packages the transcript of a run.
       includePayload: parseBooleanQuery(req.query.includePayload) && !isCloudSupportSession(req.actor),
     });
     res.json(traces);
   });
 
+  /** Fork: an export carries what its reader can open. */
+  const exportFor = (req: Request, companyId: string) => companyPortabilityService(db, storage, exportReader(db, companyId, req.actor));
+
   router.post("/:companyId/export", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
     const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
-    const result = await portability.exportBundle(companyId, body, { allowExternalInstructions });
+    const result = await exportFor(req, companyId).exportBundle(companyId, body, { allowExternalInstructions });
     res.json(result);
   });
 
@@ -685,6 +691,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         const activity = importedCompanyActivityContext(actor, importBody.include ?? null);
         const result = await portability.importBundle(importBody, boardUserId, {
           pauseAutomations: importBody.pauseAutomations === true,
+          ...(maySetReservedRuns(req) ? {} : { dropReservedRuns: true }), // Fork
           // Only a replace overwrites existing agents: not another person's primary agent. (Asked only when the
           // rule could refuse this actor; the rule always lets the others through.)
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
@@ -1201,7 +1208,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
     const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
-    const preview = await portability.previewExport(companyId, body, { allowExternalInstructions });
+    const preview = await exportFor(req, companyId).previewExport(companyId, body, { allowExternalInstructions });
     res.json(preview);
   });
 
@@ -1210,7 +1217,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
     const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
-    const result = await portability.exportBundle(companyId, body, { allowExternalInstructions });
+    const result = await exportFor(req, companyId).exportBundle(companyId, body, { allowExternalInstructions });
     res.json(result);
   });
 

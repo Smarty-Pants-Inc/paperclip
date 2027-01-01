@@ -10,6 +10,7 @@ export * from "./contracts/codex.js";
 export * from "./contracts/provider-performance.js";
 export * from "./contracts/durable-recovery.js";
 export * from "./contracts/sandbox-disk-full.js";
+export * from "./contracts/sandbox-taken.js";
 export * from "./contracts/harness-driver.js";
 export * from "./contracts/local-runner.js";
 export * from "./contracts/native-execution.js";
@@ -131,6 +132,7 @@ export {
   settleRetainedRunnerdSession,
   retainedRunnerdCleanupProofIsCurrent,
   retainedRunnerdMaintenanceIsIdle,
+  savedProviderIsStopped,
   type RetainedRunnerdCleanupProof,
   type RetainedRunnerdMaintenanceEpochReceipt,
   type RunnerdCodexTransport,

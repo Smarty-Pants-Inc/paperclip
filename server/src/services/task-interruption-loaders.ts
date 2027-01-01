@@ -17,6 +17,7 @@ import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-cla
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
+import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -183,6 +184,7 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "pauseStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "finalizationReasonCode" jsonb,
@@ -265,6 +267,7 @@ export async function loadLatestInterruptionRuns(
       error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
         or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
+        or ${heartbeatRuns.errorCode} = 'remote_workspace_restore_failed'
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
@@ -316,6 +319,10 @@ export async function loadLatestInterruptionRuns(
             'recoveryProviderFailure', ${nrf.failureDetail}->'recoveryProviderFailure',
             'providerEventsExist', ${nrf.failureDetail}->'providerEventsExist'))) end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      // Fork: why the try before this one could not read the saved conversation (unread-saved-conversation.fork.ts).
+      savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
+        select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
+        where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while
@@ -364,6 +371,8 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'pauseStop', case when ${rjCol("pauseStop")} is not null then jsonb_build_object(
+          'companyPauseReason', left(${rjCol("pauseStop")}->>'companyPauseReason', 32)) end,
         'personStopped', coalesce(${rjCol("personStop")} is not null
           or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},
@@ -651,7 +660,7 @@ export function deriveRecoveryActionViews(params: {
   const recoveringRunIdSet = new Set(recoveringRunIds);
   const queuedContinuationIdSet = new Set(queuedContinuationIds);
 
-  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
+  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence"> & { boardHold: boolean }>();
   for (const row of recoveryRows) {
     if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
     // R53: the hold left active as the person's wait after a restore wins the projection.
@@ -659,6 +668,8 @@ export function deriveRecoveryActionViews(params: {
     if (!actionMap.has(row.sourceIssueId) || restoredWait) {
       actionMap.set(row.sourceIssueId, {
         updatedAt: row.updatedAt,
+        boardHold: row.ownerType === "board" && !row.hasExecutionReconciliation
+          && (row.status === "active" || row.status === "escalated" || row.preservedWithoutReplay),
         evidence: {
           systemRecovery: row.systemRecovery,
           ...(row.systemRecoveryActiveAt !== null ? { systemRecoveryActiveAt: row.systemRecoveryActiveAt } : {}),

@@ -1,4 +1,5 @@
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
@@ -200,8 +201,15 @@ export function agentFileStore(db: Db) {
   db = fileStorageDb(db);
   async function locked<T>(companyId: string, agentId: string, actor: AuthorizationActor, write: boolean,
     fn: (tx: Tx, agent: Agent, root: string, bound: AuthorizationActor, onRollback: (restore: () => Promise<void>) => void) => Promise<T>, texts: string[] = [],
-    prepared?: PreparedAgentFileObjects) {
+    prepared?: PreparedAgentFileObjects, alone = write): Promise<T> {
+    // Who only reads shares the row with other readers and with the claim of the agent's next run. A writer still waits
+    // for them, and they for a writer, so nobody sees half a change. A folder that must be restored first takes it alone.
+    if (!alone) return withSharedAgentFileProjectionRead(db, { companyId, id: agentId },
+      agent => agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null,
+      async (tx, agent, root) => fn(tx, agent, root, await authorizeInstructionRead(tx, actor, agent), () => {}),
+      () => locked(companyId, agentId, actor, write, fn, texts, prepared, true));
     return withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
+      await lockAgentChange(tx, agentId);
       if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
       const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");

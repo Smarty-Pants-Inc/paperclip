@@ -498,6 +498,12 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
+      // A blocked task with no prior provider refusal. The route checks the
+      // latest decision both for the comment and for the status change.
+      if (name === "status_decisions") {
+        const query = { leftJoin: () => query, where: () => query, orderBy: () => query, limit: async () => [] };
+        return query;
+      }
       if (name === "heartbeat_runs") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
@@ -1189,8 +1195,7 @@ describe("issue comment reopen routes", () => {
     );
   });
 
-  // Same guard on cancelled status — explicit resume must use `resume: true`,
-  // a log-class self-comment with `reopen: true` is not a reopen signal.
+  // A bare reopen is still a control request, not a note.
   it("rejects bare agent reopen requests on cancelled issues before writing a comment", async () => {
     const assigneeAgentId = "22222222-2222-4222-8222-222222222222";
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
@@ -2911,39 +2916,30 @@ describe("issue comment reopen routes", () => {
     },
   );
 
-  it("counts bundled cross-issue PATCH updates and comments separately before mutation", async () => {
+  it.each([20, 21])("charges a bundled cross-issue PATCH once before either mutation (count %i)", async count => {
     const agentA = "44444444-4444-4444-8444-444444444444";
-    mockIssueService.getById.mockResolvedValue({
-      ...makeIssue("todo"),
-      assigneeAgentId: "22222222-2222-4222-8222-222222222222",
-    });
+    const issue = makeIssue("todo");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+      makeIssueUpdateReceipt(issue, patch));
     const app = await installActor(createApp(), agentActor(agentA));
-    mockObserveCrossIssueInfluence
-      .mockResolvedValueOnce({
-        allowed: true,
-        mode: "enforce",
-        count: 20,
-        cap: 20,
-        enforceAt: "2026-08-11T00:00:00.000Z",
-      })
-      .mockResolvedValueOnce({
-        allowed: false,
-        mode: "enforce",
-        count: 21,
-        cap: 20,
-        enforceAt: "2026-08-11T00:00:00.000Z",
-      });
+    mockObserveCrossIssueInfluence.mockResolvedValue({
+      allowed: count <= 20,
+      mode: "enforce",
+      count,
+      cap: 20,
+      enforceAt: "2026-08-11T00:00:00.000Z",
+    });
 
-    const res = await request(app)
-      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+    const res = await request(app).patch(`/api/issues/${issue.id}`)
       .send({ title: "Bundled update", comment: "Bundled comment" });
 
-    expect(res.status).toBe(429);
-    expect(
-      mockObserveCrossIssueInfluence.mock.calls.map(([, input]) => input.kind),
-    ).toEqual(["update", "comment"]);
-    expect(mockIssueService.update).not.toHaveBeenCalled();
-    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(res.status, JSON.stringify(res.body)).toBe(count === 20 ? 200 : 429);
+    expect(mockObserveCrossIssueInfluence.mock.calls.map(([, input]) => input)).toEqual([
+      expect.objectContaining({ kind: "update", withComment: true, targetIssueId: issue.id }),
+    ]);
+    expect(mockIssueService.update).toHaveBeenCalledTimes(count === 20 ? 1 : 0);
+    expect(mockIssueService.addComment).toHaveBeenCalledTimes(count === 20 ? 1 : 0);
   });
 
   it("counts a comment-only cross-issue PATCH once", async () => {
@@ -3066,7 +3062,7 @@ describe("issue comment reopen routes", () => {
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
-  it("honors explicit resume intent on cancelled issues", async () => {
+  it("keeps even the assignee's explicit follow-up as a note when cancellation history is missing", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
     mockIssueService.update.mockImplementation(
       async (_id: string, patch: Record<string, unknown>) => ({
@@ -3080,22 +3076,11 @@ describe("issue comment reopen routes", () => {
       .send({ body: "please resume", resume: true });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
-    expect(mockIssueService.addComment).toHaveBeenCalled();
-    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
-      "22222222-2222-4222-8222-222222222222",
-      expect.objectContaining({
-        requestedByActorType: "agent",
-        reason: "issue_reopened_via_comment",
-        payload: expect.objectContaining({
-          reopenedFrom: "cancelled",
-          resumeIntent: true,
-        }),
-      }),
-    );
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    expect(res.body.delivery).toMatchObject({ woken: false, reason: "issue_cancelled",
+      message: expect.stringMatching(/nobody was woken.*unknown.*restore/i) });
   });
 
   it("interrupts an active run before a combined comment update", async () => {

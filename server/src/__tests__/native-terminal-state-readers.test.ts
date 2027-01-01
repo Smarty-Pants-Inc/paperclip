@@ -20,7 +20,7 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/recovery/service.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/recovery/service.ts", "terminal.turnTerminalState !== \"completed\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/native-runtime/native-task-session-publication.ts", "return snapshot.goal == null && snapshot.semanticResult != null && snapshot.terminal?.runTerminalState === \"succeeded\"", "runner session snapshot; a turn that failed is not published for resume, so the next turn starts from saved context"],
-  ["services/native-runtime/native-stopped-session-publication.ts", "|| record(snapshot.terminal).runTerminalState !== \"cancelled\" || snapshot.activeTurnId !== null", "runner session checkpoint, not a stored result; a stopped run has none"],
+  ["services/native-runtime/native-stopped-session-publication.ts", "const ended = record(snapshot.terminal).runTerminalState;", "runner session checkpoint, not a stored result; a stopped run has none"],
   ["services/native-runtime/status-decision-committer.ts", "terminal.schema !== \"paperclip.prp.terminal.v1\" || terminal.runTerminalState !== \"succeeded\" || terminal.turnTerminalState !== \"completed\" || terminal.reportedWorkDisposition !== \"yielded\") throw new NativeStatusRaceError();", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/native-runtime/status-decision-committer.ts", "terminal.runTerminalState !== \"succeeded\" || terminal.turnTerminalState !== \"completed\" ||", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-board-response-wait.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
@@ -73,6 +73,9 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/native-runtime/native-run-finalizer.ts", "const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-provider-failure-evidence.ts", "terminal.turnTerminalState !== \"failed\" || terminal.runTerminalState !== \"failed\") return null;", "reads the committed turn failure itself, which decides the accepted outcome"],
   ["services/heartbeat/run-completion.ts", "adapterResult.nativeFinalization.terminal.runTerminalState;", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
+  ["services/heartbeat/run-completion.ts", "if (issueId && livenessRun.runtimeMode === \"native\" && adapterResult.nativeFinalization?.terminal.runTerminalState === \"succeeded\"", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
+  ["services/native-runtime/native-failed-workspace-recovery.ts", "inArray(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson, \"turnTerminalState\"), [\"interrupted\", \"cancelled\"]),", "reads the effective outcome (accepted outcome applied)"],
+  ["services/native-runtime/native-session-executor.ts", "const programEnded = !runnerLost && !sandboxDiskFull && terminal.runTerminalState === \"failed\" && !terminalFailureOutcome.errorCode", "decides only the text of an error; a run with an accepted outcome keeps it"],
 ];
 
 function sourceFiles(dir: string): string[] {

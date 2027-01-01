@@ -26,7 +26,7 @@ import {
   type PrpStructuredRunResult,
 } from "../../protocol/replay-contract.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { CodexAppServerTransport, CodexRunnerDelivery } from "./app-server-transport.js";
+import type { CodexAppServerTransport, CodexCommittedOutput, CodexRunnerDelivery } from "./app-server-transport.js";
 import { redactCodexDiagnostic } from "./app-server-transport.js";
 import { safeCodexRequestResponse as safeRequestResponse } from "./codex-thread-normalization.js";
 import type {
@@ -42,6 +42,8 @@ import { canonicalJson, record } from "./codex-driver-values.js";
 const runnerDeliveryScope = new AsyncLocalStorage<CodexRunnerDelivery>();
 /** How many canonical events the driver has made of each Runner event so far. */
 const runnerDeliveryOrdinals = new WeakMap<CodexRunnerDelivery, number>();
+/** Fork: what tells this session's consumer that a turn or its run is over. */
+const ENDINGS: ReadonlySet<PrpEvent["eventType"]> = new Set(["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled", "run.terminal"]);
 /** The latest Runner event each session has begun mapping. */
 const runnerDeliveryFloors = new WeakMap<object, number>();
 
@@ -65,12 +67,29 @@ class AsyncQueue<T> implements AsyncIterable<T> {
   }> = [];
   #closed = false;
   #failure: Error | null = null;
+  /** Fork: what the consumer took last. It has kept it when it asks for the next one. */
+  #taken: T | undefined;
+  onNext: (() => void) | null = null;
+
+  /** Fork: the oldest value that is not kept yet and of which `name` knows a name; that name. */
+  oldestUnkept<N>(name: (value: T) => N | undefined): N | undefined {
+    const taken = this.#taken === undefined ? undefined : name(this.#taken);
+    if (taken !== undefined) return taken;
+    for (const value of this.#values) {
+      const named = name(value);
+      if (named !== undefined) return named;
+    }
+    return undefined;
+  }
 
   push(value: T): void {
     if (this.#closed) return;
     const waiter = this.#waiters.shift();
     if (waiter === undefined) this.#values.push(value);
-    else waiter.resolve({ value, done: false });
+    else {
+      this.#taken = value; // Fork
+      waiter.resolve({ value, done: false });
+    }
   }
 
   close(): void {
@@ -96,13 +115,18 @@ class AsyncQueue<T> implements AsyncIterable<T> {
 
   clear(): void {
     this.#values = [];
+    this.#taken = undefined;
   }
 
   [Symbol.asyncIterator](): AsyncIterator<T> {
     return {
       next: async () => {
+        // Fork: the consumer has kept what it took last.
+        this.#taken = undefined;
+        this.onNext?.();
         if (this.#failure !== null) throw this.#failure;
         const value = this.#values.shift();
+        this.#taken = value;
         if (value !== undefined) return { value, done: false };
         if (this.#closed) return { value: undefined, done: true };
         return new Promise((resolve, reject) =>
@@ -632,12 +656,15 @@ export abstract class CodexSessionState {
    * itself, the same event type and turn in the same position. Diagnostics
    * describe this controller, not the Runner event, so they name none and are
    * never withheld.
+   * Fork: nor is the end of a turn or of the run. A session maps it only when the
+   * checkpoint it began with did not know it: the server before was lost between
+   * the transcript and its save, and the consumer waits for that end.
    */
   #runnerDelivery(
     eventType: PrpEvent["eventType"],
     turnId: string | undefined,
     itemId: string | undefined,
-  ): { sourceEventId: string; sourceSeq: number; ordinal: number } | undefined | null {
+  ): { sourceEventId: string; sourceSeq: number; ordinal: number; original?: CodexCommittedOutput["original"] } | undefined | null {
     const delivery = runnerDeliveryScope.getStore();
     if (delivery === undefined || delivery.sourceSeq < (runnerDeliveryFloors.get(this) ?? 0)
       || eventType === "harness.diagnostic") return undefined;
@@ -649,8 +676,10 @@ export abstract class CodexSessionState {
     if (held < 0) held = committed.findIndex(output => output.ordinal === ordinal
       && output.eventType === eventType && output.turnId === turnId);
     if (held >= 0) {
-      committed.splice(held, 1);
-      return null;
+      const [prior] = committed.splice(held, 1);
+      if (!ENDINGS.has(eventType)) return null; // Fork: see above.
+      if (prior?.original) return { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq,
+        ordinal: prior.ordinal, original: prior.original };
     }
     return { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq, ordinal };
   }
@@ -659,13 +688,17 @@ export abstract class CodexSessionState {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-  ): void {
-    const runnerDelivery = this.#runnerDelivery(eventType, refs.turnId || undefined, refs.itemId || undefined);
-    if (runnerDelivery === null) return;
-    const sourceSeq = ++this.sourceSequence;
+  ): number | undefined {
+    const delivery = this.#runnerDelivery(eventType, refs.turnId || undefined, refs.itemId || undefined);
+    if (delivery === null) return;
+    const original = delivery?.original;
+    // Do not allocate a second sequence or rewind past new session events. The append
+    // path still compares the entire payload and rejects any conflicting replay.
+    const sourceSeq = original?.sourceSeq ?? ++this.sourceSequence;
+    if (original) this.sourceSequence = Math.max(this.sourceSequence, sourceSeq);
     this.eventQueue.push({
       schema: "paperclip.prp.event.v1",
-      sourceEventId: `${this.runnerInstanceId}:${this.runId}:${sourceSeq}`,
+      sourceEventId: original?.sourceEventId ?? `${this.runnerInstanceId}:${this.runId}:${sourceSeq}`,
       sourceSeq,
       sourceInstanceId: this.runnerInstanceId,
       sourceKind: "runner",
@@ -676,10 +709,11 @@ export abstract class CodexSessionState {
       eventType,
       schemaVersion: 1,
       priority: eventType === "run.result.proposed" || eventType === "auth.credentials.updated" ? 0 : 1,
-      emittedAt: this.now().toISOString(),
+      emittedAt: original?.emittedAt ?? this.now().toISOString(),
       payload,
-      ...(runnerDelivery ? { runnerDelivery } : {}),
+      ...(delivery ? { runnerDelivery: { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq, ordinal: delivery.ordinal } } : {}),
     });
+    return sourceSeq;
   }
 
   protected abstract persistedSnapshot(): PersistedHarnessSession;

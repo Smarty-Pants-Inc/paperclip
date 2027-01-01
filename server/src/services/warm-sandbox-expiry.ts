@@ -1,9 +1,9 @@
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { controllerInstances, environmentLeases, type Db } from "@paperclipai/db";
+import { controllerInstances, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
-import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
@@ -245,14 +245,31 @@ async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$i
  * The lease's run executed on a live peer controller, which holds its warm session in
  * its own memory, and the lease has no backup stamp from after that run started.
  */
-async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
+async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect,
+  options: { closing?: boolean } = {}): Promise<boolean> {
   const owner = readEnvironmentLeaseController(lease.metadata);
   if (!owner || owner.bootId === currentControllerBootId()) return false;
   const [peer] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances)
     .where(and(eq(controllerInstances.bootId, owner.bootId), sql`${controllerInstances.leaseExpiresAt} > now()`)).limit(1);
   if (!peer) return false;
   const { warmSessionBackupOwed } = await import("./environment-runtime.js");
-  return warmSessionBackupOwed(db, lease);
+  return warmSessionBackupOwed(db, lease, options);
+}
+
+/**
+ * Fork: until when this server leaves a finished run's sandbox alone, because the run's own server is up and can still be
+ * closing the session it holds in memory; or null. An empty registry here is no proof that nothing is left to do, and neither
+ * is a save: that server stops the sandbox itself, right after its close. The hold is the release's own: from its mark, or
+ * from the end of the run while the release has not written one. A Stop ends it.
+ */
+export async function peerWarmCloseHoldEnds(db: Db, lease: typeof environmentLeases.$inferSelect, now = Date.now()): Promise<number | null> {
+  if (lease.status !== "active" || !lease.heartbeatRunId) return null;
+  const [run] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
+  if (!run || run.status === "cancelled") return null;
+  const since = readWarmCloseOwed(lease)?.since ?? run.finishedAt;
+  const ends = since ? new Date(since).getTime() + WARM_CLOSE_HOLD_MS : 0;
+  return ends > now && await peerOwesWarmClose(db, lease, { closing: true }) ? ends : null;
 }
 
 export async function stopWarmSandboxesPastWindowWhenDue(db: Db, now = new Date()): Promise<{ stopping: number }> {

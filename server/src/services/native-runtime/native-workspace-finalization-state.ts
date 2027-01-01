@@ -1,4 +1,5 @@
 import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { and, eq, exists, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
@@ -8,6 +9,20 @@ import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { abandonedWorkspaceFilesHeldOnLease } from "../remote-workspace-abandoned-files-hold.js";
 import { matchPreparedRemoteWorkspaceSource, preparedRemoteWorkspaceSource, type WorkspaceSourceLease } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+
+/** The first remote folder can already contain a checkout before dispatch. Keep its sandbox,
+ * not a host sync, an SSH workspace or a later turn's borrowed allocation. */
+export async function firstPreparedSandboxLease(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "runnerProfileJson">) {
+  if (run.runnerProfileJson?.nativeWorkspaceSync != null || !run.runnerProfileJson?.remoteWorkspace) return null;
+  const ref = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson.remoteWorkspace);
+  if (!ref.success || ref.data.state !== "prepared" || ref.data.epoch !== 1) return null;
+  const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId),
+    eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.id, ref.data.leaseId),
+    eq(environmentLeases.providerLeaseId, ref.data.providerLeaseId), sql`${environmentLeases.metadata}->>'driver' = 'sandbox'`));
+  return lease ?? null;
+}
 
 /** File-only recovery for setup that never reached native admission. The live
  * preparer must still own its controller; orphan repair accepts terminal runs
@@ -49,6 +64,8 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
       workspaceId: current.reference.workspaceId,
       runId: run.id,
     })) return null;
+    // The stop receipt may already have woken recovery before this hold existed.
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     return await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run,
       { workspaceRestoreFailure: "restore_failed" }, current.lease);
   });

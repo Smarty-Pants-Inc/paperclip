@@ -3,7 +3,7 @@ import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
-import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
@@ -41,6 +41,7 @@ import {
   DEFAULT_BACKUP_RETENTION,
   PAPERCLIP_CLOUD_MANAGED_BY,
   instanceGeneralSettingsSchema,
+  readSavedModelAfterRefusal,
   type InstanceGeneralSettings,
   instanceExperimentalSettingsSchema,
   type InstanceExperimentalSettings,
@@ -57,13 +58,13 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is, getTableColumns } from "drizzle-orm";
+import { and, eq, is, getTableColumns, sql } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
-import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { announceInstanceSettingsChange, peekInstanceSettings, readChildInstanceSettings, readThroughInstanceSettings } from "./instance-settings-cache.js";
 import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -234,9 +235,22 @@ export async function resolveWorktreeRunExecutionActivationState(options: {
   }
 }
 
+function mergeModelSlots(current: InstanceGeneralSettings["runSlotsByModel"], patch: NonNullable<PatchInstanceGeneralSettings["runSlotsByModel"]>) {
+  const result = { ...current };
+  for (const key of ["claude", "gpt", "claudeHelpers"] as const) {
+    const value = patch[key];
+    if (value === null) delete result[key];
+    else if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
-  const parsed = instanceGeneralSettingsStorageSchema.safeParse(raw ?? {});
+  // Fork: the lists of models are read apart, so that a damaged one costs no other setting.
+  const { modelAfterRefusal: savedLists, ...others } = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const parsed = instanceGeneralSettingsStorageSchema.safeParse(others);
   if (parsed.success) {
+    const listedCompanies = Object.entries(readSavedModelAfterRefusal(savedLists)).filter(([, list]) => !Array.isArray(list) || list.length > 0);
     return {
       censorUsernameInLogs: parsed.data.censorUsernameInLogs ?? false,
       feedbackDataSharingPreference:
@@ -247,6 +261,9 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       uiTheme: parsed.data.uiTheme ?? null,
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
+      // Fork: see model-after-refusal.fork.ts.
+      ...(listedCompanies.length ? { modelAfterRefusal: Object.fromEntries(listedCompanies) } : {}),
+      ...(parsed.data.runSlotsByModel ? { runSlotsByModel: parsed.data.runSlotsByModel } : {}),
     };
   }
   return {
@@ -549,12 +566,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       updatedAt: new Date(row.updatedAt.getTime()),
     } as InstanceSettings;
   }
-  async function getOrCreateRow(runner: InstanceSettingsWriteDb = db): Promise<EverydayRow> {
-    const existing = await runner
+  async function getOrCreateRow(runner: InstanceSettingsWriteDb = db, lock = false): Promise<EverydayRow> {
+    const query = runner
       .select(EVERYDAY_COLUMNS)
       .from(instanceSettings)
-      .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY))
-      .then((rows) => rows[0] ?? null);
+      .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+    const existing = await (lock ? query.for("update") : query).then((rows) => rows[0] ?? null);
     if (existing) return existing;
 
     const now = new Date();
@@ -675,32 +692,62 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toExperimentalView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
     },
 
-    updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
-      const save = async (runner: InstanceSettingsWriteDb) => {
-      const current = await getOrCreateRow(runner);
+    getChildWorkspaceDecision: async (tx: InstanceSettingsTransaction) => {
+      const row = await readChildInstanceSettings(db, () => getOrCreateRow(tx));
+      return toExperimentalView(row).enableIsolatedWorkspaces;
+    },
+
+    /** The experimental settings if this process still remembers them, else undefined. Asks nothing, so it is safe while locks are held. */
+    peekExperimental: (): InstanceExperimentalSettingsWithManaged | undefined => {
+      const row = peekInstanceSettings<EverydayRow>(db);
+      return row && projectExperimental(row);
+    },
+
+    updateGeneral: async (patch: PatchInstanceGeneralSettings,
+      audit?: (tx: Db, previous: InstanceGeneralSettings, updated: InstanceSettings) => Promise<void>,
+    ): Promise<InstanceSettings> => {
+      // Fork: the settings are one object, so a save writes only over the settings that it read. One that another save overtook
+      // starts again in a transaction with the row locked, and neither is lost.
+      const save = async (runner: InstanceSettingsWriteDb): Promise<InstanceSettings> => {
+      const inTransaction = runner !== db;
       const consumers = Object.hasOwn(patch, "executionMode")
         ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
+      // Every General writer replaces one JSON object, even if it only changes an unrelated field.
+      // Read it under the row lock. The first writer's upsert takes the same lock when there was no row.
+      const current = await getOrCreateRow(runner, true);
       const storedGeneral = normalizeGeneralSettings(current.general);
       // A full-GET echo carries the overlaid operator value for a field the
       // user never chose; stripping it keeps the overlay strictly read-time,
       // so changing or unsetting the variable later still takes effect.
       const nextGeneral = stripOperatorGeneralEchoes(
         storedGeneral,
-        normalizeGeneralSettings({ ...storedGeneral, ...patch }),
+        normalizeGeneralSettings({ ...storedGeneral, ...patch,
+          // Fork: a save names the companies it changes; the others keep their lists.
+          ...(patch.modelAfterRefusal ? { modelAfterRefusal: { ...storedGeneral.modelAfterRefusal, ...patch.modelAfterRefusal } } : {}),
+          ...(patch.runSlotsByModel ? { runSlotsByModel: mergeModelSlots(storedGeneral.runSlotsByModel, patch.runSlotsByModel) } : {}),
+        }),
         operatorDefaults,
       );
       const switchesBefore = Object.hasOwn(patch, "primaryAgentLinksStopped") ? await readLinkSwitches(runner, true) : null;
+      // Raising or removing a model limit can free a place without a run ending.
+      const slotsChanged = patch.runSlotsByModel
+        && JSON.stringify(storedGeneral.runSlotsByModel ?? {}) !== JSON.stringify(nextGeneral.runSlotsByModel);
+      if (slotsChanged) await notifyQueuedRunDispatch(runner);
       const now = new Date();
+      // Storage only: keep the last effective change across clears, no-op patches and unrelated saves.
+      const runSlotsByModelChangedAt = slotsChanged ? now.getTime() : current.general.runSlotsByModelChangedAt;
       const [updated] = await runner
         .update(instanceSettings)
         .set({
-          general: { ...nextGeneral },
+          general: { ...nextGeneral, ...(typeof runSlotsByModelChangedAt === "number" ? { runSlotsByModelChangedAt } : {}) },
           // Written only by a save that names it: no other save, and no older build, touches the kill switch.
           ...(Object.hasOwn(patch, "primaryAgentLinksStopped") ? { primaryAgentLinksStopped: patch.primaryAgentLinksStopped === true } : {}),
           updatedAt: now,
         })
-        .where(eq(instanceSettings.id, current.id))
+        .where(and(eq(instanceSettings.id, current.id),
+          inTransaction ? undefined : sql`${instanceSettings.general} = ${JSON.stringify(current.general)}::jsonb`))
         .returning();
+      if (!updated && !inTransaction) return retryDeadlockedTransactionOnce(() => db.transaction(save));
       await announceInstanceSettingsChange(runner);
       // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
       // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.
@@ -711,6 +758,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
       }
       const settings = toInstanceSettings(updated ?? current);
+      if (audit) await audit(runner as Db, storedGeneral, settings);
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
@@ -726,8 +774,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       // Only a real change of the links' kill switch is passed on, after the commit; saving its value again is not.
       let linkSwitch: { kind: "kill_switch"; on: boolean } | null = null;
       // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
-      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
-        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db));
+      const saved = await retryDeadlockedTransactionOnce(() => db.transaction(save));
       const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
       if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
       return saved;

@@ -1,4 +1,6 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -99,6 +101,7 @@ import {
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
+import { finishedCallsOfRefusedTurns } from "../native-runtime/native-provider-failure-evidence.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -247,6 +250,9 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
+  "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "ENV", "CDPATH",
   CONFIGURED_ENVIRONMENT_KEYS,
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PAPERCLIP_RUNNER_NETWORK_ACCESS",
@@ -271,7 +277,7 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "PAPERCLIP_GIT_TOKEN",
 ]);
 
-function stripForbiddenEnvBindings(
+export function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
 ): Record<string, unknown> | null {
@@ -936,6 +942,11 @@ export interface WakeupOptions {
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
+  /** Asked again under the task's lock, before a saved request changes. If it
+   * no longer holds, nothing is written and the request stays saved. */
+  stillAdmissible?: (tx: Db) => Promise<boolean>;
+  /** Recheck a saved message under the task lock. After a confirmed Stop there may be no recovery hold to find it by. */
+  savedMessage?: { at: Date; afterStopRunId?: string };
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;
@@ -2090,6 +2101,9 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // Fork: a waiting run that was only to answer, because its task was blocked, may work once the blockers are done.
+  if (incoming.wakeReason === "issue_blockers_resolved")
+    for (const key of ["dependencyBlockedInteraction", "unresolvedBlockerIssueIds", "unresolvedBlockerCount", "unresolvedBlockerSummaries"]) delete merged[key];
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
@@ -2115,6 +2129,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeFreshSession(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
@@ -3234,6 +3249,9 @@ export async function buildPaperclipWakePayload(input: {
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
+    // Fork: after refused turns, the calls they had finished.
+    finishedCalls: issueId && input.agentId
+      ? await finishedCallsOfRefusedTurns(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
@@ -3280,6 +3298,8 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
+    // Fork: other agents' answers that waited until a person continued a refused task (refused-task-hold.fork.ts).
+    ...(Array.isArray(input.contextSnapshot.savedInteractionIds) ? { savedInteractionIds: input.contextSnapshot.savedInteractionIds } : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
@@ -3314,7 +3334,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,
@@ -3460,6 +3482,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         workMode: issues.workMode,
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
+        visibility: issues.visibility,
         projectId: issues.projectId,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
@@ -3515,6 +3538,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       workMode: checkedOut.workMode,
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
+      visibility: checkedOut.visibility,
       projectId: checkedOut.projectId,
       projectWorkspaceId: checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,

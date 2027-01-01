@@ -10,15 +10,18 @@ import {
   type ProjectedActivityRunRow,
 } from "./activity-run-projection.js";
 import {
+  activityColumns,
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
+  commentFactColumns,
+  MAX_ISSUE_ACTIVITY_ROWS,
   queryActivityEnvironmentLeasesForRuns,
   queryActivityInputFactsForIssues,
   queryActivityLivenessEventStatsForRuns,
   queryActivityRetryExhaustionForRuns,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -571,15 +574,21 @@ export function activityService(db: Db) {
         then ${scheduledActivityVisibility(filters.readCondition)} else true end`);
     }
     if (joinsIssues) {
-      conditions.push(or(
-        sql`${activityLog.entityType} != 'issue'`,
-        and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
-      )!);
+      conditions.push(sql<boolean>`(${activityLog.entityType} != 'issue' or ${filters.readCondition
+        ? sql`${issues}.feed_readable`
+        : sql`coalesce(${issues}.feed_readable, true)`})`);
     }
 
+    // `offset 0` keeps this lookup per row. Joined plainly, PostgreSQL misjudges the read rule's cost and joins, checks
+    // and sorts every task row of the company to keep one page. Reading the rule inside lets it remember each task's answer.
     const optionalIssuesJoinSql = joinsIssues
-      ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
-          and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
+      ? sql`left join lateral (
+          select ${issues.id}, ${issues.originKind}, ${issues.originId}, ${issues.responsibleUserId},
+            ${and(visibleIssueCondition(), filters.readCondition)} as feed_readable
+          from ${issues}
+          where ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}
+          offset 0
+        ) ${issues} on ${activityLog.entityType} = 'issue'`
       : sql``;
     return sql`(
       select inner_matched.matched_id,
@@ -599,7 +608,7 @@ export function activityService(db: Db) {
     list: async (filters: ActivityFilters) => {
       if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
-      return db.select({ activityLog }).from(activityLog)
+      return db.select({ activityLog: activityColumns }).from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
         .where(eq(activityLog.companyId, filters.companyId))
         .orderBy(sql`matched.ord asc`)
@@ -610,7 +619,7 @@ export function activityService(db: Db) {
       if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
       const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
-      return db.select({ activityLog, agentName: agents.name, userName: authUsers.name })
+      return db.select({ activityLog: activityColumns, agentName: agents.name, userName: authUsers.name })
         .from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
         .leftJoin(agents, and(eq(activityLog.actorType, "agent"), eq(agents.companyId, activityLog.companyId), sql`${agents.id} = ${actorAgentUuid}`))
@@ -625,7 +634,7 @@ export function activityService(db: Db) {
       const commentId = sql<string>`case when ${activityLog.action} = 'issue.conversation_session_started'
         then ${activityLog.details}->>'boundaryCommentId'
         else ${activityLog.details}->>'commentId' end`;
-      return db.selectDistinctOn([commentId, activityLog.action])
+      return db.selectDistinctOn([commentId, activityLog.action], commentFactColumns)
         .from(activityLog)
         .where(and(
           eq(activityLog.companyId, companyId),
@@ -666,7 +675,7 @@ export function activityService(db: Db) {
       });
     },
 
-    forIssue: (issueId: string, limit?: number, companyId?: string) => {
+    forIssue: (issueId: string, limit = MAX_ISSUE_ACTIVITY_ROWS, companyId?: string) => {
       const companyPredicate = companyId
         ? eq(activityLog.companyId, companyId)
         : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
@@ -736,19 +745,22 @@ export function activityService(db: Db) {
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),
         );
-      const combined = limit === undefined
-        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase, routineBranchBase)
-          .orderBy(...orderCols)
-        : unionAll(
-            issueBranchBase.orderBy(...orderCols).limit(limit),
-            projectBranchBase.orderBy(...orderCols).limit(limit),
-            skillBranchBase.orderBy(...orderCols).limit(limit),
-            recordBranchBase.orderBy(...orderCols).limit(limit),
-            routineBranchBase.orderBy(...orderCols).limit(limit),
-          )
-          .orderBy(...orderCols)
-          .limit(limit);
-      return combined;
+      if (limit === undefined) {
+        const all = unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase, routineBranchBase).as("activity_log");
+        return db.select(activityColumns).from(all).orderBy(...orderCols);
+      }
+      const newest = unionAll(
+        issueBranchBase.orderBy(...orderCols).limit(limit),
+        projectBranchBase.orderBy(...orderCols).limit(limit),
+        skillBranchBase.orderBy(...orderCols).limit(limit),
+        recordBranchBase.orderBy(...orderCols).limit(limit),
+        routineBranchBase.orderBy(...orderCols).limit(limit),
+      )
+        .orderBy(...orderCols)
+        .limit(limit)
+        .as("activity_log");
+      // Fork: `activityColumns` comes after the limit, so that the database opens only the entries that it answers with.
+      return db.select(activityColumns).from(newest).orderBy(...orderCols);
     },
 
     forIssues: async (companyId: string, issueIds: readonly string[], limitPerIssue = 50) => {
@@ -757,7 +769,7 @@ export function activityService(db: Db) {
       if (uniqueIssueIds.length === 0) return result;
       const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, uniqueIssueIds, limitPerIssue);
       const rows = await db
-        .select({ targetIssueId: sql<string>`ranked.target_issue_id`, activity: activityLog })
+        .select({ targetIssueId: sql<string>`ranked.target_issue_id`, activity: activityColumns })
         .from(activityLog)
         .innerJoin(rankedSubquery, sql`${activityLog.id} = ranked.activity_id`)
         .where(eq(activityLog.companyId, companyId))
@@ -773,7 +785,7 @@ export function activityService(db: Db) {
       const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, [issueId], limit);
       const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
       const rows = await db
-        .select({ activity: activityLog, agentName: agents.name, userName: authUsers.name })
+        .select({ activity: activityColumns, agentName: agents.name, userName: authUsers.name })
         .from(activityLog)
         .innerJoin(rankedSubquery, sql`${activityLog.id} = ranked.activity_id`)
         .leftJoin(

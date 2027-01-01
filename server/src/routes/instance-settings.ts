@@ -1,3 +1,4 @@
+import { assertModelAfterRefusalConnections } from "../services/native-runtime/model-after-refusal.fork.js";
 import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
@@ -5,12 +6,19 @@ import { Router, type Request, type RequestHandler } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import {
   type InstanceExperimentalSettingsWithManaged,
+  type InstanceGeneralSettings,
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
+  patchRunSlotsByModelSchema,
+  type PatchInstanceGeneralSettings,
+  isUuidLike,
   startTaskDrainRequestSchema,
 } from "@paperclipai/shared";
-import { conflict, forbidden } from "../errors.js";
+import { eq } from "drizzle-orm";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { accessService } from "../services/access.js";
+import { logActivityAfterCommit } from "../services/activity-log.js";
 import { assertAgentsReadyForEnvironmentChange } from "../services/plugin-environment-driver.js";
 import {
   cloudTenantPrimaryCompanyId,
@@ -35,7 +43,7 @@ import { environmentService } from "../services/environments.js";
 // Loads the links' switch hooks, which the settings service calls on a real change of their kill switch or guard.
 import "../services/primary-agent-links.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrgAccess, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -108,6 +116,13 @@ function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, 
   return visible;
 }
 
+// Fork: so does the list of models after a refusal, which names each company's own models and connections.
+function visibleGeneral(settings: InstanceGeneralSettings, req?: Request): InstanceGeneralSettings {
+  if (req && canManageInstanceSettings(req)) return settings;
+  const { modelAfterRefusal: _perCompany, ...visible } = settings;
+  return visible;
+}
+
 function assertCanManageExperimentalSettings(req: Request) {
   if (
     req.actor.type === "board"
@@ -159,7 +174,7 @@ export function instanceSettingsRoutes(
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
     const settings = await svc.get({ withLinkSwitches: true });
-    res.json({ ...settings, experimental: visibleExperimental(settings.experimental, req) });
+    res.json({ ...settings, general: visibleGeneral(settings.general, req), experimental: visibleExperimental(settings.experimental, req) });
   });
 
   router.patch(
@@ -207,11 +222,56 @@ export function instanceSettingsRoutes(
     },
   );
 
+  // The General endpoint audits each company as before. The delegated endpoint logs in the actor's company
+  // only: neither another company's identity nor any other General setting belongs in that response or event.
+  function saveModelSlots(req: Request, settings: ReturnType<typeof instanceSettingsService>, patch: PatchInstanceGeneralSettings, companyId?: string) {
+    const actor = getActorInfo(req);
+    return settings.updateGeneral(patch, async (tx, previous, updated) => {
+      const targets = companyId ? [{ id: companyId }] : await tx.select({ id: companies.id }).from(companies);
+      for (const target of targets) await logActivityAfterCommit(tx, {
+        companyId: target.id, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
+        runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
+        action: companyId ? "instance.run_slots_by_model.updated" : "instance.settings.general_updated",
+        entityType: "instance_settings", entityId: updated.id,
+        details: { old: previous.runSlotsByModel ?? {}, new: updated.general.runSlotsByModel ?? {},
+          ...(companyId ? {} : { general: updated.general, changedKeys: Object.keys(patch).sort() }) },
+      });
+    });
+  }
+
+  const slotsPath = "/companies/:companyId/run-slots-by-model";
+  const modelSlots: RequestHandler = async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!isUuidLike(companyId)) throw notFound("Company not found");
+    const result = await db.transaction(async tx => {
+      const txDb = tx as unknown as Db;
+      if (req.actor.type === "agent") {
+        const decision = await accessService(txDb).decide({ actor: req.actor, action: "run_slots:manage", resource: { type: "company", companyId } });
+        if (!decision.allowed || decision.reason !== "allow_explicit_grant") throw forbidden("Instance run slot delegation required");
+        if (req.method === "PATCH" && Object.values(req.body).includes(0)) {
+          throw badRequest("Set each limit to 1 or more, or send null to remove it.");
+        }
+      } else {
+        assertCanManageInstanceSettings(req);
+        const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
+        if (!company) throw notFound("Company not found");
+      }
+      const settings = instanceSettingsService(txDb);
+      if (req.method !== "PATCH") return (await settings.getReadOnly())?.general.runSlotsByModel ?? {};
+      const updated = await saveModelSlots(req, settings, { runSlotsByModel: req.body }, companyId);
+      return updated.general.runSlotsByModel ?? {};
+    });
+    res.json(result);
+  };
+  router.get(slotsPath, modelSlots);
+  router.patch(slotsPath, validate(patchRunSlotsByModelSchema), modelSlots);
+
   router.get("/instance/settings/general", async (req, res) => {
     // General settings (e.g. feedbackDataSharingPreference) are readable by any
     // authenticated org member or instance admin. Only PATCH requires instance-admin.
     assertBoardOrgAccess(req);
-    res.json(await svc.getGeneral({ withLinkSwitches: true }));
+    res.json(visibleGeneral(await svc.getGeneral({ withLinkSwitches: true }), req));
   });
 
   router.patch(
@@ -243,12 +303,18 @@ export function instanceSettingsRoutes(
         () => svc.getGeneral({ withLinkSwitches: true }),
         (field) => hidden.has(`instance.general.${field}`),
       );
+      await assertModelAfterRefusalConnections(db, req.body.modelAfterRefusal);
       const changesLinkKillSwitch = Object.prototype.hasOwnProperty.call(req.body, "primaryAgentLinksStopped");
       // The links' kill switch is an instance admin's own act: never through a delegated assistant connection.
       if (changesLinkKillSwitch && req.actor.source === "mcp_oauth") {
         throw forbidden("Only an instance admin, signed in, can change the primary agent links kill switch.", {
           code: "instance_admin_required",
         });
+      }
+      if (Object.hasOwn(req.body, "runSlotsByModel")) {
+        const updated = await saveModelSlots(req, svc, req.body);
+        res.json(updated.general);
+        return;
       }
       const updated = await svc.updateGeneral(req.body);
       const actor = getActorInfo(req);
@@ -266,7 +332,8 @@ export function instanceSettingsRoutes(
             entityType: "instance_settings",
             entityId: updated.id,
             details: {
-              general: updated.general,
+              // Fork: without the list of models after a refusal. Members and agents of a company read its history.
+              general: visibleGeneral(updated.general),
               changedKeys: Object.keys(req.body).sort(),
             },
           }),

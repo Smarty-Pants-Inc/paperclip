@@ -31,6 +31,8 @@ export interface TaskChatAdapterContext {
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   currentUserId?: string | null;
+  /** Whose chat this is. Unset on a task, a draft and a chat with no recorded owner. */
+  chatOwnerUserId?: string | null;
   /**
    * Task's current assignee. Agent comments from anyone else are cross-issue
    * writes and get a "for {user}" attribution chip (the open cross-task write design (attribution)).
@@ -216,6 +218,7 @@ export function commentsToTaskChatItems(
         authorUserId: comment.authorUserId,
         authorAvatarUrl: humanAuthor.avatarUrl,
         isCurrentUser: humanAuthor.isCurrentUser,
+        ownSide: ctx.chatOwnerUserId ? !comment.actorProfile?.trim() && comment.authorUserId === ctx.chatOwnerUserId : undefined,
       } : {}),
       ...(actorProfileAttribution ? { actorProfileAttribution } : {}),
       ...(comment.kvLabels && Object.keys(comment.kvLabels).length > 0 ? { kvLabels: comment.kvLabels } : {}),

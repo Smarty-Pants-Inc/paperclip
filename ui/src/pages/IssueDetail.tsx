@@ -98,6 +98,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { flushSync } from "react-dom";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
   Link,
@@ -463,7 +464,7 @@ import {
   type ExecutionAgentQueue,
 } from "@paperclipai/shared";
 import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
-import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
+import { agentQueueWaitOf, isWaitingToStart, modelWaitOf } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
 import { announceSameTaskRoute } from "@/lib/open-route.fork";
@@ -745,6 +746,8 @@ const FEEDBACK_TERMS_URL =
   import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() ||
   "https://paperclip.ing/tos";
 const ISSUE_COMMENT_AUTOLOAD_LIMIT = ISSUE_COMMENT_PAGE_SIZE * 3;
+/** Fork: how often an open page reads a run again while it says its files are being saved. */
+const RUN_SAVING_REREAD_MS = 10_000;
 const JUMP_TO_LATEST_MAX_COMMENT_PAGES = 10;
 function treeControlPreviewErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
@@ -773,8 +776,8 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; modelWait: string | null };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, modelWait: null };
 
 function summarizeLiveRuns(
   runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
@@ -784,6 +787,7 @@ function summarizeLiveRuns(
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    modelWait: runs.map(run => modelWaitOf(run.execution)).find(Boolean) ?? null,
   };
 }
 
@@ -1958,6 +1962,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
+    // Fork: a server that dies while it saves a turn's files tells nobody. Ask again while a run says it is saving.
+    refetchInterval: ({ state: { data } }) => (Array.isArray(data) ? data : data?.runs)?.some(run => run.execution?.saving)
+      ? RUN_SAVING_REREAD_MS : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   // Polling stops once the task leaves in_progress, so this window can keep a
@@ -2193,16 +2200,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
-  // A run's rows say `legacy` until runtime selection commits; its native event frames come
-  // after that commit. On such a frame, read the run rows again (one read at a time) until they say native.
+  // Rows say `legacy` until runtime selection commits. The turn starts after that commit and every page hears it;
+  // native frames reach only a page that asked for the run. On either, read the run rows again until they say native.
   const modeReadRunIds = useRef(new Set<string>());
   useCompanyLiveEvent((event) => {
-    const runId = event.payload.runId;
-    if (event.type !== "heartbeat.run.event" || typeof runId !== "string") return;
-    const inner = event.payload.payload;
-    if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
+    const { runId, payload: inner, stage, issueId: eventIssueId } = event.payload;
+    const turnStarted = event.type === "heartbeat.run.startup_stage" && stage === null && eventIssueId === issueId;
+    const nativeFrame = event.type === "heartbeat.run.event" && !!inner && typeof inner === "object" && "prpEvent" in inner;
+    if (typeof runId !== "string" || !(turnStarted || nativeFrame)) return;
     const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
-    if (!row || row.runtimeMode === "native" || modeReadRunIds.current.has(runId)) return;
+    if ((row ? row.runtimeMode === "native" : !turnStarted) || modeReadRunIds.current.has(runId)) return;
     modeReadRunIds.current.add(runId);
     // A read already in flight may predate the selection commit: read again after it settles.
     void Promise.all([queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)]
@@ -2826,9 +2833,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
     const cardAnswerIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
+    const questionRuns = new Set(interactions.filter(card => card.kind === "ask_user_questions").map(card => card.sourceRunId));
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
+    // Fork: a run has taken the request that this look at the queue names. A message that was queued again after its run has a new one.
+    const queueId = authoritativeQueuedCommentQueue?.queueId;
+    const olderLook = conversationMode && !classicTaskInterfaceEnabled && Boolean(queueId) &&
+      resolvedLinkedRuns.some(run => run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId!));
+    // The page can still wait to hear of that run. A message that was taken after the start of the run this look waits behind shows the same.
+    const lookedBehind = conversationMode && !classicTaskInterfaceEnabled && queueId
+      ? resolvedLinkedRuns.find(run => run.runId === authoritativeQueuedCommentQueue?.targetRunId) : undefined;
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2885,7 +2900,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
-      if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
+      // Fork: an older look at the queue can still name a message that a run has taken since. It stands in the log, and waits for nothing.
+      const takenBy = resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId);
+      const takenAt = new Date(takenBy?.createdAt ?? comment.conversationAnchorAt ?? NaN).getTime();
+      const taken = Boolean(comment.consumedByRunId) && (!takenBy || ["queued", "running", "succeeded"].includes(takenBy.status)) && (olderLook ||
+        Boolean(lookedBehind && comment.consumedByRunId !== lookedBehind.runId && takenAt > new Date(lookedBehind.createdAt).getTime()));
+      // An opening already read by the turn that asked a question keeps its place, even if a
+      // later turn still owes the reply. It is neither a new send nor an unread input at the tail.
+      const openedBeforeQuestion = conversationMode && !classicTaskInterfaceEnabled && comment.authorType === "user" &&
+        queuedIds.has(comment.id) && !cardAnswerIds.has(comment.id) && comment.consumedByRunId && questionRuns.has(comment.consumedByRunId);
+      if (inThread || pendingPlacement || heldForResume || waitsInLog || taken || openedBeforeQuestion) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
@@ -2919,7 +2943,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingInLogCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
-    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
+    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, interactions,
     expectedSteerRequestRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
@@ -3344,6 +3368,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              chatOwnerUserId: conversationUserId,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onStopDeferredRun: onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
                 const agent = agentMap.get(issueAssigneeAgentId);
@@ -4668,6 +4693,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     && (liveRunCount === 0 || liveRunSummary.waitingOnly)
     && (!resolvedHasActiveRun || activeRunSummary.waitingOnly);
   const headerAgentQueue = liveRunSummary.agentQueue ?? (resolvedHasActiveRun ? activeRunSummary.agentQueue : null);
+  const headerModelWait = liveRunSummary.modelWait ?? (resolvedHasActiveRun ? activeRunSummary.modelWait : null);
   useEffect(() => {
     if (!hasLiveRuns && locallyQueuedCommentRunIds.size > 0) {
       setLocallyQueuedCommentRunIds(new Map());
@@ -4888,7 +4914,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry);
   const noticeExplainsFailure = !issue?.executionBlocker?.workspaceRepairRequired && !issue?.executionBlocker?.savedMessageCount &&
     queuedMessageWait?.reason !== "workspace_repair_required" && issue?.interruption?.retryWait?.reason !== "workspace_repair_required" &&
-    issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
+    // Fork: missing saved files leave a choice, which only the page's notice offers.
+    issue?.interruption?.state === "failed" && !issue.interruption.savedFilesMissing && isConversationRecovery(issue.interruption, interruptionRun?.status);
   // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
   // names; never a person's Stop, nor a run whose agent no longer has the task.
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
@@ -6096,8 +6123,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
-      // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
+      // A cold Pi start can take 330 s (0234). Wait for the reply to stop, not for its machine: that proof is hours late or never comes.
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000, replyOnly: true });
     },
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
@@ -6456,7 +6483,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        // In the same paint that empties the box: a later commit left the message nowhere for a frame.
+        flushSync(() => setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]));
       }
       if (previousIssue) {
         queryClient.setQueryData(
@@ -9346,7 +9374,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ) : null}
         {headerWaiting ? (
           <span className="shrink-0" data-testid="issue-header-waiting">
-            <AgentQueueWaitChip queue={headerAgentQueue} />
+            <AgentQueueWaitChip queue={headerAgentQueue} modelWait={headerModelWait} />
           </span>
         ) : hasLiveRuns && (
           <Badge
@@ -9734,10 +9762,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
-  const monitorBanner = hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+  // Check only whether to mount here. The surfaces need their own clocks running
+  // even while a recent message (including an optimistic send) hides them.
+  const mountMonitorSurfaces = hasVisibleMonitorSurface(issue, hasLiveRuns);
+  const monitorBanner = mountMonitorSurfaces ? (
     <Suspense fallback={null}>
       <LazyIssueMonitorBanner
         key={`monitor:${issue.id}`}
+        comments={threadComments}
         hasActiveRun={hasLiveRuns}
         onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
         issue={issue}
@@ -10009,17 +10041,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               <TaskStatusBoundary>
                 <PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
                 <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
-                  queuedMessageWait={queuedMessageWait}
+                  scheduledRetry={taskChatShellEnabled ? undefined : issue.scheduledRetry} queuedMessageWait={queuedMessageWait}
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
                   blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
+                  canChangeEnvironment={canConfirmOwnerStop}
                   agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
                   preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
                   canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
                   onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
+                  onGoOnWithoutSavedFiles={() => taskRetry.goOnWithoutSavedFiles(verifiedRetry.runId)}
                   optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
               </TaskStatusBoundary>
             </Suspense>
@@ -10553,10 +10587,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
-                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+                      {mountMonitorSurfaces ? (
                         <Suspense fallback={null}>
                           <LazyIssueMonitorComposerStrip
                             issue={issue}
+                            comments={threadComments}
                             hasActiveRun={hasLiveRuns}
                             workProducts={workProducts}
                             checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
@@ -10590,7 +10625,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue) ?? null}
                   chatViewer={chatViewer}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"

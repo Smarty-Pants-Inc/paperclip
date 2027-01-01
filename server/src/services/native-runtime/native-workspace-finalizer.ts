@@ -3,13 +3,15 @@ import {
   classifyNativeWorkspaceFailure,
   pluginWorkspaceFailureCause,
 } from "./native-workspace-failure.js";
-import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority } from "../remote-workspaces.js";
+import { saveWorkspaceAtTurnEnd } from "./turn-end-workspace-save.fork.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { remoteWorkspaceSaveMetFullDisk } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
@@ -130,8 +132,10 @@ export async function attemptNativeWorkspaceFinalization(input: {
     runtimeMode: heartbeatRuns.runtimeMode,
     driverKind: heartbeatRuns.driverKind,
     nativeIssueId: heartbeatRuns.nativeIssueId,
-    contextSnapshot: heartbeatRuns.contextSnapshot,
-    runnerProfileJson: heartbeatRuns.runnerProfileJson,
+    contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["nativeReviewInteractionId", "nativeReviewDecisionId"]),
+    // Every part of the profile read below and by nativeRunHasNoWorkspaceAccess.
+    runnerProfileJson: heartbeatRunJsonKeys(heartbeatRuns.runnerProfileJson, ["nativeExecutionInput", "nativeWorkspaceSync"],
+      { nativeExecutionInput: ["schema", "binding", "workspace", "provider"] }),
     issueId: nativeRunFinalizations.issueId,
     resultId: nativeRunFinalizations.resultId,
     issueWorkspaceId: issues.executionWorkspaceId,
@@ -344,10 +348,8 @@ export async function attemptNativeWorkspaceFinalization(input: {
         const target = resolvedTarget.target;
         if (!target) return recoverCommittedSave(workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_target_unavailable"));
         try {
-          const saved = await saveRemoteWorkspace({
-            db: input.db, workspace, runId: input.runId, lease: lease!, target,
-            assertOwned: ownership.assertHeld,
-          });
+          const saved = await saveWorkspaceAtTurnEnd({ db: input.db, companyId: bound.companyId, agentId: bound.agentId, runId: input.runId },
+            { workspace, lease: lease!, target, assertOwned: ownership.assertHeld, ordinaryRunEnd: true });
           await ownership.assertHeld();
           return { status: "succeeded", exitCode: 0,
             system: "Native workspace files were saved to durable storage.\n",

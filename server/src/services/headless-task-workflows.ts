@@ -23,7 +23,9 @@ import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } f
 import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
+import { reviewPatchOnReopen } from "./issue-execution-policy.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 import {
   ensureChannel,
   resolveAssigneeAgent,
@@ -41,6 +43,7 @@ import {
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { handOverWaitingStarts } from "../modules/wake-queue/index.js"; // Fork
 
 function hasActiveWork(issue: {
   claimTokenHash: string | null;
@@ -132,6 +135,8 @@ export async function assignTask(
   opts?: {
     heartbeat?: ReturnType<typeof heartbeatService>;
     authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
   },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.assign" });
@@ -192,6 +197,8 @@ export async function assignTask(
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
+    // Fork: the task is locked here. "force" overrules another run, not a person who waits.
+    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId }, opts?.actorRunId ?? null);
 
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
@@ -235,6 +242,9 @@ export async function assignTask(
       .returning();
     // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
     if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await assertAssigneesNotRetired(tx, issue.companyId, [resolvedAgentId]);
+    // Fork: this route writes the task itself, so it also passes on what a person wrote before the former agent's turn began.
+    if (resolvedAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      fromAgentId: issue.assigneeAgentId, toAgentId: nextStatus === "done" || nextStatus === "cancelled" ? null : resolvedAgentId });
 
     if (input.comment?.trim()) {
       await tx.insert(issueComments).values({
@@ -345,6 +355,8 @@ export async function handoffTask(
   opts?: {
     heartbeat?: ReturnType<typeof heartbeatService>;
     authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
   },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.handoff" });
@@ -466,6 +478,8 @@ export async function handoffTask(
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);
     }
+    // Fork: the task is locked here. Whoever has claimed the task is at work on it.
+    if (actor.principalType === "agent" && !hadActiveLease) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: nextAssigneeAgentId }, opts?.actorRunId ?? null);
 
     let nextResultSchemaRef = issue.resultSchemaRef;
     if (input.resultSchema !== undefined) {
@@ -536,6 +550,8 @@ export async function handoffTask(
     if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
       await assertAssigneesNotRetired(tx, issue.companyId, [nextAssigneeAgentId]);
     }
+    if (nextAssigneeAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      fromAgentId: issue.assigneeAgentId, toAgentId: nextAssigneeAgentId }); // Fork: as assignTask; a task handed off is always open
 
     if (finalChannel && finalChannel.id !== issue.channelId) {
       if (issue.channelId) await recordTaskContentWithdrawn(tx, { companyId: issue.companyId, issueIds: [issue.id] });
@@ -711,6 +727,8 @@ export async function cancelTask(
   rawInput: unknown,
   headerToken?: string,
   opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.cancel" });
   const parsed = TaskCancelSchema.safeParse(rawInput ?? {});
@@ -777,6 +795,10 @@ export async function cancelTask(
         });
       }
     }
+
+    // Fork: the task is locked here. "force" overrules another run, not a person who waits. Whoever has claimed the task is at work on it.
+    const holdsClaim = hadActiveLease && epochMatches && verifyClaimToken(issue.claimTokenHash, token);
+    if (actor.principalType === "agent" && !holdsClaim) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "cancelled" }, actorRunId ?? null);
 
     const now = new Date();
     const clearingActiveWork = hadActiveLease || hadActiveRun;
@@ -865,7 +887,11 @@ export async function reopenTask(
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
-  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
+  opts?: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
+  },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.reopen" });
   const parsed = TaskReopenSchema.safeParse(rawInput ?? {});
@@ -933,6 +959,9 @@ export async function reopenTask(
       });
     }
 
+    // Fork: the task is locked here. This way isn't for closed tasks alone: it sets an open one back too.
+    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: targetStatus }, opts?.actorRunId ?? null);
+
     const blockerRows = await tx.execute<{ cnt: number }>(sql`
       SELECT count(*)::int AS cnt
       FROM issue_relations ir
@@ -958,6 +987,7 @@ export async function reopenTask(
       .update(issues)
       .set({
         status: targetStatus,
+        ...reviewPatchOnReopen(issue, targetStatus),
         completedAt: null,
         cancelledAt: null,
         checkoutRunId: null,

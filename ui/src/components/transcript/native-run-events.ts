@@ -685,6 +685,9 @@ function runnerConnectionLabel(payload: Record<string, unknown> | null): string 
     case "failed": return "Could not reconnect to this conversation's computer.";
     // Fork: the next turn waits until the one before is saved. "restored" ends it.
     case "saving_last_turn": return "Waiting until your last turn is saved…";
+    // Fork: the last answer is only on a computer that doesn't respond. The server writes the same words into the run's log.
+    case "not_responding": return `The agent’s computer isn’t responding. Waiting up to ${typeof payload.waitMinutes === "number" ? payload.waitMinutes : 10} minutes for it to come back, then your agent continues on a new one.`;
+    case "back": return "The agent’s computer is back. Your agent is continuing where it left off.";
     default: return undefined;
   }
 }
@@ -827,11 +830,20 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
     costUsd: number;
   } | null = null;
   const seenSourceEventIds = new Set<string>();
+  // Fork: a server that takes a run over can store an event of the Runner a second time, as a new event. What the driver made of
+  // one Runner event is numbered, so the same number of the same Runner event is the same thing.
+  const seenRunnerDeliveries = new Set<string>();
   const orderedEvents = [...events]
     .sort((a, b) => a.seq - b.seq)
     .filter((event) => {
       const envelope = record(event.payload?.prpEvent);
       const sourceEventId = text(envelope?.sourceEventId);
+      const delivery = record(envelope?.runnerDelivery);
+      if (text(delivery?.sourceEventId)) {
+        const delivered = JSON.stringify([event.runId, delivery!.sourceEventId, delivery!.ordinal, event.eventType, envelope!.itemId]);
+        if (seenRunnerDeliveries.has(delivered)) return false;
+        seenRunnerDeliveries.add(delivered);
+      }
       if (!sourceEventId) return true;
       if (seenSourceEventIds.has(sourceEventId)) return false;
       seenSourceEventIds.add(sourceEventId);

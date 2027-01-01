@@ -3,9 +3,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { link, mkdir, rename, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import { agents, companies, heartbeatRunEvents, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -39,6 +40,27 @@ function readAfterMove(box: string, key: string) {
   if (result.status !== 0) throw new Error("stock reader refused the archived epoch");
   return Buffer.from(result.stdout, "base64");
 }
+
+describe("which run's state may take an archive's place", () => {
+  it.each([
+    ["the run being put aside, alone", { runId: "good" }, true],
+    ["the run being put aside, with an earlier run in a report", { outbox: [{ payload: { runId: "earlier" } }], runId: "good" }, true],
+    ["another run", { runId: "later" }, false],
+    ["another run that still names the one being put aside", { outbox: [{ payload: { runId: "good" } }], runId: "later" }, false],
+    ["no run of its own", { outbox: [{ payload: { runId: "good" } }, { payload: { runId: "earlier" } }] }, false],
+  ] as const)("%s", async (_what, live, moves) => {
+    const root = await mkdtemp(join(tmpdir(), "pc-put-aside-")), dir = epoch(root, "a");
+    try {
+      const text = JSON.stringify({ schema: "paperclip.runner.durable.state.v1", ...live });
+      await writeFile(state(root), text);
+      const result = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive", state(root), dir, state(dir), "good"],
+        { encoding: "utf8", timeout: 10_000 });
+      expect(result.status).toBe(moves ? 0 : 1);
+      expect(moves ? Buffer.from(result.stdout, "base64").toString() : result.stdout).toBe(moves ? text : "runner_archive_out_of_sight");
+      expect([existsSync(state(root)), existsSync(state(dir))]).toEqual([!moves, moves]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+});
 
 describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
   const rotations: Array<{ source: string; next: string; key: string; code: string }> = [];
