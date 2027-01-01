@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 
 const mockRegistry = vi.hoisted(() => ({
@@ -39,6 +39,14 @@ vi.mock("../services/activity-log.js", () => ({
 vi.mock("../services/secrets.js", () => ({
   secretService: () => mockSecretService,
 }));
+
+vi.mock("../services/cloud-support-session.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/cloud-support-session.js")>();
+  // Every run in this file counts as one that used Google Workspace.
+  return { ...actual, assertSupportSessionMayReadRun: async (_db: unknown, actor: Express.Request["actor"]) => {
+    if (actual.isCloudSupportSession(actor)) throw actual.supportSessionGoogleDataRestricted();
+  } };
+});
 
 vi.mock("../services/live-events.js", () => ({
   publishGlobalLiveEvent: vi.fn(),
@@ -146,6 +154,11 @@ function readyPlugin() {
     status: "ready",
   });
 }
+
+// The first test paid for loading the routes: 6 to 20 seconds on a machine that has just started, out of its own 20.
+beforeAll(async () => {
+  await createApp(boardActor());
+}, 60_000);
 
 describe("plugin install and upgrade authz", () => {
   beforeEach(() => {
@@ -674,6 +687,27 @@ describe("plugin tool and bridge authz", () => {
         projectId: projectA,
       },
     );
+  });
+
+  it.each([
+    ["a Paperclip support session", { supportSession: true }, 403],
+    ["the owner", {}, 200],
+  ])("runs a tool as a run that used Google Workspace for %s with %j as %i", async (_name, marker, status) => {
+    const executeTool = vi.fn().mockResolvedValue({ content: "ok" });
+    const { app } = await createApp({ ...boardActor(), source: "cloud_tenant", ...marker }, {}, {
+      db: createSelectQueueDb([
+        [{ companyId: companyA }],
+        [{ companyId: companyA, agentId: agentA }],
+        [{ companyId: companyA }],
+      ]),
+      toolDeps: { toolDispatcher: { listToolsForAgent: vi.fn(), getTool: vi.fn(() => ({ name: "paperclip.example:search" })), executeTool } },
+    });
+    const res = await request(app).post("/api/plugins/tools/execute").send({
+      tool: "paperclip.example:search", parameters: {}, runContext: { agentId: agentA, runId: runA, companyId: companyA, projectId: projectA },
+    });
+    expect(res.status).toBe(status);
+    expect(executeTool).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+    if (status === 403) expect(res.body.code).toBe("support_session_google_data_restricted");
   });
 
   it("allows tool execution for a run with no project and skips the project lookup", async () => {

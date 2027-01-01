@@ -6,8 +6,10 @@ import {
   type BoardEventView,
   type DeploymentMode,
 } from "@paperclipai/shared";
+import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
@@ -223,6 +225,13 @@ export function headlessQueuesEventsRoutes(
     });
     if (!decision.allowed) {
       throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+    if (targetAssigneeAgentId && req.actor.type === "agent") {
+      // Both assign and handoff hold the task lock here. Use its current
+      // placement, not the route's snapshot from before the transaction.
+      const current = await resolveIssueByIdOrIdentifier(txOrDb, issue.id, issue.companyId);
+      await assertAgentTaskInAssigneeTrustBoundary(txOrDb as Db, req.actor, issue.companyId, targetAssigneeAgentId,
+        { id: current.id, projectId: current.projectId, parentId: current.parentId, executionPolicy: current.executionPolicy }, "assigned");
     }
   }
 
@@ -565,9 +574,9 @@ export function headlessQueuesEventsRoutes(
     });
     const schedule = await createSchedule(db, companyId, actor, req.body, {
       authActor: req.actor,
-      // A post into a person's chat with their primary agent is theirs to write (asked again at delivery).
+      // An issue schedule posts a comment, not a task edit. Delivery rechecks access.
       ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
-        assertMayPostToIssue: async (issueId: string) => assertMayWriteConversation(db, req, await gatedIssueById(db, issueId)),
+        assertMayPostToIssue: async (issueId: string) => assertMayWriteConversation(db, req, await gatedIssueById(db, issueId), true),
       }),
     });
     res.status(201).json(schedule);
@@ -605,6 +614,7 @@ export function headlessQueuesEventsRoutes(
 
   router.get("/companies/:companyId/events/wait", async (req, res) => {
     const companyId = req.params.companyId as string;
+    assertNotSupportSession(req.actor);
     const actor = await resolveHeadlessActor(db, req, companyId, {
       deploymentMode,
       requiredAction: "events.read",
@@ -646,6 +656,7 @@ export function headlessQueuesEventsRoutes(
 
   router.get("/companies/:companyId/events/stream", async (req, res: Response) => {
     const companyId = req.params.companyId as string;
+    assertNotSupportSession(req.actor);
     const actor = await resolveHeadlessActor(db, req, companyId, {
       deploymentMode,
       requiredAction: "events.read",

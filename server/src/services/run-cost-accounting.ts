@@ -22,6 +22,26 @@ import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, type UsageReceiptIndex } from "./usage-receipts.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
+
+// What settlement reads of its run (here, in reconcileLateRunUsageReceiptInTransaction
+// and in settleChargedImageReceiptsInTransaction): the usage receipt, and of the
+// result only the recovery verdict and any charged image receipts. Provider
+// output, the wake context and the rest of the result stay in the database.
+const accountingRunColumns = {
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  status: heartbeatRuns.status,
+  runtimeMode: heartbeatRuns.runtimeMode,
+  nativeIssueId: heartbeatRuns.nativeIssueId,
+  costAccountingPending: heartbeatRuns.costAccountingPending,
+  costAccountedAt: heartbeatRuns.costAccountedAt,
+  finishedAt: heartbeatRuns.finishedAt,
+  createdAt: heartbeatRuns.createdAt,
+  usageJson: heartbeatRuns.usageJson,
+  resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["executionRecovery", "imageToolReceipts"]),
+};
 
 const terminalStatuses = ["succeeded", "failed", "timed_out", "cancelled", "interrupted"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -286,7 +306,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
     if (issueId) await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, identity.companyId), eq(issues.id, issueId),
     )).for("key share");
-    let [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+    let [run] = await tx.select(accountingRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
     if (!run?.costAccountingPending || !terminalStatuses.includes(run.status)) return false;
     // Tool-side image spend is separate from the provider receipt; settle any
     // paid image whose own accounting write did not complete.
@@ -310,7 +330,7 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       throw conflict("Run accounting closure changed during receipt recovery. Retry accounting.");
     for (const item of pendingReceipts) await persistUsageReceiptInTransaction(tx, item.envelope);
     recoveredFiles = pendingReceipts.map(item => item.file);
-    [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    [run] = await tx.select(accountingRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     if (text(object(object(run.usageJson).ledgerScope).issueId) !== issueId) {
       throw conflict("Run cost attribution changed. Retry accounting.");
     }

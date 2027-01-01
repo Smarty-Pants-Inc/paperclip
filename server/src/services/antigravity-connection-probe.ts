@@ -7,6 +7,7 @@ import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } fr
 import { NativeEnvironmentProbeCleanupError, QUALIFIED_ACPX_PROFILES, probeNativeRunnerEnvironment, resolveAcpxRuntimeRoot } from "../vendor/paperclip-runner/index.js";
 import { logger } from "../middleware/logger.js";
 import { antigravityRemoteCandidateAdmitted, resolveAntigravityCandidateAdmission } from "./native-runtime/acpx-qualification.js";
+import type { AgySignIn } from "./agy-sign-in.js";
 import { antigravityCredentialTurn, prepareAntigravityRunnerCredentials } from "./native-runtime/antigravity-runner-credentials.js";
 import { antigravityConnectionRefusal } from "./native-runtime/antigravity-connection-policy.js";
 import { antigravityReleasePending } from "./native-runtime/antigravity-release.js";
@@ -110,7 +111,7 @@ export async function probeAntigravityExecutionTarget(
 }
 
 /** The ordinary Test uses the selected connection and no model turn. */
-export async function testAntigravityConnection(context: AdapterEnvironmentTestContext, model: string): Promise<AdapterEnvironmentTestResult> {
+export async function testAntigravityConnection(context: AdapterEnvironmentTestContext & { agySignIn?: AgySignIn }, model: string): Promise<AdapterEnvironmentTestResult> {
   const configured = context.config.env;
   const configuredKey = asRecord(configured)?.GEMINI_API_KEY;
   const apiKey = typeof configuredKey === "string" && configuredKey.trim().length > 0;
@@ -140,7 +141,7 @@ export async function testAntigravityConnection(context: AdapterEnvironmentTestC
       .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
   ]);
   const credentials = await prepareAntigravityRunnerCredentials({ environment, remote: false,
-    managedHome: context.managedAiCredentialHome, lifecycleMode: "per_turn" });
+    managedHome: context.managedAiCredentialHome, agySignIn: context.agySignIn, lifecycleMode: "per_turn" });
   const runtimeDirectory = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-setup-")));
   const acpxRuntimeDirectory = join(runtimeDirectory, "acpx");
   const nonce = randomUUID(), normalizedSessionId = `setup-${nonce}`;

@@ -1,4 +1,5 @@
-import { LOW_TRUST_REVIEW_PRESET, type PermissionKey } from "@paperclipai/shared";
+import type { PermissionKey } from "@paperclipai/shared";
+import { agentPermissionsAreLowTrust } from "../services/trust-preset-resolver.js";
 
 /** Direct grants for newly activated standard agents. Existing agents are not backfilled. */
 export const NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS = [
@@ -40,22 +41,13 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Mirrors the agent-source low-trust markers consumed by
- * resolveCoreTrustPreset: the low-trust review preset (top-level or inside
- * authorizationPolicy) or a low-trust boundary. Defaults must never grant
- * agent-creation authority to a low-trust agent.
+ * Whether stored permissions imply low trust, using the one low-trust
+ * classification shared by the product (the resolver plus stored low-trust
+ * markers top-level or nested). Defaults must never grant agent-creation
+ * authority to a low-trust agent.
  */
 export function permissionsImplyLowTrust(permissions: unknown): boolean {
-  const record = asRecord(permissions);
-  if (!record) return false;
-  const authorizationPolicy = asRecord(record.authorizationPolicy);
-  return (
-    record.trustPreset === LOW_TRUST_REVIEW_PRESET ||
-    authorizationPolicy?.trustPreset === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(record.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(authorizationPolicy?.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(authorizationPolicy?.trustBoundary) !== null
-  );
+  return agentPermissionsAreLowTrust("", permissions);
 }
 
 /**

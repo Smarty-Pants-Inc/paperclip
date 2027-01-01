@@ -10,6 +10,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { databaseWorkScopeKey, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
+import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 
 export const HELD_NATIVE_CONFIGURATION_TOPIC = "native-held-configuration";
 
@@ -94,7 +95,7 @@ function settingsChangePreparedSelection(snapshot: unknown, settings: InstanceSe
   if (!Object.keys(selection).length) return false;
   return stableHash(selection) !== stableHash({ ...selection,
     executionMode: settings.general.executionMode ?? "any",
-    managedSandboxOnly: settings.experimental.enableManagedSandboxOnly === true,
+    managedSandboxOnly: managedSandboxRequired(settings.experimental),
     ...(Object.hasOwn(selection, "instanceDefaultEnvironmentId")
       ? { instanceDefaultEnvironmentId: settings.defaultEnvironmentId ?? null } : {}),
   });
@@ -116,7 +117,7 @@ async function settingsChangeAdmittedEnvironment(db: Db, run: { companyId: strin
     .from(issues).where(and(eq(issues.id, run.issueId), eq(issues.companyId, run.companyId))) : [];
   const [local] = await db.select({ id: environments.id }).from(environments).where(eq(environments.driver, "local")).limit(1);
   const service = environmentService(db);
-  const managed = settings.experimental.enableManagedSandboxOnly ? await service.findManagedSandboxEnvironment(run.companyId) : null;
+  const managed = managedSandboxRequired(settings.experimental) ? await service.findManagedSandboxEnvironment(run.companyId) : null;
   const kubernetes = settings.general.executionMode === "kubernetes" ? await service.findKubernetesEnvironment(run.companyId) : null;
   try {
     return resolveFreshHeartbeatEnvironmentId({ executionMode: settings.general.executionMode ?? "any",
@@ -126,7 +127,7 @@ async function settingsChangeAdmittedEnvironment(db: Db, run: { companyId: strin
         ? parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null : null,
       agentDefaultEnvironmentId: agent?.defaultEnvironmentId ?? null,
       instanceDefaultEnvironmentId: settings.defaultEnvironmentId, localDefaultEnvironmentId: local?.id ?? null,
-      managedSandboxOnly: settings.experimental.enableManagedSandboxOnly === true, managedSandboxEnvironmentId: managed?.id ?? null,
+      managedSandboxOnly: managedSandboxRequired(settings.experimental), managedSandboxEnvironmentId: managed?.id ?? null,
     }) !== admittedId;
   } catch { return true; } // The next turn must re-prepare and surface the policy blocker.
 }
@@ -229,7 +230,7 @@ export async function readHeldNativeTurnWork(db: Db, scope: { companyId: string;
     settingsFingerprint = stableHash(settings ? {
       defaultEnvironmentId: settings.defaultEnvironmentId ?? null,
       executionMode: settings.general.executionMode ?? "any",
-      managedSandboxOnly: settings.experimental.enableManagedSandboxOnly === true,
+      managedSandboxOnly: managedSandboxRequired(settings.experimental),
     } : null);
     if (options.checkConfiguration !== false || options.settingsFingerprint !== settingsFingerprint) {
       // Also runs on reconnect/hold attachment: a save can have committed before

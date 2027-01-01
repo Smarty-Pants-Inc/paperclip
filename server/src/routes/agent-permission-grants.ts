@@ -6,7 +6,9 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
+import { invalidatePermissionGrantReadCache } from "../services/membership-read-cache.js";
 import { isHiringManagerOf } from "../services/hiring-manager.js";
+import { INBOX_READ_PERMISSION } from "../services/inbox-read-grant-scope.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
@@ -39,6 +41,8 @@ export function agentPermissionGrantRoutes(db: Db) {
         await assertAgentInteraction(txDb, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
         // A Retry grant acts for the person who saved it, so only a person grants it.
         if (enabled && permissionKey === "tasks:retry") throw forbidden("Board access required: only a board user can grant tasks:retry");
+        // Reading other people's inboxes is a person's decision: a manager never passes it on.
+        if (enabled && permissionKey === INBOX_READ_PERMISSION) throw forbidden("Board access required: only a board user can grant inbox:read");
         if (enabled && !await access.hasPermission(agent.companyId, "agent", manager.actorId, permissionKey)) {
           throw forbidden(`A manager can grant only a permission it holds itself with no narrower scope: ${permissionKey}`);
         }
@@ -57,6 +61,19 @@ export function agentPermissionGrantRoutes(db: Db) {
         )).for("update").then(rows => rows[0]);
         if (!membership || membership.status !== "active") {
           throw conflict("Agent company membership is not active");
+        }
+        if (permissionKey === INBOX_READ_PERMISSION) {
+          // This route writes an unscoped grant. Never widen an existing one: a scoped (or unreadable) grant stays
+          // as it is until a person revokes it.
+          const existing = await tx.select({ scope: principalPermissionGrants.scope }).from(principalPermissionGrants).where(and(
+            eq(principalPermissionGrants.companyId, agent.companyId),
+            eq(principalPermissionGrants.principalType, "agent"),
+            eq(principalPermissionGrants.principalId, agent.id),
+            eq(principalPermissionGrants.permissionKey, permissionKey),
+          )).for("update").then((rows) => rows[0] ?? null);
+          if (existing && existing.scope !== null) {
+            throw conflict("inbox:read is already granted with a narrower scope; revoke it first to grant it to every member");
+          }
         }
         await tx.insert(principalPermissionGrants).values({
           companyId: agent.companyId, principalType: "agent", principalId: agent.id,
@@ -84,6 +101,11 @@ export function agentPermissionGrantRoutes(db: Db) {
         details: { permissionKey, enabled },
       }, publications);
       return { agentId: agent.id, companyId: agent.companyId, permissionKey, enabled };
+    });
+    invalidatePermissionGrantReadCache(db, {
+      companyId: result.companyId,
+      principalType: "agent",
+      principalId: result.agentId,
     });
     for (const publication of publications) publishActivity(publication);
     res.json(result);

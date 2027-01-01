@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { heldNativeAgentConfigurationInputs } from "./heartbeat/session-fingerprint-inputs.js";
+import { heldNativeAgentConfigurationInputs, isQualifiedPiSessionModel } from "./heartbeat/session-fingerprint-inputs.js";
 import { requestHeldNativeConfigurationEnd } from "./native-runtime/held-native-turn.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
@@ -9,14 +9,15 @@ import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
-import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
+import { notifyIssueRecovery, notifyStallGateRelease } from "./issue-recovery-notifications.js";
+import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import { appearanceForRole, extractAgentMentionIds, normalizeAgentUrlKey, resolveAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -24,6 +25,7 @@ import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPat
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 import { logActivity } from "./activity-log.js";
+import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
@@ -79,7 +81,17 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     // A new manager can make this agent's reports invokable again (or not)
     // without writing any of their tasks, so recovery re-checks every task:
     // a chat message held for a broken reporting chain is then delivered.
-    if (data.reportsTo !== existing.reportsTo) await notifyIssueRecovery(db, { companyId: existing.companyId, everyTask: true });
+    if (data.reportsTo !== existing.reportsTo) {
+      await notifyIssueRecovery(db, { companyId: existing.companyId, everyTask: true });
+      // Signal the repaired agent and its reports as a stall gate release, so
+      // a saved refusal backoff does not keep their waiters asleep.
+      const companyAgents = await db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
+        status: agents.status, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.companyId, existing.companyId));
+      const affected = [existing.id, ...listInvalidOrgChainDescendantIds(existing.id, companyAgents)];
+      for (const agentId of new Set(affected)) {
+        await notifyStallGateRelease(db, existing.companyId, { agentId });
+      }
+    }
   }
 
   if (data.name !== undefined) {
@@ -105,6 +117,14 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   }
   const normalizedPatch = { ...data } as AgentConfigurationPatch;
   if (options?.recordRevision?.createdByAgentId) delete normalizedPatch.budgetMonthlyCents;
+  // A missing set reads as cap-v1, but a role change must not save that fallback.
+  const appearance = data.appearance ?? existing.appearance;
+  if (existing.status !== "pending_approval" && (data.role !== undefined || data.appearance)
+    && (appearance == null || appearance.characterVersion === "cap-v1")) {
+    const chosen = resolveAgentAppearance(appearance, id);
+    const worn = appearanceForRole(chosen, data.role ?? existing.role);
+    if (worn !== chosen) normalizedPatch.appearance = worn;
+  }
   if (data.permissions !== undefined) {
     // Only the permissions control records a CEO hiring restriction. Keep an
     // existing one unless this write turns hiring on, and never take one from input.
@@ -142,16 +162,20 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     ||normalizedPatch.adapterConfig!==undefined&&!jsonEqual(normalizedPatch.adapterConfig,existing.adapterConfig))
     await notifyMuseContactVerification(db,{companyId:existing.companyId,agentId:existing.id});
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.adapterConfig !== undefined || normalizedPatch.adapterType !== undefined) {
+    const fallback = normalizedPatch.runtimeConfig?.quotaFallbackAgentId;
+    if (fallback != null) {
+      const { quotaFallbackAgent } = await import("./quota-fallback.js");
+      await quotaFallbackAgent(db, existing.companyId, fallback);
+    }
     await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
   }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
-  await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId });
+  const wakesEnabled = normalizedPatch.runtimeConfig !== undefined && !isHeartbeatWakeOnDemandEnabled(existing) &&
+    isHeartbeatWakeOnDemandEnabled({ runtimeConfig: normalizedPatch.runtimeConfig });
+  await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId, agentId: wakesEnabled ? existing.id : undefined });
   await notifyDeferredExecutionEligibility(db, { companyId: existing.companyId });
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
-  }
-  if (normalizedPatch.adapterConfig !== undefined) {
-    await notifySkillVersionPinChange(db, existing.companyId, existing.adapterConfig ?? {}, normalizedPatch.adapterConfig);
   }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;
@@ -159,6 +183,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
 
 export async function completeAgentConfiguration(txDb: Db, existing: AgentConfigurationRecord, updated: AgentConfigurationRecord, normalizedPatch: AgentConfigurationPatch, options: UpdateAgentOptions | undefined, publications: ActivityPublication[]) {
   const id = updated.id;
+  // Fork: every configuration writer (package import with Replace, the managed reset, a rollback, the
+  // generic update) passes here; one that lifts the agent's restriction retires its inbox:read grant.
+  await retireInboxReadWhenRestrictionLifted(txDb, {
+    companyId: updated.companyId, agentId: id, before: existing.permissions, after: updated.permissions, source: "agent_configuration",
+  });
   if (existing.name !== updated.name) {
     const renamed = await txDb.update(issues).set({ title: `Chat with ${updated.name}`, updatedAt: updated.updatedAt }).where(and(
       eq(issues.companyId, updated.companyId), eq(issues.conversationAgentId, id),
@@ -185,8 +214,18 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
+  // A Pi session applies another qualified model when it opens the saved conversation, so a
+  // model-only change of the same pi_rpc provider keeps the agent's task sessions.
+  const piModelOnlyChange = existing.adapterType === "paperclip_runner"
+    && updated.adapterType === "paperclip_runner"
+    && priorAdapterConfig.provider === "pi_rpc"
+    && afterConfig.provider === "pi_rpc"
+    && priorAdapterConfig.acpxAgent === afterConfig.acpxAgent
+    && priorAdapterConfig.model !== afterConfig.model
+    && isQualifiedPiSessionModel(priorAdapterConfig.model)
+    && isQualifiedPiSessionModel(afterConfig.model);
   const changedExecution = updated.adapterType !== existing.adapterType
-    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
+    || (updated.adapterType === "paperclip_runner" && !piModelOnlyChange && ["provider", "acpxAgent", "model"].some(
       (key) => priorAdapterConfig[key] !== afterConfig[key],
     ));
   if (changedExecution) {

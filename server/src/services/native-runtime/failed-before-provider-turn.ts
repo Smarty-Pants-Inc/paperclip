@@ -41,6 +41,14 @@ export function readFailedBeforeProviderTurnRecord(profile: unknown): FailedBefo
     ? record as FailedBeforeProviderTurnRecord : null;
 }
 
+// Fork: the provider error code alone also covers failures after a turn began.
+export function piModelRefusedBeforeTurn(run: {
+  errorCode: string | null; driverKind: string | null; runnerProfileJson: unknown;
+}): boolean {
+  return run.errorCode === "native_provider_model_rejected" && run.driverKind === "pi_rpc" &&
+    readFailedBeforeProviderTurnRecord(run.runnerProfileJson)?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE;
+}
+
 export class NativeFailedBeforeProviderTurnError extends Error {
   readonly code = NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
   readonly predecessorRunId = null;

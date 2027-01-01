@@ -10,7 +10,6 @@ if (process.argv[2] === "root") {
 } else {
   const sql = postgres(process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL, { max: 1 });
   await sql`SELECT 1`;
-  fs.writeFileSync(process.env.TEST_COMMAND_TREE_READY, JSON.stringify({ root: Number(process.argv[3]), grandchild: process.pid }));
   let stopping = false;
   const stop = async () => {
     if (stopping) return;
@@ -28,4 +27,9 @@ if (process.argv[2] === "root") {
   };
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => { void stop(); });
   setInterval(() => {}, 1000);
+  // Announce readiness only once the handlers are installed, and atomically:
+  // the test parses the file as soon as it exists.
+  const ready = process.env.TEST_COMMAND_TREE_READY;
+  fs.writeFileSync(`${ready}.tmp`, JSON.stringify({ root: Number(process.argv[3]), grandchild: process.pid }));
+  fs.renameSync(`${ready}.tmp`, ready);
 }

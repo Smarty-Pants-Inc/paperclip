@@ -1,15 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { json } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 
 // What an agent's run reads from GET /issues/:id/heartbeat-context when review comments on its plan, and on another
 // document of its task, hold secret values. The real server runs as its own process. A person writes the documents and
@@ -40,6 +40,7 @@ await call("POST", test, { registered: registered.status, environment: Boolean(p
 describe.skipIf(!support.supported)("secret values in the review comments that an agent reads in its heartbeat context", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let home: string;
+  let removeHome: (() => void) | undefined;
   let child: ChildProcess | undefined;
   let exited = false;
   let ask: Record<string, string> = {};
@@ -53,7 +54,7 @@ describe.skipIf(!support.supported)("secret values in the review comments that a
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("review-context-server-");
-    home = await mkdtemp(join(tmpdir(), "review-context-"));
+    ({ home, cleanup: removeHome } = createIsolatedTestHome());
     await writeFile(join(home, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
     await writeFile(join(home, "agent.mjs"), AGENT);
     await mkdir(join(home, "agent"));
@@ -147,7 +148,7 @@ describe.skipIf(!support.supported)("secret values in the review comments that a
     listener.closeAllConnections();
     listener.close();
     await database?.cleanup();
-    if (home) await rm(home, { recursive: true, force: true });
+    removeHome?.(); // The server keeps its skill bundles in read-only folders.
   }, 120_000);
 
   it.each(["plan", "notes"])("leaves no part of a value at the cut of a comment or of a quoted text: %s", key => {

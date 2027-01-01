@@ -1,3 +1,4 @@
+import type { ReasoningDisplay } from "../workspace-preferences.js"; // Fork: for reasoningDisplayDefault.
 import type { FeedbackDataSharingPreference } from "./feedback.js";
 
 export const DAILY_RETENTION_PRESETS = [3, 7, 14] as const;
@@ -37,8 +38,42 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
+  /**
+   * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
+   * this server in both directions while it is set; absent or `false` means off.
+   */
+  primaryAgentLinksStopped?: boolean;
   /** A theme the served page offers; null is the build's own look. */
   uiTheme: string | null;
+  /** The name this instance shows for itself; null is the build's own name. */
+  productName?: string | null;
+  /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
+   * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
+  modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
+}
+
+/** Fork: a company's list, alone or beside what counts as a review there. */
+export type ModelAfterRefusalList = ModelAfterRefusalEntry[] | { models: ModelAfterRefusalEntry[]; reviewers?: ModelAfterRefusalReviewers };
+/** A review of a pull request on GitHub always counts. So does all work of these agents, and a task with this label (`kvLabels`). */
+export interface ModelAfterRefusalReviewers { agents?: string[]; taskLabel?: { key: string; value: string } }
+
+/** Fork: the effort stands beside the model, because an effort of one provider may not exist at the other. */
+export interface ModelAfterRefusalEntry {
+  /** The refusing model as a run names it: route/model. */
+  from: string;
+  to: string;
+  /** Absent = the level of the refused run. */
+  effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** The AI connection the next model runs on, one that the company shares. Absent = the connection of the refused run. */
+  connectionId?: string;
+  /** This entry is for a review. A review takes only such entries, and other work never does. */
+  review?: true;
+  /** How many tokens the next model can hold. A conversation that does not fit it does not go there. Needed with a connection. */
+  contextWindow?: number;
+  /** How many changes this entry may make in 24 hours, in the whole company. After them a refused task is held. Absent = no limit. */
+  perDay?: number;
 }
 
 export interface InstanceExperimentalSettings {
@@ -91,9 +126,14 @@ export interface InstanceExperimentalSettings {
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
+  /** Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth allowlist approval is pending. */
+  enableDreamdataConnector: boolean;
+  /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
+  enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
-  enableCases: boolean;
+  /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
+  enableAzureFoundry: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
@@ -113,9 +153,13 @@ export interface InstanceExperimentalSettings {
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
+  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  enableRecords: boolean;
   enableDecisions: boolean;
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;
+  /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
+  enableDecisionPrioritization: boolean;
   enableGoalsSidebarLink: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
@@ -154,6 +198,11 @@ export interface InstanceExperimentalSettings {
    */
   enableOwnerInstanceAdmin: boolean;
   /**
+   * Guard for links between a person's primary agents in two companies. Off (absent): no link can be made,
+   * and every link is paused as if the kill switch were on. Present only when on.
+   */
+  enablePrimaryAgentLinks?: boolean;
+  /**
    * Kill switch for the sandbox duplex command-stream bridge. Default off. The
    * host reads this per run before it selects the callback bridge transport.
    * Off forces the file bridge for every run with no manifest change and no
@@ -172,6 +221,11 @@ export interface InstanceExperimentalSettings {
    */
   enableAntigravitySwarm: boolean;
   /**
+   * Let a personal assistant connection read the question cards of the person
+   * it acts for, and no others (`paperclip_list_task_questions`). Default off.
+   */
+  enableAssistantQuestionCards: boolean;
+  /**
    * @deprecated Compatibility-only. Provider WebSocket ingress now follows
    * enableNativeRunner and this value has no runtime effect.
    */
@@ -189,6 +243,18 @@ export interface InstanceExperimentalSettings {
    * only if it is listed; unset (absent or null) keeps every member's main agent.
    */
   principalAgentIds?: string[] | null;
+  /**
+   * Allow agents to attach sandboxed interactive HTML/JS review and decision
+   * surfaces (`request_decision_view`) to task decisions. Agents only receive
+   * the decision view tool when enabled.
+   */
+  enableInteractiveDecisionViews: boolean;
+  /**
+   * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip
+   * Runner agents so they can compose multiple Paperclip and connector tool
+   * calls, filter payloads, and reduce results in a single JavaScript step.
+   */
+  enableCodeMode: boolean;
   /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
@@ -236,4 +302,14 @@ export interface InstanceSettings {
   experimental: InstanceExperimentalSettingsWithManaged;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** Fork: a saved model name that the operator's gateway answers with another model. Display only. */
+export interface ModelAnswerName {
+  /** The saved name without its provider prefix. */
+  saved: string;
+  savedLabel: string;
+  shown: string;
+  /** ISO time from which the other model answers. Runs before it keep their own name. */
+  since: string;
 }

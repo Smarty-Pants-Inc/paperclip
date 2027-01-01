@@ -72,7 +72,7 @@ describe("native provider usage normalization", () => {
 });
 
 describe("native harness persistence profiles", () => {
-  it("leaves a Pi session's re-creatable tool stores out of its save, never its conversation", () => {
+  it("leaves a Pi session's re-creatable tool stores and its launch-time model route out of its save, never its conversation", () => {
     const execution = { provider: { kind: "pi_rpc" }, session: {
       driverKind: "pi_rpc", normalizedSessionId: "session", protocolVersion: 1,
       lifecyclePolicy: { mode: "warm", idleTimeoutMs: 28_800_000 },
@@ -80,8 +80,10 @@ describe("native harness persistence profiles", () => {
     const [runner] = resolveNativeHarnessPersistenceProfile(execution).directories;
     const home = `pi-sessions/${createHash("sha256").update("session").digest("hex")}/pi-home`;
     expect(runner).toEqual({ name: "runner", location: "runner", excludeEntries: [
-      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`, `${home}/hindsight-pages`] });
-    for (const kept of [`${home}/agent/sessions/2026-11-27.jsonl`, `${home}/agent/models.json`, "pi-sessions/x/session.jsonl", `${home}/data/pi`, `${home}/.npm/_logs/2026-11-27-debug-0.log`])
+      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`, `${home}/hindsight-pages`, `${home}/agent/models.json`,
+      `${home}/.local/share/pnpm/store`, `${home}/go/pkg`, `${home}/.cache/node-gyp`, `${home}/.cache/pnpm`, `${home}/.bun/install/cache`] });
+    for (const kept of [`${home}/agent/sessions/2026-11-27.jsonl`, `${home}/agent/settings.json`, "pi-sessions/x/session.jsonl", `${home}/data/pi`, `${home}/.npm/_logs/2026-11-27-debug-0.log`,
+      `${home}/scratch/go/pkg/notes.md`, `${home}/go/src/main.go`, `${home}/.local/share/notes`, `${home}/.config/tool.json`, `${home}/.bun/bin/tool`])
       expect(runner!.excludeEntries.some(excluded => kept === excluded || kept.startsWith(`${excluded}/`))).toBe(false);
   });
 });

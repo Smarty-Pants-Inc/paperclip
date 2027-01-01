@@ -196,7 +196,7 @@ async function killSandboxBestEffort(sandbox: Sandbox, reason: string): Promise<
   });
 }
 
-async function releaseSandboxBestEffort(sandbox: Sandbox, reuseLease: boolean): Promise<void> {
+async function releaseSandboxBestEffort(sandbox: Sandbox, reuseLease: boolean, savedConversation: boolean): Promise<void> {
   if (!reuseLease) {
     await killSandboxBestEffort(sandbox, "lease release");
     return;
@@ -205,6 +205,9 @@ async function releaseSandboxBestEffort(sandbox: Sandbox, reuseLease: boolean): 
   try {
     await sandbox.pause();
   } catch (error) {
+    // Fork: this sandbox can hold the only copy of a saved conversation that anybody ever opened. The server decides: its
+    // cleanup opens the save, then asks for the kill.
+    if (savedConversation) throw error;
     console.warn(
       `Failed to pause E2B sandbox during lease release: ${formatErrorMessage(error)}. Attempting kill instead.`,
     );
@@ -335,7 +338,7 @@ const plugin = definePlugin({
     const sandbox = await connectForCleanup(config, params.providerLeaseId);
     if (!sandbox) return;
 
-    await releaseSandboxBestEffort(sandbox, config.reuseLease);
+    await releaseSandboxBestEffort(sandbox, config.reuseLease, Boolean(params.leaseMetadata?.nativeHarnessBackup));
   },
 
   async onEnvironmentDestroyLease(

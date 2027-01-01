@@ -8,7 +8,7 @@ import { primaryAgentService } from "../services/primary-agent.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { issueRoutes } from "../routes/issues.js";
-import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
+import { primaryAgentPolicy, primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { errorHandler } from "../middleware/index.js";
@@ -45,7 +45,7 @@ if (!support.supported) console.warn(`Primary agent admin-set tests unavailable:
     const result = express(); result.use(express.json());
     result.use((req, _res, next) => { req.actor = identity; next(); });
     result.use(requestAttribution());
-    result.use("/api", primaryAgentRoutes(db));
+    result.use("/api", primaryAgentRoutes(db, primaryAgentPolicy(db)));
     result.use(errorHandler);
     return result;
   };
@@ -262,7 +262,7 @@ if (!support.supported) console.warn(`Primary agent admin-set tests unavailable:
       const result = express(); result.use(express.json());
       result.use((req, _res, next) => { req.actor = identity; next(); });
       result.use(requestAttribution());
-      result.use("/api", primaryAgentRoutes(db));
+      result.use("/api", primaryAgentRoutes(db, primaryAgentPolicy(db)));
       result.use("/api", accessRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }));
       result.use(errorHandler);
       return result;

@@ -23,6 +23,8 @@ import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { nativeSha256 } from "./canonical.js";
 import { recordNativeAttentionAssessment } from "./work-assessments.js";
 import { formatDurableQuestionResponseSummary } from "../question-response-delivery.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor } from "../provider-input-redaction.js";
+import { withholdLegacyAnswer } from "../withheld-answers.js";
 import { findSatisfiedConnection } from "../satisfied-connection-intents.js";
 import {
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -52,6 +54,7 @@ const CLOSABLE_INTERACTION_KINDS: ReadonlySet<string> = new Set<NativeInteractio
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
 ]);
 
 export type NativeAttentionMaterializedTarget = {
@@ -441,6 +444,24 @@ export async function materializeNativeInteractionResponses(input: {
       continue;
     }
 
+    if (interaction.kind === "request_decision_view") {
+      if (interaction.status !== "answered" || !interaction.result) {
+        throw new NativeInteractionBridgeError(
+          "native_interaction_unresolved",
+          `Decision view interaction ${interaction.id} is not authoritatively answered`,
+        );
+      }
+      responses.push({
+        interactionId: interaction.id,
+        kind: interaction.kind,
+        response: {
+          status: interaction.status,
+          result: structuredClone(interaction.result) as unknown as Record<string, unknown>,
+        },
+      });
+      continue;
+    }
+
     throw new NativeInteractionBridgeError(
       "native_runtime_request_unsupported",
       "Interaction kind is not supported by the native input contract",
@@ -486,7 +507,22 @@ export async function materializeLegacyQuestionResponseWakeProjection(input: {
     && candidate.response.status === "answered"
   );
   if (!response) return null;
-  const summaryMarkdown = record(response.response.result).summaryMarkdown;
+  // Ours: this copy goes into a direct adapter's prompt after the run's provider input was masked, so it is masked here,
+  // with the same per-run masking (provider-input-redaction.ts), before it becomes markdown: an answer whose question or
+  // choice id holds a registered value is left out, as the continuation leaves it out (withheld-answers.ts), and any other
+  // answer is masked.
+  const mask = await providerInputRedactor(input.db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
+  let masked: typeof response;
+  try {
+    masked = mask(response);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+    // Left out, and the person is told once (a chat's run has no continuation to tell them).
+    await withholdLegacyAnswer(input.db, { companyId: input.companyId, issueId: input.issueId, runId: input.runId,
+      interactionId: input.interactionId });
+    return null;
+  }
+  const summaryMarkdown = record(masked.response.result).summaryMarkdown;
   if (typeof summaryMarkdown !== "string" || summaryMarkdown.trim().length === 0) return null;
   return {
     interactionId: response.interactionId,

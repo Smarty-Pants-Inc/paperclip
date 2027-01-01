@@ -9,14 +9,18 @@ import { invocationEnv } from "./ci-profile/record.mjs";
 import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
 import {
   PR_WORKFLOW_NAME,
+  affectedNightlySuites,
   isNightlyExclusionEnabled,
   loadNightlyOnlySuites,
+  parseChangedFilesFromEnv,
   resolveNightlyOnlySuitesPath,
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
 import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
+import { offByList, unitTestFiles, unitTestsOff as unitGateOn } from "./ci/unit-gate.mjs";
+import unitTestsOff from "./ci/unit-tests-off.json" with { type: "json" };
 
 const repoRoot = process.cwd();
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -144,6 +148,7 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-codex-abrupt.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
+  "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts",
 ];
 // Both callers of pr-trusted.yml run the native suites in dedicated Runner
 // lanes that restore the Rust cache. Reusable workflows inherit the caller's
@@ -156,7 +161,13 @@ const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR
   || process.env.GITHUB_WORKFLOW === "Merge queue checks"
   || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
 // Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
-if (process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1") nativeRunnerSuites.push(...JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")));
+// The PR and merge queue native lane declares it itself (packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs), but
+// their server shards do not, so those shards leave the list to that lane: they have no Runner binaries to run it with.
+const nativeRunnerLaneDeclared = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
+const forkNativeRunnerSuites = nativeRunnerSuiteRunsInRustCachedLane
+  ? JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")) : [];
+if (nativeRunnerLaneDeclared) nativeRunnerSuites.push(...forkNativeRunnerSuites);
+const suitesLeftToDeclaredNativeLane = new Set(nativeRunnerLaneDeclared ? [] : forkNativeRunnerSuites);
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 
@@ -167,7 +178,17 @@ try {
   fail(error.message);
 }
 const nightlyExclusionActive = isNightlyExclusionEnabled();
-const activeNightlyOnlySuites = nightlyExclusionActive ? allNightlyOnlySuites : new Set();
+const changedFilesForNightlyRetention = nightlyExclusionActive ? parseChangedFilesFromEnv() : [];
+const retainedNightlyOnlySuites = nightlyExclusionActive
+  ? affectedNightlySuites({
+      repoRoot,
+      nightlySuites: allNightlyOnlySuites,
+      changedFiles: changedFilesForNightlyRetention,
+    })
+  : new Set();
+const activeNightlyOnlySuites = nightlyExclusionActive
+  ? new Set([...allNightlyOnlySuites].filter((suite) => !retainedNightlyOnlySuites.has(suite)))
+  : new Set();
 
 function activeNativeRunnerSuites() {
   return nativeRunnerSuites.filter((file) => !activeNightlyOnlySuites.has(file));
@@ -259,6 +280,13 @@ const serializedServerVitestArgs = [
 ];
 const sourceOnlyVitestArgs = ["--exclude", "**/dist/**"];
 
+// The server shard planner walks the tree independently of Vitest. Keep its
+// ownership inventory identical to discovery, including for selected PR runs.
+const excludedServerFiles = new Set([
+  ...offByList(unitTestsOff.server).map((file) => path.join(serverRoot, file)),
+  ...(unitGateOn() ? unitTestFiles().map((file) => path.join(repoRoot, file)) : []),
+]);
+
 function walk(dir) {
   const entries = readdirSync(dir);
   const files = [];
@@ -267,7 +295,7 @@ function walk(dir) {
     const stats = statSync(absolute);
     if (stats.isDirectory()) {
       files.push(...walk(absolute));
-    } else if (stats.isFile()) {
+    } else if (stats.isFile() && !excludedServerFiles.has(absolute)) {
       files.push(absolute);
     }
   }
@@ -639,7 +667,8 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     return;
   }
   if (generalServerGroups.includes(groupName)) {
-    const excludedSuites = [...excludedServerSuites(groupName), ...additionalExcludedSuites];
+    // Without shards, Vitest finds the files itself, so it must get the suites left to the native lane as exclusions.
+    const excludedSuites = [...excludedServerSuites(groupName), ...suitesLeftToDeclaredNativeLane, ...additionalExcludedSuites];
     const files = generalServerTestFiles.filter((file) => !excludedSuites.includes(file));
     if (shardCount !== null && shardCount > 1) {
       const shardFiles = selectGeneralServerShard(
@@ -821,7 +850,7 @@ const generalServerTestFiles = [
   .map((file) => toRepoPath(file))
   // Only exclude suites actually assigned to the serialized lane. A name
   // such as services/openrouter-models.test.ts is not a serialized route.
-  .filter((repoPath) => !serializedRepoPaths.has(repoPath))
+  .filter((repoPath) => !serializedRepoPaths.has(repoPath) && !suitesLeftToDeclaredNativeLane.has(repoPath))
   .sort((a, b) => a.localeCompare(b));
 
 const options = parseCliOptions(process.argv.slice(2));
@@ -833,8 +862,9 @@ const selectionProjects =
     : options.group === generalWorkspacesAGroupName ? generalWorkspacesAProjects
       : options.group === generalWorkspacesBGroupName ? generalWorkspacesBProjects
         : options.group === generalWorkspacesCGroupName ? generalWorkspacesCProjects : [];
-const selection = process.env.PAPERCLIP_CI_TEST_SELECTION
-  ? selectedShard(loadSelection(), options, selectionProjects) : null;
+const selectionManifest = process.env.PAPERCLIP_CI_TEST_SELECTION ? loadSelection() : null;
+const selection = selectionManifest
+  ? selectedShard(selectionManifest, options, selectionProjects) : null;
 if (selection?.["@paperclipai/server"]) {
   const owned = new Set(
     options.mode === serializedModeName
@@ -847,9 +877,10 @@ if (selection?.["@paperclipai/server"]) {
     if (!owned.has(file)) fail(`Selected test belongs to another server lane: ${file}`);
   }
 }
+const manifestRetainedNightlySuites = new Set(selectionManifest?.retainedNightlySuites ?? []);
 if (selection && activeNightlyOnlySuites.size > 0) {
   for (const [project, files] of Object.entries(selection)) {
-    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file));
+    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file) || manifestRetainedNightlySuites.has(file));
   }
 }
 if (selection && options.dryRun) {

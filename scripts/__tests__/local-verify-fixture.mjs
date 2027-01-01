@@ -50,6 +50,8 @@ export function fixture(t) {
   write("ui/src/leaf.ts", "export const value = 2;\n");
   const env = localEnvironment({ ...process.env, FORCE_COLOR: "0" });
   delete env.NODE_TEST_CONTEXT;
+  // The small repository here has unit tests of its own, and they have to run, in CI as well.
+  env.PAPERCLIP_CI_UNIT_TESTS = "on";
   delete env.DATABASE_URL;
   delete env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
   for (const name of Object.keys(env)) if (/^PAPERCLIP_.*_TEST_DATABASE_URL$/.test(name)) delete env[name];

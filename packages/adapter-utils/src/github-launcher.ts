@@ -1,4 +1,5 @@
 import { isAbsolute } from "node:path";
+import { repositorySelectionSource } from "./github-launcher.fork.js";
 
 /** Standalone source for local, SSH, and sandbox runtimes. No secrets in files. */
 export function githubLauncherSource(options: { brokerFile?: boolean; interpreterPath?: string; anonymous?: boolean } = {}): string {
@@ -93,6 +94,9 @@ async function main() {
   let env = { ...process.env };
   const anonymousLauncher = ${anonymousLauncher ? 'true' : 'false'};
   let brokerAnonymous = false;
+  // True while the task's broker file is there with no usable broker: its GitHub
+  // session failed (a bridge that did not start, or a transport not yet checked).
+  let brokerWithheld = false;
 ${options.brokerFile ? String.raw`
   delete env.PAPERCLIP_API_URL;
   delete env.PAPERCLIP_API_KEY;
@@ -105,15 +109,17 @@ ${options.brokerFile ? String.raw`
     let broker;
     try { broker = JSON.parse(fs.readFileSync(path.join(directory, 'broker.json'), 'utf8')); }
     catch (error) {
-      if (error && error.code === 'ENOENT') { brokerAnonymous = false; return 'absent'; }
+      if (error && error.code === 'ENOENT') { brokerAnonymous = false; brokerWithheld = false; return 'absent'; }
       return 'unreadable';
     }
     // A failed replacement bridge publishes empty values without anonymous: true.
     if (!broker || typeof broker.url !== 'string' || typeof broker.token !== 'string' || !broker.url || !broker.token) {
       brokerAnonymous = Boolean(broker && broker.anonymous === true);
+      brokerWithheld = !brokerAnonymous;
       return 'absent';
     }
     brokerAnonymous = false;
+    brokerWithheld = false;
     env.PAPERCLIP_GITHUB_BROKER_URL = broker.url;
     env.PAPERCLIP_GITHUB_BROKER_TOKEN = broker.token;
     return 'present';
@@ -124,6 +130,10 @@ ${options.brokerFile ? String.raw`
 `}
   const diagnostic = (code) => process.stderr.write('Paperclip: GitHub ' + code + '; continuing without managed credentials.\n');
   let connected = false;
+  // Set when the broker was asked and failed, not when it refused or has no identity.
+  let brokerFault = '';
+  let gitCommand;
+  let gitOperationMode = false;
   let localOperation = false;
   let closeAskpass = () => {};
   let credentialInput;
@@ -148,7 +158,7 @@ ${options.brokerFile ? String.raw`
       if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|PAPERCLIP_GIT_(TOKEN|REPOSITORY)|GIT_AUTHOR_.*|GIT_COMMITTER_.*|GIT_CONFIG_.*|GIT_ASKPASS|SSH_ASKPASS|SSH_AUTH_SOCK|GIT_SSH.*)$/.test(key)) delete env[key];
     }
     Object.assign(env, {
-      GH_CONFIG_DIR: configDirectory, SSH_AUTH_SOCK: '',
+      GH_CONFIG_DIR: configDirectory, GH_PROMPT_DISABLED: '1', SSH_AUTH_SOCK: '',
       GIT_CONFIG_GLOBAL: authorReady ? path.join(configDirectory, 'gitconfig') : '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
       GIT_CONFIG_COUNT: '5', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
@@ -158,111 +168,7 @@ ${options.brokerFile ? String.raw`
       GIT_CONFIG_KEY_4: 'user.useConfigOnly', GIT_CONFIG_VALUE_4: 'true',
     });
     const base = env.PAPERCLIP_GITHUB_BROKER_URL || env.PAPERCLIP_API_URL;
-    const args = process.argv.slice(2);
-    const normalizeRepo = value => {
-      if (typeof value !== 'string') return undefined;
-      const repo = value.replace(/^github\.com\//i, '').replace(/^git@(?:www\.)?github\.com:/i, '')
-        .replace(/^(?:https?|ssh):\/\/(?:git@)?(?:www\.)?github\.com(?::\d+)?\//i, '')
-        .replace(/\.git\/?$/i, '').replace(/\/$/, '');
-      return /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i.test(repo) ? repo.toLowerCase() : undefined;
-    };
-    const refuseTarget = () => {
-      process.stderr.write('Paperclip: GitHub repository_target_required; supply a supported repository target, not an implicit origin. GraphQL must use the connection tools.\n');
-      process.exit(1);
-    };
-    // Git credential descriptions belong to the request, never the checkout origin.
-    let commandIndex = 0;
-    if (program === 'git') for (; commandIndex < args.length; commandIndex++) {
-      const arg = args[commandIndex];
-      if (gitValueOptions.includes(arg)) { commandIndex++; continue; }
-      if (gitValueOptions.some(option => arg.startsWith(option + '=')) || gitFlagOptions.includes(arg)) continue;
-      break;
-    }
-    const credentialFill = program === 'git' && args[commandIndex] === 'credential' && args[commandIndex + 1] === 'fill';
-    let credentialRepository;
-    if (credentialFill) {
-      credentialInput = fs.readFileSync(0, 'utf8');
-      const fields = Object.fromEntries(credentialInput.split(/\r?\n/).filter(Boolean).map(line => {
-        const equal = line.indexOf('=');
-        return [line.slice(0, equal), line.slice(equal + 1)];
-      }));
-      credentialRepository = normalizeRepo(fields.path);
-      if (fields.protocol !== 'https' || !/^(?:www\.)?github\.com$/i.test(fields.host || '') || !credentialRepository) refuseTarget();
-    }
-    const repositoryHint = () => {
-      if (credentialFill) return credentialRepository;
-      const git = program === 'git' ? executable : originalPath.map(p => path.join(p, 'git')).find(p => {
-        try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; }
-      });
-      const prefix = [];
-      let commandIndex = 0;
-      if (program === 'git') for (; commandIndex < args.length; commandIndex++) {
-        const arg = args[commandIndex];
-        if (gitValueOptions.includes(arg)) { prefix.push(arg, args[++commandIndex]); continue; }
-        if (gitValueOptions.some(option => arg.startsWith(option + '=')) || gitFlagOptions.includes(arg)) { prefix.push(arg); continue; }
-        break;
-      }
-      const remoteRepository = () => {
-        if (!git) return undefined;
-        const command = program === 'git' ? args[commandIndex] : '';
-        let remote = 'origin';
-        if (['fetch', 'push', 'pull'].includes(command)) for (let index = commandIndex + 1; index < args.length; index++) {
-          const arg = args[index];
-          if (['-o', '--push-option', '--receive-pack', '--upload-pack', '--exec', '--depth', '--shallow-since', '--shallow-exclude', '--deepen', '--jobs', '-j'].includes(arg)) { index++; continue; }
-          if (arg === '--repo') { remote = args[index + 1]; break; }
-          if (arg.startsWith('--repo=')) { remote = arg.slice(7); break; }
-          if (arg === '--' || arg.startsWith('-')) continue;
-          remote = arg; break;
-        }
-        const result = spawnSync(git, [...prefix, 'remote', 'get-url', ...(command === 'push' ? ['--push'] : []), remote], { env, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
-        return result.status === 0 ? normalizeRepo(result.stdout.trim()) : undefined;
-      };
-      if (program === 'gh') {
-        let explicitRepository, urlRepository;
-        for (let index = 0; index < args.length && args[index] !== '--'; index++) {
-          const arg = args[index];
-          if (arg === '-R' || arg === '--repo' || arg.startsWith('--repo=') || /^-R./.test(arg)) {
-            const value = arg === '-R' || arg === '--repo' ? args[++index] : arg.slice(arg.startsWith('--') ? 7 : 2);
-            explicitRepository = normalizeRepo(value) || refuseTarget();
-          }
-        }
-        if (explicitRepository) return explicitRepository;
-        // URLs are targets regardless of command-specific option arity.
-        for (const value of args) if (/^https?:\/\/(?:www\.)?github\.com(?::\d+)?(?:\/|$)/i.test(value)) {
-          let url;
-          try { url = new URL(value); } catch { refuseTarget(); }
-          const segments = url.pathname.split('/').slice(1), owner = segments[0].toLowerCase();
-          if (!/^[a-z0-9][a-z0-9-]*$/.test(owner) || (urlRepository && urlRepository.split('/')[0] !== owner)) refuseTarget();
-          urlRepository = normalizeRepo(segments.slice(0, 2).join('/')) || urlRepository || owner;
-        }
-        if (urlRepository) return urlRepository;
-        const contextRepository = () => env.GH_REPO ? normalizeRepo(env.GH_REPO) || refuseTarget() : remoteRepository();
-        if (args[0] === 'api') {
-          const endpoints = args.slice(1).map(value => {
-            try { return decodeURIComponent((/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? new URL(value).pathname : value.split(/[?#]/)[0])).replace(/\/+/g, '/'); }
-            catch { return ''; }
-          }).filter(endpoint => /^\/?(?:repos|orgs|users|graphql)(?:\/|$)/.test(endpoint));
-          if (endpoints.length !== 1) return args.length === 2 && /^\/?user\/?$/.test(args[1]) ? undefined : refuseTarget();
-          const endpoint = endpoints[0];
-          // Templates deliberately use CLI context; literal owners never fall back.
-          const context = /\{(?:owner|repo)\}/.test(endpoint) ? contextRepository()?.split('/') : [];
-          const segments = endpoint.replace(/\{owner\}/g, context?.[0] || '').replace(/\{repo\}/g, context?.[1] || '').replace(/^\//, '').split('/');
-          if (segments.some(segment => segment === '.' || segment === '..')) refuseTarget();
-          if (segments[0] === 'repos') return normalizeRepo(segments.slice(1, 3).join('/')) || refuseTarget();
-          if (['orgs', 'users'].includes(segments[0]) && /^[a-z0-9][a-z0-9-]*$/i.test(segments[1] || '')) return segments[1].toLowerCase();
-          // GraphQL, aliases and unresolved endpoints cannot borrow origin's token.
-          refuseTarget();
-        }
-        if (args[0] === 'repo') {
-          const separator = args.indexOf('--'), target = separator < 0 ? args.slice(2).find(arg => normalizeRepo(arg)) : args[separator + 1];
-          if (target) return normalizeRepo(target) || refuseTarget();
-        }
-        return contextRepository();
-      }
-      const remoteUrl = args.find(arg => /^(?:https?:\/\/|ssh:\/\/|git@)(?:git@)?(?:www\.)?github\.com[:/]/i.test(arg));
-      if (remoteUrl) return normalizeRepo(remoteUrl) || refuseTarget();
-      return remoteRepository();
-    };
+${repositorySelectionSource}
     const brokerAllowed = !anonymousLauncher && !brokerAnonymous;
     localOperation = !askpassPrompt && isLocalCommand(args);
     const askBroker = brokerAllowed && !localOperation;
@@ -362,7 +268,15 @@ ${options.brokerFile ? String.raw`
         }
       }
       if (!response.ok) {
-        diagnostic(response.status === 401 || response.status === 403 ? 'capability_rejected' : 'broker_response_unavailable');
+        // Name the status and the answer's own short error, so the layer that
+        // answered can be told apart (the box gateway, the host bridge, the session).
+        const answer = await response.text().catch(() => '');
+        let reason = '';
+        try { const parsed = JSON.parse(answer); if (parsed && typeof parsed.error === 'string') reason = parsed.error; } catch {}
+        reason = reason.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
+        const status = 'HTTP ' + response.status + (reason ? ': ' + reason : '');
+        if (response.status === 401 || response.status === 403) diagnostic('capability_rejected (' + status + ')');
+        else { brokerFault = 'broker_response_unavailable (' + status + ')'; diagnostic(brokerFault); }
       } else {
       if (result.status === 'unavailable') {
         const reason = typeof result.reason === 'string'
@@ -378,9 +292,21 @@ ${options.brokerFile ? String.raw`
         }
       }
       }
-    } else if (askBroker) { diagnostic('capability_missing'); }
-    } catch { diagnostic('broker_transport_unavailable'); }
+    } else if (askBroker) {
+      diagnostic('capability_missing');
+      if (brokerWithheld) brokerFault = 'capability_missing: the GitHub session has no working broker';
+    }
+    } catch { brokerFault = 'broker_transport_unavailable'; diagnostic(brokerFault); }
   }
+  // A command that writes commits would take the fallback author in silence
+  // while the broker fails. Withhold that fallback for it: Git itself then refuses
+  // only a commit that needs an identity the command or repository does not name,
+  // and a fast-forward, an abort or a commit with a configured author still runs.
+  // Ending or showing an operation in progress writes no commit, but git am checks
+  // the committer even to abort, so those keep the fallback.
+  const identityWithheld = Boolean(brokerFault) && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand)
+    && !gitOperationMode;
+  if (identityWithheld) env.GIT_CONFIG_GLOBAL = '/dev/null';
   if (askpassPrompt) {
     // Without an answer, Git fails as it did before.
     const token = connected ? env.PAPERCLIP_GIT_TOKEN : '';
@@ -413,7 +339,14 @@ ${options.brokerFile ? String.raw`
   }
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('error', () => { process.stderr.write('Paperclip: GitHub command could not start.\n'); process.exitCode = 1; });
-  child.once('exit', (code, signal) => { closeAskpass(); process.exitCode = code === null ? 128 : code; });
+  child.once('exit', (code, signal) => {
+    closeAskpass();
+    if (identityWithheld && code !== 0) {
+      process.stderr.write('Paperclip: the GitHub broker gave no identity (' + brokerFault + '), so this git ' + gitCommand +
+        ' had no fallback author. If Git asked for an identity above, run it again in a moment.\n');
+    }
+    process.exitCode = code === null ? 128 : code;
+  });
 }
 main().catch(() => { process.stderr.write('Paperclip: GitHub launcher_setup_failed.\n'); process.exitCode = 1; });
 `;
@@ -431,6 +364,7 @@ export function githubBrokerEnvironment(input: Record<string, unknown>, broker: 
   env.GIT_CONFIG_SYSTEM = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_TERMINAL_PROMPT = "0";
+  env.GH_PROMPT_DISABLED = "1";
   env.GIT_ASKPASS = "";
   env.SSH_ASKPASS = "";
   env.GIT_SSH_COMMAND = "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=none -o BatchMode=yes";

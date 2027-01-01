@@ -3,7 +3,7 @@ FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps postgresql-client-17 \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl git wget ripgrep python3 tini lsof procps postgresql-client-17 \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 # The database backup's pg_dump engine (packages/db/src/backup-lib.ts) runs as a
@@ -21,18 +21,37 @@ ARG TARGETARCH
 WORKDIR /out
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) digest=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7 ;; \
-      arm64) digest=e900b0e6e25023a1e504b2c237ce2a32ea0535e006f8c1a1097a490886493b6c ;; \
+      amd64) digest=260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60 ;; \
+      arm64) digest=1b73d75f98f3cbc86783b6a8354e1c1935946b025703311cf3dee2ba473b0c14 ;; \
       *) echo "Unsupported Tailscale architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
-      "https://pkgs.tailscale.com/stable/tailscale_1.104.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
+      "https://pkgs.tailscale.com/stable/tailscale_1.106.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
     printf '%s  tailscale.tgz\n' "$digest" > tailscale.sha256; \
     sha256sum -c tailscale.sha256; \
     tar -xzf tailscale.tgz --strip-components=1; \
     gosu node /out/tailscale version; \
     gosu node /out/tailscaled --version
 COPY docker/tailscale.LICENSE /out/LICENSE
+
+# GitHub CLI from its upstream release, pinned by version and checksum.
+# Debian's package lags upstream by many releases and its security fixes.
+FROM base AS gh-client
+ARG TARGETARCH
+WORKDIR /out
+RUN set -eu; \
+    version=2.107.0; \
+    case "$TARGETARCH" in \
+      amd64) digest=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270 ;; \
+      arm64) digest=2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f ;; \
+      *) echo "Unsupported GitHub CLI architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
+      "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_${TARGETARCH}.tar.gz" -o gh.tgz; \
+    printf '%s  gh.tgz\n' "$digest" > gh.sha256; \
+    sha256sum -c gh.sha256; \
+    tar -xzf gh.tgz --strip-components=1; \
+    gosu node /out/bin/gh --version
 
 FROM base AS runner-lockfile
 WORKDIR /runner-lockfile
@@ -97,6 +116,22 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 # package ships; without it, its postinstall downloads the CUDA providers
 # (about 270 MB) that the CPU-only embedder never loads (script/install.js).
 RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && ONNXRUNTIME_NODE_INSTALL=skip pnpm install --frozen-lockfile
+
+# The production image ships runtime dependencies only. This stage reinstalls
+# the workspace with `--prod` from the same lockfile, offline from the store
+# the full install above filled, so every runtime package resolves to exactly
+# the version the build used. Build and test tooling (Storybook, Vite, Vitest,
+# TypeScript, ...) stays in the `build` stage. pnpm cannot prune a workspace
+# install in place, so the full install's node_modules trees go first.
+FROM deps AS prod-deps
+RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
+# Each workspace package's own node_modules (its links into the root store and
+# its .bin shims) comes from this install too, so no link in the production
+# image points at a dev-only package that is not there.
+RUN mkdir /package-modules \
+  && find . -path ./node_modules -prune -o -name node_modules -type d -prune -print \
+    | while read -r dir; do mkdir -p "/package-modules/${dir%/node_modules}" && cp -a "$dir" "/package-modules/$dir"; done
 
 # Runner image (`--target runner-artifacts`).
 #
@@ -324,9 +359,8 @@ FROM runner-artifacts-slim AS runner-artifacts
 COPY --link --from=runner-artifacts-build /out-archives/ /
 COPY --link --from=runner-artifacts-build /out-transport/ /
 
-FROM base AS build
+FROM deps AS build
 WORKDIR /app
-COPY --link --from=deps /app /app
 COPY --exclude=docker/remote-runtimes . .
 COPY --from=runner-artifacts /runner-package/dist /app/packages/paperclip-runner/dist
 COPY --from=runner-artifacts /runner-package/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
@@ -356,7 +390,13 @@ RUN pnpm --filter @paperclipai/server build:runtime \
   && test -f server/dist-runtime/index.mjs || (echo "ERROR: server runtime bundle missing" && exit 1)
 # Drop non-runtime test suites, documentation, maps, and Rust sources so the
 # per-commit /app layer stays small and fast to pull on deploy.
-RUN rm -rf tests doc docs maps packages/paperclip-runner/runner
+RUN rm -rf tests doc docs maps packages/paperclip-runner/runner \
+    ui/src ui/storybook ui/public screenshots releases rules announcements evals \
+    .claude .devin .greptile packages/db/src/migrations/meta/*_snapshot.json \
+  && find . -name node_modules -prune -o -type d -name __tests__ -prune -exec rm -rf {} + \
+  && find . -name node_modules -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.mts' -o -name '*.test.cts' -o -name '*.test.js' -o -name '*.test.jsx' -o -name '*.test.mjs' -o -name '*.test.cjs' -o -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.tsbuildinfo' \) -exec rm -f {} + \
+  && mkdir -p /app/server/provider-assets \
+  && find /app/server/provider-assets -exec touch -h -d @0 {} +
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -381,6 +421,9 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
   fi \
+  && if [ -f /provider-pack/provider-pack.json ]; then \
+    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/provider-pack"; const stat = fs.lstatSync(path.join(root, "provider-pack.json")); if (stat.uid !== 0 || stat.gid !== 0) process.exit(1); const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK); if (fs.existsSync("/provider-pack-transport/provider-pack.archive.json")) { const receipt = JSON.parse(fs.readFileSync("/provider-pack-transport/provider-pack.archive.json", "utf8")); if (Array.isArray(receipt.files)) { fs.accessSync("/provider-pack-transport/provider-pack.archives/overlay.tar.zst", fs.constants.R_OK); for (let i = 0; i < receipt.files.length; i++) fs.accessSync(path.join("/provider-pack-transport/provider-pack.archives", `${i}.tar.zst`), fs.constants.R_OK); } }'; \
+  fi \
   && if [ -f /provider-pack-transport/provider-pack.archive.json ]; then \
     node -e 'for (const [index, file] of require("/provider-pack-transport/provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives \
       && while read -r index; do mv "/provider-pack-transport/provider-pack.archives/$index.tar.zst" /provider-pack-archives-stable/provider-pack.archives/; done < /tmp/stable-archives \
@@ -389,14 +432,62 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
   && cd /provider-pack \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
   && find /provider-pack-large -exec touch -h -d @0 {} + \
-  && find /provider-pack-archives-stable -exec touch -h -d @0 {} +
+  && find /provider-pack-archives-stable -exec touch -h -d @0 {} + \
+  && find /provider-pack /provider-pack-transport -exec touch -h -d @0 {} +
+
+FROM base AS production-app-verify
+ARG USER_UID=1000
+ARG USER_GID=1000
+WORKDIR /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+ARG PAPERCLIP_BUILD_COMMIT=""
+# Pre-materialize the cached ~900 MB prod-deps layers at T=0 in parallel with
+# the `build` stage (~96s) instead of waiting until `build` finishes and
+# stalling the post-build critical path by ~28s.
+RUN --mount=type=tmpfs,target=/tmp \
+  test -d /app/node_modules && printf '%s\n' "${PAPERCLIP_BUILD_COMMIT}" > /tmp/paperclip-verify-commit
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+# Managed plugin workers start with tsx's loader from server/node_modules
+# (server/src/services/bundled-plugin-runtime.ts), `pnpm paperclipai ...` runs
+# the CLI source through that same tsx, and dangling links break module
+# resolution and Cloud package qualification. Run all three checks in a single
+# container invocation before writing `/out/paperclip-runner-build-inputs.json`.
+RUN --mount=type=tmpfs,target=/tmp \
+  set -eu; \
+  ( \
+    find /app -xtype l -print > /tmp/paperclip-dangling-links; \
+    if [ -s /tmp/paperclip-dangling-links ]; then echo "ERROR: dangling links in /app:" >&2; head -n 20 /tmp/paperclip-dangling-links >&2; exit 1; fi \
+  ) & \
+  links_pid=$!; \
+  node --input-type=module -e 'const { createRequire } = await import("node:module"); const { spawnSync } = await import("node:child_process"); const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader(); const require = createRequire(import.meta.url); const cmd = `${require("/app/package.json").scripts.paperclipai} --version`; const res = spawnSync("sh", ["-c", cmd], { cwd: "/app", stdio: "inherit" }); if (res.error) throw res.error; if (res.status !== 0) process.exit(res.status ?? 1);'; \
+  wait "$links_pid"; \
+  mkdir -p /out; \
+  cp -p /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /out/paperclip-runner-build-inputs.json
+
+FROM base AS macos-runner-runtime-install
+WORKDIR /app
+ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
+RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
+  --mount=type=bind,source=scripts/macos-runner-runtime.mjs,target=/app/scripts/macos-runner-runtime.mjs \
+  --mount=type=bind,source=packages/paperclip-runner/package.json,target=/app/packages/paperclip-runner/package.json \
+  --mount=type=bind,source=packages/paperclip-runner/src/live/runner-binary.ts,target=/app/packages/paperclip-runner/src/live/runner-binary.ts \
+  mkdir -p /opt/paperclip-runner/remote-runtimes \
+  && node /app/scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
+  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
+  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
 
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
 # Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# the @latest CLI tools advance weekly). Without it the cached layer would
-# freeze the tools until an unrelated cache bust.
+# Debian security updates advance weekly). Without it the cached layer would
+# freeze them until an unrelated cache bust.
+# Fork: the CLI tools have fixed versions. Two builds of one commit then hold the
+# same programs; raise a version here, on purpose. The Debian packages move, so
+# the image lists them in /usr/local/share/paperclip-image-packages.txt.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
@@ -404,58 +495,59 @@ WORKDIR /app
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
+  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.353 @openai/codex@0.179.0 opencode-ai@1.19.6 @google/gemini-cli@0.74.1 @moonshot-ai/kimi-code@2.10.1 \
+  && npm cache clean --force \
+  && rm -rf /root/.npm /root/.cache \
   && apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
+  && dpkg-query -W > /usr/local/share/paperclip-image-packages.txt \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
 
 COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 RUN gosu node tailscale version && gosu node tailscaled --version
+COPY --from=gh-client /out/bin/gh /usr/local/bin/gh
+COPY --from=gh-client /out/LICENSE /usr/local/share/licenses/gh/LICENSE
+RUN gosu node gh --version
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Link large provider binaries and stable transport archives separately from
-# the per-commit pack remainder and transport overlay/receipt.
+# Installed runtime dependencies change only with the lockfile. They are
+# copied from the prod-deps stage as their own linked layer so a commit that
+# leaves the lockfile alone neither re-copies them onto the parent layer nor
+# pushes or pulls them again. The build stage writes nothing under the root
+# node_modules, so the rest of /app is copied without it.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+
+# Provider-pack binaries, transport archives, and readability check sit BEFORE
+# the per-commit /app copy so every layer below /app stays small (~373 MB
+# instead of ~2.46 GB). Docker's overlay2 graphdriver keys pulled layers by
+# chainID (parent chain + diffID), so placing ~2.08 GB of unchanged
+# provider-pack layers after /app forced every `docker pull` (both the CI PID 1
+# probe and staging/production deploys) to re-download and re-extract them and
+# forced BuildKit to materialize the 2.18 GB runner-provider-pack stage on
+# every commit.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
-ARG PAPERCLIP_BUILD_COMMIT=""
-ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
-RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
-    --mount=type=bind,source=scripts/macos-runner-runtime.mjs,target=/app/scripts/macos-runner-runtime.mjs \
-    --mount=type=bind,source=packages/paperclip-runner/src/live/runner-binary.ts,target=/app/packages/paperclip-runner/src/live/runner-binary.ts \
-  mkdir -p /opt/paperclip-runner/remote-runtimes \
-  && node scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
-  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
-  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
-# Managed deployments can remap node's UID at startup. This immutable pack
-# contains public code and integrity metadata, never credentials; it must remain
-# readable afterward. The Runner build grants a+rX, and every copy up to this
-# COPY preserves modes.
-# Keep it root-owned and verify access as an unrelated unprivileged UID.
-RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
-    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/opt/paperclip-runner/provider-pack"; const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK);'; \
-  fi
-
-# Prepare and check the provider pack without waiting for the app build or
-# unpacking the app dependencies into the production stage first.
-COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
-# Link the app too, so BuildKit need not unpack cached dependencies to copy it.
-# A linked copy cannot look up node in the destination's passwd and group files.
-COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --from=build /app /app
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
-# Declare per-build metadata after the stable RUN layers. Docker includes
-# in-scope ARG values in a RUN's environment even when its command does not
-# mention them; declaring these earlier invalidates the weekly tool cache.
-# The build stage still receives the commit before writing dist/build-info.json.
-# Empty for local builds, preserving the server's normal version fallbacks.
+COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runner/remote-runtimes /opt/paperclip-runner/remote-runtimes
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/server/provider-assets /app/server/provider-assets
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --exclude=server/provider-assets --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+
+ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
+# Fork: the membership read cache (upstream #24869) is cleared only by writes in its own
+# process, so a revocation made by another process could keep working for its TTL. Every
+# process this image runs reads membership, grants and instance admin from the database.
 ENV NODE_ENV=production \
   HOME=/paperclip \
   HOST=0.0.0.0 \
@@ -470,6 +562,7 @@ ENV NODE_ENV=production \
   PAPERCLIP_CONFIG=/paperclip/instances/default/config.json \
   PAPERCLIP_DEPLOYMENT_MODE=authenticated \
   PAPERCLIP_DEPLOYMENT_EXPOSURE=private \
+  PAPERCLIP_MEMBERSHIP_READ_CACHE_TTL_MS=0 \
   OPENCODE_ALLOW_ALL_MODELS=true \
   GEMINI_SANDBOX=false
 
@@ -587,3 +680,5 @@ COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/p
 # both a CommonJS `require.resolve` and an ECMAScript `import` — an entry
 # on `NODE_PATH` would satisfy only the first and silently fail the second.
 COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi

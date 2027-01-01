@@ -10,7 +10,7 @@ import {
   AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
 import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
-  sendThrottledRequestWithRetry, withBufferedUploadBody } from "./s3-multipart.js";
+  sendThrottledRequestWithRetry, storedWithSum, withBufferedUploadBody } from "./s3-multipart.js";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { recordS3BodyFailure, withS3FailureDiagnostics } from "./s3-failure.js";
@@ -73,15 +73,30 @@ async function toReadableStream(body: unknown): Promise<Readable> {
   throw unprocessable("Unsupported S3 body stream type");
 }
 
-function observeBodyFailures(stream: Readable, response: unknown) {
+function observeBodyFailures(stream: Readable, response: unknown, signal?: AbortSignal) {
   stream.on("error", function recordBodyFailure(error) {
-    recordS3BodyFailure(error, response);
+    recordS3BodyFailure(error, response, signal);
     if (stream.listenerCount("error") === 1) throw error;
   });
+  if (signal) {
+    const recordSignalTimeout = () => {
+      if (signal.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
+        recordS3BodyFailure(signal.reason, response, signal);
+      }
+    };
+    if (signal.aborted) recordSignalTimeout();
+    else {
+      signal.addEventListener("abort", recordSignalTimeout, { once: true });
+      const cleanup = () => signal.removeEventListener("abort", recordSignalTimeout);
+      stream.once("end", cleanup);
+      stream.once("close", cleanup);
+    }
+  }
   return stream;
 }
 
 const BODY_RESUME_ATTEMPTS = 3;
+const RESUMABLE_BODY_HIGH_WATER_MARK = 256 * 1024;
 const TRANSIENT_BODY_ERRORS = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNABORTED", "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_SOCKET"]);
 
 function isTransientBodyError(error: unknown) {
@@ -92,37 +107,134 @@ function isTransientBodyError(error: unknown) {
 }
 
 function resumableBody(first: Readable, reopen: (offset: number, signal: AbortSignal) => Promise<Readable>, length: number, signal?: AbortSignal) {
-  let current = first, closed = false;
+  let current = first;
+  let offset = 0;
+  let resumes = 0;
+  let closed = false;
+  let started = false;
+  let reopening = false;
+  let handlingFailure = false;
+  let ended = false;
+  let hasPendingError = false;
+  let pendingError: unknown;
   const reading = new AbortController();
   const resumeSignal = signal ? AbortSignal.any([signal, reading.signal]) : reading.signal;
-  async function* chunks() {
-    let offset = 0, resumes = 0;
-    while (true) {
-      try {
-        for await (const chunk of current) {
-          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-          offset += bytes.length;
-          yield bytes;
-        }
-        return;
-      } catch (error) {
-        current.destroy();
-        if (offset >= length) return;
-        if (closed || signal?.aborted || resumes >= BODY_RESUME_ATTEMPTS || !isTransientBodyError(error)) throw error;
-        resumes += 1;
-        current = await reopen(offset, resumeSignal);
-        if (closed) { current.destroy(); return; }
-      }
-    }
-  }
-  const stream = Readable.from(chunks(), { objectMode: false });
-  const destroyWrapper = stream._destroy.bind(stream);
-  stream._destroy = (error, callback) => {
-    closed = true;
-    reading.abort(error ?? new Error("download_closed"));
-    current.destroy();
-    destroyWrapper(error, callback);
+
+  const onEarlyError = (error: unknown) => {
+    hasPendingError = true;
+    pendingError = error;
   };
+  first.on("error", onEarlyError);
+
+  const onData = (chunk: unknown) => {
+    if (closed) return;
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    offset += bytes.length;
+    if (!stream.push(bytes)) current.pause();
+  };
+
+  const onEnd = () => {
+    ended = true;
+    detach(current);
+    if (!closed) stream.push(null);
+  };
+
+  const onError = (error: unknown) => {
+    handleFailure(error);
+  };
+
+  const onClose = () => {
+    if (ended || closed || handlingFailure) return;
+    if (offset >= length) {
+      ended = true;
+      detach(current);
+      stream.push(null);
+      return;
+    }
+    handleFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+  };
+
+  function attach(source: Readable) {
+    ended = false;
+    source.on("data", onData);
+    source.on("end", onEnd);
+    source.on("error", onError);
+    source.on("close", onClose);
+    source.resume();
+  }
+
+  function detach(source: Readable) {
+    source.off("data", onData);
+    source.off("end", onEnd);
+    source.off("error", onError);
+    source.off("close", onClose);
+  }
+
+  function handleFailure(error: unknown) {
+    if (handlingFailure || closed) return;
+    handlingFailure = true;
+    detach(current);
+    current.destroy();
+    if (offset >= length) {
+      stream.push(null);
+      return;
+    }
+    if (signal?.aborted || resumes >= BODY_RESUME_ATTEMPTS || !isTransientBodyError(error)) {
+      stream.destroy(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    resumes += 1;
+    reopening = true;
+    reopen(offset, resumeSignal).then(
+      (next) => {
+        reopening = false;
+        handlingFailure = false;
+        if (closed) {
+          next.destroy();
+          return;
+        }
+        current = next;
+        attach(current);
+      },
+      (reopenError) => {
+        reopening = false;
+        if (!closed) {
+          stream.destroy(reopenError instanceof Error ? reopenError : new Error(String(reopenError)));
+        }
+      },
+    );
+  }
+
+  const stream = new Readable({
+    highWaterMark: Math.max(16 * 1024, Math.min(length, RESUMABLE_BODY_HIGH_WATER_MARK)),
+    read() {
+      if (closed) return;
+      if (!started) {
+        started = true;
+        first.off("error", onEarlyError);
+        if (hasPendingError) {
+          handleFailure(pendingError);
+          return;
+        }
+        if (first.destroyed) {
+          if (first.readableEnded || offset >= length) stream.push(null);
+          else handleFailure(Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" }));
+          return;
+        }
+        attach(current);
+        return;
+      }
+      if (!reopening && !handlingFailure && !ended) current.resume();
+    },
+    destroy(error, callback) {
+      closed = true;
+      reading.abort(error ?? new Error("download_closed"));
+      first.off("error", onEarlyError);
+      detach(current);
+      current.destroy();
+      callback(error);
+    },
+  });
   return stream;
 }
 
@@ -258,16 +370,17 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         if (input.body instanceof Readable) input.body.destroy();
         await assertSourceFileSize(sourceFile, input.contentLength);
         const contentMd5 = await fileRangeMd5(sourceFile, 0, input.contentLength - 1, input.signal);
-        await sendThroughStorageOutage(() => sendFileRequestWithRetry(input.signal, async () => {
+        const sum = input.storeSha256 && Buffer.from(input.storeSha256, "hex").toString("base64");
+        const output = await sendThroughStorageOutage(() => sendFileRequestWithRetry(input.signal, async () => {
           const body = createReadStream(sourceFile);
           try {
-            await withS3FailureDiagnostics("put_object", () => fileClient.send(new PutObjectCommand({
+            return await withS3FailureDiagnostics("put_object", () => fileClient.send(new PutObjectCommand({
               Bucket: bucket, Key: key, Body: body, ContentType: input.contentType,
-              ContentLength: input.contentLength, ContentMD5: contentMd5,
+              ContentLength: input.contentLength, ContentMD5: contentMd5, ...(sum ? { ChecksumSHA256: sum } : {}),
             }), { abortSignal: input.signal }), input.signal);
           } finally { body.destroy(); }
         }), input.signal);
-        return { integrity: "server_verified_md5" } as const;
+        return { integrity: "server_verified_md5", ...storedWithSum(output, sum) } as const;
       }
       if (input.contentLength > 16 * 1024 * 1024) {
         await putS3Multipart(client, bucket, key, input);
@@ -308,7 +421,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           (output.Body as { destroy?: () => void } | undefined)?.destroy?.();
           throw unprocessable("S3 object version mismatch");
         }
-        const first = observeBodyFailures(await toReadableStream(output.Body), output);
+        const first = observeBodyFailures(await toReadableStream(output.Body), output, input.signal);
         const etag = output.ETag;
         const start = input.range?.start ?? 0;
         const end = input.range?.end ?? (typeof output.ContentLength === "number" ? output.ContentLength - 1 : undefined);
@@ -322,10 +435,10 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             (resumed.Body as { destroy?: () => void } | undefined)?.destroy?.();
             throw unprocessable("S3 object version mismatch");
           }
-          return observeBodyFailures(await toReadableStream(resumed.Body), resumed);
+          return observeBodyFailures(await toReadableStream(resumed.Body), resumed, resumeSignal);
         };
         const stream = etag && end !== undefined
-          ? resumableBody(first, reopen, end - start + 1, input.signal)
+          ? observeBodyFailures(resumableBody(first, reopen, end - start + 1, input.signal), output, input.signal)
           : first;
         if (input.signal) addAbortSignal(input.signal, stream);
         return {
@@ -350,6 +463,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
+            ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
+            ...(input.storeSum ? { ChecksumMode: "ENABLED" as const } : {}),
           }),
           { abortSignal: input.signal },
         ), input.signal), input.signal);
@@ -360,6 +475,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
+          ...(input.storeSum && output.VersionId ? { versionId: output.VersionId } : {}),
+          ...(input.storeSum && output.ChecksumSHA256 ? { storeSha256: output.ChecksumSHA256 } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;
