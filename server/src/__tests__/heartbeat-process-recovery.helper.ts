@@ -130,6 +130,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 import { scopedTelemetryCompanyId, scopedTelemetryPerson } from "../telemetry-company-scope.js";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import type { NativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -18255,11 +18256,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   it("admits a later ordinary user message after an accepted Cursor plan without changing Plan mode or replaying its run", async () => {
     const f = await seedAcceptedCursorPlanWait();
     await finalizeNativeRun({ db, runId: f.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    // Occupy the single dispatch slot: this checks actual user-wake admission
+    // Hold the agent's starts [a person's message no longer waits for a busy agent]: this checks actual user-wake admission
     // without executing any provider or fabricating a second semantic result.
     const occupied = randomUUID();
     await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
     await db.insert(heartbeatRuns).values({ id: occupied, companyId: f.companyId, agentId: f.agentId, status: "running", startedAt: new Date(), contextSnapshot: {} });
+    await holdAgentStarts(db, f.agentId);
     const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "responsible-user", body: "Continue reviewing the accepted plan in Plan mode." }).returning();
     try {
       const heartbeat = heartbeatService(db);
