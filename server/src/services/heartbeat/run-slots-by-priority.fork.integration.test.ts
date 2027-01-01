@@ -14,7 +14,6 @@ import { configureAgentLifecycle, createAgentLifecycle } from "../agent-lifecycl
 import { AgentRowHeld, agentRowIsFree, assertServerRunSlotFree } from "./run-slot-admission.js";
 import { executionProjectionsForRuns } from "../execution-projection.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
-import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
 import { agentQueuedRunLine } from "./queued-run-line.js";
 import { createHeartbeatQueue } from "./queue.js";
@@ -446,31 +445,7 @@ describe("a free place goes to the most important waiting task", () => {
     await db.insert(issueRelations).values(tasks.map(task => ({
       companyId: company, issueId: root, relatedIssueId: task.id, type: "blocks" as const,
     })));
-    return tasks;
   }
-
-  it.each(["low", "medium"] as const)("withdraws the three-waiter lift when one %s waiter closes during a claim", async priority => {
-    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
-    const s = server(2), high = await waits("high"), low = await waits("low");
-    const [closing] = await blockedWaiters(low.issueId, [priority, priority, priority]);
-    const person = await waits("low", { asked: "issue_commented" });
-    const order = async () => lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set()).map(run => run.id);
-    expect(await order()).toEqual([person.runId, low.runId, high.runId]);
-    const release = await held(tx => tx.execute(gate(person.agentId)));
-    const drain = s.drain();
-    try {
-      await vi.waitFor(async () => {
-        const [lock] = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted`);
-        expect(lock).toBeDefined();
-      }, { timeout: 10_000 });
-      await db.update(issues).set({ status: "done" }).where(eq(issues.id, closing!.id));
-      expect(await order()).toEqual([person.runId, high.runId, low.runId]);
-    } finally {
-      await release();
-      await drain;
-    }
-    expect(s.started).toEqual([person.runId, high.runId]);
-  });
 
   it("starts a blocker of one critical task before a blocker of three medium tasks, then high and medium", async () => {
     const s = dependencyServer(), medium = await waits("medium"), high = await waits("high");
@@ -1385,49 +1360,6 @@ describe("a free place goes to the most important waiting task", () => {
     await vi.waitFor(async () => { await look(); expect(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"))).toBe(12); }, { timeout: 30_000, interval: 500 });
   }, 120_000);
 
-  it("keeps the original high through five crash returns and the sweep, then starts it sixth", async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    const worker = await controller("1"), agentId = await agent();
-    await waits("low", { agentId });
-    const high = await waits("high", { agentId, issue: { status: "in_progress", responsibleUserId: user } });
-    const before = new Date(Date.now() - 86_400_000);
-    const start = async () => {
-      await worker.send([{ companyId: company, agentId }]);
-      return db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "running"));
-    };
-    for (let i = 0; i < 5; i++) {
-      const resumed = await waits("high", { agentId });
-      await db.insert(heartbeatRuns).values({ companyId: company, agentId, issueId: resumed.issueId,
-        status: "failed", invocationSource: "automation", errorCode: "native_provider_process_crashed",
-        createdAt: before, startedAt: before, finishedAt: before });
-      expect(await start()).toEqual([{ id: resumed.runId }]);
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, resumed.runId));
-    }
-    const [row] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-      .from(heartbeatRuns).where(eq(heartbeatRuns.id, high.runId));
-    expect.soft(row!.stalled).toBe(false);
-    const service = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-    const check = await service.checkAssignedWorkInvariant({ companyId: company, issueId: high.issueId });
-    expect(check?.verdict).toMatchObject({ clause: "live_run" });
-    expect(await start()).toEqual([{ id: high.runId }]);
-  }, 120_000);
-
-  it.each([10, 40])("does not count a missed age slot before the configured share of %i", async share => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", String(share));
-    const high = await waits("high");
-    const stalled = async () => (await db.select({ value: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-      .from(heartbeatRuns).where(eq(heartbeatRuns.id, high.runId)))[0]!.value;
-    const pass = () => waits("high", { agentId: high.agentId,
-      run: { status: "succeeded", createdAt: new Date(), startedAt: new Date(), finishedAt: new Date() } });
-    for (let n = 1; n < share; n++) await pass();
-    expect(await stalled()).toBe(false);
-    await pass();
-    expect(await stalled()).toBe(true);
-  });
-
   it("still replaces a run that its agent's lesser ones went before, when only the server's own limit is set", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
@@ -1456,8 +1388,7 @@ describe("a free place goes to the most important waiting task", () => {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
     const waiting = await waits("medium");
     await blockedWaiters(waiting.issueId, ["medium", "medium", "medium"]);
-    // Once the ranks tie, a full share must have passed.
-    for (let n = 0; n < 10; n++) {
+    for (let n = 0; n < 6; n++) {
       const started = await waits("medium", { agentId: waiting.agentId,
         run: { status: "succeeded", createdAt: new Date(), startedAt: new Date(), finishedAt: new Date() } });
       await chain(started.issueId);

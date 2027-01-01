@@ -464,8 +464,7 @@ describe("free run slots by model maker", () => {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", undefined);
     await turn(claude, { running: true });
     const held = await turn(claude);
-    // These unassigned starts tie the held task at medium. Supply a full age-slot interval.
-    await db.insert(heartbeatRuns).values(Array.from({ length: 10 }, () => ({ companyId, agentId: held.agentId, status: "succeeded",
+    await db.insert(heartbeatRuns).values(Array.from({ length: 6 }, () => ({ companyId, agentId: held.agentId, status: "succeeded",
       invocationSource: "automation", startedAt: new Date(), finishedAt: new Date() })));
     const stalled = async () => (await db.select({ is: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()), version: sql<string>`xmin::text` })
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, held.id)))[0]!;

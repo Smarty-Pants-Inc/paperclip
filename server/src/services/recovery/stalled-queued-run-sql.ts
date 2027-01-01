@@ -7,8 +7,8 @@ import { stalledRunServerLimitClause } from "../heartbeat/stalled-queued-run.js"
 
 /**
  * The assigned-work sweep's test for a queued run the dispatcher keeps passing
- * over: first in its agent's age order, past the aging bound, with enough
- * later starts at the same or a lower rank to have missed its turn.
+ * over: first in its agent's age order, past the aging bound, with more than
+ * OLDEST_DISPATCH_SHARE later starts that the dispatcher ranked no higher.
  */
 export type StalledRunColumns = { id: SQLWrapper; companyId: SQLWrapper; agentId: SQLWrapper; status: SQLWrapper; createdAt: SQLWrapper };
 
@@ -53,38 +53,32 @@ function firstInAgeOrderSql(run: StalledRunColumns) {
       < (${ageRank("own", "waits")}, waits.created_at, waits.id))`;
 }
 
-// A negative gap is a legitimate higher-priority start. An equal rank may
-// still get a tie-break (for example after a crash) until the next age slot.
-function startRankGapSql(run: StalledRunColumns, share: number | null) {
-  if (share === null) {
-    return sql`case when ${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
-      where waiting.id = ${run.id} and ${personWaitingRunSql("waiting")}) then -1 else 0 end`;
+/** While places go by priority, a start of its agent that goes before a run by the order itself does not pass it over: one
+ * of a higher priority, a check return, or a task that many wait for. A replacement would lose the time it has waited. */
+function startedBeforeByOrderSql(run: StalledRunColumns) {
+  if (runSlotShare() === null) {
+    return sql`and not (${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
+      where waiting.id = ${run.id} and ${personWaitingRunSql("waiting")}))`;
   }
-  // A returned check goes first within the same rank, so it passes nobody over (in particular, two critical tasks).
-  return sql`(select ${ageRank("other", "started")} - ${ageRank("own", "waits")}
-      - case when ${checkReturn("started")} and not ${checkReturn("waits")} then 0.1 else 0 end from heartbeat_runs waits
+  // A check can also go first within the same rank (in particular, two critical tasks).
+  const rank = (alias: string, source: string) => sql`row(${ageRank(alias, source)}, not ${checkReturn(source)})`;
+  return sql`and not exists (select 1 from heartbeat_runs waits
     left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
     left join issues other on other.company_id = started.company_id and other.id = ${task("started")}
-    where waits.id = ${run.id})`;
+    where waits.id = ${run.id} and ${rank("other", "started")} < ${rank("own", "waits")})`;
 }
 
 export function queuedRunStalledSql(run: StalledRunColumns, at: Date) {
   const agedBefore = new Date(at.getTime() - QUEUED_RUN_AGING_MS).toISOString();
-  const share = runSlotShare();
-  // Keep the existing evidence floor for outright inversions and non-slot
-  // dispatch. Ties alone cannot prove a missed turn before a full share.
-  const floor = OLDEST_DISPATCH_SHARE + 1, bound = Math.max(floor, share ?? floor);
   return sql<boolean>`(${run.status} = 'queued' and ${run.createdAt} <= ${agedBefore}::timestamptz${stalledRunServerLimitClause(run.id)}
-    and case when (select count(*) >= ${bound} or count(*) filter (where gap > 0) >= ${floor}
-      from (select gap from (
-        select ${startRankGapSql(run, share)} as gap from heartbeat_runs started
-        where started.company_id = ${run.companyId} and started.agent_id = ${run.agentId} and started.id <> ${run.id}
-          and started.started_at > greatest(${run.createdAt} + ${`${QUEUED_RUN_AGING_MS} milliseconds`}::interval,
-            (select max(coalesce(prior.started_at, prior.finished_at)) from heartbeat_runs prior
-              where prior.company_id = ${run.companyId} and prior.agent_id = ${run.agentId} and prior.created_at < ${run.createdAt}
-                and (prior.started_at >= ${run.createdAt} or (prior.started_at is null and prior.finished_at >= ${run.createdAt}))))
-        offset 0
-      ) ranked where gap >= 0 limit ${bound}) passed_over)
+    and case when (select count(*) from (select 1 from heartbeat_runs started where started.company_id = ${run.companyId}
+      and started.agent_id = ${run.agentId} and started.id <> ${run.id}
+      ${startedBeforeByOrderSql(run)}
+      and started.started_at > greatest(${run.createdAt} + ${`${QUEUED_RUN_AGING_MS} milliseconds`}::interval,
+        (select max(coalesce(prior.started_at, prior.finished_at)) from heartbeat_runs prior
+          where prior.company_id = ${run.companyId} and prior.agent_id = ${run.agentId} and prior.created_at < ${run.createdAt}
+            and (prior.started_at >= ${run.createdAt} or (prior.started_at is null and prior.finished_at >= ${run.createdAt}))))
+      limit ${OLDEST_DISPATCH_SHARE + 1}) passed_over) > ${OLDEST_DISPATCH_SHARE}
       then ${firstInAgeOrderSql(run)} else false end)`;
 }
 

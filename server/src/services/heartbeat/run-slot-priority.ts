@@ -95,19 +95,6 @@ export const checkEndedSql = (context: SQLWrapper) =>
 const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'pm', 'security') or exists (select 1 from ${agents} report
   where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
 
-/** Recheck only the lift that determined the candidate's rank. A blocker
- * can lose its third waiter without losing any borrowed priority. Use the
- * bounded walk for that lift, including terminal roots outside the batch. */
-export async function stillHasSlotRank(db: Db, run: RunWaitingForSlot) {
-  if (run.person || !run.issueId) return true;
-  if (run.holdsMany && run.priority !== "critical") {
-    const [current] = await db.execute<{ many: boolean }>(sql`select
-      ${holdsManySql(sql`${run.companyId}::uuid`, sql`${run.issueId}::uuid`)} as many`);
-    return current?.many === true;
-  }
-  return !run.borrowed || (await waitingPriorities(db, [run.issueId])).get(run.issueId) === run.priority;
-}
-
 /** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
