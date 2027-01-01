@@ -1,9 +1,9 @@
 // Fork: what a person does on a task while a run's files are being saved, apart from a message: a decision (an approval or its
 // withdrawal, a tool's card, an answer, a secret) or another act that wakes the agent, such as a run started by hand or a child task
 // closed. It waits for that save's hold on the task. Once the hold is over it goes like the same act done now, and before any message
-// written after it. Only a later word of a person keeps a decision back, and then the task says so.
+// written after it. Only a later word of a person, or their Stop, keeps a decision back, and then the task says so.
 import { and, asc, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -18,6 +18,7 @@ import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wai
 import { columnPlaceholder, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 
 type Wake = typeof agentWakeupRequests.$inferSelect;
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" | "assigneeAgentId">;
@@ -28,11 +29,12 @@ const APPROVAL_STATUS: Record<string, string | undefined> = { approval_approved:
 const SECRET_DECIDED = "secret_proposal_resolved";
 /** The page shows a pause itself, and every act goes on when it ends. */
 const PAUSED = "the task is paused";
+const STOPPED = "a person pressed Stop after it";
 
-/** Whether to keep this act, which has no message and no card, for after the save. A finished dependency has the server's own sweep, and the
- * same act once more brings nothing new. A decision on a secret doesn't say which secret, so each one is kept. */
+/** Whether to keep this act, which has no message and no card, for after the save. A finished dependency and a hand-over have the
+ * server's own sweeps, and the same act once more brings nothing new. A decision on a secret doesn't say which secret, so each one is kept. */
 export async function keepsPersonAct(tx: Db, act: { companyId: string; issueId: string; agentId: string; userId: string; reason: string | null; approvalId: unknown }) {
-  if (act.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return false;
+  if (act.reason !== null && [ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, "issue_assigned", "issue_handed_off"].includes(act.reason)) return false;
   if (act.reason === SECRET_DECIDED) return true;
   return (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, act.companyId),
     eq(agentWakeupRequests.agentId, act.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -96,6 +98,20 @@ export async function runsForTaskPerson(tx: Pick<Db, "select">, run: Pick<typeof
   return Boolean(act);
 }
 
+/** This run was for such an act in a chat, and a person's message comes next. The chat must not go over to its person in
+ * between: that is a new status, and the message's run, if it stands in line already, would be refused for it. */
+export async function messageFollowsAct(tx: Db, scope: { id: string; companyId: string }, issueId: string) {
+  // Read here: the caller can hold a shortened row.
+  const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, wakeupRequestId: heartbeatRuns.wakeupRequestId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.id)));
+  if (!run || !await runsForTaskPerson(tx, run)) return false;
+  // Once it has its run, its request no longer names the hold. Not one that waits for its person: behind their own Stop, or on a task set aside.
+  return (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+    eq(agentWakeupRequests.agentId, run.agentId), sql`${payload}->>'issueId' = ${issueId} and ${payload}->>'commentId' is not null`,
+    inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]), eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`coalesce(${payload}#>>'{executionWait,reason}', '') not in ('message_predates_stop', 'task_blocked')`)).limit(1)).length > 0;
+}
+
 /** `isSavedAct` for a query, and behind the hold of a save. An answer that waits behind any other hold keeps the rules it had. Literals, not
  * parameters: some of these lookups are prepared statements that are planned once. */
 export const savedActSql = sql`(coalesce(${agentWakeupRequests.requestedByActorType}, '') = 'user' and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
@@ -129,7 +145,7 @@ export async function savedApprovalCurrent(tx: Db, task: Task, wake: Wake) {
  * has seen that no hold blocks the task. Where the run's result left the task is no reason to wait: the result was given without the act. */
 export async function actDuringSave(tx: Db, task: Task, wake: Wake): Promise<{ keptBy: string | null } | null> {
   if (!isSavedAct(wake)) return null;
-  const [hold] = await tx.select({ outcome: issueRecoveryActions.outcome }).from(issueRecoveryActions).where(and(
+  const [hold] = await tx.select({ outcome: issueRecoveryActions.outcome, runId: sql<string | null>`${issueRecoveryActions.evidence}->>'runId'` }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
     eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${parseObject(wake.payload?.executionWait).recoveryActionId}::text`)),
     saveHoldSql));
@@ -137,10 +153,30 @@ export async function actDuringSave(tx: Db, task: Task, wake: Wake): Promise<{ k
   if (task.assigneeAgentId !== wake.agentId) return { keptBy: "another agent has the task" };
   if (await issueTreeControlService(tx).getActivePauseHoldGate(task.companyId, task.id)) return { keptBy: PAUSED };
   if (task.status === "cancelled") return { keptBy: "the task is cancelled" };
-  if (task.status === "done") return { keptBy: isDecision(wake) && await closedByRun(tx, task) ? null : "the task is done" };
-  const word = await messageWaitForPersonDecision(tx, { companyId: task.companyId, issueId: task.id }, wake.requestedAt);
+  if (task.status === "done" && !(isDecision(wake) && await closedByRun(tx, task))) return { keptBy: "the task is done" };
+  const word = task.status === "done" ? null : await messageWaitForPersonDecision(tx, { companyId: task.companyId, issueId: task.id }, wake.requestedAt);
   if (word === PERSON_BACKLOG_WAIT) return { keptBy: "the task is in the backlog" };
-  return { keptBy: word || (task.status === "blocked" && hold.outcome === "blocked") ? "the task is set to Blocked" : null };
+  if (word || (task.status === "blocked" && hold.outcome === "blocked")) return { keptBy: "the task is set to Blocked" };
+  return { keptBy: await stoppedSince(tx, task, wake, hold.runId) ? STOPPED : null };
+}
+
+/** A person's Stop comes after the act, and nobody has asked the agent to go on since. It holds the act back like a message from before the Stop;
+ * a person's next message or Retry brings it along. Anybody's Stop counts. A pause leaves the same mark on a run, but it ends by itself. */
+async function stoppedSince(tx: Db, task: Task, wake: Wake, savedRunId: string | null) {
+  // A card's decision can come to the queue later than the person made it.
+  const card = canonicalExecutionUuid(sql`${typeof wake.payload?.interactionId === "string" ? wake.payload.interactionId : null}::text`);
+  const [decided] = await tx.select({ at: issueThreadInteractions.resolvedAt }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id), eq(issueThreadInteractions.id, card)));
+  const [said] = await tx.select({ at: sql<string | null>`max(${issueComments.createdAt})` }).from(issueComments).where(and(eq(issueComments.companyId, task.companyId),
+    eq(issueComments.issueId, task.id), eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt)));
+  const [retried] = await tx.select({ at: sql<string | null>`max(${agentWakeupRequests.requestedAt})` }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, wake.agentId), eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${payload}->>'issueId' = ${task.id} and ${payload} ? 'taskRetry'`));
+  const acted = Math.min(wake.requestedAt.getTime(), decided?.at?.getTime() ?? Infinity);
+  const last = new Date(Math.max(acted, ...[said?.at, retried?.at].map(at => at ? new Date(at).getTime() : 0)));
+  const pause = sql`${heartbeatRuns.resultJson} ?| array['pauseTurnStop', 'treeHoldTurnStop', 'pauseStop']`;
+  // The run whose files were saved is asked by its name: once its result counts, it reads as ended before the save.
+  return !await savedInputFollowsStops(tx, task, wake.agentId, last, savedRunId, undefined, [], pause);
 }
 
 /** A run's own result closed the task, and nobody has changed it since. */
@@ -180,7 +216,7 @@ async function waitedForRun(tx: Db, wake: Wake, runId: string) {
 
 type Placeholder = ReturnType<typeof sql.placeholder>;
 
-/** Acts that wait although no hold blocks their task any more, on a task that a person or a result has put aside since. */
+/** Acts that wait although no hold blocks their task any more, on a task that a person or a result has put aside or stopped since. */
 function keptActsQuery(db: Db, scope: { companyId?: string | Placeholder; requestId?: string | Placeholder }, cutoff: Date | ReturnType<typeof columnPlaceholder> | null) {
   const place = sql<string>`case when ${issues.assigneeAgentId} is distinct from ${agentWakeupRequests.agentId} then 'reassigned' else ${issues.status} end`;
   return db.select({ id: agentWakeupRequests.id, companyId: issues.companyId, issueId: issues.id }).from(agentWakeupRequests)
@@ -189,8 +225,12 @@ function keptActsQuery(db: Db, scope: { companyId?: string | Placeholder; reques
       eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${payload}#>>'{executionWait,recoveryActionId}'`)), inArray(issueRecoveryActions.status, ["resolved", "cancelled"])))
     .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined, scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId), savedActSql,
-      or(sql`${issues.assigneeAgentId} is distinct from ${agentWakeupRequests.agentId}`, inArray(issues.status, ["done", "cancelled", "backlog", "blocked"])),
-      sql`${payload}#>>'{executionWait,toldAt}' is distinct from ${place}`,
+      or(and(or(sql`${issues.assigneeAgentId} is distinct from ${agentWakeupRequests.agentId}`, inArray(issues.status, ["done", "cancelled", "backlog", "blocked"])),
+        sql`${payload}#>>'{executionWait,toldAt}' is distinct from ${place}`),
+      and(sql`${payload}#>>'{executionWait,toldAt}' is distinct from 'stopped'`, sql`exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${issues.companyId}
+        and stopped.native_issue_id = ${issues.id} and (stopped.finished_at is null or stopped.finished_at >= ${agentWakeupRequests.requestedAt}
+          or stopped.id::text = ${issueRecoveryActions.evidence}->>'runId')
+        and stopped.result_json ?| array['personStop', 'cancellation'])`)),
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(asc(agentWakeupRequests.requestedAt));
 }
@@ -226,12 +266,12 @@ async function settleKeptAct(tx: Db, { id, companyId, issueId }: { id: string; c
     return;
   }
   // Another server can have said it while this one waited for the task.
-  const mine = task.assigneeAgentId === wake.agentId, place = mine ? task.status : "reassigned";
+  const mine = task.assigneeAgentId === wake.agentId, place = keptBy === STOPPED ? "stopped" : mine ? task.status : "reassigned";
   if (parseObject(wake.payload?.executionWait).toldAt === place) return;
   const decision = wake.reason === "approval_approved" ? "An approval" : wake.reason === "approval_cancelled" ? "The withdrawal of an approval request"
     : wake.reason === SECRET_DECIDED ? "The decision on a secret" : "An answer to the agent's card";
   await insertIssueComment(tx, { companyId, issueId, authorType: "system",
-    body: `${decision} is saved, but the agent has not started on it: ${keptBy}. It goes to the agent when ${mine ? "the task is open again" : "it has the task"}.`,
+    body: `${decision} is saved, but the agent has not started on it: ${keptBy}. It goes to the agent ${keptBy === STOPPED ? "with the next message" : mine ? "when the task is open again" : "when it has the task"}.`,
     presentation: systemNoticePresentation({ tone: "info", title: "Decision saved" }) });
   await tx.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${payload}, '{executionWait,toldAt}', to_jsonb(${place}::text))`, updatedAt: now })
     .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake.id)));

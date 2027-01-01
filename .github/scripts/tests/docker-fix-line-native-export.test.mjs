@@ -48,11 +48,11 @@ test("fix-line exports the native Runner cache without delaying the image push",
   assert.equal(steps.filter((step) => /^        background: true$/m.test(step)).length, 1);
 });
 
-test("fix-line images are built by hand only, and only a fix-line tip build writes the shared cache", () => {
+test("daily landings and manual builds publish images; only manual fix-line tip builds write the shared cache", () => {
   const triggers = workflow.split("\njobs:\n")[0];
-  assert.doesNotMatch(triggers, /^  push:/m, "a landing must not build and store another image");
+  assert.match(triggers, /^  push:\n    branches: \[daily\]$/m);
   assert.match(triggers, /^  workflow_dispatch:$/m);
-  assert.doesNotMatch(workflow, /github\.event_name == 'push'/);
+  assert.match(workflow, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/daily' && !github\.event\.deleted/);
 
   const steps = jobSteps();
   const step = (name) => {
@@ -60,7 +60,7 @@ test("fix-line images are built by hand only, and only a fix-line tip build writ
     assert.ok(found, `missing step: ${name}`);
     return found;
   };
-  assert.match(step("Check for the fix-line tip"), /^        id: tip$/m);
+  assert.match(step("Check for the fix-line tip"), /^        id: tip\n        if: github\.event_name == 'workflow_dispatch'/m);
   for (const name of ["Check native Runner inputs", "Export build cache"]) {
     assert.match(step(name), /^        if: steps\.tip\.outputs\.fix_line_tip == 'true'$/m, name);
   }

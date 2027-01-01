@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { issueComments } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { processAgent, startServer, terminal, until, WITHOUT_PERIODIC_RECOVERY, type Json, type Server } from "./helpers/moved-task-server.js";
 
@@ -19,12 +21,16 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   let agentKey: string;
   // The agent works for as long as this file exists, so a test decides when its run ends.
   let busy: string;
+  // The agent's program writes this file once it has begun. A run says "running" a little earlier, and a task closed in between has its
+  // start called off: then nothing worked on it, and the server writes no summary.
+  let begun: string;
 
   beforeAll(async () => {
     server = await startServer(WITHOUT_PERIODIC_RECOVERY);
     companyId = (await server.api<Json>("create company", "POST", "/companies", { name: "Task delete" })).id;
     busy = path.join(server.agentDir, "busy");
-    agentId = await processAgent(server, companyId, "Tidy agent", `while [ -e '${busy}' ]; do sleep 0.1; done; echo worked`);
+    begun = path.join(server.agentDir, "begun");
+    agentId = await processAgent(server, companyId, "Tidy agent", `touch '${begun}'; while [ -e '${busy}' ]; do sleep 0.1; done; echo worked`);
     agentKey = (await server.api<Json>("create agent key", "POST", `/agents/${agentId}/keys`, { name: "test" })).token;
     expect(agentKey).toBeTruthy();
   }, 600_000);
@@ -36,12 +42,25 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
     return { status: response.status, body: await response.json() as Json };
   }
   const status = async (url: string) => (await fetch(`${server.base}/api${url}`)).status;
+  /** The agent's delete. For half a minute after a person's message the server names that as the reason; the record is there all the time. */
+  async function agentDeletes(taskId: string) {
+    for (const end = Date.now() + 60_000; ; await new Promise(resolve => setTimeout(resolve, 2_000))) {
+      const answer = await asAgent("DELETE", `/issues/${taskId}`);
+      if (answer.status !== 409 || Date.now() > end) return answer;
+      expect(answer.body.details).toEqual({ code: "person_message_waits" });
+    }
+  }
 
   /** A task with no assignee: no message or card starts a run on it, so it holds only what a case leaves there. */
   async function openTask(title: string) {
     return (await server.api<Json>("create task", "POST", `/companies/${companyId}/issues`, { title, status: "backlog" })).id as string;
   }
-  const say = (taskId: string) => server.api<Json>("post message", "POST", `/issues/${taskId}/comments`, { body: MESSAGE });
+  /** A message that was written a minute ago. What a person wrote just now holds up an agent's delete by a rule of its own (person-message-waits.fork.ts). */
+  async function say(taskId: string) {
+    const message = await server.api<Json>("post message", "POST", `/issues/${taskId}/comments`, { body: MESSAGE });
+    await server.db.update(issueComments).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(issueComments.id, message.id as string));
+    return message;
+  }
   const ask = (taskId: string) => server.api<Json>("ask", "POST", `/issues/${taskId}/interactions`, {
     kind: "request_confirmation", idempotencyKey: randomUUID(), title: "Send it?", continuationPolicy: "none", payload: { version: 1, prompt: "Send the April figures?" },
   });
@@ -62,9 +81,11 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   /** A task that was closed while the agent worked on it, so no run follows the first. With no assignee, a later
    * message starts none either. */
   async function workedTask(title: string) {
+    rmSync(begun, { force: true });
     writeFileSync(busy, "");
     const taskId = (await server.api<Json>("create task", "POST", `/companies/${companyId}/issues`, { title, status: "todo", assigneeAgentId: agentId })).id as string;
     const run = await until("the task's run to work", async () => (await runsOn(taskId)).find((row) => row.status === "running"));
+    await until("the agent's program to begin", async () => existsSync(begun));
     await server.api("close task", "PATCH", `/issues/${taskId}`, { status: "done" });
     rmSync(busy);
     await until("the task's run to end", async () => (await runsOn(taskId)).every((row) => terminal.includes(row.status)));
@@ -78,7 +99,7 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
     const file = await attach(taskId);
     await writeDocument(taskId);
 
-    const refused = await asAgent("DELETE", `/issues/${taskId}`);
+    const refused = await agentDeletes(taskId);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(refused.body.error).toContain("Cancel the task instead");
     expect(refused.body.details).toEqual({ code: "task_record_kept", kept: ["messages", "files", "documents", "runs"] });
@@ -95,9 +116,13 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
 
   it("RED on base: a run is enough to refuse, and stays with its task", async () => {
     const { taskId, runId } = await workedTask("Only a run");
-    // The server may write a summary document of its own after a run. Without it, only the run is left.
-    for (const { key } of await server.api<Json[]>("list documents", "GET", `/issues/${taskId}/documents?includeSystem=true`))
-      await server.api("delete document", "DELETE", `/issues/${taskId}/documents/${key}`);
+    // The server writes a summary document of its own, but only after it has marked the run as ended. Wait for it, so
+    // that it can't arrive between its removal and the delete. Without it, only the run is left.
+    const documents = await until("the server's summary of the run", async () => {
+      const rows = await server.api<Json[]>("list documents", "GET", `/issues/${taskId}/documents?includeSystem=true`);
+      return rows.some((row) => row.key === "continuation-summary") && rows;
+    });
+    for (const { key } of documents) await server.api("delete document", "DELETE", `/issues/${taskId}/documents/${key}`);
     const refused = await asAgent("DELETE", `/issues/${taskId}`);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(refused.body.details).toEqual({ code: "task_record_kept", kept: ["runs"] });
@@ -109,11 +134,11 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   ] as const)("RED on base: one record is enough to refuse (%s)", async (kind, leave) => {
     const taskId = await openTask(`Only ${kind}`);
     await leave(taskId);
-    const refused = await asAgent("DELETE", `/issues/${taskId}`);
+    const refused = await agentDeletes(taskId);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(refused.body.details).toEqual({ code: "task_record_kept", kept: [kind] });
     expect(await status(`/issues/${taskId}`)).toBe(200);
-  }, 60_000);
+  }, 120_000);
 
   it("control: an agent can still delete a task with nothing on it", async () => {
     const taskId = await openTask("Made by mistake");

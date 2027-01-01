@@ -8,12 +8,13 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, agentWakeupRequests, approvals, authUsers, companyMemberships, issueApprovals, chatCompletionDeliveries, chatTaskHandoffs, environmentLeases, heartbeatRuns, issueComments,
+import { activityLog, agents, agentWakeupRequests, approvals, authUsers, companyMemberships, issueApprovals, chatCompletionDeliveries, chatTaskHandoffs, environmentLeases, heartbeatRuns, issueComments,
   issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions, toolActionDeliveries,
   toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil, startBackgroundWork } from "../../__tests__/helpers/server-background-work.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { approvalRoutes } from "../../routes/approvals.js";
 import { toolActionDeliveryService } from "../tool-action-delivery.js";
@@ -23,6 +24,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
+import { LEASE_RELEASE_DEFERRAL_KEY } from "../environment-lease-release-deferral.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -40,7 +42,8 @@ const GAP_MS = 150_000;
 describeEmbeddedPostgres("an automatic wake while a failed run's files are still being saved", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  // In two parts: the file with ".part-2" in its name plays the other cases. All of them together take about two hours, as long as a CI lane has.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   let stopServer = async () => {};
   /** A case that runs out of time never reaches its own clean-up. What it left in the shared database must not meet the next one. */
@@ -112,6 +115,7 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
       return (await t.drain())[1]!.errorCode;
     }, { timeout: 60_000 }).toBe("native_workspace_sync_out_retry_exhausted");
     t.provider.refuse = () => false;
+    await closeConversation();
     return { first: first!, second: (await t.runs())[1]! };
   }
 
@@ -119,14 +123,26 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
   const dueNow = () => t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery,nextAttemptAt}', to_jsonb(0))` })
     .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'awaiting_evidence')`));
 
+  /** The recovery first lets the box close its conversation. A close that failed while the box gave nothing out is tried again up to a minute later:
+   * that try is due now. */
+  async function closeConversation() {
+    await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, ${`{${LEASE_RELEASE_DEFERRAL_KEY},retryAt}`}, to_jsonb(${new Date(0).toISOString()}::text))` })
+      .where(and(eq(environmentLeases.companyId, t.companyId), eq(environmentLeases.status, "active"), sql`${environmentLeases.metadata} ? ${LEASE_RELEASE_DEFERRAL_KEY}::text`));
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+  }
+
   /** This server recovers the files of ended runs once, without the waits. */
   async function recoverNow() {
+    await closeConversation();
     await dueNow();
     await Promise.all(await reconcileRetainedWorkspaces(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
       t.heartbeat.resumeRemoteStopComments, true) ?? []);
   }
 
-  /** Runs `body` while the recovery stops the box: the files are saved, and the recovery has not ended. */
+  /** The files are saved, and the recovery has not ended: it has booked the box's stop with the saved copy and waits for the receipt. Under the older
+   * storage it still runs. */
+  const stopsBox = async () => ["running", "awaiting_evidence"].includes((await recovery())!);
+  /** Runs `body` while the recovery stops the box. */
   function inTheGap(body: () => Promise<void>) {
     let done!: () => void, failed!: (error: unknown) => void;
     const over = new Promise<void>((resolve, reject) => { done = resolve; failed = reject; });
@@ -135,7 +151,7 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     let entered = false;
     t.provider.beforeStop = async () => {
       const second = (await t.runs())[1];
-      if (entered || !second || !saved(second) || await recovery() !== "running") return;
+      if (entered || !second || !saved(second) || !await stopsBox()) return;
       entered = true;
       await body().then(done, failed);
     };
@@ -585,6 +601,9 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
       await sweep("task");
       expect.soft(await t.runs(), await report()).toHaveLength(2);
       await recoverNow();
+      // The recovery waits five minutes for the stop that it has booked. They are over.
+      await t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery,deadlineAt}', to_jsonb(0))` })
+        .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), sql`${issueRecoveryActions.evidence}#>'{systemRecovery,savedStop}' is not null`));
     }
     expect(await recovery(), await report()).toBe("exhausted");
     await sweep("task");
@@ -592,7 +611,7 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     t.provider.beforeStop = undefined;
   }), 240_000);
 
-  boxIt("another assignee doesn't wait for it", () => onTask("task", async () => {
+  boxIt("another assignee's start waits only until the files are rescued, and then it comes by itself", () => onTask("task", async () => {
     const other = randomUUID();
     const gap = inTheGap(async () => {
       await owe("task");
@@ -603,13 +622,15 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
       await issueService(t.db).update(t.issueId, { assigneeAgentId: other, status: "todo" });
       await t.heartbeat.wakeup(other, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "user",
         requestedByActorId: t.owner, payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_assigned" } });
-      expect.soft(await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)), "the other's run").toHaveLength(1);
+      // It would count as a writer, and the rescue would give the task back with a card.
+      expect.soft(await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)), "the other's run").toEqual([]);
     });
     await failedSave(YIELDED);
     await startServer();
     await gap;
-    await t.drain();
-    expect((await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other)))[0]).toMatchObject({ status: "succeeded" });
+    const theirs = async () => (await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, other))).map(run => run.status);
+    await expect.poll(async () => { await t.drain(); return theirs(); }, { timeout: 90_000, interval: 1_000 }).toEqual(["succeeded"]).catch(() => undefined);
+    expect(await theirs(), await report()).toEqual(["succeeded"]);
   }), 240_000);
 
   boxIt("a server that stops in the gap leaves the rest to the next one", () => onTask("task", async () => {
@@ -626,11 +647,15 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
       await killed;
       throw new Error("nobody waits for this answer");
     };
-    await dueNow();
-    void other.recover().catch(() => undefined);
+    // Each pass is one look; the first ones can still find the conversation open.
+    for (const end = Date.now() + GAP_MS; !other.child.killed && Date.now() < end;) {
+      await closeConversation();
+      await dueNow();
+      await Promise.race([killed, other.recover().catch(() => undefined)]);
+    }
     await killed;
     expect((await t.runs())[1]!.runnerProfileJson).toMatchObject({ nativeWorkspaceFinalizationOwner: { pid: other.child.pid } });
-    expect(await recovery()).toBe("running");
+    expect(await stopsBox()).toBe(true);
     await sweep("task");
     expect.soft(await t.runs(), await report()).toHaveLength(2);
     // The dead server's claim on the box runs out, which takes up to 15 minutes.
@@ -647,7 +672,7 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     const gap = inTheGap(async () => {
       // The first worker still owns the save while the second sweeps the same running hold.
       await other.recover();
-      expect(await recovery()).toBe("running");
+      expect(await stopsBox()).toBe(true);
       await owe("task");
     });
     const held = await failedSave(YIELDED);
@@ -777,7 +802,8 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
   }
   const waitingWakes = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution")))).length;
-  /** The next server answers it by itself: one turn in the same conversation and box, and nothing is left waiting. */
+  /** The next server answers it by itself: one turn in the same conversation, and nothing is left waiting. Whoever held the box's session has ended, so
+   * the turn can get a new box with the saved files: the server does so after such an end also when nobody did anything in the gap. */
   async function expectHeardByItself({ first }: Awaited<ReturnType<typeof failedSave>>, words: string[]) {
     await startServer();
     // The queue looks at a waiting message every 30 seconds, and the new server's passes can want the same rows and try again later: the
@@ -789,7 +815,7 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     for (const said of words) expect.soft(await t.heard(said), `${said} ${seen}`).toBe(1);
     expect.soft(await waitingWakes(), seen).toBe(0);
     expect.soft(runs.slice(2).map(run => [run.status, run.nativeSessionId]), seen).toEqual([["succeeded", first.nativeSessionId]]);
-    expect.soft(t.boxes.size, "boxes").toBe(1);
+    expect.soft(t.boxes.size, "boxes").toBeLessThanOrEqual(2);
     expect((await t.turns()).map(turn => turn.before), "each turn knew every turn before it").toEqual([0, 1, 2]);
   }
 
@@ -1121,6 +1147,9 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
         expect(await t.runs()).toHaveLength(2);
       });
       await expectTurns({ person: t.owner, interactionId }, { person: writer, wakeCommentId: commentId });
+      // In between the chat did not go over to its person: that takes the message's run away if it stands in line by then.
+      const decided = (await t.runs()).find(run => run.contextSnapshot?.interactionId === interactionId)!;
+      expect(await t.db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.runId, decided.id), eq(activityLog.actorId, "conversation")))).toEqual([]);
     }), 360_000);
 
   boxIt.each([["task", "gap"], ["task", "retry"], ["chat", "gap"]] as const)("%s: a tool's card decided during the %s arrives also when nobody writes after it", (kind, stage) => onTask(kind, async () => {
@@ -1267,6 +1296,38 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     await expect.poll(async () => { await t.drain(); return (await mine()).filter(status => status === "succeeded").length; }, { timeout: 90_000, interval: 1_000 }).toBeGreaterThan(0).catch(() => undefined);
     expect((await t.runs()).slice(2).filter(run => run.status === "succeeded" && (approvalId ? run.contextSnapshot?.approvalId === approvalId : Boolean(run.contextSnapshot?.interactionId))), await report()).toHaveLength(1);
   }), 360_000);
+
+  // While the save is tried, the run still shows its Stop. Later the page offers none.
+  boxIt.each(["task", "chat"] as const)("%s: a Stop during the save holds back what a person did before it, and the next message brings the decision along", kind => onTask(kind, async () => {
+    const approvalId = kind === "task" ? await askApproval() : undefined, mate = await colleague();
+    let interactionId: string | undefined;
+    await during("tries", approvalId ? blockedOn(approvalId) : undefined, async () => {
+      if (approvalId) await press(`/approvals/${approvalId}/approve`); else ({ interactionId } = await toolDecision("accepted", false, t.owner));
+      if (kind === "task") {
+        await board("post", `/agents/${t.agentId}/wakeup`, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: t.issueId } }, mate);
+        // Such a message goes out by itself, as without a failed save. Its turn closes the task, and that doesn't free the decision either.
+        await write(MAY);
+      }
+      expect((await press(`/heartbeat-runs/${(await t.runs())[1]!.id}/cancel`)).resultJson).toMatchObject({ personStop: { userId: t.owner } });
+    });
+    // While a run is under way a card stays open, and the server looks for open cards again. That clock belongs to the app, not to these workers.
+    if (interactionId) await toolActionDeliveryService(t.db, t.heartbeat).sweepPending();
+    await expect.poll(async () => (await coordinator((await t.runs())[1]!.id)).phase, { timeout: 90_000 }).toBe("committed");
+    await expect.poll(notices, { timeout: 90_000, interval: 250 }).toHaveLength(1).catch(() => undefined);
+    for (let i = 0; i < 3; i++) await t.drain();
+    expect.soft(await notices(), await report()).toEqual([expect.stringMatching(/a person pressed Stop after it\. It goes to the agent with the next message\.$/)]);
+    if (kind === "task") await expect.poll(async () => { await t.drain(); return (await issue()).status; }, { timeout: 90_000, interval: 1_000 }).toBe("done");
+    const brought = async () => (await t.runs()).filter(run => run.startedAt && (approvalId ? run.contextSnapshot?.approvalId === approvalId : run.contextSnapshot?.interactionId === interactionId)).map(run => run.status);
+    expect.soft(await brought(), await report()).toEqual([]);
+    const wakes = await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.reason, "manual")));
+    expect.soft(wakes.filter(wake => /^Not started: (a person pressed Stop after it|the task is done)$/.test(wake.error ?? "")).map(wake => wake.status), await report()).toEqual(["cancelled"].slice(kind === "task" ? 0 : 1));
+    await write(JUNE);
+    await expect.poll(() => t.heard(JUNE), { timeout: 90_000 }).toBeGreaterThan(0).catch(() => undefined);
+    await expect.poll(async () => { await t.drain(); return waitingWakes(); }, { timeout: 60_000, interval: 1_000 }).toBe(0).catch(() => undefined);
+    expect.soft(await brought(), await report()).toEqual(["succeeded"]);
+    expect.soft(await notices()).toHaveLength(1);
+    expect(await waitingWakes(), await report()).toBe(0);
+  }), 400_000);
 
   boxIt("a yes to an agent that doesn't have the task starts nothing, and the task says so", () => onTask("task", async () => {
     const [mine] = await t.db.select().from(agents).where(eq(agents.id, t.agentId)), helper = randomUUID();

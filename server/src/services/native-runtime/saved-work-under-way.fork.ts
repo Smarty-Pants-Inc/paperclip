@@ -1,5 +1,5 @@
 import { and, inArray, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueRecoveryActions } from "@paperclipai/db";
+import { issueRecoveryActions } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 
 // Fork: keep the blocker and the refusal receipt on the same predicate without importing either service here.
@@ -22,16 +22,19 @@ export function supersededAfterSavePredicate() {
     and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete')`;
 }
 
+/** The own result of this hold's run is committed. */
+export const committedResultSql = sql`exists (select 1 from native_run_finalizations result where result.company_id = ${issueRecoveryActions.companyId}
+  and result.issue_id = ${issueRecoveryActions.sourceIssueId}
+  and result.run_id = ${canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)}
+  and result.phase = 'committed')`;
+
 /** A failed commit replaces the completed export hold rather than resolving it. Only the same
  * run's committed result settles this wait. A cancellation by itself grants nothing. */
 export function committedSupersededSavePredicate() {
   return and(
     inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]),
     supersededAfterSavePredicate(),
-    sql`exists (select 1 from native_run_finalizations result where result.company_id = ${issueRecoveryActions.companyId}
-      and result.issue_id = ${issueRecoveryActions.sourceIssueId}
-      and result.run_id = ${canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)}
-      and result.phase = 'committed')`,
+    committedResultSql,
   );
 }
 
@@ -46,23 +49,4 @@ export function savedWorkUnderWayPredicate() {
         and finalizer.issue_id = ${issueRecoveryActions.sourceIssueId} and finalizer.run_id = ${canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`)}
         and finalizer.result_id is not null and finalizer.phase not in ('committed', 'applied', 'terminal_failure'))))`,
   )!;
-}
-
-/** A saved request on a done task waited for the save hold of a run, and that run's own result has been committed since. The result
- * was given without the request, so a done task doesn't mean that the request was answered. The queue's drain knows what to do: it
- * reopens the task for a person's message, or closes a message that a later turn has already read. Admission can do neither.
- * A Retry has a resumer of its own.
- * If somebody changed the task by hand after that, admission's rule stays: the task's version is no longer the one a run's decision left. */
-export function waitedForCommittedResultPredicate() {
-  // Literals, not parameters: the hint lookup is a prepared statement that is planned once.
-  return sql`exists (select 1 from issue_recovery_actions awaited
-    join native_run_finalizations result on result.company_id = awaited.company_id and result.issue_id = awaited.source_issue_id
-      and result.run_id = ${canonicalExecutionUuid(sql`awaited.evidence->>'runId'`)} and result.phase = 'committed'
-    join issues task on task.company_id = awaited.company_id and task.id = awaited.source_issue_id and task.status = 'done'
-    join status_decisions decision on decision.company_id = task.company_id and decision.issue_id = task.id
-      and decision.id = task.last_status_decision_id and decision.decision_json->>'projectedStatusVersion' = task.status_version::text
-    where coalesce(${agentWakeupRequests.reason}, '') <> 'task_retry' and awaited.company_id = ${agentWakeupRequests.companyId}
-      and awaited.id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`)}
-      and awaited.source_issue_id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}
-      and awaited.cause in (${sql.raw(NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES.map(cause => `'${cause}'`).join(", "))}))`;
 }

@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { IssueQueuedCommentQueue, IssueScheduledRetry, TaskInterruptionPresentation } from "@paperclipai/shared";
+import { isContinuationWait } from "@/lib/run-wait-label";
+import { isTerminalRunStatus } from "@/lib/heartbeat-run-cache";
 
 /** Queue custody, not cached run status, determines whether a request is held. */
 export function isRequestHeld(queue: Pick<IssueQueuedCommentQueue, "entries" | "executionWait"> | null | undefined, commentId?: string) {
@@ -46,6 +48,39 @@ export function unshownStatusText(source: string, shown: string) {
 
 type Place = "top" | "footer";
 const TaskStatusPlace = createContext<Place>("top");
+// Undefined outside a task thread; null when the thread has ruled out a continuation.
+const ContinuationOwner = createContext<string | null | undefined>(undefined);
+const ReportContinuation = createContext((_runId: string | null | undefined) => {});
+
+/** Only the thread sees the full run chain and the viewer's receipts. Without it,
+ * let the composer strip name a continuation supported by the compact read. */
+export function useContinuationPlacement(
+  runId: string | null | undefined,
+  scheduled?: IssueScheduledRetry | null,
+  interruption?: TaskInterruptionPresentation | null,
+) {
+  const owner = useContext(ContinuationOwner);
+  if (!runId) return null;
+  if (owner === runId) return "thread";
+  if (scheduled?.runId !== runId) return null;
+  const observed = interruption?.observedRunId === runId ? interruption : null;
+  const parent = scheduled.retryOfRunId && interruption?.observedRunId === scheduled.retryOfRunId ? interruption : null;
+  // A pause can replace the system wait with a user-owned Resume before the schedule clears.
+  if (observed?.userAction === "resume" || observed?.observedRunPersonStopped || parent?.observedRunPersonStopped) {
+    return isContinuationWait(scheduled, parent?.observedRunStatus) ? "hidden" : null;
+  }
+  if (owner !== undefined || !isContinuationWait(scheduled, parent?.observedRunStatus, observed)) return null;
+  return isTerminalRunStatus(observed?.observedRunStatus) ? "hidden" : "strip";
+}
+
+export function useReportContinuation(runId: string | null) {
+  const report = useContext(ReportContinuation);
+  useLayoutEffect(() => {
+    report(runId);
+    return () => report(undefined);
+  }, [report, runId]);
+}
+
 const TaskChatStatusContext = createContext({
   text: { top: "", footer: "" }, heldVisible: false, canRetry: undefined as boolean | undefined,
   report: (_place: Place, _owner: string, _text: string) => {},
@@ -58,6 +93,7 @@ export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId
 }) {
   const [copies, setCopies] = useState<Record<string, { place: Place; text: string }>>({});
   const [heldOwners, setHeldOwners] = useState<Record<string, boolean>>({});
+  const [continuation, setContinuation] = useState<string | null>();
   const previousTaskId = useRef(taskId);
   const [reportEpoch, setReportEpoch] = useState(0);
   useLayoutEffect(() => {
@@ -87,7 +123,11 @@ export function TaskChatStatusProvider({ children, canRetry, taskId, draftTaskId
     footer: Object.values(copies).filter(copy => copy.place === "footer").map(copy => copy.text).join(" "),
   }), [copies]);
   const value = useMemo(() => ({ text, heldVisible, canRetry, report, reportHeld }), [text, heldVisible, canRetry, report, reportHeld]);
-  return <TaskChatStatusContext.Provider value={value}>{children}</TaskChatStatusContext.Provider>;
+  return <TaskChatStatusContext.Provider value={value}>
+    <ReportContinuation.Provider value={setContinuation}>
+      <ContinuationOwner.Provider value={continuation}>{children}</ContinuationOwner.Provider>
+    </ReportContinuation.Provider>
+  </TaskChatStatusContext.Provider>;
 }
 
 export const useTaskChatStatus = () => useContext(TaskChatStatusContext);

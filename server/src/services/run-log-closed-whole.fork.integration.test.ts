@@ -13,12 +13,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
+import { afterAll, beforeAll, expect, it as vitestIt, onTestFinished } from "vitest";
+import { inParts } from "../__tests__/helpers/test-parts.fork.js";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns,
   instanceUserRoles, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import type { EndControllerCommand } from "../__tests__/fixtures/run-log-end-controller.fork.js";
 import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-store.fork.js";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
+
+const it = inParts(vitestIt, 2);
 
 const BUCKET = "run-log-closed-whole";
 type Refusal = { method: string; matches: (key: string) => boolean; once: boolean; met: () => void; until?: Promise<void>; missing?: boolean };
@@ -204,6 +207,17 @@ async function startRun() {
       await first.kill();
     },
   };
+}
+
+/** A log that its own writer began is closed without reading it again. Another server that takes the run over reads what the first one
+ * wrote when it ends the log, so only such an end can fail on a read. Returns that server, once it writes itself. */
+async function takenOver(run: Awaited<ReturnType<typeof startRun>>, first: { kill(): Promise<void> }, options: { env?: Record<string, string> } = {}) {
+  await first.kill();
+  const written = objects.publications(run.runId).at(-1)!.end;
+  const second = await run.controller({ ...options, takeover: true });
+  await second.line("[paperclip-runner] taken over\n");
+  await objects.published(run.runId, ({ end }) => end > written);
+  return second;
 }
 
 const endOf = async (runId: string) => (await db.select({ status: heartbeatRuns.status, logBytes: heartbeatRuns.logBytes, logSha256: heartbeatRuns.logSha256 })
@@ -477,9 +491,10 @@ it("keeps a good digest when the store reports a missing head once", async () =>
 
 it("finds the first late event after completing a diagnostic-only log", async () => {
   const run = await startRun();
-  const controller = await run.controller();
-  await controller.line("[paperclip-runner] diagnostic only\n");
+  const starter = await run.controller();
+  await starter.line("[paperclip-runner] diagnostic only\n");
   await objects.published(run.runId, ({ end }) => end > 0);
+  const controller = await takenOver(run, starter);
   // Losing the digest read leaves the size unknown. The first page completes the log with no native events.
   const denied = door.refuse({ method: "GET", matches: run.isSegment, once: true });
   await controller.end("finish", true);
@@ -568,9 +583,10 @@ it("can disable closed-log comparison without disabling completion or open-log r
   expect((await ended(run.runId)).events).toEqual([1, 2, 3]);
 
   const open = await startRun();
-  const writer = await open.controller({ env: off });
-  await writer.emit(text("open"));
+  const starter = await open.controller({ env: off });
+  await starter.emit(text("open"));
   await objects.published(open.runId, ({ end }) => end > 0);
+  const writer = await takenOver(open, starter, { env: off });
   door.refuse({ method: "GET", matches: open.isSegment, once: true });
   await writer.end();
   expect((await endOf(open.runId)).logBytes).toBeNull();

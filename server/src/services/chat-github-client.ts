@@ -33,10 +33,11 @@ export async function githubBotRequest<T>(
   fetchImpl: typeof fetch,
   token: string | null,
   path: string,
-  options: { method?: string; body?: unknown; accept?: string } = {},
+  /** Fork: with `waitMs`, one request that waits at most that long, and no retry. */
+  options: { method?: string; body?: unknown; accept?: string; waitMs?: number } = {},
   traceRetryWait?: GitHubRetryWaitTrace,
 ): Promise<T> {
-  const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
+  const deadline = Date.now() + (options.waitMs ?? GITHUB_INLINE_RETRY_WINDOW_MS);
   const safeToRetry = (options.method ?? "GET") === "GET" ||
     (options.method === "POST" && /^\/app\/installations\/[1-9][0-9]*\/access_tokens$/.test(path));
   for (let attempt = 1; ; attempt++) {
@@ -45,7 +46,7 @@ export async function githubBotRequest<T>(
     } catch (error) {
       const retry = githubPublicationRetry(error, attempt);
       const delay = Date.parse(retry.retryAt) - Date.now();
-      if (!safeToRetry || !retry.retryable || attempt >= GITHUB_INLINE_MAX_ATTEMPTS || Date.now() + delay >= deadline) throw error;
+      if (options.waitMs !== undefined || !safeToRetry || !retry.retryable || attempt >= GITHUB_INLINE_MAX_ATTEMPTS || Date.now() + delay >= deadline) throw error;
       const wait = () => new Promise<void>(resolve => setTimeout(resolve, delay));
       await (traceRetryWait ? traceRetryWait(wait) : wait());
     }

@@ -67,7 +67,9 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { advanceTaskMonitors } from "../services/issue-monitor-wake-when.fork.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { settingsForNewHolder } from "../services/main-agent-task-settings.fork.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -1223,6 +1225,7 @@ export function headlessChannelsSchemasRoutes(
         }
         if (nextAssigneeAgentId !== undefined) {
           updates.assigneeAgentId = nextAssigneeAgentId;
+          Object.assign(updates, await settingsForNewHolder(tx, { task: locked, agentId: nextAssigneeAgentId, actor }));
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();
@@ -1244,6 +1247,8 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        if (statusChanging && saved) await advanceTaskMonitors(tx, saved);
 
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
         // Fork: so is a replaced title.
