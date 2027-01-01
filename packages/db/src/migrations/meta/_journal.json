@@ -4194,6 +4194,13 @@
       "when": 1798193318743,
       "tag": "0618_response_reservation_transactions",
       "breakpoints": true
+    },
+    {
+      "idx": 707,
+      "version": "7",
+      "when": 1798715224373,
+      "tag": "0707_skill_pin_leases",
+      "breakpoints": true
     }
   ]
 }

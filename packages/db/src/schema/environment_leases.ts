@@ -52,6 +52,15 @@ export const environmentLeases = pgTable(
     ),
     companyIssueIdx: index("environment_leases_company_issue_idx").on(table.companyId, table.issueId),
     heartbeatRunIdx: index("environment_leases_heartbeat_run_idx").on(table.heartbeatRunId),
+    // Match the whole lease branch of skillRunNeedsFilesSql. Even a released
+    // lease can hold a resume marker; don't unpack every old receipt to find it.
+    skillPinsIdx: index("environment_leases_skill_pins_idx")
+      .on(table.companyId, table.heartbeatRunId)
+      .where(sql`${table.status} = 'pending_cleanup' or ${table.cleanupStatus} = 'failed'
+        or ${table.metadata} ? 'nativeWorkspaceExportResume'
+        or (${table.releasedAt} is null and not coalesce(${table.status} = 'retained'
+          and ${table.leasePolicy} = 'reuse_by_environment' and ${table.cleanupStatus} = 'success', false))`)
+      .concurrently(),
     companyLastUsedIdx: index("environment_leases_company_last_used_idx").on(table.companyId, table.lastUsedAt),
     providerLeaseIdx: index("environment_leases_provider_lease_idx").on(table.providerLeaseId),
     // Leases that reference one native harness backup root by its scope digest
