@@ -93,6 +93,7 @@ describe("heartbeat run completion boundary (fork guards)", () => {
       }
       if (cancelled) await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await fail(new Error("adapter failed"), run);
+      expect(service.deferredPostCommitEffects).toEqual([]);
       expect(await read()).toMatchObject(cancelled ? { status: "cancelled", errorCode: null } : {
         status: "failed", errorCode: scope === "matching" ? "native_session_interrupted" : "adapter_failed",
       });
@@ -106,6 +107,7 @@ describe("heartbeat run completion boundary (fork guards)", () => {
     expect(nativeSessionFailureDisposition(1, new Date(), error.code)).toMatchObject({ phase: "terminal_failure", failureCode: error.code, nextAttemptAt: null });
     if (phase === "setup") await f.failSetup(error);
     else await f.fail(error);
+    expect(service.deferredPostCommitEffects).toEqual([]);
     const failed = await f.read();
     expect(failed).toMatchObject({ status: "failed", errorCode: error.code, error: error.message,
       resultJson: { nativeTurnPromptRefusalCause: cause } });
