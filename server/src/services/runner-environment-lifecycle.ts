@@ -134,6 +134,12 @@ export function resolveRunnerEnvironmentForRun<T extends Pick<Environment, "driv
   };
 }
 
+/** The Runner and its sandbox must use the same window. An invalid override inherits too. */
+export function resolveRunnerIdleTimeoutMs(agentMs: unknown, environmentMs: unknown): number {
+  const inherited = resolvePaperclipRunnerIdleTimeoutMs(environmentMs, resolveDefaultPaperclipRunnerIdleTimeoutMs());
+  return resolvePaperclipRunnerIdleTimeoutMs(agentMs, inherited);
+}
+
 /**
  * The warm runner idle window (ms) a sandbox-provider lease must outlive for
  * this run, or undefined when the run keeps no warm runner on the sandbox. The
@@ -151,10 +157,7 @@ export function resolveWarmRunnerIdleTimeoutMsForRun(
   if (adapterType !== "paperclip_runner" || environment.driver !== "sandbox") return undefined;
   const config = environment.config ?? {};
   if (resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode, defaultContext) !== "warm") return undefined;
-  return resolvePaperclipRunnerIdleTimeoutMs(
-    config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs,
-    resolveDefaultPaperclipRunnerIdleTimeoutMs(),
-  );
+  return resolveRunnerIdleTimeoutMs(adapterConfig.idleTimeoutMs, config.runnerIdleTimeoutMs);
 }
 
 /**

@@ -443,7 +443,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   }
   /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
   async function writeResult() {
-    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId))
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, task))
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
@@ -577,7 +577,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     };
   }
 
-  const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
+  let task: string = issueId, currentAgentId: string = agentId;
+  const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, currentAgentId)))
     .orderBy(asc(heartbeatRuns.createdAt));
   const drain = async () => {
     await heartbeat.resumeQueuedRuns();
@@ -585,16 +586,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     return runs();
   };
   const wake = async () => {
-    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
-      contextSnapshot: { issueId, taskId: issueId } });
+    await heartbeat.wakeup(currentAgentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: task },
+      contextSnapshot: { issueId: task, taskId: task } });
     return drain();
   };
-  let task: string = issueId;
   const say = async (body: string, context: Record<string, unknown> = {}, wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => Promise<unknown> = heartbeat.wakeup) => {
     // The person's words reopen the finished task, as the board's own route does.
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, task));
     const [comment] = await db.insert(issueComments).values({ companyId, issueId: task, authorType: "user", authorUserId: owner, body }).returning();
-    await wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+    await wakeup(currentAgentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: owner, payload: { issueId: task, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId: task, taskId: task, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
     return comment!;
@@ -609,8 +609,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
-    /** Another task of the same agent: from now on a person writes there. */
-    workOn: (other: string) => { task = other; },
+    /** From now on a person writes on this task to its assignee. */
+    workOn: (other: string, assignee: string = agentId) => { task = other; currentAgentId = assignee; },
     refuseSteer: (error = "pi_steer_not_delivered: no turn takes it") => writeFile(join(shared, "refuse-steer"), error),
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     finalAnswer: (text: string) => writeFile(join(shared, "final"), text),
