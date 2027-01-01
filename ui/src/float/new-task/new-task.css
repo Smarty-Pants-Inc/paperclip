@@ -1,0 +1,66 @@
+/* The New task window: a small window in the middle of a computer's screen, a sheet from below on a phone. */
+.fl-new-task[data-slot="dialog-content"] {
+  width: 460px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100dvh - 48px);
+  border-radius: var(--float-r-sheet);
+  background: var(--float-bg);
+  box-shadow: var(--float-edge), var(--float-shadow-sheet);
+  color: var(--float-fg);
+}
+/* Start ends where the card under it ends. */
+.fl-new-task > .fl-sheet-head { flex: none; padding-inline: 16px; }
+.fl-new-task-body { padding: 8px 16px 20px; }
+
+/* The writing field and what belongs to it, as one card */
+.fl-new-task [data-editor-autocomplete-anchor] {
+  border: 0;
+  border-radius: var(--float-r-group);
+  background: var(--float-card);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+  color: var(--card-foreground);
+}
+.fl-new-task [data-editor-autocomplete-anchor]:focus-within { box-shadow: inset 0 0 0 2px var(--float-ring); }
+/* Room for the question in the empty field, also when the letters are large and it takes more lines. */
+.fl-new-task [data-testid="task-chat-composer-input"] { min-height: max(66px, 3lh); }
+/* What one writes is on a card, and the editor names the page's ink for itself. */
+.fl-new-task [data-editor-autocomplete-anchor] [contenteditable="true"] { color: var(--card-foreground); }
+/* The project stands over the field as a plain line, not as a second card. Its icon begins where the text does. */
+.fl-new-task [data-testid="task-chat-composer-context"][class] { margin: 0 0 8px; padding: 0 0 0 10px; border: 0; background: none; box-shadow: none; }
+/* Notes under and over the field (sub-task of, agent paused) begin where its text does. */
+.fl-new-task [data-editor-autocomplete-anchor] div.px-4 { padding-inline: 0; }
+.fl-new-task [data-editor-autocomplete-anchor] div.mx-4 { margin-inline: 0; }
+/* One button sends: Start, at the top. */
+.fl-new-task [data-testid="task-chat-composer-send"] { display: none; }
+/* Before "More options": only what should get done. */
+.fl-new-task[data-step="ask"] :is([data-testid="task-chat-composer-context"], [data-testid="task-chat-composer-actions"]) { display: none; }
+
+.fl-new-task-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 12px; }
+.fl-new-task-foot p { min-width: 0; margin: 0; font: 400 var(--float-note) var(--float-font); line-height: 1.385; color: var(--float-muted-fg); overflow-wrap: anywhere; }
+.fl-new-task-foot .fl-btn { margin-left: auto; }
+
+@media (width < 48rem) {
+  .fl-new-task[data-slot="dialog-content"] {
+    top: auto;
+    /* Above the keyboard: the part of the screen that it leaves free. */
+    bottom: max(0px, calc(100dvh - var(--mobile-entity-picker-visual-viewport-height, 100dvh)));
+    left: 0;
+    width: 100%;
+    max-width: none;
+    max-height: calc(var(--mobile-entity-picker-visual-viewport-height, 100dvh) - 24px);
+    translate: none;
+    border-radius: var(--float-r-sheet) var(--float-r-sheet) 0 0;
+    --tw-enter-translate-y: 100%;
+    --tw-exit-translate-y: 100%;
+    --tw-enter-scale: 1;
+    --tw-exit-scale: 1;
+    animation-duration: var(--float-sheet-time);
+  }
+  /* A finger needs 44 px. */
+  .fl-new-task [data-testid="task-chat-composer-context"][class] { padding-left: 4px; }
+  .fl-new-task [data-testid="task-chat-composer-context"] button { min-height: 44px; }
+  .fl-new-task [data-testid="task-chat-composer-actions"] button { min-width: 44px; min-height: 44px; }
+  .fl-new-task-body { padding-bottom: max(24px, env(safe-area-inset-bottom, 0px)); }
+  /* The crosses of the project's and the agent's sheets, which lie outside the window. */
+  [data-ui-float] :is([aria-label="Close selector"], [aria-label="Close picker"]) { min-width: 44px; min-height: 44px; }
+}

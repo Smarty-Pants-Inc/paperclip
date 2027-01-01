@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import type { IssueWorkMode } from "@paperclipai/shared";
+import { rememberNewTaskOpener } from "@/float/new-task/opener";
 
 interface NewIssueDefaults {
   status?: string;
@@ -94,6 +95,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
   const [onboardingRouteDismissed, setOnboardingRouteDismissed] = useState(false);
 
   const openNewIssue = useCallback((defaults?: NewIssueDefaults) => {
+    rememberNewTaskOpener();
     setNewIssueDefaults(defaults ?? (newIssueAssigneeAgentId ? { assigneeAgentId: newIssueAssigneeAgentId } : {}));
     setNewIssueOpen(true);
   }, [newIssueAssigneeAgentId]);
