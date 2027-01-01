@@ -1511,7 +1511,7 @@ jobs:
   # saves them on master in release-verify.yml, which never runs for a line: so each landing saves them here, once per
   # state of the Rust files, under the readers' own keys. A pull request saves nothing and can't change what others read.
   save_runner_builds:
-    name: Save the Runner builds that the lanes read
+    name: Save the builds and packages that the lanes read
     if: github.event_name == 'push' && (github.ref == 'refs/heads/future-line' || github.ref == 'refs/heads/fix-line')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1652,6 +1652,51 @@ jobs:
         with:
           path: ${{ steps.runner_debug_crate_key.outputs.paths }}
           key: ${{ steps.runner_debug_crate_key.outputs.key }}
+
+      # The installed packages, 880 MB for each state of the lockfile: 70 jobs of a run unpack them in 22 s instead of
+      # installing them in 55 s. Key and paths are those that setup-ci-dependencies looks for.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          version: 9.15.4
+      - name: Compute the keys of the packages
+        id: packages
+        run: node scripts/ci-dependency-cache.mjs
+      - name: Look for the installed packages
+        id: installed
+        if: steps.packages.outputs.cacheable == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ steps.packages.outputs.dependency-paths }}
+          key: ${{ steps.packages.outputs.dependency-key }}
+      - name: Look for the builds they need
+        id: package_builds
+        if: steps.packages.outputs.cacheable == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: true
+          path: ${{ steps.packages.outputs.build-paths }}
+          key: ${{ steps.packages.outputs.build-key }}
+      - name: Install the packages
+        if: steps.packages.outputs.cacheable == 'true' && (steps.installed.outputs.cache-hit != 'true' || steps.package_builds.outputs.cache-hit != 'true')
+        uses: ./.github/actions/setup-ci-dependencies
+      - name: Refuse packages that aren't the lockfile's
+        # The action resolves a stale lockfile anew. What it installs then belongs under no key.
+        if: steps.packages.outputs.cacheable == 'true'
+        run: git diff --exit-code --stat -- pnpm-lock.yaml
+      - name: Save the installed packages
+        if: steps.packages.outputs.cacheable == 'true' && steps.installed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.packages.outputs.dependency-paths }}
+          key: ${{ steps.packages.outputs.dependency-key }}
+      - name: Save the builds they need
+        if: steps.packages.outputs.cacheable == 'true' && steps.package_builds.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.packages.outputs.build-paths }}
+          key: ${{ steps.packages.outputs.build-key }}
 
   build:
     name: Build
