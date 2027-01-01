@@ -139,6 +139,9 @@ async function namedCrashRun(db: Db, binding: RunBinding): Promise<string> {
   return runId;
 }
 
+// A dependency wake has an ordinary reconciliation record, not a provider crash hold.
+const afterDependencies = sql`${issueRecoveryActions.evidence}#>'{freshContinuation,awaitedTasksDone}' = 'true'::jsonb`;
+
 /** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
@@ -148,7 +151,7 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       eq(issueRecoveryActions.companyId, heartbeatRuns.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, heartbeatRuns.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
       eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.outcome, "restored"),
-      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), afterDependencies),
       sql`${issueRecoveryActions.id}::text = ${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text`,
     )).innerJoin(agentTaskSessions, and(
@@ -159,7 +162,8 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, namedRunId),
       eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`,
       // Fork: the run of a comment that came back can still turn out to be another person's while it is prepared. Then it is not given this conversation.
-      sql`(${heartbeatRuns.contextSnapshot}->${sql.raw(`'${COMMENT_AGAIN_KEY}'`)} is null or exists (select 1 from heartbeat_runs fallen where fallen.company_id = ${heartbeatRuns.companyId}
+      sql`((${heartbeatRuns.contextSnapshot}->${sql.raw(`'${COMMENT_AGAIN_KEY}'`)} is null and (${afterDependencies}) is not true)
+        or exists (select 1 from heartbeat_runs fallen where fallen.company_id = ${heartbeatRuns.companyId}
         and fallen.id = ${heartbeatRuns.retryOfRunId} and fallen.responsible_user_id is not distinct from ${heartbeatRuns.responsibleUserId}))`));
   const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
   const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
@@ -179,7 +183,7 @@ export async function mayBeginAnew(db: Db, binding: RunBinding, context: Record<
   const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, binding.companyId),
     eq(issueRecoveryActions.sourceIssueId, binding.issueId), eq(issueRecoveryActions.returnOwnerAgentId, binding.agentId), eq(issueRecoveryActions.status, "resolved"),
     sql`${issueRecoveryActions.id}::text = ${context.recoveryActionId}`, sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${await namedCrashRun(db, binding)}`,
-    sql`${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}' is not null`)).limit(1);
+    or(sql`${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}' is not null`, afterDependencies))).limit(1);
   return record !== undefined;
 }
 

@@ -1652,7 +1652,10 @@ async function recordNativeTerminalRecoveryIfNeeded(
         leaseExpiresAt: null,
         nextAttemptAt: null,
         recoveryState: "blocked",
-        failureCode: cause,
+        // A dependency already held this task. Keep the opening failure for fellOpeningConversation;
+        // the watchdog still records the ordinary reconciliation, not a request to run.
+        failureCode: issue.status === "blocked" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+          ? nativeRunFinalizations.failureCode : cause,
         updatedAt: now,
       })
       .where(

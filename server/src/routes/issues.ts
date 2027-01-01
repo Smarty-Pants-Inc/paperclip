@@ -49,7 +49,7 @@ import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-fa
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
-import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
+import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueChanges, type IssueSummary } from "@paperclipai/shared";
@@ -5217,7 +5217,10 @@ export function issueRoutes(
     const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
-    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
+    // A document or priority edit does not decide a dependency wait or dismiss its crash record.
+    if (!decidesTask && (isSystemHeldProviderCrash(activeRecoveryAction) ||
+      (input.issue.status === "blocked" && activeRecoveryAction.kind === "active_run_watchdog" && activeRecoveryAction.ownerType === "system"
+        && activeRecoveryAction.evidence?.originalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE))) return activeRecoveryAction;
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;

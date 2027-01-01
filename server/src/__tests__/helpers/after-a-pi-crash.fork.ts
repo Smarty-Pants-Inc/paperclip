@@ -188,7 +188,11 @@ export function crashStage(place: Place) {
         return (await lines(join(t.root, "inputs"))).map(text => ({ thread: started > 1 ? "another" : t.checkpoint.sessionId, text }));
       },
       crashNextOpening: () => writeFile(t.mode, "exit"), healed: () => writeFile(t.mode, "ok"), refuseOpenings: () => writeFile(t.mode, "refuse"),
-      cutOffNextOpening: async () => { throw new Error("Only in a sandbox"); }, holdNextOpening: async () => { throw new Error("Only in a sandbox"); },
+      cutOffNextOpening: async () => { throw new Error("Only in a sandbox"); }, holdNextOpening: async () => {
+        const known = (await opens()).length;
+        await writeFile(t.mode, "hold-opening");
+        return { opening: async () => (await opens()).length > known, crash: () => writeFile(t.mode, "exit") };
+      },
       reports: review => { t.edits.everyTurnLeavesOpen = review; }, begin: async () => undefined, rest: async () => undefined };
   } };
 }
