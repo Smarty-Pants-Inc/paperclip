@@ -15,7 +15,7 @@ import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
-import { isBoundIsolatedTaskDirectory } from "./isolated-task-directory.js";
+import { isBoundIsolatedTaskDirectory, materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
@@ -101,10 +101,17 @@ export async function readableOwnGitRoot(workspace: typeof executionWorkspaces.$
 
 /** Whether a workspace row is the task's own local directory, outside remote
  * storage authority and not closed. Shared by reuse and the prior-files hint. */
-export function isTaskOwnedLocalWorkspace(workspace: typeof executionWorkspaces.$inferSelect, issueId: string) {
-  return Boolean(workspace.cwd) && workspace.sourceIssueId === issueId && workspace.mode !== "shared_workspace" &&
+export function isTaskOwnedLocalWorkspace(workspace: typeof executionWorkspaces.$inferSelect, issueId: string, ownDirectory = false) {
+  return Boolean(workspace.cwd) && workspace.sourceIssueId === issueId && (workspace.mode !== "shared_workspace" || ownDirectory) &&
     reusableWorkspaceStatuses.includes(workspace.status) && ["local_fs", "git_worktree"].includes(workspace.providerType) &&
     (workspace.metadata?.remoteWorkspace ?? null) === null;
+}
+
+/** Fork: a task without a project works in the shared mode, yet in a directory that carries its own number. A project's
+ * directory, or one that is set on the agent, can have other tasks in it. */
+async function isOwnTaskDirectory(workspace: typeof executionWorkspaces.$inferSelect, issueId: string) {
+  return !workspace.projectWorkspaceId && workspace.cwd !== null &&
+    await materializeIsolatedTaskDirectory({ companyId: workspace.companyId, issueId, reuseCwd: workspace.cwd }).then(() => true, () => false);
 }
 
 /** A recovery generation that is scheduled or running may still export or
@@ -221,7 +228,8 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   )).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId),
     eq(issues.assigneeAgentId, input.agentId))).limit(1);
   const workspace = bound?.workspace;
-  if (!workspace || workspace.sourceIssueId !== input.issueId || workspace.mode === "shared_workspace" ||
+  const ownDirectory = workspace?.mode === "shared_workspace" && await isOwnTaskDirectory(workspace, input.issueId);
+  if (!workspace || workspace.sourceIssueId !== input.issueId || (workspace.mode === "shared_workspace" && !ownDirectory) ||
       !reusableWorkspaceStatuses.includes(workspace.status)) return keepFresh("workspace_not_task_owned");
   const verifyProvider = workspace.providerType === "plugin" ? input.verifyProviderWorkspace : undefined;
   const fresh = workspace.metadata?.workspaceProviderFresh as { attemptId?: unknown } | undefined;
@@ -231,7 +239,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   if (!reservedBySource && (sourceWorkspaceIds.size !== 1 || !sourceWorkspaceIds.has(workspace.id)))
     return keepFresh("binding_not_source_workspace");
   if (!verifyProvider && (leases.some(lease => lease.provider !== "local") ||
-      !isTaskOwnedLocalWorkspace(workspace, input.issueId) || !workspace.cwd))
+      !isTaskOwnedLocalWorkspace(workspace, input.issueId, ownDirectory) || !workspace.cwd))
     return keepFresh("workspace_not_task_owned_local");
   const writer = await workspaceHasOtherWriter(db, { companyId: input.companyId, workspaceId: workspace.id,
     successorRunId: input.successorRunId, stoppedSource: input.source });
