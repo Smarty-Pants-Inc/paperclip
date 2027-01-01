@@ -58,7 +58,8 @@ a crowded one makes flows that start an agent look three times as long as they a
 
 ## Measure which files each flow reaches
 
-On a landing (and on the staging branch), the same plan runs separately on coverage workers. Each runs one flow at a time.
+On a landing the same plan runs on 50 coverage workers after the timed verdict. Pull requests into the staging branch
+run coverage only. Each worker runs one flow at a time. A failed share contributes no measurements.
 The server reports V8 function hits between the start and end of the flow, not during startup or company setup. Chromium
 records JavaScript ranges across navigation. The production build's hidden maps translate those offsets to source files.
 The `flow-reach` artifact contains the run, commit, time and file names per role and window size. Missing, duplicate or

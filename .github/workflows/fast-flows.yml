@@ -128,7 +128,7 @@ jobs:
             console.log("shares=" + JSON.stringify(plan.shares.map((_, i) => i + 1)));
             if (process.env.GITHUB_EVENT_NAME === "push" || process.env.GITHUB_BASE_REF === "test/fast-user-flows") {
               const n = plan.shares.length;
-              const groups = Array.from({ length: Math.min(50, Math.ceil(n / 2)) }, () => []);
+              const groups = Array.from({ length: Math.min(50, n) }, () => []);
               for (let i = 0; i < n; i++) groups[i % groups.length].push(i + 1);
               console.log("coverage=" + JSON.stringify(groups.map(g => g.join("+"))));
             }
@@ -157,12 +157,12 @@ jobs:
   flows:
     name: Flows ${{ matrix.share }}
     needs: prepare
+    if: github.base_ref != 'test/fast-user-flows'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
-      # Only the staging pull request measures reach. Split its fifty places between the two passes.
-      max-parallel: ${{ github.event_name == 'push' && 150 || (needs.prepare.outputs.coverage != '' && 25 || 50) }}
+      max-parallel: ${{ github.event_name == 'pull_request' && 50 || 150 }}
       matrix:
         share: ${{ fromJSON(needs.prepare.outputs.shares) }}
     steps:
@@ -208,13 +208,14 @@ jobs:
 
   coverage:
     name: Measure files for shares ${{ matrix.shares }}
-    needs: prepare
-    if: needs.prepare.outputs.coverage != ''
+    # On a landing wait for the timed verdict. The staging pull request only measures coverage.
+    needs: [prepare, verdict]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.coverage != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event_name == 'pull_request' && 25 || 50 }}
+      max-parallel: 50
       matrix:
         shares: ${{ fromJSON(needs.prepare.outputs.coverage) }}
     steps:
@@ -274,7 +275,7 @@ jobs:
   verdict:
     name: Fast flows
     needs: [prepare, flows]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.flows.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
