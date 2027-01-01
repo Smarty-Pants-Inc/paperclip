@@ -1,7 +1,7 @@
 name: Count start
 
-# Starts fix-line-ci.yml on the merge of the pull request and its base. After the run, count-sign.yml on
-# master reports ci-count-trial. That status does not replace ci-count. Nothing here signs the result.
+# Starts fix-line-ci.yml on the merge of the pull request and its base. Nothing here signs the result.
+# The proposed count-sign.yml on master would report ci-count-trial after the run, not replace ci-count.
 # A ready pull request gets one run for each head. The label `count-again` starts a new one, also for a draft.
 # There is no ci/count/ branch here: GitHub's token may not create a branch whose workflow files differ from the default
 # branch's, and the line's do.
@@ -27,8 +27,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Even when the pull request edits the suite, the counter or the list of known failures, the signer reads
-  # ci-count.mjs and known-reds.json from the tip of the target branch (here, future-line). This job checks out nothing.
+  # The proposed signer would read ci-count.mjs and known-reds.json from the tip of the target branch
+  # (here, future-line), never from the pull request. This job checks out nothing.
   check:
     name: Is a run due
     # The same condition as in run-name.
