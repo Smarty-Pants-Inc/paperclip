@@ -59,6 +59,7 @@ import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { leaveSandboxWithTakenPort } from "./native-runtime/runner-port-taken.fork.js";
 import { brokenOffFailure, markBrokenOffOwed, recordBrokenOffTurn } from "./native-runtime/broken-off-turn.fork.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -633,7 +634,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             await ownership.assertHeld();
             if (remoteCapture) {
               // An unproven writer may still write. This sandbox is opened once more then, after its stop.
-              if (proof !== "needs_recapture") await recordConversation();
+              if (proof !== "needs_recapture") {
+                await leaveSandboxWithTakenPort(db, input, lease);
+                await recordConversation();
+              }
               clearInterval(keepalive); await renewal;
               const dispatch = { deadlineAt: performance.now() + 60_000 };
               const { pending, next } = await bookSavedStop(db, input, current!, source, cleanupLease, ownership.token, saved, proof);
@@ -675,6 +679,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
+          await leaveSandboxWithTakenPort(db, input, lease);
           await recordConversation();
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();

@@ -12,7 +12,7 @@ import { MOST_TRIES } from "./unread-saved-conversation.fork.js";
 import { fellSilentAfterAttach } from "./fallen-start.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
-import { lastStartedAt, openedAfterMade, startedAfter } from "./native-run-order.fork.js";
+import { lastClaimAt, lastStartedAt, openedAfterMade, startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { attachmentNeverLeft } from "./undelivered-attachment.fork.js";
 import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
@@ -62,6 +62,7 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
     proof: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn'`,
     phase: nativeRunFinalizations.phase, detail: nativeRunFinalizations.failureDetail,
     retirement: nativeRunFinalizations.runnerRetirement, decisionId: nativeRunFinalizations.decisionId,
+    lastRecovery: sql<unknown>`${nativeRunFinalizations.recoveryHistory}->-1`,
     inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
     lease: nativeRunFinalizations.leaseOwner, resultId: nativeRunFinalizations.resultId,
     attempt: nativeRunFinalizations.attempt, generation: nativeRunFinalizations.controllerGeneration,
@@ -399,7 +400,10 @@ async function cancelledBeforeLaunch(db: AttemptReader, binding: Task, runId: st
 // starts. Check the whole interval, not just the failure nearest the press.
 async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
   if (typeof pin.failedStartId !== "string" || !isUuidLike(pin.failedStartId)) return null;
-  const newest = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, openedLater: openedAfterMade(pin.failedStartId),
+  const newest = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, conversation: heartbeatRuns.nativeSessionId,
+    finishedAt: heartbeatRuns.finishedAt, openedLater: openedAfterMade(pin.failedStartId),
+    // Its last claim. One that was put back into the queue keeps its first start time. A claim record from after its end was written anew.
+    claimedAt: sql<Date | null>`case when ${lastClaimAt()} <= ${heartbeatRuns.finishedAt} then ${lastClaimAt()} else ${heartbeatRuns.startedAt} end`.mapWith(heartbeatRuns.startedAt),
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
     eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined,
@@ -420,9 +424,19 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
         "retiredLeases" in follower && follower.inherited && follower.sessionId === pin.sessionId) writer = follower.inherited;
   }
   const attempts: typeof rows = [];
+  // Fork: another conversation of the task can have answered since this one's last turn, for example when the task got two starts at once.
+  // If that answer was over before the failed start was last claimed, that start chose this conversation all the same. So the answer is neither a
+  // failed start nor the writer. Whether the task still names this conversation is checked separately, against the pointer.
+  const failedStartClaimedAt = rows.find(row => row.id === pin.failedStartId)?.claimedAt;
+  let sinceOtherAnswer = Infinity;
   for (const row of rows) {
     if (row.status === "cancelled" && await cancelledBeforeLaunch(db, binding, row.id)) continue;
     if (row.openedLater) return null;
+    if (row.status === "succeeded" && row.id !== writer && row.conversation && row.conversation !== pin.sessionId
+      && row.finishedAt && failedStartClaimedAt && row.finishedAt < failedStartClaimedAt) {
+      sinceOtherAnswer = Math.min(sinceOtherAnswer, attempts.length);
+      continue;
+    }
     attempts.push(row);
     if (row.id === writer || row.status === "succeeded") break;
   }
@@ -432,14 +446,18 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   if (receiverId && attempts[end]?.id !== writer) return null;
   if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
   let earlierSignInMiss = false;
-  for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
+  const portTakenEarlier: string[] = [];
+  for (const [index, { id }] of attempts.slice(0, end).entries()) {
+    if (!index && !receiverId) continue;
     const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });
     if (!failed || (failed.sessionId && failed.sessionId !== pin.sessionId)) return null;
-    // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal.
-    if (id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&
+    // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal. An answer in between shows that the box was reached.
+    if (index < sinceOtherAnswer && id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&
         "retiredLeases" in failed) earlierSignInMiss = true;
+    const box = index < sinceOtherAnswer && id !== pin.failedStartId && portTakenIn(failed.lastRecovery);
+    if (box) portTakenEarlier.push(box);
   }
-  return { first: attempts[end - 1]!.id, earlierSignInMiss };
+  return { first: attempts[end - 1]!.id, earlierSignInMiss, portTakenEarlier };
 }
 
 /** Fork: only silence speaks against a box: no connection, or nothing heard on it until the time was over. A 502 or 504 is
@@ -457,6 +475,18 @@ export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | nu
     silentRunnerSignIn(record(entry).runnerIngressSignIn)).length;
 }
 
+/** Fork: the Runner ended because something else held its port. Its own last words say so: its saved state also lists those of its
+ * earlier starts, and the same code is on other refusals of the way in. The same words stand before every cause, and only 98, "address
+ * in use" on Linux, says that somebody holds the port. */
+export const saysPortTaken = (message: string): boolean =>
+  /^paperclip-runnerd: runner_ingress_bind_conflict: failed to bind listener: [^\n]*\(os error 98\)/m.test(message);
+
+/** Fork: the sandbox in which this failure of a run met a taken port. Null: it was another failure, or no failure. */
+export function portTakenIn(recoveryEntry: unknown): string | null {
+  const { providerLeaseId } = record(record(recoveryEntry).runnerPortTaken);
+  return typeof providerLeaseId === "string" ? providerLeaseId : null;
+}
+
 // Fork: one stopped opening can be a brief outage. A second run that
 // could not connect to this very conversation must not return that box
 // to service. A person's message is not progress; a new writer is.
@@ -464,6 +494,13 @@ export async function repeatedSignInMiss(db: AttemptReader, binding: Required<So
   writer: NonNullable<Awaited<ReturnType<typeof preTurnRetrySession>>>, receiverId?: string) {
   const chain = await failedStartChain(db, binding, { ...writer, failedStartId: binding.runId }, receiverId);
   return chain?.earlierSignInMiss === true;
+}
+
+/** Fork: an earlier start of this saved conversation, since its last turn, also ended on the taken port of this sandbox. */
+export async function portTakenBefore(db: AttemptReader, binding: Required<Source>, box: string): Promise<boolean> {
+  const writer = await preTurnRetrySession(db, binding);
+  const chain = writer && await failedStartChain(db, binding, { ...writer, failedStartId: binding.runId });
+  return chain?.portTakenEarlier.includes(box) === true;
 }
 
 // Fork: a scheduled directory wait copies the old receiver's context; a setup

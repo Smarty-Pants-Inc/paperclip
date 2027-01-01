@@ -216,7 +216,9 @@ createInterface({ input: process.stdin }).on("line", line => {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
     }
-    if (params.threadId !== thread) {
+    const refused = existsSync(shared + "/refuse-next-resume");
+    if (refused) renameSync(shared + "/refuse-next-resume", shared + "/resume-refused");
+    if (refused || params.threadId !== thread) {
       const message = "pi_startup_refused: Pi requires a settled, complete owned session identity";
       process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure: { schema: "paperclip.provider-failure.v1",
         provider: "pi_rpc", phase: "startup", category: "unknown", retryability: "unknown", message } } } }) + "\\n");
@@ -381,14 +383,17 @@ function runnersOf(pid: number): number[] {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false) {
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices: boolean | "hidden" = false) {
   const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
   await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), commands = join(root, "run.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
-${ownServices ? `// Two services of the box itself. They run from its start as children of its first process, under the same user as a Runner.
+${ownServices === "hidden" ? `// A service of the box itself, older than any Runner there. It has the Runner's user and hides its environment (PR_SET_DUMPABLE 0), and it starts again with the box.
+const service = () => require("node:child_process").spawn("perl", ["-e", "syscall(157, 4, 0, 0, 0, 0); sleep 86400"], { detached: true, stdio: "ignore" }).on("exit", service);
+service();
+` : ownServices ? `// Two services of the box itself. They run from its start as children of its first process, under the same user as a Runner.
 require("node:child_process").spawnSync("sh", ["-c", "${SERVICE} & ${SERVICE} &"], { detached: true, stdio: "ignore" });
 ` : ""}createServer(outer => {
   const inner = createConnection({ host: "127.0.0.1", port: ${PAPERCLIP_RUNNER_INGRESS_PORT} });
@@ -499,7 +504,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
-  ownServices?: boolean } = {}) {
+  ownServices?: boolean | /** One that hides its environment. */ "hidden" } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -540,6 +545,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
+    /** After a transfer into the box that the provider will call done. */
+    uploaded?: (transfer: Omit<Transfer, "at" | "refused">) => Promise<void>;
+    /** After a file has come out of the box: its copy on the server. */
+    handedOut?: (target: string) => Promise<void>;
     /** While true the provider answers no call and no box can be reached. */
     outage?: boolean;
     /** Whether a Runner in a box answers a new connection. A number: the provider's edge refuses it with that HTTP status. */
@@ -628,7 +637,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         await cp(source, target, { recursive: file.kind === "directory", verbatimSymlinks: true,
           filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
         if (file.mode) await chmod(target, file.mode);
+        if (direction === "out") await provider.handedOut?.(target);
         if (file.kind === "file") bytesTransferred += (await stat(target)).size;
+        if (direction === "in") await provider.uploaded?.(transfer);
       }
       for (const { command, cwd, timeoutMs } of postUploadCommands ?? []) {
         const { exitCode, stderr } = await execute(box, { command: "sh", args: ["-c", command], cwd, timeoutMs });
@@ -928,6 +939,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** What the model was told when its report was handed back. */
     refusals: async () => (await model()).filter(e => e.event === "refused"),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The provider refuses to go on with the saved conversation, once. */
+    refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
     crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },
