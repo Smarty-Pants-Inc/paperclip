@@ -1835,6 +1835,15 @@
    "twin": "ui/src/pages/ProjectDetail.workspaces-perf.fork.integration.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > refetches projection index on Workspaces when project issues are invalidated after warming from Tasks",
    "since": "2026-12-31",
    "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > marks content gate ready once the active tab content loads while background queries remain pending",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected to have a length of 1 but got fewer",
+   "at": "expect(container.querySelectorAll(\"[data-project-issue]\")).toHaveLength(1);",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > marks content gate ready once the active tab content loads while background queries remain pending",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
   }
  ],
  "jobs": [],
