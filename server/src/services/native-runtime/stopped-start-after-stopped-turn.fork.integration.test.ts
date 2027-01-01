@@ -7,7 +7,6 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 describeEmbeddedPostgres("a message after a person's Stop ended the start of the provider", () => {
@@ -28,7 +27,7 @@ describeEmbeddedPostgres("a message after a person's Stop ended the start of the
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   const post = async (url: string, body: unknown) => {
     const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

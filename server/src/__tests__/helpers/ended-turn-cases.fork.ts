@@ -9,7 +9,6 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { agents, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "./native-restart.js";
-import { inParts } from "./test-parts.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "./sandbox-conversation.fork.js";
 
 const PERSON = "This turn was ended before it was finished, and it couldn’t be saved. Your agent goes on from your last saved turn.";
@@ -39,8 +38,7 @@ describeEmbeddedPostgres("a turn that was ended in the middle", () => {
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const run = boxSupported ? realProcessIt : realProcessIt.skip;
-  const boxIt = which === "others" ? inParts(run, 2) : run;
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   const call = async (method: string, url: string, body: unknown, who: Record<string, string> = {}) => {
     const response = await fetch(url, { method, headers: { "content-type": "application/json", ...who }, body: JSON.stringify(body) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };

@@ -13,7 +13,6 @@ import supertest from "supertest";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
 import { environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -34,7 +33,7 @@ const WORDS = "Check April too.";
 describeEmbeddedPostgres("a start whose saved conversation can't be read", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 5);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   type Fault = "refused" | "no answer" | "wrong byte" | "gone";
   const ANSWERS = { refused: [403, "AccessDenied"], "no answer": [503, "ServiceUnavailable"], gone: [404, "NoSuchKey"] } as const;
   let fault: Fault | null = null, only: string | null = null, asked = 0;

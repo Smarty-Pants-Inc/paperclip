@@ -9,7 +9,6 @@ import { and, asc, eq, like } from "drizzle-orm";
 import { afterEach, describe, expect, vi } from "vitest";
 import { agents, environmentLeases, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -24,7 +23,7 @@ const FAILS = "Check March.", WORDS = "Can you look at April as well?";
 describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   describe.each([["servers that share the work", "true"], ["servers that each do their own", ""]])("%s", (_servers, shared) => {
     let t: Awaited<ReturnType<typeof refusingSandboxTask>>, other: Awaited<ReturnType<typeof t.otherServer>>, ends: (() => Promise<unknown> | void)[] = [], mended = false;
     afterEach(async () => {

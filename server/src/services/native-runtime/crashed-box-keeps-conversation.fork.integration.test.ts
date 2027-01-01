@@ -11,7 +11,6 @@ import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
@@ -26,7 +25,7 @@ const PERSON = "The agent’s computer stopped in the middle of the last answer.
 describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => {
     if (!boxSupported) return;

@@ -7,7 +7,7 @@ import { createServer, type Server } from "node:http";
 import { resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import { agents, companies, closeRegisteredClients, createDb, heartbeatRuns, issues, nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
-import { afterAll, beforeAll, beforeEach, it, onTestFinished } from "vitest";
+import { afterAll, afterEach, beforeAll, it } from "vitest";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 import { registerRunnerPrpAuthority, runnerPrpWebSocketInternals, setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
@@ -137,13 +137,11 @@ export function nativeRestartFixture(options: { dedicatedDatabaseUrl?: string } 
     } finally { await db.$client.end(); }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  // Server hooks run in declaration order. A later afterEach still needs
-  // its database to close warm sessions and release their sandbox leases.
-  beforeEach(() => {
-    onTestFinished(async () => {
-      await waitForPendingRunFailureReports();
-      if (temporary) await closeRegisteredClients(temporary.connectionString, { scope: "database" });
-    });
+  afterEach(async () => {
+    // Each case creates its own clients. With the long waits in other files,
+    // idle reaping no longer keeps their total below Postgres's connection cap.
+    await waitForPendingRunFailureReports();
+    if (temporary) await closeRegisteredClients(temporary.connectionString, { scope: "database" });
   });
 
   afterAll(async () => {

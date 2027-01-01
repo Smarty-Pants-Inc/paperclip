@@ -5,7 +5,6 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { executionProjectionForRun } from "../execution-projection.js";
 import { lastSavedTurnPersonNotice } from "./last-saved-turn-pin.fork.js";
@@ -23,7 +22,7 @@ describeEmbeddedPostgres("a person's Stop when the sandbox doesn't answer", () =
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   const post = async (url: string, body: unknown) => {
     const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

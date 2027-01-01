@@ -2,15 +2,12 @@ import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { expect } from "vitest";
-import { realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
+import { realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { suite, usePiBox } from "../../__tests__/helpers/pi-remote-box.js";
 import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
 
 // Fork: the first controller exits after a real turn. The next one finds
 // the same box, proves the idle Runner gone and launches it only to suspend.
-const realProcessIt = inParts(nativeTest, 3);
-
 suite("a restored Boat box loses its idle Runner before suspension", () => {
   // The reaper must see the processes of this box only. A host job orphaned
   // after the last sample would otherwise look like an untracked Runner child.

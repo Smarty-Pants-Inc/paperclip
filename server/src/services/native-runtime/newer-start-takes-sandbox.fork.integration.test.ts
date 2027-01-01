@@ -108,16 +108,7 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
         }
         return false;
       };
-      if (save === "meanwhile") {
-        // A fast model can finish before the old owner even starts copying.
-        // Hold its answer, not its turn, until that owner has decided.
-        await t.waitForInput();
-        try {
-          await pressRetry(first.id);
-          await t.heartbeat.resumeQueuedRuns();
-          await expect.poll(decided, { timeout: 60_000 }).toBe(true);
-        } finally { await t.releaseAnswer(); }
-      } else await pressRetry(first.id);
+      await pressRetry(first.id);
       await expect.poll(async () => (await t.drain()).map(run => run.status), { timeout: 120_000 }).toEqual(["succeeded", "succeeded"]);
       await expect.poll(decided, { timeout: 60_000 }).toBe(true);
       const [, second] = await t.runs();

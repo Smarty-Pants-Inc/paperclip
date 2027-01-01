@@ -14,7 +14,6 @@ import request_ from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -40,7 +39,7 @@ const REMOTE = "https://git.example.invalid/team/", GITHUB = "https://github.com
 describeEmbeddedPostgres("a task whose saved folder is missing in the store", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, directory: string, alone: undefined | (() => Promise<void>);
 
   /** Between the server and its store. It can answer in the store's place, as an outage does. */

@@ -6,7 +6,6 @@ import { eq } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { issueRecoveryActions, issues, plugins } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -20,7 +19,7 @@ const WORDS = "Check April too.";
 describeEmbeddedPostgres("a run that is taken up while the server's sandbox add-on is down", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSync: undefined | (() => void);
   afterEach(async () => { stopSync?.(); stopSync = undefined; await t?.close(); });
 

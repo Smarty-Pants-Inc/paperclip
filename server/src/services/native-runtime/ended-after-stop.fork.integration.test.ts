@@ -6,7 +6,6 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
@@ -30,7 +29,7 @@ describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   const post = async (url: string, body: unknown) => {
     const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

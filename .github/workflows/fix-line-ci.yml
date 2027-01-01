@@ -1397,9 +1397,6 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
           cargo build --release --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --example recovery-fixture
-          # Use the daemon just built, as in a local preflight. Otherwise the
-          # native suites copy and launch the much larger debug binary.
-          node scripts/stage-runner-binary.mjs
 
       - name: Verify Paperclip Runner
         if: matrix.command != 'check:runner' || hashFiles('turbo.json') == ''

@@ -11,7 +11,6 @@ import request from "supertest";
 import { expect, vi } from "vitest";
 import { agents, agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -39,7 +38,7 @@ const CUT = "Check April too.", HALF = "Halfway through.", NEXT = "Only April, p
 describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
 
   /** With BROKEN_OFF_SHARED_WORK=1 every case runs as on servers that share their work. The variable of the product itself would hold up the first turn. */

@@ -8,7 +8,6 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { authUsers, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 describeEmbeddedPostgres("Retry after the server's own second try broke off too", () => {
@@ -30,7 +29,7 @@ describeEmbeddedPostgres("Retry after the server's own second try broke off too"
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   /** One answered turn, then the person's message, whose turn and the server's own second try end in these ways. */
   async function brokenOff(where: "task" | "chat", ...ends: Parameters<Awaited<ReturnType<typeof sandboxConversation>>["failNext"]>) {

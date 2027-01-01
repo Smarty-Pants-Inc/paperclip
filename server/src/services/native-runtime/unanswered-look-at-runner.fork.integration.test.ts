@@ -11,7 +11,7 @@ import { handedOnRunnerBox } from "../environment-lease-handoff.js";
 import { REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS as ONE_SERIES_MS } from "./remote-runner-recovery-probe.js";
 
 describeEmbeddedPostgres("a server that loses sight of a Runner at work", () => {
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 6);
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   let t: Awaited<ReturnType<typeof sandboxConversation>>;
   afterEach(async () => { await t?.close(); });
   const fixture = nativeRestartFixture();
