@@ -131,6 +131,7 @@ const mockAnnotationService = vi.hoisted(() => ({
 
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),
+  assignmentPolicyRefusal: vi.fn(),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
@@ -541,7 +542,7 @@ describe("routine routes", () => {
       userId: null,
       runId: "88888888-8888-4888-8888-888888888888",
       requester: expect.objectContaining({ type: "agent", agentId }),
-    });
+    }, { assertMayRestoreAssignee: expect.any(Function) });
     expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       action: "routine.revision_restored",
       entityId: routineId,

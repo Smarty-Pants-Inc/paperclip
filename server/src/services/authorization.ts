@@ -4728,6 +4728,23 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     });
   }
 
+  /**
+   * The refusal that an assignment policy of the agent or of the project gives this actor for a new task, or null.
+   * A routine makes such tasks, so a request that names an agent for a routine follows the same policy.
+   * A refusal with another cause is left to the checks of the caller.
+   */
+  async function assignmentPolicyRefusal(input: {
+    actor: AuthorizationActor;
+    companyId: string;
+    agentId: string;
+    projectId: string | null;
+  }): Promise<AuthorizationDecision | null> {
+    const resource = { type: "issue" as const, companyId: input.companyId, projectId: input.projectId, assigneeAgentId: input.agentId };
+    if ((await assignmentPolicyEffect(resource)).kind === "none") return null;
+    const decision = await decide({ actor: input.actor, action: "tasks:assign", resource });
+    return !decision.allowed && decision.reason === "deny_policy_restricted" ? decision : null;
+  }
+
   // A candidate filter only: project policies and responsible-user grants are
   // still evaluated by decide(). Project policies can contribute an additional
   // root/project scope, so the query must also retain projects with such policy.
@@ -4749,6 +4766,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   return {
     decide,
+    assignmentPolicyRefusal,
     decideReads,
     decideReadsForActors,
     projectDiscoveryCandidateIds,

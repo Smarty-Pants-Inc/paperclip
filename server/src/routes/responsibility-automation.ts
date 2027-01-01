@@ -37,6 +37,7 @@ import { standingCheckService } from "../services/routine-standing-checks.js";
 import { routineSuggestionService, type RoutineSuggestionResponsibilityFiling } from "../services/routine-suggestions.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { getReadableIssue } from "./readable-issue.js";
+import { assertRoutineAssignmentPolicy, offeredRoutine } from "./routine-assignment-policy.js";
 
 const automationQuerySchema = listResponsibilitiesQuerySchema.pick({ ownerUserId: true });
 const ISSUE_NOT_FOUND = "Issue not found";
@@ -257,6 +258,8 @@ export function responsibilityAutomationRoutes(
       if (!issue) return;
       assertBoard(req);
       await assertBoardCanAssignTasks(req, issue.companyId);
+      const proposed = await offeredRoutine(db, issue.id, req.params.interactionId as string);
+      await assertRoutineAssignmentPolicy(access, req, { companyId: issue.companyId, ...proposed });
       const accepted = await conversations.accept(issue, req.params.interactionId as string, req.body, {
         userId: boardUserId(req),
         runId: req.actor.runId ?? null,

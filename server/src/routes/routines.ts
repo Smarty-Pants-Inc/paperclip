@@ -28,6 +28,7 @@ import { responsibilitiesDisabledError } from "../services/responsibilities-disa
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
+import { assertRoutineAssignmentPolicy } from "./routine-assignment-policy.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -227,6 +228,7 @@ export function routineRoutes(
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
     await options.primaryPolicy?.checkRoutineAssignment(req, companyId, req.body.assigneeAgentId);
+    await assertRoutineAssignmentPolicy(access, req, { companyId, agentId: req.body.assigneeAgentId, projectId: req.body.projectId });
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -563,7 +565,14 @@ export function routineRoutes(
       await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
     }
     await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId);
-    if (assigneeWillChange) await options.primaryPolicy?.checkRoutineAssignment(req, routine.companyId, req.body.assigneeAgentId);
+    if (assigneeWillChange) {
+      await options.primaryPolicy?.checkRoutineAssignment(req, routine.companyId, req.body.assigneeAgentId);
+      await assertRoutineAssignmentPolicy(access, req, {
+        companyId: routine.companyId,
+        agentId: req.body.assigneeAgentId,
+        projectId: req.body.projectId === undefined ? routine.projectId : req.body.projectId,
+      });
+    }
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
@@ -650,13 +659,17 @@ export function routineRoutes(
       requester: req.actor,
     };
     const revisionId = req.params.revisionId as string;
-    const restoreOptions = options.primaryPolicy?.restoreOptions(req, routine.companyId);
-    const result = expectedLatestRevisionId || restoreOptions
-      ? await svc.restoreRevision(routine.id, revisionId, restoreActor, {
-          ...restoreOptions,
-          ...(expectedLatestRevisionId ? { expectedLatestRevisionId } : {}),
-        })
-      : await svc.restoreRevision(routine.id, revisionId, restoreActor);
+    const primaryRestore = options.primaryPolicy?.restoreOptions(req, routine.companyId);
+    const result = await svc.restoreRevision(routine.id, revisionId, restoreActor, {
+      // Which agent and project the revision names is known only inside the restore transaction.
+      assertMayRestoreAssignee: async (agentId, txDb, restored) => {
+        await primaryRestore?.assertMayRestoreAssignee(agentId, txDb);
+        if (agentId === restored.currentAgentId) return;
+        await assertRoutineAssignmentPolicy(accessService(txDb), req,
+          { companyId: routine.companyId, agentId, projectId: restored.projectId });
+      },
+      ...(expectedLatestRevisionId ? { expectedLatestRevisionId } : {}),
+    });
     const actor = getActorInfo(req);
     const sourceIssueId = await resolveRoutineSourceIssueId(db, req, routine.companyId);
     const {
@@ -912,6 +925,14 @@ export function routineRoutes(
     // Starting another agent's routine starts that agent's work, as an assignment does.
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId, req.body.assigneeAgentId);
+    // The routine's own agent keeps running it. Only another agent named here is a new assignment.
+    if (req.body.assigneeAgentId !== routine.assigneeAgentId) {
+      await assertRoutineAssignmentPolicy(access, req, {
+        companyId: routine.companyId,
+        agentId: req.body.assigneeAgentId,
+        projectId: req.body.projectId ?? routine.projectId,
+      });
+    }
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
       ...(input.executionWorkspaceSettings?.sandboxSize !== undefined && { workspaceSelectionActor: req.actor }),
