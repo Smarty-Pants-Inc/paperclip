@@ -1075,15 +1075,7 @@ export async function workspaceArchive(input: {
             copied.set(file.path, await copyGitFile(path.join(objects, file.path), path.join(normalized, "objects", file.path)));
           });
         } else {
-          // Dissociation brings borrowed objects into the private repository.
-          const mirror = (...promised: string[]) => git(root, [...promised, "-c", "protocol.file.allow=always", "clone", "--mirror", "--no-hardlinks", "--dissociate", "--template=", "--", repo, normalized]);
-          await mirror().catch(async (error: { code?: unknown }) => {
-            if (typeof error?.code !== "number") throw error;
-            // Objects borrowed from a repository that was fetched only in part: Git packs them only if it may pass over what was
-            // never fetched. verifyGitObjects(restoredRepo) tells that from an object that was lost.
-            await fs.rm(normalized, { recursive: true, force: true });
-            await mirror("-c", "remote.paperclip-save.promisor=true", "-c", "repack.writeBitmaps=false").catch(() => { throw error; });
-          });
+          await git(root, ["-c", "protocol.file.allow=always", "clone", "--mirror", "--no-hardlinks", "--template=", "--", repo, normalized]);
         }
         const destination = path.join(tree, relative, ".git");
         await fs.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
@@ -1097,6 +1089,28 @@ export async function workspaceArchive(input: {
         for (const directory of new Set([sourceGit, sourceCommon])) {
           for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) await fs.copyFile(path.join(directory, name), path.join(destination, name));
         }
+        const borrows = path.join(destination, "objects", "info", "alternates");
+        if (!offline && (await fs.stat(borrows).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; }))?.size) {
+          // The copy still borrows objects. Git packs all that the copy needs into it, as `git clone --dissociate` does. But that
+          // command knows no index yet, and would drop what only the index names: a staged file, or the list of a folder that a
+          // sparse index leaves out.
+          const pack = (...promised: string[]) => git(path.join(tree, relative), [...promised, "repack", "-a", "-d"]);
+          await pack().catch(async (error: { code?: unknown }) => {
+            if (typeof error?.code !== "number") throw error;
+            // Objects borrowed from a repository that was fetched only in part: Git packs them only if it may pass over what was
+            // never fetched. verifyGitObjects(restoredRepo) tells that from an object that was lost.
+            await pack("-c", "remote.paperclip-save.promisor=true", "-c", "repack.writeBitmaps=false").catch(async () => {
+              // If the source lost an object, that is the reason, and it says so. A single pass checks nothing: it takes a
+              // repository whose index can't be read as it is, with what its references name.
+              if (!singlePass) { await verifyGitConnectivity(repo); throw error; }
+              const index = path.join(destination, "index"), aside = path.join(scratch, "index");
+              await fs.rename(index, aside).catch(() => { throw error; });
+              await pack().catch(() => { throw error; });
+              await fs.rename(aside, index);
+            });
+          });
+        }
+        await fs.rm(borrows, { force: true });
         for (const name of ["exclude", "attributes"]) {
           await fs.mkdir(path.join(destination, "info"), { recursive: true });
           await fs.copyFile(path.join(sourceCommon, "info", name), path.join(destination, "info", name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
@@ -1136,7 +1150,6 @@ export async function workspaceArchive(input: {
             "--no-write-fetch-head", "--no-auto-maintenance", "--", repo, object]);
           await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]);
         }
-        await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
           // What Git writes for a sparse index while it checks belongs into the archive, so this copy is checked before it is
           // listed. A list that got lost comes back that way. In a repository that was fetched only in part, Git also makes one
