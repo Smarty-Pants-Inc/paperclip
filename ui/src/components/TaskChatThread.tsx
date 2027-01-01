@@ -6345,7 +6345,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const pendingWorkMessage = (conversationMode || issueStatus !== "cancelled") &&
     commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending");
   // Fork: after Stop the messages that waited go out when the person says so ("Send now" on the message): nothing is on its way.
-  const waitsForSendNow = Boolean(!liveRun && latestUserComment && waitingInLogCommentIds.has(latestUserComment.id) &&
+  // A card answer that waits is a message that waits.
+  const waitsForSendNow = Boolean(!liveRun && latestUserComment && (waitingInLogCommentIds.has(latestUserComment.id) || waitingAnswerCommentIds.has(latestUserComment.id)) &&
     queuedMessageQueue?.state === "deferred" && !queuedMessageQueue.targetRunId && isUserStop(newestLinkedRunId ?? ""));
   const optimisticRunnerStartup =
     !waitsForSendNow &&
