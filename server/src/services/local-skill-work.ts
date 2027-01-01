@@ -5,6 +5,7 @@ import chokidar, { type FSWatcher } from "chokidar";
 import { logger } from "../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 type Location = { directory: string | null; watchPaths?: readonly string[] };
 export type LocalSkillSource = {
@@ -76,7 +77,7 @@ export function registerLocalSkillWork(
     const deadline = new AbortController();
     const signal = AbortSignal.any([parent, deadline.signal]);
     const timeout = setTimeout(() => deadline.abort(), SOURCE_TIMEOUT_MS);
-    const work = source.refresh(signal, async location => {
+    const work = asServerUpkeep("linked skill folders", () => source.refresh(signal, async location => {
       signal.throwIfAborted();
       const previous = watches.get(skillId);
       const key = JSON.stringify(location);
@@ -89,7 +90,7 @@ export function registerLocalSkillWork(
       }, signal) : undefined;
       if (signal.aborted) return watcher?.close();
       watches.set(skillId, { companyId, key, watcher });
-    }).finally(() => running.delete(skillId));
+    })).finally(() => running.delete(skillId));
     try {
       await Promise.race([work, once(signal, "abort").then(() => signal.throwIfAborted())]);
     } catch {

@@ -43,6 +43,7 @@ import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 import { notifyPluginWorkerSync } from "./plugin-worker-sync-notifications.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { pluginJobStore } from "./plugin-job-store.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 function sameBundledPluginRegistration(existing: typeof plugins.$inferSelect, packageName: string, manifest: PaperclipPluginManifestV1): boolean {
   return existing.pluginKey === manifest.id && existing.packageName === packageName && existing.version === manifest.version && isDeepStrictEqual(existing.manifestJson, manifest);
@@ -126,7 +127,7 @@ export function pluginRegistryService(db: Db) {
   async function reconcileSkillDeclarations(database: Pick<Db, "select" | "update">, pluginId: string, manifest?: PaperclipPluginManifestV1) {
     const keys = manifest?.skills?.map(skill => skill.skillKey) ?? [];
     const declared = keys.length ? inArray(pluginManagedResources.resourceKey, keys) : sql`false`;
-    await database.update(companySkills).set({
+    await asServerUpkeep("plugin skills", () => database.update(companySkills).set({
       metadata: sql`case when ${declared} then ${companySkills.metadata} - 'skillSourceState'
         else coalesce(${companySkills.metadata}, '{}'::jsonb) || '{"skillSourceState":"removed"}'::jsonb end`,
       updatedAt: new Date(),
@@ -136,7 +137,7 @@ export function pluginRegistryService(db: Db) {
       eq(pluginManagedResources.resourceKind, "skill"),
       eq(pluginManagedResources.resourceId, companySkills.id),
       sql`(${declared}) = coalesce(${companySkills.metadata}->>'skillSourceState' = 'removed', false)`,
-    ));
+    )));
   }
 
   async function nextInstallOrder(): Promise<number> {

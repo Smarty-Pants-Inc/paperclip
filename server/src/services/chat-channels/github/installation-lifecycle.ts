@@ -47,6 +47,8 @@ import {
 } from "../../chat-provider-lifecycle.js";
 
 import type { EndpointRecord, PreparedProviderInventory } from "../runtime-types.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
+import { connected } from "../../shared-content-write-guard.js";
 
 type GitHubInstallationLifecycleOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
@@ -176,7 +178,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               previousStatus: current.status,
             });
           }
-          await tx
+          await asServerUpkeep("chat channels", () => tx
             .update(toolConnections)
             .set({
               status: "disabled",
@@ -187,7 +189,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               healthCheckedAt: revokedAt,
               updatedAt: revokedAt,
             })
-            .where(eq(toolConnections.id, current.connectionId));
+            .where(eq(toolConnections.id, current.connectionId)));
           await tx
             .update(chatEndpointResources)
             .set({ availability: "unavailable", updatedAt: revokedAt })
@@ -361,11 +363,11 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               updatedAt: now,
             })
             .where(eq(chatEndpoints.id, canonical.endpoint.id));
-          await tx
+          const switchedOn = await connected(tx as unknown as Db, { id: canonical.endpoint.connectionId, companyId: canonical.endpoint.companyId });
+          await asServerUpkeep("chat channels", () => tx
             .update(toolConnections)
             .set({
-              status: "active",
-              enabled: true,
+              ...switchedOn,
               healthStatus: "healthy",
               healthMessage: "Connected",
               lastError: null,
@@ -374,7 +376,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
             })
             .where(
               eq(toolConnections.id, canonical.endpoint.connectionId),
-            );
+            ));
           if (status === "active" && canonical.endpoint.status !== "active") {
             emitChatChannelConnectedAfterCommit({
               endpoint: canonical.endpoint,
@@ -442,7 +444,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               updatedAt: failedAt,
             })
             .where(eq(chatEndpoints.id, currentEndpoint.id));
-          await tx
+          await asServerUpkeep("chat channels", () => tx
             .update(toolConnections)
             .set({
               status: "disabled",
@@ -454,7 +456,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               healthCheckedAt: failedAt,
               updatedAt: failedAt,
             })
-            .where(eq(toolConnections.id, currentEndpoint.connectionId));
+            .where(eq(toolConnections.id, currentEndpoint.connectionId)));
           await tx
             .update(chatEndpointResources)
             .set({ availability: "unavailable", updatedAt: failedAt })

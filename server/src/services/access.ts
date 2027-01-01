@@ -45,6 +45,7 @@ import {
   readCachedMembership,
   readCachedPrincipalGrants,
 } from "./membership-read-cache.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 type MembershipRow = typeof companyMemberships.$inferSelect;
 type GrantInput = {
@@ -640,7 +641,7 @@ export function accessService(db: Db) {
 
       const now = new Date();
       if (existing.status === "active" && nextStatus !== "active" && existing.principalType === "user") {
-        await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
+        await asServerUpkeep("a person leaves", () => sweepMemberConnectionAccess(tx, companyId, existing.principalId, now));
       }
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
@@ -800,7 +801,7 @@ export function accessService(db: Db) {
       await assertAssignableArchiveTarget(companyId, input.reassignment, tx);
 
       const now = new Date();
-      await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
+      await asServerUpkeep("a person leaves", () => sweepMemberConnectionAccess(tx, companyId, existing.principalId, now));
       const assignmentPatch = {
         assigneeAgentId: input.reassignment?.assigneeAgentId ?? null,
         assigneeUserId: input.reassignment?.assigneeUserId ?? null,
@@ -970,7 +971,7 @@ export function accessService(db: Db) {
       if (toArchive.length > 0) {
         const now = new Date();
         for (const membership of toArchive) {
-          await sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now);
+          await asServerUpkeep("a person leaves", () => sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now));
         }
         const archivedRows = await tx
           .update(companyMemberships)
@@ -1314,7 +1315,7 @@ export function accessService(db: Db) {
         ((existing.status === "active" && nextStatus !== "active") ||
           (existing.status !== "suspended" && nextStatus === "suspended"))
       ) {
-        await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
+        await asServerUpkeep("a person leaves", () => sweepMemberConnectionAccess(tx, companyId, existing.principalId, now));
       }
 
       await dropInboxReadOnReactivation(tx as unknown as Db, {

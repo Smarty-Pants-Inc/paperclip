@@ -14,6 +14,7 @@ import { GOOGLE_WORKSPACE_APP_SLUGS, GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from 
 import { toolSourceTemplateKeySql } from "../source-template-key.js";
 import type { IdleDeadlineSnapshot } from "../../idle-deadline-types.js";
 import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-use.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 
 export const GOOGLE_TECHNICAL_INFORMATION_TTL_MS = 30 * 24 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -181,5 +182,5 @@ export function createGoogleTechnicalInformationRetention(db: Db) {
     await stripRevokedGrantEvidence();
   }
 
-  return { sweep, nextDeadline: (now?: number) => nextGoogleTechnicalInformationDeadline(db, now) };
+  return { sweep: (signal: AbortSignal, now?: Date) => asServerUpkeep("startup repairs", () => sweep(signal, now)), nextDeadline: (now?: number) => nextGoogleTechnicalInformationDeadline(db, now) };
 }

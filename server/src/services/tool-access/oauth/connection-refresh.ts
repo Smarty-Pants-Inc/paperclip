@@ -20,6 +20,7 @@ import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { singleFlight } from "../single-flight.js";
 import { usesClientCredentials } from "./client-credentials.js";
 import { requireClientCredentials, type ClientCredentialsService } from "./client-credentials-service.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -405,7 +406,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
       return connection;
     const expiresAtMs = oauthExpiresAtMs(connection);
     if (expiresAtMs && expiresAtMs > Date.now() + 60_000) return connection;
-    return singleFlight(oauthRefreshFlights, connection.id, async () => {
+    return singleFlight(oauthRefreshFlights, connection.id, () => asServerUpkeep("sign-in renewal", async () => {
       const lease = await acquireOAuthRefreshLease(connection);
       if (!lease.leaseId) return lease.connection;
       try {
@@ -420,7 +421,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
           () => undefined,
         );
       }
-    });
+    }));
   }
   return maybeRefreshOAuthCredentials;
 }

@@ -10,6 +10,7 @@ import { ownerRuleCoversTask } from "./responsibility-privacy.js"; // Fork
 import { authorizationService, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { captureRunIdentity, runIdentityTaskFields, type RunIdentityCapture } from "./run-identity.js";
 import type { LogActivityInput } from "./activity-log.js";
+import { rememberSharedContentCaller } from "./owner-only-shared-content.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "./connection-management-policy.js";
 
 export type ConnectionManagementContext = {
@@ -20,6 +21,8 @@ export type ConnectionManagementContext = {
   decision: AuthorizationDecision;
   audit: Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId" | "responsibleUserIdOverride" | "authorization">;
   reauthorize: (continuation?: { afterHumanAction: true }) => Promise<void>;
+  /** Only for work that ends after the request: saves for whoever began it. */
+  saveForStarter?: ReturnType<typeof rememberSharedContentCaller>;
 };
 
 type CapturedConnectionRun = RunIdentityCapture<"task_authorization">;
@@ -734,7 +737,7 @@ export function connectionManagementService(db: Db) {
  * option accepted from an HTTP caller. Cancelled tasks/runs remain ineligible. */
 export function continuingConnectionManagement(context?: ConnectionManagementContext): ConnectionManagementContext | undefined {
   if (!context) return undefined;
-  const continuation: ConnectionManagementContext = { ...context, reauthorize: async () => {
+  const continuation: ConnectionManagementContext = { ...context, saveForStarter: rememberSharedContentCaller(), reauthorize: async () => {
     await context.reauthorize({ afterHumanAction: true });
     continuation.workContext = context.workContext;
     continuation.resource = context.resource;

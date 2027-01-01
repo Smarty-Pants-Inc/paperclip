@@ -19,6 +19,7 @@ import type {
   RuntimeContext,
 } from "../runtime-types.js";
 import { telegramLifecycleEventFromPayload } from "./messages.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 
 export const TELEGRAM_ALLOWED_UPDATES = [
   "message",
@@ -536,7 +537,7 @@ export async function handleTelegramPollingFatalError(
         updatedAt: new Date(),
       })
       .where(eq(chatEndpoints.id, endpoint.id));
-    await tx
+    await asServerUpkeep("chat channels", () => tx
       .update(toolConnections)
       .set({
         status: "disabled",
@@ -546,7 +547,7 @@ export async function handleTelegramPollingFatalError(
         lastError: message,
         updatedAt: new Date(),
       })
-      .where(eq(toolConnections.id, endpoint.connectionId));
+      .where(eq(toolConnections.id, endpoint.connectionId)));
     return true;
   });
   if (!shouldInvalidate) return;

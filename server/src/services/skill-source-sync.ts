@@ -21,6 +21,7 @@ import { currentSkillActor, skillAccessService } from './skill-access.js';
 import { enqueueProjectSkillSource, projectSkillRepository, projectSkillSetupIdentity } from './project-skill-source-bindings.js';
 import { conflict, forbidden, notFound } from '../errors.js';
 import { loadConfig } from '../config.js';
+import { asServerUpkeep, assertSkillSourceSetUpByOwner, mayChangeSharedContent, sharedContentRefusal } from './owner-only-shared-content.js';
 
 export const SKILL_SOURCE_REFRESH_MS = 5 * 60_000;
 type Setup = { companyId: string; refreshUserId: string | null; refreshAgentId: string | null;
@@ -59,6 +60,7 @@ export async function adoptProjectSkillRepository(db: Db, companyId: string, wor
   const repository = projectSkillRepository(workspace);
   if (!repository) throw notFound('Project repository not found');
   await authorize('skills.import', { sourceType: 'git', sourceLocator: repository.repositoryUrl });
+  if (!await mayChangeSharedContent(db, companyId)) throw sharedContentRefusal("the company's skills");
   return db.transaction(async tx => {
     const database = tx as unknown as Db;
     // Follow the editor: root provenance, project, workspace, then queue/binding.
@@ -200,6 +202,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
         or(isNull(projectSkillSources.leaseToken), lte(projectSkillSources.leaseExpiresAt, now)))).returning();
     if (!claimed) return false;
     try {
+      await assertSkillSourceSetUpByOwner(db, binding.companyId, binding.refreshUserId);
       if (!options.context) {
         const actor = setupActor(binding);
         if (!(await authorizationService(db).decide({ actor, action: 'project:read', resource: { type: 'project', companyId: binding.companyId, projectId: binding.projectId } })).allowed) throw forbidden('Project access changed. Choose an authorized GitHub connection to retry.');
@@ -274,6 +277,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       if (shutdown.signal.aborted) break;
       const source = await recoverSetup(entry);
       try {
+        await assertSkillSourceSetUpByOwner(db, source.companyId, source.refreshUserId);
         const context = await authorizedSetup(source);
         await sources.refresh(source.companyId, source.id, context, undefined, undefined, { checkCommit: true, automatic: true, now, signal: shutdown.signal });
         checked++;
@@ -323,7 +327,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     if (running) return running;
     revision++;
     requested++;
-    running = sweep(now).finally(() => {
+    running = asServerUpkeep('skill repositories', () => sweep(now)).finally(() => {
       running = null; revision++;
       if (!reconciling) requestReconciliation?.();
     });

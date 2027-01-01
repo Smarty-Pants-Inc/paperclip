@@ -3,11 +3,13 @@ import { connectionActorUserId } from "../actor.js";
 import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
 import { CONNECTION_INTENT_POLICY_TYPES, deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolPolicy } from "@paperclipai/shared";
 import { defaultConnectionProfileBindingTargets } from "../connection-access-boundary.js";
+import { ownerOnlySharedContentEnabled } from "../../owner-only-shared-content.js";
+import { firstProfileTargets } from "../../shared-content-write-guard.js";
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -32,6 +34,16 @@ export function toPolicy(row: typeof toolPolicies.$inferSelect): ToolPolicy {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
+}
+
+/**
+ * With owner-only shared content, a refresh by anybody else brings new actions and decides nothing about them. The next one
+ * that may decide gives them what a new action gets: those that are newer than the last change of the profile.
+ */
+async function arrivedUndecided(db: ToolAccessMutationDb, profile: typeof toolProfiles.$inferSelect, activeCatalogEntryIds: string[]): Promise<string[]> {
+  if (!ownerOnlySharedContentEnabled() || !activeCatalogEntryIds.length) return [];
+  return (await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries).where(and(
+    inArray(toolCatalogEntries.id, activeCatalogEntryIds), gt(toolCatalogEntries.firstSeenAt, profile.updatedAt)))).map((entry) => entry.id);
 }
 
 function policyNameForApp(
@@ -75,7 +87,9 @@ export function createCatalogDefaultAccess(db: Db) {
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";
     if (resetToRecommendedDefaults) await lockToolAssignmentAgents(dbClient, input.connection.companyId, [{ targetType: "company", targetId: input.connection.companyId }]);
-    const defaultBindingTargets = () => defaultConnectionProfileBindingTargets(dbClient, input.connection);
+    const targets = resetToRecommendedDefaults
+      ? await firstProfileTargets(dbClient, input.connection, await defaultConnectionProfileBindingTargets(dbClient, input.connection)) : [];
+    if (!targets) return;
 
     if (!profile) {
       const [sameName] = await dbClient
@@ -106,7 +120,6 @@ export function createCatalogDefaultAccess(db: Db) {
           },
         })
         .returning();
-      const targets = await defaultBindingTargets();
       if (targets.length > 0) {
         await dbClient.insert(toolProfileBindings).values(
           targets.map((target) => ({
@@ -161,7 +174,6 @@ export function createCatalogDefaultAccess(db: Db) {
             eq(toolProfileEntries.profileId, profile.id),
           ),
         );
-      const targets = await defaultBindingTargets();
       if (targets.length > 0) {
         await dbClient.insert(toolProfileBindings).values(
           targets.map((target) => ({
@@ -202,7 +214,7 @@ export function createCatalogDefaultAccess(db: Db) {
       ...new Set(
         createdProfile || resetToRecommendedDefaults
           ? input.activeCatalogEntryIds
-          : input.newCatalogEntryIds,
+          : [...input.newCatalogEntryIds, ...await arrivedUndecided(dbClient, profile, input.activeCatalogEntryIds)],
       ),
     ];
     if (candidateIds.length === 0) return;

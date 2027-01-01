@@ -4015,7 +4015,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           code: "ai_connection_validation_failed",
           checks: result.checks.filter(check => check.level === "error" || check.code === ADAPTER_AUTH_MISSING_CHECK_CODE).map(check => ({ code: check.code, level: check.level })),
         });
-        if (selection.connection.config.aiLegacyAdoption === true) await db.update(toolConnections).set({ healthStatus: "ok", config: { ...selection.connection.config, aiLegacyAdoption: false }, updatedAt: new Date() }).where(eq(toolConnections.id, selection.connection.id));
+        if (selection.connection.config.aiLegacyAdoption === true) await asServerUpkeep("connection health", () => db.update(toolConnections).set({ healthStatus: "ok", config: { ...selection.connection.config, aiLegacyAdoption: false }, updatedAt: new Date() }).where(eq(toolConnections.id, selection.connection.id)));
         });
       } finally { await target.release("released"); }
     }
@@ -9609,3 +9609,4 @@ function inlineAgentFileMimeType(filename: string): string | null {
   return router;
 }
 import { listRunIdentityContexts } from "../services/run-identity.js";
+import { asServerUpkeep } from "../services/owner-only-shared-content.js";

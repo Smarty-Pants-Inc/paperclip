@@ -31,6 +31,8 @@ import {
 } from "../../chat-provider-lifecycle.js";
 
 import type { EndpointRecord } from "../runtime-types.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
+import { connected } from "../../shared-content-write-guard.js";
 
 type DiscordGatewayEventsOptions = {
   ensureDiscordGatewayRuntimeIsCurrent: (endpointId: string, context: RuntimeContext) => Promise<boolean>;
@@ -188,18 +190,18 @@ export function createDiscordGatewayEvents(db: Db, options: DiscordGatewayEvents
           .from(toolConnections)
           .where(eq(toolConnections.id, current.connectionId))
           .limit(1);
-        await tx
+        const switchedOn = await connected(tx as unknown as Db, { id: current.connectionId, companyId: current.companyId });
+        await asServerUpkeep("chat channels", () => tx
           .update(toolConnections)
           .set({
-            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
-            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.status !== "active" || currentConnection.enabled !== true ? switchedOn : {}),
             ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
             lastError: null,
             healthCheckedAt: now,
             updatedAt: now,
           })
-          .where(eq(toolConnections.id, current.connectionId));
+          .where(eq(toolConnections.id, current.connectionId)));
         return;
       }
 
@@ -233,18 +235,18 @@ export function createDiscordGatewayEvents(db: Db, options: DiscordGatewayEvents
           updatedAt: now,
         })
         .where(eq(chatEndpoints.id, current.id));
-      await tx
+      const switchedOnAgain = await connected(tx as unknown as Db, { id: current.connectionId, companyId: current.companyId });
+      await asServerUpkeep("chat channels", () => tx
         .update(toolConnections)
         .set({
-          status: terminal ? "disabled" : "active",
-          enabled: !terminal,
+          ...(terminal ? { status: "disabled", enabled: false } : switchedOnAgain),
           healthStatus: event.type === "guild_removed" ? "failed" : "degraded",
           healthMessage: detail,
           lastError: detail,
           healthCheckedAt: now,
           updatedAt: now,
         })
-        .where(eq(toolConnections.id, current.connectionId));
+        .where(eq(toolConnections.id, current.connectionId)));
       if (event.type === "guild_removed") {
         await tx
           .update(chatEndpointResources)

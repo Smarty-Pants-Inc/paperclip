@@ -27,6 +27,7 @@ import {
 } from "./chat-channels/github/pr-artifacts.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 const objectSchema = (
   properties: Record<string, unknown>,
@@ -391,7 +392,7 @@ export async function githubBotToolsForSession(
       const versionHash = createHash("sha256")
         .update(JSON.stringify(tool))
         .digest("hex");
-      const [entry] = await db
+      const [entry] = await asServerUpkeep("action lists", () => db
         .insert(toolCatalogEntries)
         .values({
           companyId: row.endpoint.companyId,
@@ -413,7 +414,7 @@ export async function githubBotToolsForSession(
           reviewedAt: row.entry.reviewedAt,
         })
         .onConflictDoNothing()
-        .returning();
+        .returning());
       if (entry) rows.push({ ...row, entry });
     }
   }

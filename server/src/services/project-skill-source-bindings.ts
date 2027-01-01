@@ -6,6 +6,7 @@ import { parseGitHubSkillRepositoryUrl } from '@paperclipai/shared';
 import { currentSkillActor } from './skill-access.js';
 import { captureRunIdentity } from './run-identity.js';
 import { forbidden } from '../errors.js';
+import { mayChangeSharedContent } from './owner-only-shared-content.js';
 
 export async function projectSkillSetupIdentity(db: Db, companyId: string, actor = currentSkillActor()) {
   let userId = actor?.type === 'board' ? actor.userId ?? null : null;
@@ -48,6 +49,8 @@ export async function enqueueProjectSkillSource(db: Db, workspace: typeof projec
     if (!repository) return null;
     await db.update(projectSkillSources).set({ active: false, lastError: null })
       .where(and(eq(projectSkillSources.companyId, workspace.companyId), eq(projectSkillSources.workspaceId, workspace.id), ne(projectSkillSources.repositoryUrl, repository.repositoryUrl)));
+    // The project gets its repository. The skills in it are the company's: an owner adds them.
+    if (!await mayChangeSharedContent(db, workspace.companyId)) return null;
     const [existing] = await db.select().from(projectSkillSources).where(and(eq(projectSkillSources.workspaceId, workspace.id),
       eq(projectSkillSources.repositoryUrl, repository.repositoryUrl), eq(projectSkillSources.trackingRef, repository.trackingRef)));
     const available = Boolean(existing?.sourceId || pending.some(row => row.id === existing?.id))

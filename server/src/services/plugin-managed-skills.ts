@@ -15,6 +15,7 @@ import type {
 import { conflict, notFound } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { companySkillService } from "./company-skills.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 const MANAGED_SKILL_RESOURCE_KIND = "skill";
 
@@ -319,7 +320,10 @@ function managedSkills(
       await upsertBinding(companyId, declaration, current.skill.id);
       return current;
     }
-    const imported = await importDeclaredSkill(companyId, declaration, "reconcile");
+    // Upkeep installs what is missing from the start. A skill that somebody has deleted only an owner brings back.
+    const install = () => importDeclaredSkill(companyId, declaration, "reconcile");
+    const relink = await skills.getByKey(companyId, canonicalSkillKey(options.pluginKey, declaration.skillKey));
+    const imported = !relink && await getBinding(companyId, skillKey) ? await install() : await asServerUpkeep("plugin skills", install);
     await logActivity(db, {
       companyId,
       actorType: "plugin",
@@ -338,6 +342,7 @@ function managedSkills(
 
   async function reset(skillKey: string, companyId: string) {
     const declaration = declarationFor(skillKey);
+    // It replaces the text with the plugin's own, also where an owner has changed it. That is no upkeep.
     const imported = await importDeclaredSkill(companyId, declaration, "reset");
     await logActivity(db, {
       companyId,

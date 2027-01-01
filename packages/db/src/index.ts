@@ -4,6 +4,7 @@ export {
   DEFAULT_DATABASE_POOL_MAX,
   databaseClientOptionsFromEnv,
   type DatabaseClientOptions,
+  prepareFurtherDbHandles,
   withDedicatedDbConnection,
   closeDedicatedDbConnections,
   DEDICATED_CONNECTION_IDLE_MAX,

@@ -8,6 +8,7 @@ import type { VercelConnectCredentialReference, VercelConnectGrantReference } fr
 import { conflict, HttpError, unprocessable } from "../../errors.js";
 import { deriveVercelConnectSubject, vercelGrantReference, vercelTokenRequest, VercelConnectClientError, type VercelConnectClient } from "../vercel-connect.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import { asServerUpkeep } from "../owner-only-shared-content.js";
 
 export function vercelConnectHttpError(error: unknown): HttpError {
   if (error instanceof VercelConnectClientError) {
@@ -92,7 +93,7 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
           502,
         );
       }
-      const updateGrant = () =>
+      const updateGrant = () => asServerUpkeep("sign-in renewal", () =>
         db
           .update(connectionGrants)
           .set({
@@ -112,7 +113,7 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
               eq(connectionGrants.companyId, connection.companyId),
               eq(connectionGrants.connectionId, connection.id),
             ),
-          );
+          ));
       // Only suppress assigned-MCP cache invalidation when keeping an already-active
       // grant active; restoring a needs_reauthorization/revoked grant must invalidate.
       if (grant.status === "active" && grant.revokedAt === null) {
@@ -128,7 +129,7 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
         error instanceof VercelConnectClientError &&
         error.code === "vercel_connect_authorization_required"
       ) {
-        await db
+        await asServerUpkeep("sign-in renewal", () => db
           .update(connectionGrants)
           .set({
             status: "needs_reauthorization",
@@ -139,7 +140,7 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
               eq(connectionGrants.id, grant.id),
               eq(connectionGrants.companyId, connection.companyId),
             ),
-          );
+          ));
       }
       throw vercelConnectHttpError(error);
     }

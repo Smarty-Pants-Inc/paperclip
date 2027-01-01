@@ -33,6 +33,7 @@ import {
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { inferToolRisk } from "./tool-risk-inference.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export interface PluginAppCatalog {
   /** Catalog entries for every app of every ready plugin, namespaced. */
@@ -324,7 +325,7 @@ export async function retirePluginAppConnections(db: Db, pluginKey: string): Pro
   const failures: unknown[] = [];
   for (const row of owned) {
     try {
-      await access.archiveConnection(row.id, row.companyId);
+      await asServerUpkeep("plugin connections", () => access.archiveConnection(row.id, row.companyId));
     } catch (error) {
       logger.warn({ err: error, pluginKey, connectionId: row.id }, "Could not retire a plugin connector connection");
       failures.push(error);

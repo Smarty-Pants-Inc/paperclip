@@ -158,6 +158,7 @@ import {
   readPortableCatalogProvenance,
 } from "./catalog-provenance.js";
 import { currentSkillRequestLookupCache, invalidateSkillRequestCache } from "./skill-access.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 type CompanySkillRow = typeof companySkills.$inferSelect;
 type CompanySkillVersionRow = typeof companySkillVersions.$inferSelect;
@@ -3447,7 +3448,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const sources = await listLocalSkillSources(companyId, skillIds);
     let failure: unknown;
     for (const source of sources) {
-      try { await source.refresh(); } catch (error) { failure ??= error; }
+      try { await asServerUpkeep("linked skill folders", () => source.refresh()); } catch (error) { failure ??= error; }
     }
     invalidateSkillRequestCache(db, companyId);
     if (failure) throw failure;
@@ -7487,7 +7488,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     browseProjectWorkspace,
     scanProjectWorkspaces,
     importPackageFiles,
-    syncBundledSkills,
+    syncBundledSkills: (companyId: string, options?: { creatingCompany?: boolean }) => asServerUpkeep("shipped skills", () => syncBundledSkills(companyId, options)),
     refreshInventory: refreshLocalSkills, refreshLocalSkills, listLocalSkillSources,
     invalidateRequestCache: (companyId: string) => invalidateSkillRequestCache(db, companyId),
     auditSkill,

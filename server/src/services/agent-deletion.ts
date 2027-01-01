@@ -16,6 +16,8 @@ import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeup
 import { conflict } from "../errors.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { deleteAgentAdmissionHistory } from "../modules/execution-admission/index.js";
+import { keepWhatAgentPutOnTasks } from "./owner-agent-rights.js";
+import { ownerOnlySharedContentEnabled } from "./owner-only-shared-content.js";
 
 export async function deleteAgentDependencies(tx: Db, companyId: string, id: string) {
   // Lifecycle callers use READ COMMITTED. Fence admissions before inspecting
@@ -93,6 +95,7 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   await tx.update(issues).set({ createdByAgentId: null }).where(and(eq(issues.companyId, companyId), eq(issues.createdByAgentId, id)));
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
+  if (ownerOnlySharedContentEnabled()) await keepWhatAgentPutOnTasks(tx, companyId, id);
   await tx.delete(activityLog).where(
     or(
       eq(activityLog.agentId, id),

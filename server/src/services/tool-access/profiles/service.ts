@@ -199,44 +199,46 @@ export function createToolProfileService(db: Db, now: () => Date) {
       .filter(Boolean) as ToolProfileNewToolReviewItem[];
     const nowAt = now();
     let createdEntries: ToolProfileEntry[] = [];
-    if (allowTools.length > 0) {
-      const rows = await db
-        .insert(toolProfileEntries)
-        .values(
-          allowTools.map((tool) => ({
-            companyId: profile.companyId,
-            profileId: profile.id,
-            selectorType: "catalog_entry" as const,
-            effect: "include" as const,
-            applicationId: tool.applicationId,
-            connectionId: tool.connectionId,
-            catalogEntryId: tool.catalogEntryId,
-          })),
-        )
-        .returning();
-      createdEntries = rows.map(toProfileEntry);
-    }
+    await db.transaction(async (tx) => {
+      if (allowTools.length > 0) {
+        const rows = await tx
+          .insert(toolProfileEntries)
+          .values(
+            allowTools.map((tool) => ({
+              companyId: profile.companyId,
+              profileId: profile.id,
+              selectorType: "catalog_entry" as const,
+              effect: "include" as const,
+              applicationId: tool.applicationId,
+              connectionId: tool.connectionId,
+              catalogEntryId: tool.catalogEntryId,
+            })),
+          )
+          .returning();
+        createdEntries = rows.map(toProfileEntry);
+      }
 
-    await db
-      .update(toolCatalogEntries)
-      .set({
-        reviewedAt: nowAt,
-        reviewedByAgentId:
-          actor?.actorType === "agent" ? (actor.actorId ?? null) : null,
-        reviewedByUserId:
-          connectionActorUserId(actor),
-        updatedAt: nowAt,
-      })
-      .where(
-        and(
-          eq(toolCatalogEntries.companyId, profile.companyId),
-          inArray(toolCatalogEntries.id, decisionIds),
-        ),
-      );
-    await db
-      .update(toolProfiles)
-      .set({ newToolsReviewedAt: nowAt, updatedAt: nowAt })
-      .where(eq(toolProfiles.id, profile.id));
+      await tx
+        .update(toolCatalogEntries)
+        .set({
+          reviewedAt: nowAt,
+          reviewedByAgentId:
+            actor?.actorType === "agent" ? (actor.actorId ?? null) : null,
+          reviewedByUserId:
+            connectionActorUserId(actor),
+          updatedAt: nowAt,
+        })
+        .where(
+          and(
+            eq(toolCatalogEntries.companyId, profile.companyId),
+            inArray(toolCatalogEntries.id, decisionIds),
+          ),
+        );
+      await tx
+        .update(toolProfiles)
+        .set({ newToolsReviewedAt: nowAt, updatedAt: nowAt })
+        .where(eq(toolProfiles.id, profile.id));
+    });
 
     return {
       profile: await profileDetails(profile.id, profile.companyId),
@@ -604,49 +606,52 @@ export function createToolProfileService(db: Db, now: () => Date) {
             asc(toolProfileBindings.createdAt),
           ),
       ]);
-      const [created] = await db
-        .insert(toolProfiles)
-        .values({
-          companyId: existing.companyId,
-          profileKey: normalizeKey(`${input.name}-${randomUUID().slice(0, 8)}`),
-          name: input.name,
-          description: existing.description,
-          status: "active",
-          defaultAction: existing.defaultAction,
-          newToolsReviewedAt: existing.newToolsReviewedAt,
-          metadata: existing.metadata ?? {},
-        })
-        .returning();
-      if (entries.length > 0) {
-        await db.insert(toolProfileEntries).values(
-          entries.map((entry) => ({
-            companyId: entry.companyId,
-            profileId: created.id,
-            selectorType: entry.selectorType,
-            effect: entry.effect,
-            applicationId: entry.applicationId,
-            connectionId: entry.connectionId,
-            catalogEntryId: entry.catalogEntryId,
-            toolName: entry.toolName,
-            riskLevel: entry.riskLevel,
-            conditions: entry.conditions,
-          })),
-        );
-      }
-      if (input.includeAssignments && bindings.length > 0) {
-        await db.insert(toolProfileBindings).values(
-          bindings.map((binding) => ({
-            companyId: binding.companyId,
-            profileId: created.id,
-            targetType: binding.targetType,
-            targetId: binding.targetId,
-            priority: binding.priority,
-            metadata: binding.metadata ?? {},
-            createdByAgentId: binding.createdByAgentId,
-            createdByUserId: binding.createdByUserId,
-          })),
-        );
-      }
+      const created = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .insert(toolProfiles)
+          .values({
+            companyId: existing.companyId,
+            profileKey: normalizeKey(`${input.name}-${randomUUID().slice(0, 8)}`),
+            name: input.name,
+            description: existing.description,
+            status: "active",
+            defaultAction: existing.defaultAction,
+            newToolsReviewedAt: existing.newToolsReviewedAt,
+            metadata: existing.metadata ?? {},
+          })
+          .returning();
+        if (entries.length > 0) {
+          await tx.insert(toolProfileEntries).values(
+            entries.map((entry) => ({
+              companyId: entry.companyId,
+              profileId: row!.id,
+              selectorType: entry.selectorType,
+              effect: entry.effect,
+              applicationId: entry.applicationId,
+              connectionId: entry.connectionId,
+              catalogEntryId: entry.catalogEntryId,
+              toolName: entry.toolName,
+              riskLevel: entry.riskLevel,
+              conditions: entry.conditions,
+            })),
+          );
+        }
+        if (input.includeAssignments && bindings.length > 0) {
+          await tx.insert(toolProfileBindings).values(
+            bindings.map((binding) => ({
+              companyId: binding.companyId,
+              profileId: row!.id,
+              targetType: binding.targetType,
+              targetId: binding.targetId,
+              priority: binding.priority,
+              metadata: binding.metadata ?? {},
+              createdByAgentId: binding.createdByAgentId,
+              createdByUserId: binding.createdByUserId,
+            })),
+          );
+        }
+        return row!;
+      });
       return profileDetails(created.id, existing.companyId);
     },
 

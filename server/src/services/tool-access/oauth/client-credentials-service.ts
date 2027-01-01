@@ -58,6 +58,7 @@ import {
 import { normalizeOAuthProviderError } from "./provider-errors.js";
 import type { OAuthTransport } from "./types.js";
 import { connectionRemovedOrSignInCancelled } from "../connections/first-sign-in.js";
+import { withStartingAccess } from "../../owner-only-shared-content.js";
 
 type Dependencies = OAuthTransport & {
   now: () => Date;
@@ -472,7 +473,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       throw badRequest("Remove the key from the server address. Machine sign-in sends credentials only to the sign-in service.");
     }
     const serverUrl = split?.publicUrl ?? input.link;
-    const config: Record<string, unknown> = { url: serverUrl, quarantineNewEntries: false, unverifiedServer: true };
+    const config = await withStartingAccess(db, companyId, { url: serverUrl, quarantineNewEntries: false, unverifiedServer: true });
     await deps.assertRemoteConnectionEndpointsAllowed(config);
     const service = await discoverSignInService(serverUrl, input.authorizationServer);
     const createdAt = now();

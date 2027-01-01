@@ -16,6 +16,7 @@ import { sanitizeAntigravityCredential } from "../vendor/paperclip-runner/index.
 import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import { reconcileRetainedGoogleCleanup, retainGoogleCredentialCleanup } from "./retained-google-credential-cleanup.js";
 import { AntigravityAccountMismatchError, prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export const managedAiCredentialWritebackBindingSchema = z.object({
   grantId: z.string().uuid(), secretId: z.string().uuid(), sessionEpoch: z.number().int().nonnegative(),
@@ -106,9 +107,9 @@ export async function syncManagedAiCredentials(
       const value = await aiConnectionService(database).credential(selected);
       await writeFile(destination, value, { mode: 0o600 });
       if (await strategy.decideMerge(incoming, destination, { errorLabel: "AI account refresh" }) !== 10) return "unchanged" as const;
-      await secretService(database).rotate(binding.secretId, {
+      await asServerUpkeep("sign-in renewal", () => secretService(database).rotate(binding.secretId, {
         value: credential, preserveAiSessionEpoch: true,
-      }, { userId: selected.grant.subjectUserId });
+      }, { userId: selected.grant.subjectUserId }));
       return "rotated" as const;
     });
     for (let attempt = 0; ; attempt++) {
@@ -266,9 +267,9 @@ export async function syncManagedAntigravityCredential(
       const selected = await account(database);
       if (!selected) return "binding_changed" as const;
       await withWritebackStage("credential_rotate", () =>
-        secretService(database).rotate(binding.secretId, { value: rotated, preserveAiSessionEpoch: true },
+        asServerUpkeep("sign-in renewal", () => secretService(database).rotate(binding.secretId, { value: rotated, preserveAiSessionEpoch: true },
           { userId: selected.grant.subjectUserId }),
-      );
+      ));
       await withWritebackStage("handoff_advance", () =>
         seeded.advance(database, antigravityCredentialSha256(rotated)),
       );
@@ -308,8 +309,8 @@ export async function syncManagedAntigravityCredential(
       if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
       if (verified === selected.stored) return "unchanged" as const;
       await withWritebackStage("credential_rotate", () =>
-        secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId }),
-      );
+        asServerUpkeep("sign-in renewal", () => secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId }),
+      ));
       await withWritebackStage("activity_log", () =>
         logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
           action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,

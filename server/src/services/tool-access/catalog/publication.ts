@@ -44,6 +44,8 @@ import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
 import { NEW_WRITE_TOOL_REASON } from "./new-write-tool.fork.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation } from "./failures.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
+import { mayDecideAccess } from "../../shared-content-write-guard.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -81,7 +83,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     }
   }
 
-  async function refreshCatalog(
+  const refreshCatalog = (...input: Parameters<typeof readCatalogAgain>) => asServerUpkeep("action lists", () => readCatalogAgain(...input));
+
+  async function readCatalogAgain(
     connectionId: string,
     actor?: ActorInfo,
     refreshOptions: {
@@ -98,6 +102,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     if (connection.connectionPurpose === "ai") throw unprocessable("AI connections do not have a tool catalog");
     await assertConnectorConnectionSetupEnabled(connection);
     const refreshedAt = now();
+    // On a connection that the whole company shares, a refresh by anybody but an owner brings the new list and nothing else:
+    // what was held stays held, and the profile and its rules stay as they are.
+    const decides = await mayDecideAccess(db, connection);
     const unavailableServices: string[] = [];
     let descriptors: McpToolDescriptor[];
     try {
@@ -293,7 +300,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
               ? "quarantined"
               // Fork: a new write or destructive tool awaiting review stays quarantined at the next refresh, whatever the template's
               // quarantineNewEntries says: a refresh or a reconnect never admits it, only a person's review does.
-              : existing?.status === "quarantined" && existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined
+              : existing?.status === "quarantined" && (!decides || existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined)
                 ? "quarantined"
                 : "active";
       if (shouldQuarantine && !providerPermanentlyBlocked) quarantinedCount += 1;
@@ -352,7 +359,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
 
     const desiredQuarantine = connectorPolicy.quarantineNewEntries
       ? true
-      : refreshOptions.enableAllByDefault
+      : refreshOptions.enableAllByDefault && decides
       ? false
       : undefined;
     const [updatedConnection] = await writeToolConnectionHealthChange(db, connection, async tx => {
@@ -414,7 +421,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
         || (connection.transport === "mcp_remote" && !connection.config.sourceTemplateKey)
       );
-    if (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess) {
+    if (decides && (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess)) {
       await publish(tx => enableCatalogEntriesByDefault({
         connection: updatedConnection,
         // Discovery must not re-enable actions the operator turned Off,

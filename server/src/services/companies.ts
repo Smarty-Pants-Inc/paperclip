@@ -45,6 +45,7 @@ import { builtInAgentService } from "./built-in-agents.js";
 import { linkCutoffActorId } from "./primary-agent-link-storage.js";
 import { announcePrimaryAgentLinksAfterSwitch, onPrimaryAgentLinkSwitchChanged } from "./primary-agent-links.js";
 import type { Company } from "@paperclipai/shared";
+import { asServerUpkeep, madeCompany } from "./owner-only-shared-content.js";
 
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -294,6 +295,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       try {
         return await db.transaction(async tx => {
           const [created] = await tx.insert(companies).values({ ...data, issuePrefix: candidate }).returning();
+          madeCompany(created!.id);
           await initializeCompanySkills(tx, created!.id);
           return created!;
         });
@@ -448,7 +450,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         }
 
         const renamedPrefix = await resolveRenamedIssuePrefix(tx, id, companyPatch);
-        if (companyPatch.aiBillingPolicy === "subscription_only") await recordUnsetGoogleSignInCreditsOff(tx, id);
+        if (companyPatch.aiBillingPolicy === "subscription_only") await asServerUpkeep("paid credits off", () => recordUnsetGoogleSignInCreditsOff(tx, id));
 
         if (companyPatch.status !== undefined && companyPatch.status !== existing.status) {
           if(willReactivate)await notifyMuseContactVerification(tx,{companyId:id});

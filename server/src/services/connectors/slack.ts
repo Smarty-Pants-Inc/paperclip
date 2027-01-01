@@ -40,6 +40,7 @@ import {
   listAuthorizedSlackChannels,
   recordSlackReadBoundary,
 } from "./slack-access.js";
+import { asServerUpkeep } from "../owner-only-shared-content.js";
 
 async function slackAssignedEndpoint(
   db: Db,
@@ -113,9 +114,9 @@ async function slackAssignedEndpoint(
   if (!catalogCurrent) {
     const auth = await authorizeWithoutRevision();
     if (!auth || auth.endpoint.connectionId !== endpoint.connectionId) return [];
-    await measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
+    await asServerUpkeep("action lists", () => measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
       syncSlackBotTools(tx, auth.endpoint, auth.userId, true),
-    );
+    ));
     cachedAuthority = undefined;
     invalidateSlackPreparationAuthority(db, {
       companyId: binding.companyId,

@@ -14,6 +14,7 @@ import { skillPackagePaths, skillPackageStorageEnabled } from "./skill-package-s
 import { withDirectoryPublicationLock } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { ensureSkillCacheDirectory } from "./skill-package-cache.js";
 import { protectedVersions } from "./skill-version-pins.js";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
 
 export const SKILL_PACKAGE_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
@@ -164,7 +165,7 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
     return coordinator.register(DELIVERY_QUEUES.skillPackages, {
       retryMs: 5_000, pausePassiveMaintenance: true,
       onSettled: () => { requested++; },
-      async run(signal) {
+      run: signal => asServerUpkeep("skill packages", async () => {
         const generation = requested;
         if (!recovered && skillPackageStorageEnabled()) {
           // A package previously protected by a run/pin may now be unused.
@@ -188,7 +189,7 @@ export function skillPackageWork(db: Db, storage?: StorageService) {
         next = cursor && skillPackageStorageEnabled() ? Date.now() : await deadline();
         if (next !== null) next = Math.max(Date.now() + 1_000, next);
         completed = generation;
-      },
+      }),
       hasPending: async () => false,
       nextRunAt: () => requested !== completed ? Date.now() + 5_000 : next,
     });

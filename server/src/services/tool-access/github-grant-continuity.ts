@@ -17,6 +17,7 @@ import { resolveCompanyWebhookBrokerConnector, type WebhookBrokerConnector } fro
 
 import type { createOAuthGrantRefresh } from "./oauth/grant-refresh.js";
 import type { OAuthCredentialStore } from "./oauth/credential-store.js";
+import { asServerUpkeep } from "../owner-only-shared-content.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -502,7 +503,10 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
     }
     return [...schedule].map(([companyId, dueAt]) => ({ id: companyId, companyId, dueAt }));
   }
-  return { githubConnectionContinuitySchedule, refreshManagedGitHubGrantAccess, syncGitHubGrantBindings, sweepGitHubConnectionContinuity, nextGitHubConnectionContinuityAt };
+  const asRenewal = <Input extends unknown[], Result>(work: (...input: Input) => Promise<Result>) =>
+    (...input: Input) => asServerUpkeep("sign-in renewal", () => work(...input));
+  return { githubConnectionContinuitySchedule, refreshManagedGitHubGrantAccess: asRenewal(refreshManagedGitHubGrantAccess),
+    syncGitHubGrantBindings: asRenewal(syncGitHubGrantBindings), sweepGitHubConnectionContinuity: asRenewal(sweepGitHubConnectionContinuity), nextGitHubConnectionContinuityAt };
 }
 
 /** Credential expiry and provider continuity are obligations, not a scan cadence. */

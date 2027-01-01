@@ -57,6 +57,7 @@ import type {
 } from "chat";
 
 import type { EndpointRecord } from "../runtime-types.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 
 export type SlackSlashTaskRecoveryPayload = {
   channelId: string;
@@ -284,7 +285,7 @@ export function createSlackTaskStart(db: Db, options: SlackTaskStartOptions) {
             updatedAt: new Date(),
           })
           .where(eq(chatEndpoints.id, input.endpoint.id));
-        await tx
+        await asServerUpkeep("chat channels", () => tx
           .update(toolConnections)
           .set({
             status: "disabled",
@@ -295,7 +296,7 @@ export function createSlackTaskStart(db: Db, options: SlackTaskStartOptions) {
             healthCheckedAt: new Date(),
             updatedAt: new Date(),
           })
-          .where(eq(toolConnections.id, input.connectionId));
+          .where(eq(toolConnections.id, input.connectionId)));
       } else if (
         runtimeFenceCurrent &&
         disposition.kind === "resource_unavailable" &&

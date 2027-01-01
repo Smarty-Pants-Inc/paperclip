@@ -136,6 +136,7 @@ import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
+import { mayChangeSharedContent, sharedContentRefusal } from "./owner-only-shared-content.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -5494,6 +5495,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
     }
+    // The skills are refused where they are written. This says no before anything else of the package is.
+    if (input.target.mode === "existing_company" && (plan.include.skills || plan.include.agents)
+      && Object.keys(plan.source.files).some((path) => /(?:^|\/)SKILL\.md$/i.test(path))
+      && !await mayChangeSharedContent(db, input.target.companyId)) throw sharedContentRefusal("the company's skills");
     if (options?.assertCanCreateAgents && plan.preview.plan.agentPlans.some((entry) => entry.action === "create")) {
       await options.assertCanCreateAgents();
     }

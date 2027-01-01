@@ -271,6 +271,8 @@ import type {
   SlashCommandEvent,
   Thread,
 } from "chat";
+import { asServerUpkeep } from "./owner-only-shared-content.js";
+import { connected } from "./shared-content-write-guard.js";
 
 const REQUIRED_CREDENTIALS: Record<
   Exclude<ChatProvider, "github">,
@@ -2696,17 +2698,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           .where(eq(toolConnections.id, taskEndpoint.connectionId))
           .limit(1);
         const connectionHealthNow = new Date();
-        await taskTx
+        const switchedOn = await connected(taskTx as unknown as Db, { id: taskEndpoint.connectionId, companyId: taskEndpoint.companyId });
+        await asServerUpkeep("chat channels", () => taskTx
           .update(toolConnections)
           .set({
-            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
-            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.status !== "active" || currentConnection.enabled !== true ? switchedOn : {}),
             ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
             lastHealthAt: connectionHealthNow,
             updatedAt: connectionHealthNow,
           })
-          .where(eq(toolConnections.id, taskEndpoint.connectionId));
+          .where(eq(toolConnections.id, taskEndpoint.connectionId)));
         if (endpoint.provider === "github") {
           await retainGitHubDeliveryAuthority(taskTx, taskEndpoint, activeDelivery.id, principalResolution.userId, taskUserId);
         }

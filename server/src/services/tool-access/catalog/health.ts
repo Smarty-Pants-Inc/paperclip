@@ -25,6 +25,7 @@ import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import { toConnection } from "../connections/projection.js";
 import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation, UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE, unsupportedToolConnectionTransport } from "./failures.js";
+import { fixedStatement } from "../../shared-content-write-guard.js";
 
 export const HEALTH_SWEEP_TRANSPORTS: readonly ToolConnectionTransport[] = [
   "mcp_remote",
@@ -97,7 +98,7 @@ export async function repairUnsupportedVoiceConnectionHealth(
         await notifyToolConnectionHealth(tx, { id: candidate.id, companyId: candidate.companyId });
         await notifyChatConnectionObservation(tx, candidate.id, "voice");
       }
-      return tx.execute<{ id: string; company_id: string }>(sql`
+      return fixedStatement(() => tx.execute<{ id: string; company_id: string }>(sql`
         update ${toolConnections} as tc
         set
           health_status = 'healthy',
@@ -122,7 +123,7 @@ export async function repairUnsupportedVoiceConnectionHealth(
           and tc.health_status = 'error'
           and tc.health_message = ${UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE}
         returning tc.id, tc.company_id
-      `);
+      `));
     });
     totalRepaired += repairedRows.length;
     if (candidates.length < batchSize) break;

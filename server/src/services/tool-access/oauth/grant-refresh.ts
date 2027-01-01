@@ -25,6 +25,7 @@ import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { singleFlight } from "../single-flight.js";
 import { usesClientCredentials } from "./client-credentials.js";
 import { requireClientCredentials, type ClientCredentialsService } from "./client-credentials-service.js";
+import { asServerUpkeep } from "../../owner-only-shared-content.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -136,7 +137,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
       return singleFlight(
         oauthGrantRefreshFlights,
         initialGrant.id,
-        async () => {
+        () => asServerUpkeep("sign-in renewal", async () => {
           const lease = await acquireOAuthGrantRefreshLease(
             connection,
             initialGrant,
@@ -359,7 +360,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
               () => undefined,
             );
           }
-        },
+        }),
       );
     }
     if (
@@ -378,7 +379,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
       return initialGrant;
     }
 
-    return singleFlight(oauthGrantRefreshFlights, initialGrant.id, async () => {
+    return singleFlight(oauthGrantRefreshFlights, initialGrant.id, () => asServerUpkeep("sign-in renewal", async () => {
       const lease = await acquireOAuthGrantRefreshLease(
         connection,
         initialGrant,
@@ -800,7 +801,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
           () => undefined,
         );
       }
-    });
+    }));
   }
   return refreshOAuthGrantCredentials;
 }
