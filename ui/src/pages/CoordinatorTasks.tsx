@@ -170,7 +170,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     enabled: !!companyId && !needsAttention && (!archivedView || !!userId),
   });
   const attention = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.taskIndex(companyId!), enabled: !!companyId && !!userId && needsAttention });
+    queryFn: ({ signal }) => attentionApi.taskIndex(companyId!, { signal }), enabled: !!companyId && !!userId && needsAttention });
   // Resolve every pending task in bounded index batches, including tasks outside
   // the first list page. Keep full task enrichment out of the collection read.
   const attentionScope = JSON.stringify([companyId, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, originKind, includeBlockedBy]);

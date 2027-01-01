@@ -1,6 +1,7 @@
 import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
+import { noteServerTime } from "@/lib/server-clock";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { ApiError, apiErrorFromResponse } from "./api-error";
 import { errorCopy, isTransientError } from "./errors";
@@ -150,6 +151,7 @@ export async function requestResponse(path: string, init?: RequestInit): Promise
     ...init,
     headers,
   });
+  noteServerTime(res.headers?.get("Date"));
   if (!res.ok) {
     const errorBody = await readApiJson(res);
     const recovery = tenantSessionRecovery.recoverIfNeeded(res.status, errorBody);
