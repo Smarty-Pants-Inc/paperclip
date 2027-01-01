@@ -1,3 +1,4 @@
+import { holdsOnItsOwn } from "./same-text.fork.js";
 import type {
   RunPresentationDecision,
   RunPresentationSource,
@@ -532,6 +533,9 @@ function holdsWholeLines(text: string, part: string): boolean {
   return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
 }
 
+/** Fork: begins the key of the reply that the status decision posts for a run; the run's id follows (unanswered-comment-reply.fork.ts). */
+export const DECISION_REPLY_KEY = "fork:decision-reply:";
+
 /**
  * Resolve durable user-facing prose independently from the semantic run status.
  * The returned text is never truncated. Callers may persist only the bounded
@@ -799,11 +803,12 @@ function chooseHeartbeatRunResponse(input: {
     };
   }
   // Fork: a task's turn that ended waiting posts its agent's closing message, whole. Never the finish's summary, which can be the server's
-  // own line. If a comment of this run already holds the message, a progress report too, all stays as without this rule.
+  // own line. If a comment of this run already holds the message, a progress report too, all stays as without this rule. So it does
+  // if the status decision posted the reply, which holds all that the task didn't show.
   if (input.waitingTurnFinished && explicitProviderFinal && finalAgentText &&
     !isStructuredSemanticResultText(finalAgentText) &&
-    !input.runComments?.some(comment => [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
-      holdsWholeLines(readCommentText(comment.body) ?? "", text)))) {
+    !input.runComments?.some(comment => comment.clientRequestId?.startsWith(DECISION_REPLY_KEY) || [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
+      holdsWholeLines(readCommentText(comment.body) ?? "", text) || holdsOnItsOwn(readCommentText(comment.body) ?? "", text)))) {
     return resolveCompletedUpstreamResponse()!;
   }
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer

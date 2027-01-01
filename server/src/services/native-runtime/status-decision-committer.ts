@@ -89,6 +89,7 @@ import {
 import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { readInterruptedPreparationReply } from "./interrupted-preparation-reply.fork.js";
+import { readUnansweredCommentReply } from "./unanswered-comment-reply.fork.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
@@ -2763,7 +2764,7 @@ export async function commitNativeStatusDecision(input: {
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
-    let boardReply: Awaited<ReturnType<typeof readInterruptedPreparationReply>> =
+    let boardReply: (NonNullable<Awaited<ReturnType<typeof readInterruptedPreparationReply>>> & { clientRequestId?: string }) | null =
       reasonCode === "board_response_waiting" ? boardResponseWait : null;
     // The interrupted preparation lane can owe a reply, not a new wait or wake.
     if (reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
@@ -2777,6 +2778,14 @@ export async function commitNativeStatusDecision(input: {
         if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
         throw error;
       }
+    }
+    // Fork: the same for a turn that someone else started with a person's comment unanswered. The lane above keeps its own rule.
+    if (!boardReply && originRun && originRun.scheduledRetryReason !== INTERRUPTED_PREPARATION_RETRY_REASON && coordinator.resultId &&
+        reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress") {
+      boardReply = await readUnansweredCommentReply(tx as unknown as Db, issue, {
+        runId: input.runId, agentId: originRun.agentId, resultId: coordinator.resultId,
+        asStored: text => storedAgentCommentBody(tx as unknown as Db, input.companyId, text),
+      });
     }
     if (boardReply) {
       // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
@@ -2798,7 +2807,7 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         boardReply.replyText,
         { agentId: boardReply.source.agentId, runId: input.runId },
-        undefined,
+        boardReply.clientRequestId ? { clientRequestId: boardReply.clientRequestId } : undefined,
         tx,
       );
     }
