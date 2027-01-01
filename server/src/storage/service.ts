@@ -79,7 +79,7 @@ function buildObjectKey(companyId: string, namespace: string, originalFilename: 
   const day = String(now.getUTCDate()).padStart(2, "0");
   const { stem, ext } = splitFilename(originalFilename);
   const suffix = randomUUID();
-  const filename = `${suffix}-${stem}${ext}`;
+  const filename = `${suffix}-${stem}${ext}`.replace(/\.{2,}/g, ".");
   return `${companyId}/${ns}/${year}/${month}/${day}/${filename}`;
 }
 
