@@ -1,10 +1,15 @@
 // test-budget:allow-standalone-db: fork-only cases for messages that joined a chat turn whose answer is not saved yet; they need two servers' pools on one database.
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import express from "express";
+import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
-import { activityLog, completionContracts, agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, completionContracts, agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import { CHAT_COMPLETION_WAKE_REASON, chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
@@ -14,6 +19,9 @@ import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-rece
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { ensureSteeredWakeRelease } from "../services/pending-steered-wake-release.js";
 import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { releaseUncoveredSteeredWakes, restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
@@ -33,16 +41,18 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
   }, 120_000);
   afterAll(async () => { resetControllerInstanceLeaseForTests(); vi.unstubAllEnvs(); for (const pool of [db, other]) await pool?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
-  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean | "all"; noWaiter?: boolean; openingUnanswered?: boolean; justNow?: boolean } = {}) {
+  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean | "all"; noWaiter?: boolean; openingUnanswered?: boolean; justNow?: boolean; openingSorts?: "first" | "last" } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - (options.openingUnanswered && !options.justNow ? 760_000 : 300_000), names = new Map<string, string>();
     const at = (seconds: number) => new Date(began + seconds * 1_000);
+    // What a turn holds is kept as a JSON object, in the order of these random ids. It must not decide anything.
+    const [low, high] = [randomUUID(), randomUUID()].sort(), ids: Record<string, string | undefined> = options.openingSorts === "first" ? { beans: low, peas: high } : options.openingSorts ? { beans: high, peas: low } : {};
     await db.insert(companies).values({ id: companyId, name: "Garden", issuePrefix: companyId.slice(0, 8) });
     const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "Gardener", status: "running", adapterType: "process" }).returning();
     const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId,
       responsibleUserId: userId, conversationState: "active" }).returning();
     const issueId = issue!.id;
     const say = async (name: string, second: number, wakeStatus?: string) => {
-      const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: name, createdAt: at(second), updatedAt: at(second) }).returning();
+      const [message] = await db.insert(issueComments).values({ id: ids[name], companyId, issueId, authorType: "user", authorUserId: userId, body: name, createdAt: at(second), updatedAt: at(second) }).returning();
       names.set(message!.id, name); names.set(name, message!.id);
       if (!wakeStatus) return null;
       const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented", status: wakeStatus, requestedAt: at(second),
@@ -121,21 +131,22 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         await recoveryService(other, { enqueueWakeup: vi.fn(), liveRunExecutions: new Set<string>() }).sweepStaleIssueLocks({ companyId, issueId });
         await release(other, runId, { resumeStrandedQueue: true });
       },
-      /** Each started turn begins and ends well, until none is left: the messages that were done, in order. */
-      async done() {
-        const order: string[] = [];
+      /** Each started turn begins and ends well, until none is left. `hears`: the messages a turn begins with, in order. */
+      async turns() {
+        const turns: { hears: string[]; decision?: unknown; carries: string[] }[] = [];
         for (;;) {
           const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"))).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
-          if (!run) return order;
+          if (!run) return turns;
           // One turn can begin with several messages.
-          const begun = (run.contextSnapshot?.wakeCommentIds as string[]).map(id => names.get(id)!);
-          order.push(...begun);
+          const named = (ids: unknown) => ((ids ?? []) as string[]).map(id => names.get(id)!), context = run.contextSnapshot, begun = named(context?.wakeCommentIds);
+          turns.push({ hears: begun, decision: context?.interactionId && context.interactionStatus, carries: named(context?.carriedQuestionCommentIds) });
           await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date(), nativeIssueId: issueId, runtimeMode: "native", contextSnapshot: {
             ...run.contextSnapshot, conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, run.id));
           await saves(run.id, begun);
           await release(db, run.id);
         }
-      } };
+      },
+      async done() { return (await this.turns()).flatMap(turn => turn.hears); } };
   }
 
   it.each([["one answer", [["peas", "leeks"]]], ["an answer each", [["peas"], ["leeks"]]]])("are done once, however late it is saved: %s", async (_shape, answers) => {
@@ -436,105 +447,227 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     expect(woken).toBe(passes);
   }, 60_000);
 
-  async function openedTogether() {
-    const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true });
-    const { runId, companyId, agentId, issueId, names } = turn;
-    await db.delete(issueComments).where(eq(issueComments.id, names.get("leeks")!));
-    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
-    // Put the earlier message second in the JSONB hold. Its place must win even when it joins an existing request.
-    const pair = [names.get("beans")!, names.get("peas")!].sort().reverse();
-    for (const [index, name] of ["beans", "peas"].entries()) {
-      const id = pair[index]!;
-      names.set(name, id); names.set(id, name);
-      await db.update(issueComments).set({ body: name, createdAt: new Date(Date.now() - (index ? 270_000 : 330_000)) })
-        .where(eq(issueComments.id, id));
-    }
-    await turn.say("mint", 10, "deferred_issue_execution");
-    await db.update(heartbeatRuns).set({ resultJson: {}, contextSnapshot: {
-      issueId, taskId: issueId, wakeCommentId: pair[1], wakeCommentIds: pair, conversationSessionGeneration: 0,
-    } }).where(eq(heartbeatRuns.id, runId));
+  const question = "ask_user_questions", yesOrNo = "request_confirmation", choice = "request_checkbox_confirmation";
+  type Kind = typeof question | typeof yesOrNo | typeof choice;
+  type Close = "dismiss" | "skip" | "cancel" | "respond" | "accept" | "reject" | "withdraw" | "the person withdraws" | "a newer card" | "he writes on" | "the plan changes" | "the other agent is deleted";
+  const payloads = { [question]: { version: 1, questions: [{ id: "bed", prompt: "Which bed?", selectionMode: "single", options: [{ id: "north", label: "North" }, { id: "south", label: "South" }] }] },
+    [yesOrNo]: { version: 1, prompt: "Dig now?" }, [choice]: { version: 1, prompt: "Which beds?", options: [{ id: "north", label: "North" }, { id: "south", label: "South" }] } };
 
-    async function ask(id: string, kind: string, how: "withdraw" | "dismiss", when: "before" | "after") {
-      const [card] = await db.insert(issueThreadInteractions).values({
-        companyId, issueId, sourceRunId: id, createdByAgentId: agentId, sourceCommentId: pair[1], idempotencyKey: id,
-        kind, status: "pending", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [] },
-      }).returning();
-      const receipt = { operationId: "request_human_input", callId: "ask-bed", result: { interaction: { id: card!.id } } };
-      await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
-        startedAt: new Date(), finishedAt: new Date(),
-        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ semanticToolReceipts: { [id]: receipt } })}::jsonb`,
-        contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"conversationSessionGeneration":0}'::jsonb`,
-      }).where(eq(heartbeatRuns.id, id));
-      await db.insert(heartbeatRunEvents).values([
-        { companyId, runId: id, agentId, seq: 1, eventType: "turn.started", sourceEventId: id + ":1", payload: { prpEvent: { turnId: "turn-1" } } },
-        { companyId, runId: id, agentId, seq: 2, eventType: "item.started", sourceEventId: id + ":2",
-          payload: { prpEvent: { turnId: "turn-1", itemId: "ask-bed", payload: { kind: "dynamicToolCall" } } } },
-      ]);
-      const close = () => db.transaction(async tx => {
-        await tx.update(issueThreadInteractions).set(how === "withdraw"
-          ? { status: "withdrawn", resolvedByAgentId: agentId, resolvedByRunId: id, resolvedAt: new Date() }
-          : { dismissedAt: new Date(), dismissedByUserId: "person" }).where(eq(issueThreadInteractions.id, card!.id));
-        await restoreHeldOnClosedCards(tx, { companyId, cardId: card!.id });
+  /** BEANS and PEAS are in one turn, which still works: both opened it, or PEAS joined it. MINT (written between them) and ROSES wait. The turn puts up a
+   * card and ends without a word. Cards are made and closed by the real routes and services, never by their row: that row once had a state no server writes. */
+  async function oneTurn(shape: "both opened it" | "one joined it" = "both opened it") {
+    const both = shape === "both opened it", turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true, openingSorts: both ? "last" : "first" });
+    const { runId, companyId, agentId, issueId, names } = turn, pair = ["beans", "peas"].map(name => names.get(name)!), issue = { id: issueId, companyId, status: "in_progress" };
+    const leeks = names.get("leeks")!, cards = issueThreadInteractionService(db);
+    await db.delete(issueComments).where(eq(issueComments.id, leeks));
+    await db.delete(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), both ? undefined : eq(heartbeatRunEvents.seq, 12)));
+    await db.insert(companyMemberships).values({ companyId, principalId: "person", principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: "person" }).where(eq(companies.id, companyId));
+    // His one place is taken, so that no request starts a provider here.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    await turn.say("mint", 10, "deferred_issue_execution");
+    await db.update(heartbeatRuns).set({ status: "queued", finishedAt: null, resultJson: both ? {} : sql`${heartbeatRuns.resultJson} #- array['queuedSteeringAcknowledgements', ${leeks}::text]`,
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: pair[both ? 1 : 0], wakeCommentIds: both ? pair : [pair[0]], conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, runId));
+
+    const web = (actor: object) => {
+      const app = express();
+      app.use(express.json(), (req, _res, next) => { Object.assign(req, { actor: { companyIds: [companyId], companyId, ...actor } }); next(); });
+      app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${companyId}`))), errorHandler);
+      return request(app);
+    };
+    const person = () => web({ type: "board", userId: "person", source: "session", isInstanceAdmin: true }), path = `/api/issues/${issueId}`;
+    const begin = async (id: string) => {
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), nativeIssueId: issueId, runtimeMode: "native",
+        contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"conversationSessionGeneration":0}'::jsonb` }).where(eq(heartbeatRuns.id, id));
+      await db.update(issues).set({ executionRunId: id }).where(eq(issues.id, issueId));
+      await db.insert(heartbeatRunEvents).values({ companyId, runId: id, agentId, seq: 1, eventType: "turn.started", sourceEventId: id + ":1", payload: { prpEvent: { turnId: "turn-1" } } });
+    };
+    const end = async (id: string) => {
+      await db.transaction(async tx => {
+        const [ended] = await tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id)).returning();
+        await settleNativeTerminalWake(tx as unknown as typeof db, ended!);
       });
-      if (when === "before") await close();
-      await releaseUncoveredSteeredWakes(db, { companyId, runId: id });
-      if (when === "after") {
-        const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
-        expect(Object.keys(ended!.resultJson?.cardHolds ?? {}).sort()).toEqual([...pair].sort());
-        await close();
-      }
-      expect(await db.transaction(tx => restoreHeldOnClosedCards(tx, { companyId, cardId: card!.id }))).toEqual([]);
       await turn.release(db, id);
       await turn.pass(); await turn.pass();
-    }
-    async function nextOpening() {
-      const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
-      expect(next?.contextSnapshot?.wakeCommentIds).toEqual(pair);
-      return next!;
-    }
-    return { ...turn, pair, ask, nextOpening };
+    };
+    let asked = 0, revisionId: string | undefined;
+    const writePlan = async (body: string) => {
+      const saved = await person().put(`${path}/documents/plan`).send({ title: "Plan", format: "markdown", body, baseRevisionId: revisionId ?? null });
+      expect(saved.status, JSON.stringify(saved.body)).toBeLessThan(300);
+      return { type: "issue_document", issueId, key: "plan", revisionId: revisionId = saved.body.latestRevisionId as string };
+    };
+    const ask = async (id: string, kind: Kind, input: { policy?: string; payload?: object; addresseeAgentId?: string } = {}) => {
+      const key = `bed-${++asked}`, callId = `ask-${key}`;
+      const card = await cards.create(issue, { kind, idempotencyKey: key, sourceRunId: id, title: "Beds", continuationPolicy: input.policy ?? "wake_assignee", addresseeAgentId: input.addresseeAgentId,
+        sourceCommentId: kind === question ? pair[1] : null, payload: { ...payloads[kind], ...input.payload } } as never, { agentId, runId: id });
+      // The receipt and the event that the agent's card tool leaves on its run.
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('semanticToolReceipts', coalesce(${heartbeatRuns.resultJson}->'semanticToolReceipts', '{}'::jsonb)
+        || ${JSON.stringify({ [key]: { operationId: "request_human_input", callId, result: { interaction: { id: card.id } } } })}::jsonb)` }).where(eq(heartbeatRuns.id, id));
+      await db.insert(heartbeatRunEvents).values({ companyId, runId: id, agentId, seq: 20 + asked, eventType: "item.started", sourceEventId: `${id}:${20 + asked}`,
+        payload: { prpEvent: { turnId: "turn-1", itemId: callId, payload: { kind: "dynamicToolCall" } } } });
+      return { id: card.id, kind };
+    };
+    /** `by`: the turn that works just then, for what the agent does. */
+    const close = async (card: { id: string; kind: Kind }, how: Close, by: string) => {
+      const press = (button: string, body: object = {}) => person().post(`${path}/interactions/${card.id}/${button}`).send(body).expect(200);
+      if (how === "withdraw") await web({ type: "agent", agentId, runId: by, source: "agent_jwt" }).post(`${path}/interactions/${card.id}/withdraw`).send({}).expect(200);
+      else if (how === "the person withdraws") await press("withdraw");
+      else if (how === "a newer card") await ask(by, card.kind);
+      else if (how === "he writes on") {
+        const { body } = await person().post(`${path}/comments`).send({ body: "garlic", clientRequestId: randomUUID() }).expect(201);
+        names.set(body.id, "garlic"); names.set("garlic", body.id);
+      } else if (how === "the plan changes") await writePlan("South first.");
+      else if (how === "the other agent is deleted") await cards.cancelPendingForDeletedAddressee(companyId, (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id)))[0]!.addresseeAgentId!);
+      else await press(how, how === "respond" ? { answers: [{ questionId: "bed", optionIds: ["north"] }] } : how === "reject" ? { reason: "Not yet." } : how === "accept" && card.kind === choice ? { selectedOptionIds: ["north"] } : {});
+      if (!card.id) return;
+      const [closed] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+      expect(closed!.status !== "pending" || closed!.dismissedAt !== null, "the card is closed").toBe(true);
+      expect(await db.transaction(tx => restoreHeldOnClosedCards(tx, { companyId, cardId: card.id })), "once").toEqual([]);
+    };
+    const waiting = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"))).orderBy(asc(heartbeatRuns.createdAt)))[0];
+    /** The next turn begins; it must be the one with these messages. */
+    const next = async (...hears: string[]) => {
+      const run = await waiting();
+      expect((run?.contextSnapshot?.wakeCommentIds as string[] | undefined)?.map(id => names.get(id)), "the next turn").toEqual(hears);
+      await begin(run!.id);
+      return run!.id;
+    };
+    const holds = async (id: string) => Object.keys((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!.resultJson?.cardHolds ?? {}).map(held => names.get(held)).sort();
+    /** What is left, each turn in one word: its messages, the decision it brings, and what that carries. */
+    const rest = async () => (await turn.turns()).map(({ hears, decision, carries }) => [hears.join("+"), decision && `<${decision}>`, carries.length && `with ${carries.join("+")}`].filter(Boolean).join(" "));
+    await begin(runId);
+    /** This turn answers everything it began with. */
+    const answered = async (id: string) => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+      await turn.savesIn(id, (run!.contextSnapshot?.wakeCommentIds as string[]).map(message => names.get(message)!));
+      await turn.release(db, id); await turn.pass();
+    };
+    return { ...turn, pair, person, path, end, ask, close, next, holds, rest, answered, writePlan };
   }
 
-  for (const when of ["before", "after"] as const) {
-    for (const how of ["withdraw", "dismiss"] as const) {
-      it.each(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"])(
-        `%s: ${how} ${when} the hold returns both openings once, ahead of later text`, async kind => {
-          const turn = await openedTogether();
-          await turn.ask(turn.runId, kind, how, when);
-          expect(await turn.done()).toEqual(["beans", "peas", "mint", "roses"]);
-        }, 60_000);
-    }
+  // Every way a card can close, before its turn ends and while the next one (MINT's) works. The two come back once, together, at BEANS' place: never behind ROSES.
+  const before = ["beans+peas", "mint", "roses"], during = ["beans+peas", "roses"];
+  const closes: [Kind, Close, { policy?: string; before?: string[]; during?: string[]; joined?: { before?: string[]; during?: string[] } }?][] = [
+    [question, "dismiss"], [question, "skip"], [question, "withdraw"], [question, "the other agent is deleted"],
+    // The agent hears of it in a turn of its own if nothing of his came back just then. Otherwise his messages bring it.
+    [question, "cancel", { before: ["<cancelled>", ...before], during: ["beans+peas <cancelled>", "roses"] }],
+    [question, "the person withdraws", { before: ["<cancelled>", ...before], during: ["beans+peas <cancelled>", "roses"] }],
+    // An answer has a request of its own, which keeps its place. They go with it, or right behind it. The question was about PEAS: the answer's turn has those.
+    [question, "respond", { before: ["mint", "roses", "peas <answered>", "beans"], during: ["roses", "<answered> with beans"],
+      joined: { before: ["<answered>", "beans", "mint", "roses"], during: ["<answered> with beans", "roses"] } }],
+    [yesOrNo, "dismiss"], [yesOrNo, "skip"], [yesOrNo, "withdraw"], [yesOrNo, "the other agent is deleted"], [yesOrNo, "the plan changes"],
+    [yesOrNo, "the person withdraws", { before: ["<cancelled>", ...before], during: ["beans+peas <cancelled>", "roses"] }],
+    [yesOrNo, "accept", { before: ["<accepted>", ...before], during: ["<accepted>", ...during] }],
+    [yesOrNo, "reject", { before: ["<rejected>", ...before], during: ["<rejected>", ...during] }],
+    [yesOrNo, "reject", { policy: "wake_assignee_on_accept" }],
+    // The turn's own newer card holds them. That of the next turn is about something else.
+    [yesOrNo, "a newer card", { before: ["mint", "roses"] }],
+    [yesOrNo, "he writes on", { before: [...before, "garlic"], during: [...during, "garlic"] }],
+    [choice, "dismiss"], [choice, "skip"], [choice, "withdraw"],
+    [choice, "accept", { before: ["<accepted>", ...before], during: ["<accepted>", ...during] }],
+  ];
+  for (const shape of ["both opened it", "one joined it"] as const) for (const [kind, how, { policy, joined, ...own } = {}] of closes) for (const when of ["before", "during"] as const)
+    it(`the card of a turn with two messages (${shape}) is closed ${when === "before" ? "before its end" : "during the next turn"}: ${kind}, ${how}${policy ? ", " + policy : ""}`, async () => {
+      const turn = await oneTurn(shape), { runId, companyId } = turn;
+      const other = how === "the other agent is deleted" ? (await db.insert(agents).values({ companyId, name: "Neighbour", status: "idle", adapterType: "process" }).returning())[0]!.id : undefined;
+      const card = await turn.ask(runId, kind, { policy, addresseeAgentId: other, payload: how === "he writes on" ? { supersedeOnUserComment: true }
+        : how === "the plan changes" ? { target: await turn.writePlan("North first.") } : undefined });
+      if (when === "before") await turn.close(card, how, runId);
+      await turn.end(runId);
+      if (when === "during") {
+        expect(await turn.holds(runId), "the card holds both while it waits").toEqual(["beans", "peas"]);
+        const mint = await turn.next("mint");
+        await turn.close(card, how, mint);
+        await turn.answered(mint);
+      }
+      expect(await turn.rest()).toEqual((shape === "one joined it" ? joined : undefined)?.[when] ?? own[when] ?? { before, during }[when]);
+    }, 60_000);
 
-    for (const again of ["before", "after"] as const) {
-      it(`withdraw ${when} the hold, then ${again} the next hold: no third attempt without the person`, async () => {
-        const turn = await openedTogether();
-        await turn.ask(turn.runId, "ask_user_questions", "withdraw", when);
-        const next = await turn.nextOpening();
-        await turn.ask(next.id, "ask_user_questions", "withdraw", again);
-        expect(await turn.done()).toEqual(["mint", "roses"]);
-      }, 60_000);
-    }
-    it(`a fresh opening merged after a withdrawal still comes back when withdrawn ${when} the hold`, async () => {
-      const turn = await openedTogether();
-      await turn.ask(turn.runId, "ask_user_questions", "withdraw", "after");
-      const next = await turn.nextOpening();
-      await turn.say("garlic", 60);
-      const fresh = turn.names.get("garlic")!;
-      await db.update(heartbeatRuns).set({ contextSnapshot: {
-        ...next.contextSnapshot, wakeCommentId: fresh, wakeCommentIds: [...turn.pair, fresh],
-      } }).where(eq(heartbeatRuns.id, next.id));
-      turn.pair.push(fresh);
-      await turn.ask(next.id, "request_confirmation", "withdraw", when);
-      expect(await turn.done()).toEqual(["beans", "peas", "garlic", "mint", "roses"]);
-    }, 60_000);
-    it(`a person dismissing the second card ${when} the hold can still bring the pair back`, async () => {
-      const turn = await openedTogether();
-      await turn.ask(turn.runId, "request_confirmation", "withdraw", "after");
-      const next = await turn.nextOpening();
-      await turn.ask(next.id, "ask_user_questions", "dismiss", when);
-      expect(await turn.done()).toEqual(["beans", "peas", "mint", "roses"]);
-    }, 60_000);
+  it("he answers while the turn works and writes on: what the answer doesn't settle comes right behind it, not behind his later text", async () => {
+    const turn = await oneTurn(), card = await turn.ask(turn.runId, question);
+    await turn.close(card, "respond", turn.runId);
+    await turn.close({ id: "", kind: question }, "he writes on", turn.runId);
+    await turn.end(turn.runId);
+    expect(await turn.rest()).toEqual(["mint", "roses", "peas <answered>", "beans", "garlic"]);
+  }, 60_000);
+
+  type Turn = Awaited<ReturnType<typeof oneTurn>>;
+  /** A turn puts up a card and ends without a word. The card is closed before that end, or while the turn of `meanwhile` works. */
+  async function asksInVain(turn: Turn, id: string, how: Close, meanwhile?: string, kind: Kind = question) {
+    const card = await turn.ask(id, kind);
+    if (!meanwhile) await turn.close(card, how, id);
+    await turn.end(id);
+    if (!meanwhile) return;
+    const other = await turn.next(meanwhile);
+    await turn.close(card, how, other);
+    await turn.answered(other);
   }
+
+  // The brake: the agent takes its card back again and again. Nobody does anything, so the two come back once.
+  for (const shape of ["both opened it", "one joined it"] as const) for (const first of [undefined, "mint"]) for (const again of [false, true])
+    it(`the agent takes back its card twice (${shape}), ${first ? "during the next turn" : "before the end"}, then ${again ? "during the next turn" : "before the end"}: one return`, async () => {
+      const turn = await oneTurn(shape), waits = ["mint", "roses"].filter(name => name !== first);
+      await asksInVain(turn, turn.runId, "withdraw", first);
+      await asksInVain(turn, await turn.next("beans", "peas"), "withdraw", again ? waits.shift() : undefined);
+      expect(await turn.rest()).toEqual(waits);
+    }, 60_000);
+
+  it("the agent puts a newer card in the place of each one: one return", async () => {
+    const turn = await oneTurn();
+    await asksInVain(turn, turn.runId, "a newer card", "mint", yesOrNo);
+    await asksInVain(turn, await turn.next("beans", "peas"), "a newer card", "roses", yesOrNo);
+    expect(await turn.rest()).toEqual([]);
+  }, 60_000);
+
+  // What he does after the return counts: then they come back once more, and no oftener.
+  const acts: Record<string, (turn: Turn) => Promise<unknown>> = {
+    "rewrites one while it waits": async ({ person, path, names }) => {
+      const { body: queue } = await person().get(`${path}/queued-comments`).expect(200);
+      await person().patch(`${path}/queued-comments/${names.get("beans")}`).send({ queueId: queue.queueId, revision: queue.revision, body: "beans, the tall ones" }).expect(200);
+    },
+    "writes another": turn => turn.close({ id: "", kind: question }, "he writes on", ""),
+  };
+  for (const [what, act] of Object.entries(acts)) for (const again of [undefined, "mint"])
+    it(`the agent takes back its card, the person ${what}, and it takes back the next one ${again ? "during the next turn" : "before the end"}: one more return`, async () => {
+      const turn = await oneTurn();
+      await asksInVain(turn, turn.runId, "withdraw");
+      await act(turn);
+      await asksInVain(turn, await turn.next("beans", "peas"), "withdraw", again);
+      await asksInVain(turn, await turn.next("beans", "peas"), "withdraw");
+      expect(await turn.rest()).toEqual([...(again ? [] : ["mint"]), "roses", ...(what === "writes another" ? ["garlic"] : [])]);
+    }, 60_000);
+
+  for (const meanwhile of [undefined, "mint"]) it(`the person puts away the card after one that the agent took back ${meanwhile ? "during the next turn" : "before the end"}: they come back, and the brake starts anew`, async () => {
+    const turn = await oneTurn();
+    await asksInVain(turn, turn.runId, "withdraw");
+    await asksInVain(turn, await turn.next("beans", "peas"), "skip", meanwhile);
+    await asksInVain(turn, await turn.next("beans", "peas"), "withdraw");
+    await asksInVain(turn, await turn.next("beans", "peas"), "withdraw");
+    expect(await turn.rest()).toEqual(meanwhile ? ["roses"] : ["mint", "roses"]);
+  }, 60_000);
+
+  for (const meanwhile of [undefined, "mint"]) it(`a message that went with the returned ones has its own first return, when the card is taken back ${meanwhile ? "during the next turn" : "before the end"}`, async () => {
+    const turn = await oneTurn();
+    await asksInVain(turn, turn.runId, "withdraw");
+    const id = await turn.next("beans", "peas");
+    await turn.say("garlic", 60);
+    const fresh = turn.names.get("garlic")!;
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentId: fresh, wakeCommentIds: [...turn.pair, fresh] })}::jsonb` }).where(eq(heartbeatRuns.id, id));
+    await asksInVain(turn, id, "withdraw", meanwhile, yesOrNo);
+    expect(await turn.rest()).toEqual(["beans+peas+garlic", ...(meanwhile ? [] : ["mint"]), "roses"]);
+  }, 60_000);
+
+  it("a chat can't be closed as a task can: the card goes on holding both", async () => {
+    const turn = await oneTurn(), card = await turn.ask(turn.runId, question);
+    await turn.end(turn.runId);
+    for (const status of ["done", "cancelled"]) await turn.person().patch(turn.path).send({ status }).expect(422);
+    const mint = await turn.next("mint");
+    await turn.close(card, "skip", mint);
+    await turn.answered(mint);
+    expect(await turn.rest()).toEqual(["beans+peas", "roses"]);
+  }, 60_000);
 
   for (const timing of ["early", "late", "accepted then late", "late with Stop"]) {
     it("the carried opening at cancellation, start through the event port: " + timing, async () => {

@@ -42,7 +42,12 @@ function gate<T>() {
 
 describe("next chat turn after an interrupted reply", () => {
   const fixture = nativeRestartFixture();
-  afterEach(async () => { for (const close of closers.splice(0)) await close(); });
+  const open: (() => Promise<void>)[] = [];
+  afterEach(async () => {
+    // A case that failed half-way leaves its turn open, and the cases after it would hang on that.
+    for (const finish of open.splice(0)) await finish();
+    for (const close of closers.splice(0)) await close();
+  });
 
   async function chat(provider: "codex" | "pi_rpc" = "codex") {
     const db = createDb(fixture.current.temporary.connectionString);
@@ -249,6 +254,9 @@ describe("next chat turn after an interrupted reply", () => {
       console.log("turns", JSON.stringify(await state()));
       return (await runs()).filter(r => turns.some(t => t.id === r.id)).map(opening);
     };
+    open.push(async () => {
+      for (const until = Date.now() + 20_000; Date.now() < until && !heartbeat.getTaskDrainStatus().quiescent; await new Promise(done => setTimeout(done, 50))) for (const turn of turns) turn.finish("silent");
+    });
     await send("ALPHA");
     return { turn, join, runs, state, web, route, db, heartbeat, drain, issueId, companyId, agentId, userId, labels,
       backend, deliver, turns, interrupting, hasEnded };
@@ -377,7 +385,9 @@ describe("next chat turn after an interrupted reply", () => {
     await f.web().post(f.route + "/interactions/" + yes + "/accept").send({}).expect(200);
     await f.join(1, "BETA");
     (await f.turn(1)).finish("break");
-    const own = await f.turn(2);
+    // He wrote LIME before he answered: it comes back in front of the answer, with BETA. Their reply alone must not retire the retry, as the answer's turn still has to come.
+    (await f.turn(2)).finish("reply");
+    const own = await f.turn(3);
     expect((await f.runs()).find(r => r.id === own.id)?.contextSnapshot?.interactionId).toBe(question);
     await f.web(own.id).get(f.route + "/interactions").expect(200);
     await expect.poll(async () => (await f.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -385,7 +395,8 @@ describe("next chat turn after an interrupted reply", () => {
       sql`${heartbeatRunEvents.payload}->>'interactionId' = ${yes}`))).length, deadline).toBeGreaterThan(0);
     own.finish("thanks");
     const starts = await f.drain();
-    expect(starts.slice(3)).toEqual([["LIME", "BETA"], ["AUTO"]]);
+    expect(starts[2]).toEqual(["LIME", "BETA"]);
+    expect(starts.slice(4), "the retry stays for the accepted work").toEqual([["AUTO"]]);
   }, 90_000);
 
   it("does not start anything else after Stop", async () => {
@@ -621,6 +632,25 @@ describe("next chat turn after an interrupted reply", () => {
         expect(later.sort()).toEqual(expected.sort());
       }, 150_000);
     }
+  }
+
+  // ALPHA and BETA opened the turn together, NOVA waits behind it. The turn asks and ends without a word, and its question is closed by the real route.
+  for (const auto of [false, true]) for (const when of ["before its end", "while the next turn works"]) for (const how of ["withdraw", "skip"]) {
+    it(`both openings come back once, in front of NOVA unless she works already: ${how} ${when}, original retry ${auto ? "waiting" : "withdrawn"}`, async () => {
+      const f = await broken();
+      if (!auto) await withdrawRetry(f);
+      const turn = await f.turn(1), early = when === "before its end";
+      const id = await ask(f);
+      const nova = await f.web().post(f.route + "/comments").send({ body: "NOVA", clientRequestId: randomUUID(), chatDelivery: { mode: "queue", runId: turn.id } }).expect(201);
+      f.labels.set(nova.body.id, "NOVA");
+      const close = (by: string) => f.web(how === "withdraw" ? by : undefined).post(f.route + "/interactions/" + id + "/" + how).send({}).expect(200);
+      if (early) await close(turn.id);
+      turn.finish("silent");
+      if (!early) await close((await f.turn(2)).id);
+      const later = (await f.drain()).slice(2).filter(opening => opening[0] !== "AUTO");
+      // A retry that waits is the next turn itself.
+      expect(later).toEqual(early || auto ? [["ALPHA", "BETA"], ["NOVA"]] : [["NOVA"], ["ALPHA", "BETA"]]);
+    }, 90_000);
   }
 
   // ALPHA opens and BETA joins; the agent asks, and the person answers. Nobody writes while the answer's turn works, and it ends without a reply.

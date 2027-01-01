@@ -262,7 +262,6 @@ const support = await getEmbeddedPostgresTestSupport();
       if (!wake) throw new Error("missing promoted wake");
       presented.push(...wake.commentIds);
       openingBodies.push(...wake.comments.filter(c => c.id === alphaId).map(c => c.body));
-      if (turn === 1 && (reply === "edit after answer" || reply === "unchanged save")) await edit();
       if (question) {
         answers++;
         if (reply === "edit during answer") await reviseOpening(f);
@@ -286,6 +285,8 @@ const support = await getEmbeddedPostgresTestSupport();
           await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: saved!.id, sourceEventId } } })
             .where(and(inChat, eq(heartbeatRuns.id, run.id)));
         }
+        // ALPHA is next, at its own place. He changes it once the answer is there.
+        if (reply === "edit after answer" || reply === "unchanged save") await edit();
       }
       const status = !question ? "succeeded" : reply === "stopped" ? "cancelled" : ["failed", "refused"].includes(reply) ? "failed" : "succeeded";
       await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(and(inChat, eq(heartbeatRuns.id, run.id)));
