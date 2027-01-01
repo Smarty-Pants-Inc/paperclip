@@ -143,25 +143,51 @@ test("a character pack's stills, live player and look control behave on the agen
       await page.setViewportSize(DESKTOP);
     });
 
+    await test.step("a download that stalls does not keep what stands below out of reach", async () => {
+      for (const size of [DESKTOP, PHONE]) {
+        await page.setViewportSize(size);
+        let release!: () => void;
+        const held = new Promise<void>((done) => { release = done; });
+        await context.route(PACK_FILE, async (route) => { await held; await route.continue(); });
+        await page.goto(identity(packed));
+        await expect(below).toBeAttached({ timeout: 60_000 });
+        await expect.soft(below, "shown while the pack's file is still out").toBeVisible({ timeout: 15_000 });
+        await below.focus();
+        await expect.soft(below, "and the keyboard reaches it").toBeFocused();
+        await expect(control).toHaveCount(0);
+        release();
+        await expect(control).toBeVisible();
+        await context.unroute(PACK_FILE);
+      }
+      await page.setViewportSize(DESKTOP);
+    });
+
     await test.step("an open page changes its live player with the agent's character set", async () => {
       const face = page.locator(".agent-header-character canvas[data-made-up-face]");
-      await page.goto(identity(packed));
-      await expect(face).toBeAttached({ timeout: 60_000 });
-      await call("PATCH", `agents/${packed.id}`, { appearance: look("cap-v1") });
-      await expect(page.locator(".agent-header-character img").first()).toHaveAttribute("src", /\/cap-v1\//);
-      await expect.soft(face, "the pack's live face is gone from an agent on cap-v1").toHaveCount(0);
-      await call("PATCH", `agents/${packed.id}`, { appearance: look(SET) });
-      await expect(page.locator(".agent-header-character img").first()).toHaveAttribute("src", new RegExp(`/${SET}/`));
-      await expect.soft(face, "and back again").toHaveCount(1);
+      for (const size of [DESKTOP, PHONE]) {
+        await page.setViewportSize(size);
+        await page.goto(identity(packed));
+        await expect(face).toBeAttached({ timeout: 60_000 });
+        await call("PATCH", `agents/${packed.id}`, { appearance: look("cap-v1") });
+        await expect(page.locator(".agent-header-character img").first()).toHaveAttribute("src", /\/cap-v1\//);
+        await expect.soft(face, "the pack's live face is gone from an agent on cap-v1").toHaveCount(0);
+        await call("PATCH", `agents/${packed.id}`, { appearance: look(SET) });
+        await expect(page.locator(".agent-header-character img").first()).toHaveAttribute("src", new RegExp(`/${SET}/`));
+        await expect.soft(face, "and back again").toHaveCount(1);
+      }
+      await page.setViewportSize(DESKTOP);
     });
 
     await test.step("the new look mirrors Paperclip's own portrait and not a pack's still", async () => {
       await context.addInitScript(() => localStorage.setItem("paperclip.legacy-ui", "false"));
-      await page.goto(`${board}/${company.issuePrefix}/agents/all`);
-      const still = (version: string) => page.getByRole("main").locator(`img[src*="/api/agent-avatars/${version}/"]`).first();
-      await expect(still("cap-v1")).toHaveCSS("transform", "matrix(-1, 0, 0, 1, 0, 0)");
-      await expect.soft(still(SET), "the pack's still is not mirrored").toHaveCSS("transform", "none");
-      await testInfo.attach("new-look-list", { body: await page.screenshot(), contentType: "image/png" });
+      for (const [size, name] of [[DESKTOP, "desktop"], [PHONE, "phone"]] as const) {
+        await page.setViewportSize(size);
+        await page.goto(`${board}/${company.issuePrefix}/agents/all`);
+        const still = (version: string) => page.getByRole("main").locator(`img[src*="/api/agent-avatars/${version}/"]`).first();
+        await expect(still("cap-v1")).toHaveCSS("transform", "matrix(-1, 0, 0, 1, 0, 0)");
+        await expect.soft(still(SET), "the pack's still is not mirrored").toHaveCSS("transform", "none");
+        await testInfo.attach(`new-look-list-${name}`, { body: await page.screenshot(), contentType: "image/png" });
+      }
     });
   } finally {
     await context.close();
