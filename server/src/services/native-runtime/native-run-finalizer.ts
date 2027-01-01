@@ -46,6 +46,7 @@ import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
+import { answersOnTheWay } from "../answers-not-brought.fork.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
@@ -2285,6 +2286,9 @@ export async function finalizeNativeRun(input: {
       boardResponseWaitAuthorized: boardResponseWait !== null,
       boardResponseWaitOrigin: boardResponseWaitOrigin !== null,
       isConversation: isConversation(authoritativeIssue),
+      answerOnTheWay: assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "response_wake"
+        && !isConversation(authoritativeIssue)
+        && Boolean(await answersOnTheWay(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId })),
       hasActivePauseHold: pauseHold !== null,
       contextCompactionRun: isContextCompactionRun(run.contextSnapshot),
       reviewOwnerUserId: authoritativeIssue.responsibleUserId,

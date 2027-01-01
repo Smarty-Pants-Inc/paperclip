@@ -47,9 +47,13 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
  * Ours: said to a turn that starts while a person's answer to a card waits behind it for a turn of its own. Without it the agent only knows that it has
  * asked, and can write that nobody has answered. The answer itself stays with its own turn, so it is told once.
  * Not one that a Stop holds: it gets no turn of its own. It comes with its author's next message, and until then the agent isn't told of it.
+ * On a task it also says how to end: if the turn has seen the answer and still sets the task to done, the answer's own turn is dropped and its work is never done.
+ * While such an answer waits, a turn that ends as waiting for it is accepted as a wait, whatever it lists as left (native-completion-feedback.ts, status-arbiter.ts).
+ * A chat is never done, and a chat turn that ends as a wait can stay without a reply, so a chat is not told that.
  */
 export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string }): Promise<string | null> {
-  const cards = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions).where(and(
+  const cards = await db.select({ title: issueThreadInteractions.title, chat: isNotNull(issues.conversationAgentId) }).from(issueThreadInteractions)
+    .innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId)).where(and(
     eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.createdByAgentId, input.agentId),
     isNotNull(issueThreadInteractions.resolvedByUserId), inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]),
     sql`exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
@@ -59,5 +63,6 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
   if (!cards.length) return null;
   const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
   return `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
-    + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
+    + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn."
+    + (cards[0]!.chat ? "" : " Don't set the task to done before that turn. End this one as `yielded` with `response_wake`, report your own part as finished, and don't list the answer's work as remaining: it has its own turn.");
 }
