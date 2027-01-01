@@ -5,7 +5,8 @@
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
 import { nativeRunFinalizations } from "@paperclipai/db";
-import { realProcessIt, waitForCondition } from "./helpers/native-restart.js";
+import { realProcessIt as processIt, waitForCondition } from "./helpers/native-restart.js";
+import { inParts } from "./helpers/test-parts.fork.js";
 import { restartedServer, type Provider, type RestartedServer } from "./helpers/restarted-server.fork.js";
 
 /** Hang guard, far above a normal case. */
@@ -13,6 +14,7 @@ const CASE_MS = 480_000;
 type Task = Awaited<ReturnType<RestartedServer["task"]>>;
 
 describe("the next message after a server restart, one turn at a time", () => {
+  const realProcessIt = inParts(processIt, 5);
   let server: RestartedServer;
   beforeAll(async () => { server = await restartedServer("per-turn-restart"); }, 300_000);
   afterAll(async () => { await server?.close(); }, 120_000);

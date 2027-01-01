@@ -15,6 +15,7 @@ import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-contex
 import { readSystemRecovery } from "../system-recovery-state.js";
 import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
@@ -25,7 +26,7 @@ import { registerDbPluginWorkerManager } from "../plugin-worker-registry.js";
 describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 11);
 
   const repeats = ["same owner", "another owner", "another server"] as const;
   type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
