@@ -1,6 +1,6 @@
 // The window for a new task, from everywhere.
 import { expect } from 'e2e';
-import { button, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { LOOKS, button, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = { open: /^New [Tt]ask$/, window: 'New task', key: 'c', create: 'Create task', words: 'editable markdown', assignee: 'Select assignee', project: /Project|Onboarding/, nobody: 'No assignee' };
 const COVERS = ['components/NewIssueDialog.tsx'];
@@ -57,7 +57,7 @@ const withFile: Steps = async (x) => {
   });
   await x.step('made', async () => { await button(form(x), NAME.create).click(); await closed(x); await expect.poll(async () => { const t = await made(x); return t ? (await x.stored(`/api/issues/${t.id}/attachments`)).map((a: any) => a.originalFilename ?? a.filename) : []; }).toEqual(['badges.pdf']); });
 };
-const beta = async ({ maker, world }: Make) => ({ beta: await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }) });
+const beta = async ({ maker, world }: Make) => ({ beta: await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }) });
 
 export default [
   { name: 'new task: the same window from everywhere', covers: [...COVERS, 'components/Layout.tsx'], roles: { owner: everywhere, operator: everywhere, viewer: everywhere } },

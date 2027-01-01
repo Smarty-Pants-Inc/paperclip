@@ -42,6 +42,8 @@ export interface X extends World, Stage {
 export type Steps = (x: X) => Promise<void>;
 export type PaperclipFlow = Flow<X>;
 export const visible = { visible: true };
+// On a phone the bar at the bottom gives way when the page moves down: after a click further down it's chance whether it's there.
+export const BAR = 'nav[aria-label="Mobile navigation"]';
 export const button = (on: { getByRole: Locator['getByRole'] }, name: string | RegExp) => on.getByRole('button', { name, exact: typeof name === 'string', ...visible });
 export const dialog = (x: X) => x.screen.getByRole('dialog', visible).first();
 // Where a role may not do something, the person reads why.
@@ -214,7 +216,7 @@ export async function connectApp(by: Api, companyId: string, how: { askFirst?: s
 
 // ---- two made-up plug-ins for the whole server: one with a page and settings, one with nothing to set
 export const PLUGINS = { leaflets: 'fast-flows.leaflets', plain: 'fast-flows.plain' };
-const install = (admin: Api) => Promise.all(Object.keys(PLUGINS).map((name) => admin.post('/api/plugins/install', { packageName: path.join(import.meta.dirname, 'plugins', name), isLocalPath: true })));
+const install = async (admin: Api) => { for (const name of Object.keys(PLUGINS)) await admin.post('/api/plugins/install', { packageName: path.join(import.meta.dirname, 'plugins', name), isLocalPath: true }); };
 export const pluginId = async (admin: Api, key: string): Promise<string> => (await admin.get('/api/plugins')).find((p: any) => p.pluginKey === key).id;
 
 // ---- the server
@@ -292,8 +294,6 @@ const pause = (ms: number) => new Promise((go) => setTimeout(go, ms));
 // ---- people and companies
 export const PASSWORD = 'only-for-this-run-1';
 const MEMBER: Record<string, string> = { administrator: 'owner', owner: 'owner', operator: 'operator', viewer: 'viewer' };
-// No Z: flows search for "zzz" where nothing is to be found, and the search also takes names that are only like it.
-const abc = 'BCDEFGHIJKLMNOPQRSTUVWXY', letters = (i: number) => [0, 1, 2].map((k) => abc[Math.floor(i / abc.length ** k) % abc.length]).join('');
 const sideBySide = async <T>(list: T[], n: number, does: (item: T) => Promise<unknown>) => { let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < list.length) await does(list[i++]); })); };
 const email = (person: string) => `${person}@example.test`;
 
@@ -316,12 +316,15 @@ async function administrator(state: string): Promise<Api> {
   return api;
 }
 
+// An agent without this gets a colour by chance.
+export const LOOKS = { schemaVersion: 1, characterVersion: 'cap-v1', paletteId: 'lime-lagoon' };
 // The first agent belongs to whoever hires it, and nobody else may give it work: in an owner's company the owner makes it.
 async function fill(by: Api, w: World) {
   const c = w.company, X = c.issuePrefix;
-  [w.agent, w.project] = await Promise.all([
-    by.post(`/api/companies/${c.id}/agents`, { name: `Alpha ${X}`, appearance: { schemaVersion: 1, characterVersion: 'cap-v1', paletteId: 'lime-lagoon' }, adapterType: 'process', adapterConfig: { command: process.execPath, args: [path.join(root, 'tests/e2e/fixtures/agent-chat.mjs')], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }),
-    by.post(`/api/companies/${c.id}/projects`, { name: `Onboarding ${X}` })]);
+  // one after the other: the company's history shows them in the order they were made
+  w.agent = await by.post(`/api/companies/${c.id}/agents`, { name: `Alpha ${X}`, appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: [path.join(root, 'tests/e2e/fixtures/agent-chat.mjs')], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+  await ready(by, w.agent);
+  w.project = await by.post(`/api/companies/${c.id}/projects`, { name: `Onboarding ${X}` });
   w.task = await by.post(`/api/companies/${c.id}/issues`, { title: `Review the welcome email ${X}`, projectId: w.project.id, status: 'todo' });
   w.other = await by.post(`/api/companies/${c.id}/issues`, { title: `Call the printer ${X}`, status: 'todo' });
 }
@@ -340,33 +343,36 @@ async function setUp(state: string) {
   }
 }
 
-async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>, taken: number): Promise<Made<World>> {
+// What an invitation for each role gives: one real one for each, in a company of its own. Everybody else gets the same by the
+// administrator's own route, because the server takes only a few invitations in a short time.
+async function invitations(admin: Api, letters: string): Promise<Record<string, any[]>> {
+  const rights: Record<string, any[]> = {}, w = { company: await admin.post('/api/companies', { name: 'QQQ invitations' }) } as World;
+  for (const role of new Set(Object.values(MEMBER))) {
+    const who = `${role}-invited-${letters.toLowerCase()}`, guest = await signUp(who), made = await admin.post(`/api/companies/${w.company.id}/invites`, { allowedJoinTypes: 'human', humanRole: role });
+    await guest.post(`/api/invites/${made.token ?? new URL(made.inviteUrl ?? made.url, base).pathname.split('/').at(-1)}/accept`, { requestType: 'human' });
+    rights[role] = ((await memberOf(admin, w, who)).grants ?? []).map((g: any) => ({ permissionKey: g.permissionKey, scope: g.scope ?? null }));
+  }
+  return rights;
+}
+
+async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>): Promise<Made<World>> {
   const admin = await signBackIn('admin'), people: Record<string, Api> = {};
   const worlds: Record<string, World> = {};
+  const rights = await invitations(admin, jobs[0].letters);
   // Companies one after another, so that every list of them has the same order in each run; what is in them side by side.
   const signing = sideBySide([...new Set(jobs.map((j) => j.person))], 4, async (p) => { people[p] = await signUp(p); });
   signing.catch(() => {});
   let turn: Promise<unknown> = Promise.resolve();
-  await sideBySide(jobs.map((j, i) => ({ j, i })), 6, async ({ j, i }) => {
-    const c = await (turn = turn.then(() => admin.post('/api/companies', { name: `${letters(taken + i + 700)} ${j.role} ${j.size}` }))) as World['company'];
+  await sideBySide(jobs, 6, async (j) => {
+    const c = await (turn = turn.then(() => admin.post('/api/companies', { name: `${j.letters} ${j.role} ${j.size}` }))) as World['company'];
     const w = worlds[j.id] = { role: j.role, size: j.size, company: { id: c.id, name: c.name, issuePrefix: c.issuePrefix }, extra: {} } as World;
     if (MEMBER[j.role] !== 'owner') await fill(admin, w);
   });
   await signing;
-  // One real invitation for each role shows which rights it comes with; everybody else gets the same by the administrator's own
-  // route, because the server takes only a few invitations in a short time.
-  const rights = new Map<string, Promise<any[]>>(), invited = new Set<string>();
-  const invite = async (person: string, w: World) => {
-    invited.add(person);
-    const made = await admin.post(`/api/companies/${w.company.id}/invites`, { allowedJoinTypes: 'human', humanRole: MEMBER[w.role] });
-    await people[person].post(`/api/invites/${made.token ?? new URL(made.inviteUrl ?? made.url, base).pathname.split('/').at(-1)}/accept`, { requestType: 'human' });
-    return ((await memberOf(admin, w, person)).grants ?? []).map((g: any) => ({ permissionKey: g.permissionKey, scope: g.scope ?? null }));
-  };
   await sideBySide(Object.entries(people), 6, async ([person, api]) => {
     const mine = jobs.filter((j) => j.person === person).map((j) => worlds[j.id]), role = MEMBER[mine[0].role];
-    if (!rights.has(role)) rights.set(role, invite(person, mine[0]));
-    const grants = await rights.get(role)!, id = (await api.get('/api/auth/get-session')).user.id;
-    if (mine.length > 1 || !invited.has(person)) await admin.put(`/api/admin/users/${id}/company-access`, { companyIds: mine.map((w) => w.company.id) });
+    const grants = rights[role], id = (await api.get('/api/auth/get-session')).user.id;
+    await admin.put(`/api/admin/users/${id}/company-access`, { companyIds: mine.map((w) => w.company.id) });
     for (const w of mine) {
       const m = await memberOf(admin, w, person), same = (a: any[]) => JSON.stringify(a.map((g) => g.permissionKey).sort());
       w.me = { id, name: m.user.name, email: m.user.email };
@@ -415,9 +421,33 @@ const otherLook = () => new Promise<null>((done) => {
 export const product: Product<World, X> = {
   root, base, start, make,
   sizes: { computer: { width: 1280, height: 800 }, phone: { width: 390, height: 844 } },
-  rest: { main: 'main', loading: '\\bLoading\\b', placeholders: '[data-slot=skeleton],.animate-pulse,[aria-busy=true]', menu: 'nav:not([aria-label=breadcrumb]) a[href]', window: '[role=dialog],[role=alertdialog],[role=menu]', closeNote: 'button[aria-label="Dismiss notification"]', bare: `^${ASSISTANT}/|^${base}/(auth|cli-auth|mcp-connect|mcp-device|assistant-connections|chat-identity|board-claim)\\b` },
+  rest: { main: 'main', loading: '\\bLoading\\b', placeholders: '.paperclip-loading,[data-slot=avatar]:empty,[data-slot=skeleton],.animate-pulse,[aria-busy=true]', menu: 'nav:not([aria-label=breadcrumb]) a[href]', window: '[role=dialog],[role=alertdialog],[role=menu]', closeNote: 'button[aria-label="Dismiss notification"]', bare: `^${ASSISTANT}/|^${base}/(auth|cli-auth|mcp-connect|mcp-device|assistant-connections|chat-identity|board-claim)\\b` },
   arrived: (w, to) => [switched, to.startsWith(`/${w.company.issuePrefix}/`) ? w.company.issuePrefix : ''],
   other: otherLook,
+  passing: 'aside:has(button[aria-label="Dismiss notification"])',
+  moving: [
+    ['[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'abcdefab-abcd-4bcd-8bcd-abcdefabcdef'],
+    ['(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])', 'abcdefabcdefabcdefabcdefabcdefab'],
+    ['\\b(?=[a-f]*\\d)[0-9a-f]{8}\\b', '1a2b3c4d'],
+    // a code to compare, and the port a service got
+    ['\\b[A-Z0-9]{4}-[A-Z0-9]{4}\\b', 'ABCD-1234'],
+    ['\\b[3-6]\\d{4}\\b', '40000'],
+    // the number of a process, which stands alone
+    ['^\\d{3,7}$', '2000'],
+    // how far the start of a run has come
+    ['^(?:Getting ready|Waking up|Preparing workspace|Restoring session|Connecting tools|Starting agent|Resuming session)$', 'Getting ready'],
+    // Dec 31, 2026 | Thursday, December 31 | 12/31/2026 | 12/31 | 2026-12-31
+    ['\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \\d{1,2}(?:, \\d{4})?\\b', 'Jan 5'],
+    ['\\b\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\b|\\b20\\d\\d-\\d\\d-\\d\\d(?:T[\\d:.]+Z)?', '1/5'],
+    ['\\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\\b', 'Monday'],
+    ['\\b\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s?[AP]M)?\\b', '9:30 AM'],
+    // 3m ago | 2 minutes ago | Just now, and 3m alone
+    ['\\b(?:\\d+ ?(?:s|m|h|d|sec|min|second|minute|hour|day)s? ago|[Jj]ust now)\\b|^(?:\\d+ ?[smhd]|now)$', 'just now'],
+    // a field that saves itself says so for a moment
+    ['^(?:Saved|Idle)$', 'Saved'],
+    // how long something took: 850ms | 1.2s | 1m 4s
+    ['\\b(?:\\d+m )?\\d+(?:\\.\\d+)? ?(?:ms|s|sec|seconds?)\\b', '1s'],
+  ],
   stage: (made, world, kit) => {
     const main = kit.screen.getByRole('main'), admin = new Api(made.people.admin), prefix = world.company.issuePrefix;
     return { ...world, ...kit, prefix, main, admin, go: (to) => kit.go(`/${prefix}${to}`), out: kit.go, see: (text) => expect(main.getByText(text, visible).first()).toBeVisible(), stored: (to) => admin.get(to), mine: (to) => new Api(made.people[kit.person]).get(to), tries: async (method, to, data) => (await new Api(made.people[kit.person]).send(method, to, data)).status };
