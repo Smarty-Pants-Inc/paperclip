@@ -337,6 +337,30 @@ describe("next chat turn after an interrupted reply", () => {
     expect(f.turns.slice(1).filter(t => answered.has(t.id)).length).toBeGreaterThanOrEqual(2);
   }, 60_000);
 
+  it("keeps the retry when a turn in between read the accepted card and did only its own part", async () => {
+    const f = await chat();
+    const question = await ask(f, 0), yes = await card(f, 0, undefined, true);
+    (await f.turn(0)).finish("reply");
+    await expect.poll(async () => (await f.runs())[0]!.status, deadline).toBe("succeeded");
+    const later = await f.web().post(f.route + "/comments").send({ body: "LIME", clientRequestId: randomUUID() }).expect(201);
+    f.labels.set(later.body.id, "LIME");
+    await f.deliver();
+    await f.turn(1);
+    await f.web().post(f.route + "/interactions/" + question + "/respond").send({ answers: [{ questionId: "bed", optionIds: ["north"] }] }).expect(200);
+    await f.web().post(f.route + "/interactions/" + yes + "/accept").send({}).expect(200);
+    await f.join(1, "BETA");
+    (await f.turn(1)).finish("break");
+    const own = await f.turn(2);
+    expect((await f.runs()).find(r => r.id === own.id)?.contextSnapshot?.interactionId).toBe(question);
+    await f.web(own.id).get(f.route + "/interactions").expect(200);
+    await expect.poll(async () => (await f.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, own.id), eq(heartbeatRunEvents.eventType, "interaction.response_read"),
+      sql`${heartbeatRunEvents.payload}->>'interactionId' = ${yes}`))).length, deadline).toBeGreaterThan(0);
+    own.finish("thanks");
+    const starts = await f.drain();
+    expect(starts.slice(3)).toEqual([["LIME", "BETA"], ["AUTO"]]);
+  }, 90_000);
+
   it("does not start anything else after Stop", async () => {
     const f = await broken();
     const runId = (await f.turn(1)).id;
@@ -481,8 +505,8 @@ describe("next chat turn after an interrupted reply", () => {
     expect(closed).toHaveLength(1);
   }
 
-  async function ask(f: Chat) {
-    const turn = await f.turn(1), idempotencyKey = randomUUID(), callId = randomUUID();
+  async function ask(f: Chat, n = 1) {
+    const turn = await f.turn(n), idempotencyKey = randomUUID(), callId = randomUUID();
     const options = [{ id: "north", label: "North" }, { id: "south", label: "South" }];
     const response = await f.web(turn.id).post(f.route + "/interactions").send({
       kind: "ask_user_questions", title: "Which bed?", idempotencyKey, continuationPolicy: "wake_assignee",
