@@ -1319,16 +1319,16 @@ describe("a free place goes to the most important waiting task", () => {
     expect(s.started).not.toContain(high.runId);
   }, 120_000);
 
-  it.each(["high", "critical"] as const)("does not replace an older %s task when finished checks took their rightful places", async priority => {
+  it("does not replace an older high task when finished checks took their rightful places", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-    const older = await waits(priority);
+    const high = await waits("high");
     for (let n = 0; n < 6; n++) {
-      await waits(priority === "critical" ? "critical" : "medium", { agentId: older.agentId, run: { status: "succeeded", createdAt: new Date(),
+      await waits("medium", { agentId: high.agentId, run: { status: "succeeded", createdAt: new Date(),
         startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { monitorCheckEnded: true } } });
     }
     const stalled = async () => (await db.select({ flag: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-      .from(heartbeatRuns).where(eq(heartbeatRuns.id, older.runId)))[0]!.flag;
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, high.runId)))[0]!.flag;
     expect(await stalled()).toBe(false);
     await db.update(heartbeatRuns).set({ contextSnapshot: { monitorCheckEnded: "true" } }).where(eq(heartbeatRuns.status, "succeeded"));
     expect(await stalled()).toBe(true);

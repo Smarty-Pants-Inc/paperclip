@@ -37,11 +37,11 @@ function startedBeforeByOrderSql(run: StalledRunColumns) {
   }
   const task = (alias: string) => sql.raw(`coalesce(${alias}.issue_id, ${alias}.native_issue_id,
     case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
-  // A check can also go first within the same rank (in particular, two critical tasks).
   const rank = (alias: string, source: string) => {
-    const id = sql.raw(`${alias}.id`), companyId = sql.raw(`${source}.company_id`), check = checkEndedSql(sql.raw(`${source}.context_snapshot`));
-    return sql`row(case when ${askedByPersonSql(companyId, sql.raw(`${source}.id`))} then 0
-      else least(${taskRankSql(id, sql.raw(`${alias}.priority`))}, case when ${check} or ${holdsManySql(companyId, id)} then 1.5 end) end, not ${check})`;
+    const id = sql.raw(`${alias}.id`), companyId = sql.raw(`${source}.company_id`);
+    return sql`case when ${askedByPersonSql(companyId, sql.raw(`${source}.id`))} then 0
+      else least(${taskRankSql(id, sql.raw(`${alias}.priority`))},
+        case when ${checkEndedSql(sql.raw(`${source}.context_snapshot`))} or ${holdsManySql(companyId, id)} then 1.5 end) end`;
   };
   return sql`and not exists (select 1 from heartbeat_runs waits
     left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
