@@ -1031,7 +1031,7 @@
     "server/src/__tests__/inbox-read-restriction-lift.fork.integration.test.ts": 10605,
     "server/src/__tests__/ingress-queue-db-perf.test.ts": 14889,
     "server/src/__tests__/instance-database-backups-routes.test.ts": 8950,
-    "server/src/__tests__/instance-scan-takeover.fork.integration.test.ts": 79394,
+    "server/src/__tests__/instance-scan-takeover.fork.integration.test.ts": 285000,
     "server/src/__tests__/instance-server-metrics-routes.test.ts": 19290,
     "server/src/__tests__/instance-settings-cache.test.ts": 12995,
     "server/src/__tests__/instance-settings-cloud-defaults.test.ts": 6837,
