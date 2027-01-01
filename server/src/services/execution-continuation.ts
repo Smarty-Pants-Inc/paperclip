@@ -510,11 +510,10 @@ export async function buildExecutionContinuation(input: {
   // Read only the selected run's receipts; never infer a read from an answer's position.
   const taskSteers = !issue.conversationAgentId && issue.originKind !== "chat_channel" &&
     input.nativeSessionId && input.nativeProviderSessionId
-    ? sql<Record<string, unknown> | null>`case when ${heartbeatRuns.status} = 'succeeded'
-        and ${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'
-        and not (${heartbeatRuns.resultJson} ?| array['steeredWakeReleasePending', 'personStop'])
+    ? sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'
         then jsonb_build_object('reads', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
-          'returned', ${heartbeatRuns.resultJson}->'steeredWakeReleases') end`
+          'returned', ${heartbeatRuns.resultJson}->'steeredWakeReleases',
+          'endedWell', ${heartbeatRuns.status} = 'succeeded' and not (${heartbeatRuns.resultJson} ?| array['steeredWakeReleasePending', 'personStop'])) end`
     : sql<null>`null`;
   const previousRun = input.previousContextRunId
     ? (
@@ -822,18 +821,29 @@ export async function buildExecutionContinuation(input: {
           ),
         }
       : undefined;
-  if (resumeDelta && retainedSteers) {
-    const reads = object(retainedSteers.reads), returned = object(retainedSteers.returned);
-    const earlier = resumeDelta.messages.filter(message => {
-      if (message.authorType !== "user" || message.deleted || message.createdByRunId ||
-          originCommentIds.includes(message.id) || takenBack.has(message.id) || Object.hasOwn(returned, message.id)) return false;
-      const ack = object(reads[message.id]);
-      return ack.status === "acknowledged" && !!string(ack.turnId) &&
-        Date.parse(message.updatedAt) <= Date.parse(string(ack.acknowledgedAt) ?? "");
-    });
+  // Fork: what an earlier turn did with a message holds for that revision only: an edited message is new.
+  const unchanged = (message: ExecutionContinuationEnvelope["messages"][number]) => {
+    const saved = deliveredById.get(message.id);
+    return !saved || (saved.updatedAt === message.updatedAt && sameStoredBody(readEnvelope, saved, message));
+  };
+  /** Whether this message joined that run's turn while it was at work, at this revision. */
+  const joinedRunningTurn = (steers: Record<string, unknown> | null | undefined, message: ExecutionContinuationEnvelope["messages"][number]) => {
+    if (!steers || message.authorType !== "user" || message.deleted || message.createdByRunId || takenBack.has(message.id)) return false;
+    const ack = object(object(steers.reads)[message.id]);
+    return ack.status === "acknowledged" && !!string(ack.turnId) &&
+      Date.parse(message.updatedAt) <= Date.parse(string(ack.acknowledgedAt) ?? "");
+  };
+  if (resumeDelta) {
+    // Fork: the run's own receipt names these messages only for the next wake. A turn that was cut, or that showed one
+    // shortened, doesn't end that: the conversation has read it, so the delta it was prepared with still says so.
+    const readBefore = lastTurn.delta.readByEarlierTurnIds;
+    const earlier = resumeDelta.messages.filter(message => !originCommentIds.includes(message.id) && (
+      (retainedSteers?.endedWell === true && joinedRunningTurn(retainedSteers, message) && !Object.hasOwn(object(retainedSteers.returned), message.id))
+      || (Array.isArray(readBefore) && readBefore.includes(message.id) && !message.deleted && !takenBack.has(message.id) && unchanged(message))));
     if (earlier.length) resumeDelta.readByEarlierTurnIds = earlier.map(message => message.id);
   }
   if (resumeDelta && readMessages) {
+    const readEarlier = new Set(resumeDelta.readByEarlierTurnIds);
     // Fork: which of these the session was never told of, whatever an opening of this run does with them. After an older
     // server's receipt the delta also holds old messages nothing proves: only those that came since then are owed, and those
     // a Stop took back: their note came later than their revision, and an older server's opening can have left them out.
@@ -842,17 +852,12 @@ export async function buildExecutionContinuation(input: {
     const accounted = (((receiptWitness && readEnvelope === priorEnvelope) || foundByReceipt) && historyAccounted)
       || resumeDelta.messages.every(message => arrived(message) || originCommentIds.includes(message.id));
     const earlierOwed = object(readEnvelope?.resumeDelta).owedMessageIds;
-    const owedMessageIds = resumeDelta.messages.filter(message => byOthers(message) && !message.deleted
+    const owedMessageIds = resumeDelta.messages.filter(message => byOthers(message) && !message.deleted && !readEarlier.has(message.id)
       && (accounted || arrived(message) || (Array.isArray(earlierOwed) && earlierOwed.includes(message.id)))).map(message => message.id);
     if (owedMessageIds.length) resumeDelta.owedMessageIds = owedMessageIds;
     if (accounted) resumeDelta.historyAccounted = true;
     // Fork: what the turn must say beside a message it carries again. One that an earlier turn showed cut comes whole after
-    // messages that were written later, and one that a cut turn carried may have been acted on. Both hold for this
-    // revision only: an edited message is new.
-    const unchanged = (message: ExecutionContinuationEnvelope["messages"][number]) => {
-      const saved = deliveredById.get(message.id);
-      return !saved || (saved.updatedAt === message.updatedAt && sameStoredBody(readEnvelope, saved, message));
-    };
+    // messages that were written later, and one that a cut turn carried, or that joined it, may have been acted on.
     const toldWhole = (message: ExecutionContinuationEnvelope["messages"][number]) => !readRunCut
       && (joinedFirstTurn(message) || lastTurn.whole[message.id] === message.updatedAt);
     const shownCut: Record<string, boolean> = {}, cutTurnMessageIds: string[] = [], stoppedTurnMessageIds: string[] = [];
@@ -863,7 +868,7 @@ export async function buildExecutionContinuation(input: {
     // Fork: turns of this session that ended without becoming the task session's last run, as a stopped one can.
     const sinceBase = previousRun && input.nativeSessionId ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, stop: stopEvidence,
       profile: heartbeatRuns.runnerProfileJson, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
-      firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'` })
+      taskSteers, firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
         eq(heartbeatRuns.nativeSessionId, input.nativeSessionId), runOfTaskSql(companyId, issueId, previousRun.createdAt),
         gt(heartbeatRuns.createdAt, previousRun.createdAt), input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
@@ -878,7 +883,7 @@ export async function buildExecutionContinuation(input: {
       const joined = readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: run.firstTurnQueuedInput } });
       const newThere = newIn(envelope);
       for (const message of resumeDelta.messages) {
-        if (carriedSince.get(message.id) === "stopped" || !((joined?.commentIds.includes(message.id) && Date.parse(message.updatedAt) <= Date.parse(joined.claimedAt)) || (newThere.has(message.id)
+        if (carriedSince.get(message.id) === "stopped" || !(joinedRunningTurn(run.taskSteers, message) || (joined?.commentIds.includes(message.id) && Date.parse(message.updatedAt) <= Date.parse(joined.claimedAt)) || (newThere.has(message.id)
           && (carried.whole[message.id] === message.updatedAt || carried.cut[message.id] === message.updatedAt)))) continue;
         // A person's Stop holds, whatever became of the turns after it that carried the message at this revision.
         const stoppedThere = stoppedByPerson(run) || (Array.isArray(carried.delta.stoppedTurnMessageIds) && carried.delta.stoppedTurnMessageIds.includes(message.id));
@@ -889,13 +894,14 @@ export async function buildExecutionContinuation(input: {
     // Of all that a cut turn carried, only what was new in it can have been acted on there.
     const newInLastTurn = newIn(object(readEnvelope));
     for (const message of resumeDelta.messages) {
-      if (message.deleted || !unchanged(message) || toldWhole(message)) continue;
+      if (message.deleted || readEarlier.has(message.id) || !unchanged(message) || toldWhole(message)) continue;
       const inLastTurn = lastTurn.whole[message.id] === message.updatedAt || lastTurn.cut[message.id] === message.updatedAt
         || (inFirstTurn(message) && !!firstTurnReceipt?.wholeCommentIds);
-      const newThere = inLastTurn && byOthers(message) && (newInLastTurn.has(message.id) || inFirstTurn(message));
+      const joinedLastTurn = readRun?.status !== "succeeded" || lastTurnStopped ? joinedRunningTurn(retainedSteers, message) : false;
+      const newThere = joinedLastTurn || (inLastTurn && byOthers(message) && (newInLastTurn.has(message.id) || inFirstTurn(message)));
       const since = byOthers(message) ? carriedSince.get(message.id) : undefined;
       const stopped = since === "stopped" || (lastTurnStopped && newThere) || (Array.isArray(earlierStopped) && earlierStopped.includes(message.id));
-      if (since || stopped || (readRunCut && newThere) || (Array.isArray(earlierCutTurn) && earlierCutTurn.includes(message.id))) cutTurnMessageIds.push(message.id);
+      if (since || stopped || (readRunCut && newThere) || joinedLastTurn || (Array.isArray(earlierCutTurn) && earlierCutTurn.includes(message.id))) cutTurnMessageIds.push(message.id);
       if (stopped) stoppedTurnMessageIds.push(message.id);
       if (Object.hasOwn(earlierCut, message.id) || (!readRunCut && inLastTurn)) {
         shownCut[message.id] = earlierCut[message.id] === true

@@ -5,7 +5,8 @@ import { openingHistory } from "./opening-history-receipt.js";
 
 // Fork: more new messages than one short turn holds. This plays many random backlogs turn by turn, each turn with the receipt of the one
 // before, as execution-continuation.ts does. Whatever the sizes, each backlog has to come to an end: every message comes whole, once, or the
-// turn that shows it cut says that it does not come again. The real provider's side is in long-task-short-turn.fork.integration.test.ts.
+// turn that shows it cut says that it does not come again. One that joined an earlier turn at work is read already: a turn names it as
+// that or leaves it out, and never owes it. The real provider's side is in long-task-short-turn.fork.integration.test.ts.
 type Message = ExecutionContinuationEnvelope["messages"][number];
 type Shown = Message & { bodyTruncated?: boolean };
 const ISSUE = "00000000-0000-4000-8000-000000000000", AGENT = "agent", TAKEN_BACK = "[Its sender stopped this before it was read.] ";
@@ -32,6 +33,8 @@ function play(seed: number) {
   const where = `seed ${seed}: ${count} of ${least} to ${most} "${JSON.stringify(letters)}", wakes of ${wakeSize}`, backlog = new Set(messages.map(({ id }) => id));
   const whole = new Set<string>(), shownCut: Record<string, boolean> = {};
   let waiting = new Set(backlog), newest = new Set<string>(), events = 0;
+  // Messages that joined the turn before while it was at work.
+  const read = new Set<string>(), joins = pick([0, 0, 0.4]);
   const restless = pick([false, true]), happens = () => restless && events < 10 && next() < 0.15 && (events += 1) > 0;
   for (let turn = 1; [...waiting].some(id => backlog.has(id)); turn += 1) {
     expect(turn, `${where}: turns`).toBeLessThanOrEqual(2 * (count + events) + 3);
@@ -43,15 +46,21 @@ function play(seed: number) {
       whole.delete(changed.id);
       if (change === "edited") delete shownCut[changed.id];
       waiting.add(changed.id);
+      read.delete(changed.id);
+    }
+    if (next() < joins) {
+      messages.push(message(pick([20, 5_000, 200_000]), false, messages.length + 1, ["avery", "blake"]));
+      read.add(messages.at(-1)!.id);
     }
     const own = next() < silent ? null : message(wakeSize, false, messages.length + 1, writers);
     if (own) messages.push(own);
-    const delta = messages.filter(({ id }) => id === own?.id || waiting.has(id) || newest.has(id));
+    const delta = messages.filter(({ id }) => id === own?.id || waiting.has(id) || newest.has(id) || read.has(id));
     const request = messages.findLast(({ authorType, body }) => authorType === "user" && !body.startsWith(TAKEN_BACK));
     const reason = own ? "issue_commented" : "issue_continuation_needed";
     const continuation = { version: 1, issueId: ISSUE, trigger: { reason, interactionId: null }, originCommentIds: own ? [own.id] : [],
       objectiveSource: request ? { kind: "comment", id: request.id, revision: request.updatedAt } : { kind: "title", id: ISSUE, revision: "t" },
-      messages, humanResponses: [], unresolvedInteractionIds: [], resumeDelta: { baseRunId: "before", messages: delta, historyAccounted: true, owedMessageIds: delta.map(({ id }) => id),
+      messages, humanResponses: [], unresolvedInteractionIds: [], resumeDelta: { baseRunId: "before", messages: delta, historyAccounted: true, owedMessageIds: delta.map(({ id }) => id).filter(id => !read.has(id)),
+        ...(read.size ? { readByEarlierTurnIds: [...read] } : {}),
         shownCut: Object.fromEntries(delta.filter(({ id }) => shownCut[id]).map(({ id }) => [id, true])) } } as unknown as ExecutionContinuationEnvelope;
     const brief = { title: "t", description: null }, clipped = !!own && own.body.length > 12_000;
     const prompt = buildNativeContinuationPrompt({ previousRunId: "before", issue: brief, previousIssue: brief, wakePayload: { reason, issue: { id: ISSUE, ...brief }, commentIds: own ? [own.id] : [],
@@ -60,22 +69,27 @@ function play(seed: number) {
       fallbackFetchNeeded: false, executionContinuation: continuation } });
     expect(prompt, `${where}: the short turn`).not.toBeNull();
     expect(Buffer.byteLength(JSON.stringify(JSON.stringify(prompt))), where).toBeLessThanOrEqual(NATIVE_CONTINUATION_PROMPT_MAX_BYTES);
-    const told = JSON.parse(prompt!) as { messages: Shown[]; messagesNote?: string; messagesWaiting?: number; notComingWhole?: { messageIds: string[] } };
+    const told = JSON.parse(prompt!) as { messages: Shown[]; messagesNote?: string; messagesWaiting?: number; notComingWhole?: { messageIds: string[] }; readByEarlierTurn?: { messageIds: string[] } };
+    expect(told.readByEarlierTurn?.messageIds ?? [], `${where}: read before`).toEqual(told.messages.map(({ id }) => id).filter(id => read.has(id)));
+    expect(told.messages.filter(({ id, bodyTruncated }) => read.has(id) && bodyTruncated), `${where}: read before, and cut`).toEqual([]);
     if (own) expect(told.messages.map(({ id }) => id), `${where}: the wake's own`).toContain(own.id);
     const settled = new Set(told.notComingWhole?.messageIds), history = openingHistory({ of: "delta", source: delta, shown: told.messages, noted: told.messagesWaiting ?? 0, shortTurn: true,
       settledIds: [...settled], continuation, fitsShortTurn, newestInShortTurn })!;
     expect(history, `${where}: the receipt accounts for every message`).not.toBeNull();
+    expect(Object.keys(history.owed).filter(id => read.has(id)), `${where}: read before, and owed`).toEqual([]);
     const shortened = Number(/(\d+) earlier messages? (?:is|are) shortened/.exec(told.messagesNote ?? "")?.[1] ?? 0);
     expect(shortened + (told.messagesWaiting ?? 0), `${where}: what the turn promises`).toBe(Object.keys(history.owed).length);
     // A turn that did not end well tells the conversation nothing for certain.
     if (happens()) continue;
+    const readBefore = new Set(read);
+    read.clear();
     for (const { id, body, bodyTruncated } of told.messages) {
       if (bodyTruncated) { shownCut[id] = true; continue; }
       expect(whole.has(id), `${where}: ${id} twice`).toBe(false);
       expect(body === messages.find(sent => sent.id === id)!.body, `${where}: ${id} whole`).toBe(true);
       whole.add(id);
     }
-    for (const sent of delta) if (!whole.has(sent.id) && !settled.has(sent.id) && !Object.hasOwn(history.owed, sent.id)) {
+    for (const sent of delta) if (!whole.has(sent.id) && !readBefore.has(sent.id) && !settled.has(sent.id) && !Object.hasOwn(history.owed, sent.id)) {
       expect(shownCut[sent.id] && (sent.body.startsWith(TAKEN_BACK) || !fitsShortTurn(sent)), `${where}: ${sent.id} dropped without a word`).toBe(true);
     }
     waiting = new Set(Object.keys(history.owed));

@@ -140,8 +140,11 @@ export function openingHistory(input: {
     for (const { id } of leftOutUnanswered(input.continuation, input.shown, input.newestInShortTurn).follow) mustTell.add(id);
   }
   const again = shownCutForGood(input.continuation, input.fitsShortTurn);
+  // What an earlier turn of this conversation read while it was at work: a short turn without room for it owes nothing.
+  const readEarlier = new Set(input.shortTurn ? input.continuation.resumeDelta?.readByEarlierTurnIds : []);
   for (const message of input.source) {
     const carried = shown.get(message.id);
+    if (!carried && readEarlier.has(message.id)) continue;
     if (!carried && input.shortTurn && again(message)) cut[message.id] = message.updatedAt;
     else if (!carried) {
       leftOut += 1;

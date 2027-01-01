@@ -514,6 +514,9 @@ const support = await getEmbeddedPostgresTestSupport();
         summary: null, exposeLowTrustRaw: false });
       expect(envelope.resumeDelta?.messages.map(message => message.id)).toEqual(expect.arrayContaining([messageId, latest]));
       expect(envelope.resumeDelta?.readByEarlierTurnIds ?? []).toEqual(state === "read" ? [messageId] : []);
+      // What it has not read is owed, and so is one that was given back. One that joined a failed turn may have been acted on there.
+      if (state !== "new provider") expect([messageId, latest].filter(id => envelope.resumeDelta?.owedMessageIds?.includes(id))).toEqual(state === "read" ? [latest] : [messageId, latest]);
+      expect(envelope.resumeDelta?.cutTurnMessageIds ?? []).toEqual(state === "failed" ? [messageId] : []);
     });
 
   function board(companyId: string) {
