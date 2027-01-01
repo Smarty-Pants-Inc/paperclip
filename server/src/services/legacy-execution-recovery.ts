@@ -33,7 +33,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActi
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { readRunFailureStage } from "./run-failure-stage.js";
-import { classifiedRunFailure } from "./recovery/stranded-notice.js";
+import { classifiedRunFailure, SEND_NEW_MESSAGE_SENTENCE, WRITTEN_IS_KEPT_SENTENCE } from "./recovery/stranded-notice.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
@@ -49,6 +49,7 @@ import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
+import { NATIVE_TURN_START_REFUSED } from "./native-runtime/native-turn-start-refusal.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
@@ -75,12 +76,16 @@ async function workspaceRecoveryNextAction(db: Pick<Db, "select">,
   run: Pick<Run, "id" | "companyId" | "errorCode" | "status" | "resultJson">, notPutBack: boolean | undefined) {
   if (filesNotPutBack(run, notPutBack)) return UNRESTORED_FILES_NEXT_ACTION;
   // The hold names what stopped. Containing a prepared workspace does not mean its files caused the failure.
-  if (run.status === "cancelled") return "The run was stopped before it finished. Press Retry to start it again.";
+  if (run.status === "cancelled")
+    return `The run was stopped before it finished. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`;
   const failure = classifiedRunFailure({ errorCode: run.errorCode, resultJson: run.resultJson,
     ...(run.errorCode === "native_session_interrupted" ? await readRunFailureStage(db, run.companyId, run.id) : undefined) });
   const stopped = `${failure.title}. ${failure.detail}`;
+  // A refused start asks the person to change something first; a message alone is refused again.
+  if (run.errorCode === NATIVE_TURN_START_REFUSED) return `${stopped} Press Retry to start it again.`;
   // An unchanged retry cannot make the refused input smaller: that failure never offers Retry.
-  return run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? stopped : `${stopped} Press Retry to start it again.`;
+  return run.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? stopped
+    : `${stopped.replace(" Your message is saved.", "")} ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`;
 }
 
 const unusedReconciliationContextKeys = [

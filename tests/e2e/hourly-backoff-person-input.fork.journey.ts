@@ -42,6 +42,10 @@ for (const kind of ["task", "chat"] as const) {
     await page.route("**/api/announcements/current", route => route.fulfill({ json: null }));
     await page.goto(`/${company.issuePrefix}/${kind === "chat" ? `chats/${agent.id}` : `issues/${task.identifier}`}`);
     await expect(page.getByText(/Trying again in \d+m/).first()).toBeVisible({ timeout: 20_000 });
+    // While the next try is in line, the page asks for nothing.
+    const line = page.getByRole("status", { name: "Task status" });
+    await expect(line).toContainText("What you’ve written is kept. Please wait, it goes on by itself.");
+    await expect(line).not.toContainText(/press Retry|send one/i);
     const before = (await runs()).map(run => run.id);
     const sentAt = Date.now();
     await json(await api.post(`/api/issues/${task.id}/comments`, { data: { body: "Please try again now.", clientRequestId: randomUUID() } }));

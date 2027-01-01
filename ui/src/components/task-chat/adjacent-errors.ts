@@ -12,7 +12,8 @@ export function isUnrecoveredFilesNotice(item: Pick<TaskChatMessageItem, "author
   return item.author === "system" && matchesUnrecoveredFilesNotice(item.text, item.presentation?.kind);
 }
 
-const RECOVERY_STATEMENT = /^Paperclip tried to (?:start|continue) this task again, but it still could not (?:start|continue)\b/i;
+// Saved comments keep the words they were written with, so the earlier statement stays recognized.
+const RECOVERY_STATEMENT = /^(?:Paperclip tried to (?:start|continue) this task again, but it still could not (?:start|continue)\b|Your agent couldn’t (?:start|go on)(?:, even after another try| after \d+ tries)\.)/i;
 const LEGACY_RECOVERY_STATEMENT = /^Paperclip (?:automatically )?retried (?:dispatch|continuation|this issue's run)\b[^\r\n]*\bit still has no live execution path\b/i;
 const RECOVERY_TITLES = new Set(["task could not continue", "no live execution path"]);
 

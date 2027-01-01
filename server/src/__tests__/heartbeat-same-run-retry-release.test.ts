@@ -134,7 +134,7 @@ describeEmbeddedPostgres("same-run retry that fails before its provider starts",
     expect(task!.status).toBe("blocked");
     const notices = await f.db.select({ nextAction: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
       .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
-    expect(notices.some(notice => notice.nextAction?.includes("Press Retry"))).toBe(true);
+    expect(notices.some(notice => notice.nextAction?.includes("send one new message"))).toBe(true);
 
     const pacing = automaticFollowUpPacing(f.db);
     while (!pacing.heldUntil(new Date())) pacing.record(new Date());

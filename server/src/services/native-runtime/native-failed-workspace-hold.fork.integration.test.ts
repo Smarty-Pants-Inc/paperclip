@@ -31,7 +31,7 @@ import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.j
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 
 const SAVE_SPENT = "native_workspace_sync_out_retry_exhausted";
-const SESSION_NOT_RECOVERED = "The agent's run failed. This attempt did not finish. Your message is saved. Press Retry to start it again.";
+const SESSION_NOT_RECOVERED = "The agent's run failed. This attempt did not finish. What you’ve written is kept. If the page shows no next try after 20 minutes, send one new message.";
 
 describe("a stopped run's retained files are held for the right owner with the right words (fork)", () => {
   let db: ReturnType<typeof createDb>;
@@ -98,7 +98,7 @@ describe("a stopped run's retained files are held for the right owner with the r
     const f = await stoppedNativeRun({ status: "cancelled" });
     expect(await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true })).toBeTruthy();
     const hold = await holdOf(f.issueId);
-    expect(hold.nextAction).toBe("The run was stopped before it finished. Press Retry to start it again.");
+    expect(hold.nextAction).toBe("The run was stopped before it finished. What you’ve written is kept. If the page shows no next try after 20 minutes, send one new message.");
     expect(hold).toMatchObject({ ownerType: "board", status: "resolved", outcome: "blocked" });
     expect(hold.evidence.systemRecovery).toBeUndefined();
   });
@@ -283,7 +283,7 @@ describe("a stopped run's retained files are held for the right owner with the r
     const f = await stoppedDuringCopyBackRetry({ transfer });
     await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true, requireCancelledStop: true });
     const hold = await holdOf(f.issueId);
-    expect(hold.nextAction).toBe("The run was stopped before it finished. Press Retry to start it again.");
+    expect(hold.nextAction).toBe("The run was stopped before it finished. What you’ve written is kept. If the page shows no next try after 20 minutes, send one new message.");
     expect(hold.evidence.filesNotPutBack).toBeUndefined();
   });
 

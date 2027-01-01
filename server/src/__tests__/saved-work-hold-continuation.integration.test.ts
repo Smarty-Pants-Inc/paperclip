@@ -200,7 +200,7 @@ describe.skipIf(!support.supported)("a hold whose saved-work recovery is complet
     // The banner the person sees: the files hold, which asks for a message.
     expect(blocker && { recoveryActionId: blocker.recoveryActionId, nextAction: blocker.nextAction, canRetry: blocker.canRetry,
       canContinue: blocker.canContinue }).toEqual({ recoveryActionId: workspace.id,
-      nextAction: "Saved work recovered. Send a message to continue.", canRetry: false, canContinue: false });
+      nextAction: "Your files are saved, and so is what you’ve written. If you haven’t written since your agent stopped, send one message to continue.", canRetry: false, canContinue: false });
   }, 60_000);
 
   it("a superseded review whose replacement is gone is never continued: its saved holds keep holding, and nothing runs", async () => {

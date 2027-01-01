@@ -75,7 +75,8 @@ export function humanizeSystemNotice(input: {
     };
   }
   if (body.includes("no live execution path")
-    || /^Paperclip tried to (?:start|continue) this task again\b/.test(body.trim())) {
+    || /^Paperclip tried to (?:start|continue) this task again\b/.test(body.trim())
+    || /^Your agent couldn’t (?:start|go on)(?:, even after another try| after \d+ tries)\./.test(body.trim())) {
     const owner = recoveryOwnerName(body);
     return {
       title: owner

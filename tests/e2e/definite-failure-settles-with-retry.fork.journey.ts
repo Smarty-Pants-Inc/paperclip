@@ -59,6 +59,13 @@ for (const kind of ["task", "chat"] as const) {
     await page.goto(`/${company.issuePrefix}/${kind === "chat" ? `chats/${agent.id}` : `issues/${task.identifier}`}`);
     const retry = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retry).toBeEnabled({ timeout: 20_000 });
+    // The line beside it keeps the person's words in view and does not send them to Retry.
+    const line = page.getByRole("status", { name: "Task status" });
+    await expect(line).toContainText(kind === "chat"
+      ? "Your agent couldn’t go on here. What you’ve written is kept. One new message starts it again, for example “Go on”."
+      : "This task paused after a problem on our side. What you’ve written is kept, and it usually goes on by itself; "
+        + "that can take a while. If the page still shows no next try after 20 minutes, send one new message.");
+    await expect(line).not.toContainText(/press Retry/i);
     await retry.click();
     await expect.poll(() => settled(runs, interruption), { timeout: 60_000, intervals: [1_000] })
       .toMatchObject({ ...failedWithRetry, runs: 2 });

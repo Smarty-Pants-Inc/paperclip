@@ -57,7 +57,7 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     const notice = async () => buildStrandedRecoveryEscalationNotice({ recoveryActionId: action.id,
       recoveryOwner: null, retryOffered: true, continuesAutomatically: await hasCommittedIssueDeliveryOwner(db, companyId, issue.id),
       sourceRun: { id: runId, status: "failed", errorCode: "reusable_sandbox_resume_failed" } });
-    expect((await notice()).body).toContain("Press Retry to start it again.");
+    expect((await notice()).body).toContain("If the page shows no next try after 20 minutes, send one new message.");
     expect((await notice()).body).not.toContain("Paperclip tries again automatically.");
     await db.update(issueComments).set({ clientRequestId: randomUUID() }).where(eq(issueComments.id, message.id));
     expect(await project()).toMatchObject({ state: "working", canRetry: false });

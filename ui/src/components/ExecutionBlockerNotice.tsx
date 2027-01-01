@@ -203,6 +203,15 @@ function formatRetryIn(nextRetryAt: string | null | undefined) {
 }
 
 const retryAlternative = "Or press Retry to try again now.";
+// The server adds this for agents, which read it there. A person has the Retry button beside the line.
+const AGENT_RETRY_SENTENCE = "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
+const KEPT_AND_GOING_ON = "What you’ve written is kept. Please wait, it goes on by itself.";
+const UNWRITTEN_SENTENCE = "If you haven’t written since your agent stopped, send one message to continue.";
+/** A line that says the person's words are kept never gets a second sentence about Retry behind it. */
+const saysWordsAreKept = (text: string) => /what you’ve written/i.test(text);
+/** Beside such a line, the older receipt for the same words would say it twice. */
+const withoutSavedReceipt = (text: string) => statusSentences(text)
+  .filter(sentence => !/^Your (?:\d+ )?messages? (?:is|are) saved\.$/.test(sentence)).join(" ");
 const RECOVERING_SAVED_WORK = "Recovering saved work…";
 const sandboxStopUnconfirmedText = "This reply failed. Paperclip can’t confirm that the agent’s sandbox stopped, so it has not continued the work. It keeps checking.";
 const hasRetryInstruction = (text: string) => /\bretry\s+to\b|\b(?:press|click|choose|select)\s+retry\b/i.test(text);
@@ -287,6 +296,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   preconfiguredHome?: boolean;
   projectName?: string;
 }) {
+  if (blocker?.nextAction?.includes(AGENT_RETRY_SENTENCE))
+    blocker = { ...blocker, nextAction: blocker.nextAction.replace(AGENT_RETRY_SENTENCE, "").trim() };
   const repairWait = queuedMessageWait?.reason === "workspace_repair_required" ? queuedMessageWait
     : presentation?.retryWait?.reason === "workspace_repair_required" ? presentation.retryWait : null;
   const workspaceRepairRequired = blocker?.workspaceRepairRequired || Boolean(repairWait);
@@ -305,8 +316,9 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     ? [withRecoveryWindow(blocker.workspaceRecovery.message), recoveryStopText].filter(Boolean).join(" ") : undefined;
   // A recovered receipt supersedes the old progress sentence, not the saved
   // input or other facts that accompanied it.
+  const repairFacts = statusSentences(repairSource).filter(sentence => !isWaitingCopy(sentence)).join(" ");
   const recoveredText = repairStatus === "recovered" && repairStateText
-    ? [repairStateText, unshownStatusText(statusSentences(repairSource).filter(sentence => !isWaitingCopy(sentence)).join(" "), repairStateText)].filter(Boolean).join(" ")
+    ? [repairStateText, unshownStatusText(saysWordsAreKept(repairStateText) ? withoutSavedReceipt(repairFacts) : repairFacts, repairStateText)].filter(Boolean).join(" ")
     : repairStateText ?? repairSource;
   // Fork: nobody is asked for a message that they have sent already and that waits here.
   const repairText = repairStatus === "recovered" && (blocker?.savedMessageCount ?? 0) > 0
@@ -338,6 +350,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Keep page-authorized legacy recovery actions. Added recovery actions
   // below still require their explicit server capability.
   canRetry = baseCanRetry;
+  // Paperclip is still saving files or ending the old session, and /new would begin a new conversation: that line
+  // stands alone. A recovery that stopped, and a person's Stop with nothing waiting, keep their own words.
+  const stillAtWork = ["workspace_repair_required", "cleanup_quarantined"].includes(presentation?.retryWait?.reason ?? "")
+    && blocker?.workspaceRecovery?.status !== "blocked" && !(personStopped && heldMessageCount <= 0 && !queuedMessageWait);
   // A held task refuses Retry by code: name the hold in the server's words, offer no Retry.
   const heldRefusal = presentation?.retryRefusal?.message;
   if (heldRefusal) return statusCopy(heldRefusal, <p role="status" data-testid="task-retry-held"
@@ -445,13 +461,30 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const goesOnByItself = presentation?.state === "retry_scheduled" || Boolean(presentation?.nextRetryAt);
   const refusalLine = refusal && `${refusal}${savedPersonInput}${goesOnByItself ? "" : ` ${WRITE_AGAIN}`}`;
   const refusalIsTheLine = Boolean(refusalLine) && (hourlyBackoff || !blocker?.nextAction?.trim());
+  // A message sent while a next try is in line can cost the conversation, so that state asks for nothing.
+  const nextTryInLine = presentation?.state === "retry_scheduled" || presentation?.state === "working" || Boolean(presentation?.nextRetryAt);
+  // A refused saved conversation can come back without its memory, so that chat is told, held or not.
+  const conversationRefused = conversationMode && (presentation?.failure?.code ?? observedErrorCode) === "native_checkpoint_resume_refused";
+  const pausedCopy = nextTryInLine
+    ? KEPT_AND_GOING_ON
+    : !conversationMode
+      ? "This task paused after a problem on our side. What you’ve written is kept, and it usually goes on by itself; that can take a while. If the page still shows no next try after 20 minutes, send one new message."
+      : conversationRefused
+        ? "Your agent couldn’t open this conversation again. What you’ve written is kept. One new message starts it again, for example “Go on”; it can take a few minutes. Your agent may start fresh and no longer remember what’s above. If something there still matters, remind it."
+        : "Your agent couldn’t go on here. What you’ve written is kept. One new message starts it again, for example “Go on”.";
+  // A named cause (a provider's limit, a named hold) may stop a new message as well, so its line keeps its words.
+  const namedCause = Boolean(presentation?.providerFailure || presentation?.retryWait
+    || queuedMessageWait && queuedMessageWait.reason !== "execution_recovery");
   const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
     : refusalLine ? refusalLine
     : messageStartsTurn
-      ? attemptFailed ? "The last reply failed. Send a message to continue, or press Retry to try that reply again." : "Send a message to continue."
-    : recoveryRetryAllowed
-      ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
+      ? conversationRefused ? pausedCopy
+        : attemptFailed ? "The last reply failed. What you’ve written is kept. Send one new message to continue." : "Send a message to continue."
+    : recoveryRetryAllowed || hourlyBackoff
+      ? namedCause && !nextTryInLine
+        ? `This conversation paused after a problem on our side.${savedPersonInput}${error && !optimistic && !takingLonger ? "" : " Press Retry to continue."}`
+        : pausedCopy
       : messageContinues
         ? `This conversation paused after a problem on our side.${savedPersonInput} Send a message to continue.`
         : cannotContinue
@@ -504,35 +537,39 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         && !(messageWaits && sentence === "Send a message to continue.")).join(" ") : failureText;
     // A separate named hold keeps this line; the queue still shows its own wait.
     const reasons = [...new Set(statusSentences(specificReason || savedWait))].join(" ");
-    const reasonCopy = unshownStatusText(retryInstructionText(reasons, retryEnabled), failureCopy);
+    const unshownReason = unshownStatusText(retryInstructionText(reasons, retryEnabled), failureCopy);
+    const reasonCopy = saysWordsAreKept(failureCopy) ? withoutSavedReceipt(unshownReason) : unshownReason;
     // Preserve server facts and /new wording. If the newly revealed reason
     // offers a different route, explicitly name it as an alternative.
     const addedReason = hasOtherContinuation(failureCopy) && hasRetryInstruction(reasonCopy)
       ? `Alternatively, ${reasonCopy}` : reasonCopy;
-    const shownCopy = recovering && !decisive ? calmText : failureCopy;
     // A saved-work recovery in progress shows its own stop line (or nothing), never the open-ended calm line. Once its
     // window has passed, the overdue line stays beside a scheduled retry's time.
     const stopLine = recovering && recoveryInProgress ? recoveryStopText : "";
     const countdown = recovering && recoveryInProgress && !retryTime ? stopLine
       : [stopLine, recovering && decisive && (retryTime || (!savedWait && !isWaitingCopy(specificReason) && !presentation.observedRunStartOwed)) ? calmText : ""].filter(Boolean).join(" ");
-    const alternative = (savedWait && hasRetryInstruction(addedReason))
+    // While a reply is being prepared, saved files ask for nothing.
+    const readyCopy = countdown.includes("Preparing your reply…")
+      ? statusSentences(failureCopy).filter(sentence => sentence !== UNWRITTEN_SENTENCE).join(" ") : failureCopy;
+    const shownCopy = recovering && !decisive ? calmText : readyCopy;
+    const alternative = saysWordsAreKept(failureCopy) || (savedWait && hasRetryInstruction(addedReason))
       || /\bor\s+(?:(?:press|choose|click)\s+retry|retry\b|send\b|wait\b)|\balternatively\b/i.test(`${failureCopy} ${addedReason}`) ? ""
       : retryEnabled && (recovering || hasOtherContinuation(failureCopy)) ? retryAlternative
         : recovering && decisive && (hasOtherContinuation(failureCopy) || hasRetryInstruction(`${failureCopy} ${addedReason}`))
           ? "Or wait for recovery to finish." : "";
     const primaryContent = recovering && !decisive ? calmText
-      : recovering || failureCopy !== (typeof recoveryFailure === "string" ? recoveryFailure : failureText) ? failureCopy : recoveryFailure;
-    return statusCopy([shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
+      : recovering || failureCopy !== (typeof recoveryFailure === "string" ? recoveryFailure : failureText) ? readyCopy : recoveryFailure;
+    return statusCopy(stillAtWork ? KEPT_AND_GOING_ON : [shownCopy, addedReason, countdown, alternative].filter(Boolean).join(" "), <div className={cn(!compact && personActionRequired && "pt-4", className)}>
       <div role="status" aria-label="Task status" className={compact ? cn("flex min-w-0 flex-wrap items-center gap-2 text-xs", !recovering ? "text-destructive" : "text-muted-foreground") : personActionRequired
         ? "flex items-center gap-3 rounded-lg bg-destructive/10 p-4 text-sm text-foreground"
         : "flex items-center gap-3 text-sm text-muted-foreground"}>
         {compact ? null : personActionRequired ? <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
           : recovering && !decisive && !scheduled && presentation.state !== "failed" && !presentation.failure ? <LoaderCircle className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
           : !scheduled ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" /> : null}
-        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{compact && !recovering ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null}{primaryContent}
+        <span className={compact ? "min-w-0 flex-auto whitespace-normal break-words" : "min-w-0 flex-1"}>{compact && !recovering ? <AlertCircle className="mr-1 inline size-3 shrink-0 align-text-bottom text-destructive" aria-hidden="true" /> : null}{stillAtWork ? KEPT_AND_GOING_ON : <>{primaryContent}
           {addedReason && (!recovering || decisive) ? <span className="block">{addedReason}</span> : null}
           {countdown ? <span className="block">{countdown}</span> : null}
-          {alternative ? <span className="block">{alternative}</span> : null}
+          {alternative ? <span className="block">{alternative}</span> : null}</>}
         </span>
         {retryRequired &&
           <Button variant="outline" size={compact ? "xs" : "sm"} className="shrink-0" disabled={(optimistic && !takingLonger) || retryWaiting || observedRunPending} onClick={onRetry} data-testid="task-execution-retry">{optimistic && !takingLonger ? "Retrying…" : "Retry"}</Button>}
@@ -545,7 +582,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   }
   const repairCanRetry = canRetry && blocker?.canRetry !== false;
   const visibleRepairText = retryInstructionText(sandboxStopUnconfirmed ? sandboxStopUnconfirmedText : repairText, repairCanRetry);
-  const repairInstruction = repairRecovering
+  const repairInstruction = saysWordsAreKept(repairText) ? "" : repairRecovering
     ? repairCanRetry ? ` ${retryAlternative}` : ""
     : repairCanRetry && !hasRetryInstruction(repairText)
       ? hasOtherContinuation(repairText) ? ` ${retryAlternative}` : " Press Retry to continue from your saved work." : "";
@@ -556,15 +593,17 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     && (repairProviderFailure.category === "model_unavailable"
       || (repairProviderFailure.category === "invalid_request" && thinkingRefusal.test(repairProviderFailure.message)))
     ? repairProviderFailure.message.replace(thinkingRefusal, "").split("; model set '", 1)[0] : "";
-  const stoppedSavedInput = personStopped && heldMessageCount > 0 ? savedPersonInput : "";
-  if (workspaceRepairRequired) return statusCopy([`${visibleRepairText}${repairInstruction}${stoppedSavedInput}`, repairSelectionReason].filter(Boolean).join(" "),
+  const stoppedSavedInput = personStopped && heldMessageCount > 0 && !saysWordsAreKept(repairText) ? savedPersonInput : "";
+  if (workspaceRepairRequired) return statusCopy(stillAtWork ? KEPT_AND_GOING_ON
+    : [`${visibleRepairText}${repairInstruction}${stoppedSavedInput}`, repairSelectionReason].filter(Boolean).join(" "),
     <div className={cn(!repairRecovering && "pt-4", className)}>
       <div role="status" aria-label="Task status"
         className={cn("flex items-center gap-3 text-sm", repairRecovering
           ? "text-muted-foreground" : "rounded-lg bg-destructive/10 p-4 text-foreground")}>
         {repairRecovering ? <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
           : <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />}
-        <span className="min-w-0 flex-1">{visibleRepairText}{repairInstruction}{stoppedSavedInput}{repairSelectionReason && <span className="block break-words">{repairSelectionReason}</span>}</span>
+        <span className="min-w-0 flex-1">{stillAtWork ? KEPT_AND_GOING_ON
+          : <>{visibleRepairText}{repairInstruction}{stoppedSavedInput}{repairSelectionReason && <span className="block break-words">{repairSelectionReason}</span>}</>}</span>
         {repairCanRetry && <Button variant="outline" size="sm" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </div>
     </div>

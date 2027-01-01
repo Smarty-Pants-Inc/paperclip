@@ -668,13 +668,13 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
       const interruption = await taskInterruptionPresentation(db, f.issue);
       expect(interruption).toMatchObject({ state: "failed", canRetry: true });
       expect(blocker).toMatchObject({ recoveryActionId, canRetry: true,
-        nextAction: "Saved work recovered. Retry continues from it.",
-        workspaceRecovery: { status: "recovered", message: "Saved work recovered. Retry continues from it." } });
+        nextAction: "Your files are saved, and so is what you’ve written. If you haven’t written since your agent stopped, send one message to continue.",
+        workspaceRecovery: { status: "recovered", message: "Your files are saved, and so is what you’ve written. If you haven’t written since your agent stopped, send one message to continue." } });
       expect(JSON.stringify(blocker)).not.toContain("Send a message");
       await db.update(heartbeatRuns).set({ status: "timed_out" }).where(eq(heartbeatRuns.id, f.runId));
       expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ canRetry: true,
-        nextAction: "Saved work recovered. Retry continues from it.",
-        workspaceRecovery: { message: "Saved work recovered. Retry continues from it." } });
+        nextAction: "Your files are saved, and so is what you’ve written. If you haven’t written since your agent stopped, send one message to continue.",
+        workspaceRecovery: { message: "Your files are saved, and so is what you’ve written. If you haven’t written since your agent stopped, send one message to continue." } });
       await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_session_cleanup_quarantined" })
         .where(eq(heartbeatRuns.id, f.runId));
       const quarantined = await getExecutionBlocker(db, companyId, issueId);

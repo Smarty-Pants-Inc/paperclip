@@ -1782,7 +1782,7 @@ suite("fresh-continuation fallback", () => {
     const [next] = await successors(f.runId);
     expect(await readFreshWorkspaceReadiness(db, next!)).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.runId });
     expect(held.nextAction).not.toMatch(/stop receipt|recover the missing files|workspaceRepairEvidence|allocation|repair|inspect|_/i);
-    expect(held.nextAction).toContain("Retry");
+    expect(held.nextAction).toContain("send one new message");
   }, 60_000);
 
   it("leaves an older restart-stopped remote restore failure for a person's Retry, which then runs isolated", async () => {

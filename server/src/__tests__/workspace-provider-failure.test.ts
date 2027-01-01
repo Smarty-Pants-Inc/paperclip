@@ -127,18 +127,18 @@ describe("workspace provider call failures", () => {
     });
     expect(inProgress.body).toContain("after 3 tries");
     expect(inProgress.body).toContain("Saved workspace storage no longer matches this workspace");
-    expect(inProgress.body).toContain("Press Retry");
+    expect(inProgress.body).toContain("What you’ve written is kept.");
 
     const todo = buildNoRunningExecutionNoticeSeed({
       status: "todo",
       workspaceProviderFailure: "binding_mismatch",
     });
     expect(todo.body).toContain("Saved workspace storage no longer matches this workspace");
-    expect(todo.body).toContain("Press Retry to start it again.");
+    expect(todo.body).toContain("What you’ve written is kept.");
 
     const generic = buildNoRunningExecutionNoticeSeed({ status: "todo" });
     expect(generic.body).toBe(
-      "Paperclip tried to start this task again, but it still could not start. Press Retry to start it again.",
+      "Your agent couldn’t start, even after another try. What you’ve written is kept.",
     );
 
     // Arbitrary/raw provider strings are never echoed into user-facing notices.
@@ -189,7 +189,7 @@ describe("workspace provider call failures", () => {
     if (continuesAutomatically) expect(notice.body).toContain("Paperclip tries again automatically.");
     else {
       expect(notice.body).not.toMatch(/tries again automatically/);
-      expect(notice.body).toContain("Press Retry to start it again.");
+      expect(notice.body).toContain("If the page shows no next try after 20 minutes, send one new message.");
     }
   });
 
@@ -202,7 +202,7 @@ describe("workspace provider call failures", () => {
     });
     expect(JSON.stringify(notice.presentation)).toContain("Task files were in use");
     expect(notice.body).toContain("no agent work started");
-    expect(notice.body).toContain(continuesAutomatically ? "Paperclip tries again automatically." : "Press Retry to start it again.");
+    expect(notice.body).toContain(continuesAutomatically ? "Paperclip tries again automatically." : "If the page shows no next try after 20 minutes, send one new message.");
     if (!continuesAutomatically) expect(notice.body).not.toContain("tries again automatically");
   });
 

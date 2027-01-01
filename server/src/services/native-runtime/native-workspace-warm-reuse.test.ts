@@ -87,7 +87,7 @@ describe("native workspace export warm reuse fence", () => {
       seq: 1, eventType: "run.performance.span", payload: { schema: "paperclip.run-performance-span.v1", span, outcome: "failed" } });
     await recordRequiredWorkspaceRestoreFailure(db, failed, { workspaceRestoreFailure: "restore_failed" }, f.lease);
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.input.issueId));
-    expect(action.nextAction).toBe("Couldn't connect to the agent's machine. No agent work started. Your message is saved. Press Retry to start it again.");
+    expect(action.nextAction).toBe("Couldn't connect to the agent's machine. No agent work started. What you’ve written is kept. If the page shows no next try after 20 minutes, send one new message.");
     expect(action.nextAction).not.toMatch(/saved files|saved work|Boat/i);
     expect(action.evidence.workspaceRestoreRecovery).toMatchObject({ leaseIds: [f.lease.id] });
     const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));

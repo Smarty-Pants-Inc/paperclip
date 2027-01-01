@@ -79,8 +79,7 @@ describe("humanizeSystemNotice", () => {
 
   it("humanizes the current recovery notice saved without a presentation title", () => {
     const result = humanizeSystemNotice({
-      body: "Paperclip tried to continue this task again, but it still could not continue. "
-        + "Press Retry to start it again from the saved work.",
+      body: "Your agent couldn’t go on, even after another try. What you’ve written is kept.",
     });
     expect(result).toEqual({ title: "Task could not continue", tone: "warning" });
   });

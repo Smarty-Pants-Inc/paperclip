@@ -238,6 +238,8 @@ import {
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
+  SEND_NEW_MESSAGE_SENTENCE,
+  WRITTEN_IS_KEPT_SENTENCE,
   buildNoRunningExecutionNoticeSeed,
   buildWaitingForSetupNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
@@ -3184,7 +3186,7 @@ export function recoveryService(
       "",
       `- ${RECOVERY_TASK_NOT_NESTED}`,
       sourceLine,
-      "- Next action: press Retry on the original task to start it again from the saved work, then close this task.",
+      "- Next action: if the original task shows no next try, send one new message there, then close this task.",
     ].join("\n");
   }
 
@@ -3370,16 +3372,16 @@ export function recoveryService(
               : isEnvironmentProviderWait
               ? "The sandbox service was unavailable, so no agent work started. Press Retry once it is available again."
               : recoveryCause === "codex_output_inactivity_monitor"
-                ? "The agent stopped responding, so this attempt was ended. Press Retry to start it again from the saved work."
+                ? `The agent stopped responding, so this attempt was ended. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`
                 : recoveryCause === "workspace_validation_failed"
                   ? readWorkspaceValidationPayload(input.latestRun)?.reason ===
                     "git_worktree_branch_incoherence"
-                    ? "The task's workspace no longer matches its branch, so the agent did not start. Press Retry to start it again."
+                    ? `The task's workspace no longer matches its branch, so the agent did not start. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`
                     : readWorkspaceValidationPayload(input.latestRun)
                           ?.reason ===
                         "git_worktree_base_materialization_failed"
                       ? "Paperclip could not copy the project's repository into the task's workspace. Restore access to the repository in the project settings, then press Retry."
-                      : "The task's workspace could not be used, so the agent did not start. Press Retry to start it again."
+                      : `The task's workspace could not be used, so the agent did not start. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`
                   : recoveryCause === "configuration_incomplete"
                     ? buildConfigurationIncompleteRecoveryNoticeSeed(
                         readConfigurationIncompletePayload(input.latestRun),
@@ -3562,7 +3564,7 @@ export function recoveryService(
         : "- Failure: none recorded",
       `- ${RECOVERY_TASK_NOT_NESTED}`,
       "",
-      "Next action: press Retry to start this task again from the saved work.",
+      "Next action: if the page shows no next try after 20 minutes, send one new message.",
     ].join("\n");
   }
 
@@ -4988,7 +4990,9 @@ export function recoveryService(
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
     const refused = isAssignmentRefusal(recoveryAction.cause);
     const retryOffered = !refused && !(executionBlocker && executionBlocker.canRetry === false);
-    if (!retryOffered && /\bretry\b/i.test(recoveryAction.nextAction ?? "")) {
+    const asksToGoOn = /\bretry\b/i.test(recoveryAction.nextAction ?? "")
+      || recoveryAction.nextAction?.includes(SEND_NEW_MESSAGE_SENTENCE);
+    if (!retryOffered && asksToGoOn) {
       recoveryAction.nextAction = withoutRetryInstruction(recoveryAction.nextAction!);
       await tx.update(issueRecoveryActions).set({ nextAction: recoveryAction.nextAction })
         .where(and(eq(issueRecoveryActions.companyId, input.issue.companyId), eq(issueRecoveryActions.id, recoveryAction.id)));
@@ -6386,8 +6390,8 @@ export function recoveryService(
               previousStatus: issue.status as StrandedPreviousStatus,
               latestRun: latestPostResolutionRun,
               comment:
-                `Paperclip stopped trying to continue this task after ${consecutive} attempts in a row were cancelled ` +
-                "while it waited for review. Press Retry to start it again.",
+                `This task was stopped after ${consecutive} attempts in a row were cancelled ` +
+                `while it waited for review. ${WRITTEN_IS_KEPT_SENTENCE}`,
             });
             if (updated) {
               result.escalated += 1;

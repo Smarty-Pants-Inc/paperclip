@@ -64,7 +64,7 @@ describe.skipIf(!support.supported)("Try again on a still-held task", () => {
     if (!options.stopReceipt) await db.update(environmentLeases).set({ metadata: { ...lease!.metadata,
       workspaceRecoveryCleanup: { ...cleanup, stopReceipt: undefined } } }).where(eq(environmentLeases.id, ids.leaseId));
     expect(await getExecutionBlocker(db, ids.companyId, ids.issueId)).toMatchObject({
-      nextAction: "Saved work recovered. Send a message to continue." });
+      nextAction: "Your files are saved, and so is what you’ve written. If you haven’t written since your agent stopped, send one message to continue." });
     // Nothing continues the stopped run by itself before the person asks.
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, ids.companyId)))
       .filter(row => row.id !== ids.runId)).toEqual([]);

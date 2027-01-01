@@ -1534,12 +1534,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     if (input.cause === "execution_review_participant_recovery") {
       expect(action.nextAction).toContain("The reviewer did not finish the review");
     } else if (input.cause === "process_lost") {
-      expect(action.nextAction).toContain("Press Retry to start it again from the saved work");
+      expect(action.nextAction).toContain("If the page shows no next try after 20 minutes, send one new message.");
     } else {
       expect(action.nextAction).toContain(
         input.kind === "deliberate_wait_without_target" ? "without saying what happens next" : input.kind === "missing_disposition"
           ? "without saying whether the task is done"
-          : "Press Retry to start it again from the saved work",
+          : "If the page shows no next try after 20 minutes, send one new message.",
       );
     }
     expect(action.nextAction).not.toMatch(/Board operator|inspect/i);
@@ -8642,8 +8642,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     });
     const comments = await selectRecoveryCommentsForIssue(issueId);
     expect(comments).toHaveLength(1);
-    expect(comments[0]?.body).toContain("Paperclip tried to continue this task again, but it still could not continue");
-    expect(comments[0]?.body).toContain("Press Retry");
+    expect(comments[0]?.body).toContain("Your agent couldn’t go on");
+    expect(comments[0]?.body).toContain("What you’ve written is kept.");
     expect(comments[0]?.authorType).toBe("system");
     expect(comments[0]?.presentation).toMatchObject({
       kind: "system_notice",
@@ -8739,7 +8739,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(sourceIssue?.status).toBe("blocked");
     expect(sourceIssue?.assigneeAgentId).toBe(agentId);
     const comments = await selectRecoveryCommentsForIssue(issueId);
-    expect(comments[0]?.body).toContain("Paperclip tried to start this task again, but it still could not start. Press Retry");
+    expect(comments[0]?.body).toContain("Your agent couldn’t start, even after another try. What you’ve written is kept.");
   });
 
   it("escalates an exhausted successful handoff run that still leaves no disposition", async () => {
@@ -12891,7 +12891,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const comments = await selectRecoveryCommentsForIssue(issueId);
     expect(comments).toHaveLength(1);
-    expect(comments[0]?.body).toContain("tried to start this task again");
+    expect(comments[0]?.body).toContain("Your agent couldn’t start, even after another try.");
     expect(comments[0]?.body).not.toContain("sk-test-recovery-secret");
     expect(JSON.stringify(comments[0]?.metadata)).not.toContain(
       "sk-test-recovery-secret",
@@ -13381,7 +13381,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const comments = await selectRecoveryCommentsForIssue(issueId);
     expect(comments).toHaveLength(1);
-    expect(comments[0]?.body).toContain("tried to continue this task again");
+    expect(comments[0]?.body).toContain("Your agent couldn’t go on, even after another try.");
     expect(comments[0]?.presentation).toMatchObject({
       kind: "system_notice",
       tone: "danger",
@@ -13535,7 +13535,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const comments = await selectRecoveryCommentsForIssue(issueId);
     expect(comments).toHaveLength(1);
-    expect(comments[0]?.body).toContain("tried to continue this task again");
+    expect(comments[0]?.body).toContain("Your agent couldn’t go on after 3 tries.");
     expect(comments[0]?.body).toContain("after 3 tries");
     expect(commentMetadataRows(comments[0])).toContainEqual({
       type: "key_value",

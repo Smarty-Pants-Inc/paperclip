@@ -124,12 +124,14 @@ export function completedWorkspaceRecoveryCondition(
   );
 }
 
-export const RECOVERED_WORK_RETRY_MESSAGE = "Saved work recovered. Retry continues from it.";
+const RECOVERED_WORK_MESSAGE = "Your files are saved, and so is what you’ve written. "
+  + "If you haven’t written since your agent stopped, send one message to continue.";
+export const RECOVERED_WORK_RETRY_MESSAGE = RECOVERED_WORK_MESSAGE;
 
 export function recoveredWorkMessage(runStatus: string | null | undefined, retryOffered: boolean) {
   if (retryOffered) return RECOVERED_WORK_RETRY_MESSAGE;
   return runStatus === "failed" || runStatus === "timed_out" ? "Saved work recovered."
-    : "Saved work recovered. Send a message to continue.";
+    : RECOVERED_WORK_MESSAGE;
 }
 
 export function savedWorkOffersRetry(state: { status: string; canRetry: boolean } | undefined,

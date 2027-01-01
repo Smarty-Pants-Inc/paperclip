@@ -21,13 +21,16 @@ import {
   type NoticeMetadataSection,
 } from "./notice-format.js";
 
+export const WRITTEN_IS_KEPT_SENTENCE = "What you’ve written is kept.";
+export const SEND_NEW_MESSAGE_SENTENCE = "If the page shows no next try after 20 minutes, send one new message.";
+
 /** The saved version is unchanged by a failed restore; the run names the failed step. */
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
 
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
-  "This attempt could not be finished. Press Retry to start it again from the saved work.";
+  `This attempt could not be finished. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`;
 
 // Short human-readable body plus the presentation header for one recovery
 // family. The escalation path merges in the metadata rows only it knows
@@ -43,7 +46,8 @@ export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until it
 
 export function withoutRetryInstruction(text: string): string {
   // Fork: nor is the other way offered, which ends its text.
-  const kept = text.split(WITHOUT_SAVED_FILES, 1)[0]!.trim().split(/(?<=[.!?])\s+/).filter(sentence => !/\bretry\b/i.test(sentence));
+  const kept = text.split(WITHOUT_SAVED_FILES, 1)[0]!.trim().split(/(?<=[.!?])\s+/)
+    .filter(sentence => !/\bretry\b/i.test(sentence) && sentence !== SEND_NEW_MESSAGE_SENTENCE);
   return [...kept, SAVED_WORK_HELD_SENTENCE].join(" ");
 }
 
@@ -54,7 +58,7 @@ export type StrandedRecoveryEscalationNotice = {
 };
 
 export const DEFAULT_STRANDED_RECOVERY_NOTICE_BODY =
-  "This attempt could not be finished automatically. Press Retry to start it again from the saved work.";
+  `This attempt could not be finished. ${WRITTEN_IS_KEPT_SENTENCE}`;
 
 const DEFAULT_STRANDED_RECOVERY_NOTICE_TITLE = "Automatic recovery blocked";
 
@@ -114,14 +118,14 @@ const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so 
   + "Paperclip tries again automatically.";
 
 const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
-const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
+const MANUAL_RETRY_SENTENCE = `${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`;
 
 const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
   "plugin_runner_task_cleanup_pending",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
-  workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: "Reading the task's files took too long, so no agent work started. Press Retry to start it again." },
+  workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: `Reading the task's files took too long, so no agent work started. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}` },
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
   workspace_repository_busy: { title: "Task files were in use", nextAction: "Paperclip could not use the task's Git repository in time, so no agent work started. "
     + "Paperclip tries again automatically." },
@@ -139,10 +143,10 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
     + "The saved sandbox and its files were kept, and no agent work started. Paperclip tries again automatically." },
-  workspace_git_scan_saturated: { title: "Workspace scan queue is full", nextAction: "The server was too busy to read the task's files, so no agent work started. Press Retry to start it again." },
-  workspace_git_scan_output_limit: { title: "Workspace scan exceeded its limit", nextAction: "The task's files are larger than Paperclip can read at once, so no agent work started. Press Retry to start it again." },
-  workspace_git_scan_failed: { title: "Workspace scan failed", nextAction: "The task's files could not be read, so no agent work started. Press Retry to start it again." },
-  workspace_git_scan_cancelled: { title: "Workspace scan was cancelled", nextAction: "Preparing the task's files was stopped, so no agent work started. Press Retry to start it again." },
+  workspace_git_scan_saturated: { title: "Workspace scan queue is full", nextAction: `The server was too busy to read the task's files, so no agent work started. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}` },
+  workspace_git_scan_output_limit: { title: "Workspace scan exceeded its limit", nextAction: `The task's files are larger than Paperclip can read at once, so no agent work started. ${WRITTEN_IS_KEPT_SENTENCE}` },
+  workspace_git_scan_failed: { title: "Workspace scan failed", nextAction: `The task's files could not be read, so no agent work started. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}` },
+  workspace_git_scan_cancelled: { title: "Workspace scan was cancelled", nextAction: `Preparing the task's files was stopped, so no agent work started. ${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}` },
 };
 
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
@@ -177,14 +181,11 @@ export function buildNoRunningExecutionNoticeSeed(input: {
   attempts?: number;
   workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
 }): StrandedRecoveryNoticeSeed {
-  const tries = input.attempts && input.attempts > 1 ? ` after ${input.attempts} tries` : "";
+  const tries = input.attempts && input.attempts > 1 ? ` after ${input.attempts} tries` : ", even after another try";
   const resolvedReason = workspaceProviderFailureMessage(input.workspaceProviderFailure);
   const detail = resolvedReason ? ` ${resolvedReason.replace(/[.!?]+$/, "")}.` : "";
   return {
-    body: input.status === "todo"
-      ? `Paperclip tried to start this task again, but it still could not start${tries}.${detail} Press Retry to start it again.`
-      : `Paperclip tried to continue this task again, but it still could not continue${tries}.${detail} `
-        + "Press Retry to start it again from the saved work.",
+    body: `Your agent couldn’t ${input.status === "todo" ? "start" : "go on"}${tries}.${detail} ${WRITTEN_IS_KEPT_SENTENCE}`,
     title: NO_RUNNING_EXECUTION_NOTICE_TITLE,
     tone: "danger",
   };
@@ -210,8 +211,7 @@ export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
 export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
   return {
     body:
-      "The task's workspace could not be used, so the agent did not start. " +
-      "Press Retry to start it again.",
+      `The task's workspace could not be used, so the agent did not start. ${WRITTEN_IS_KEPT_SENTENCE}`,
     title: "Workspace validation failed",
     tone: "danger",
   };
@@ -620,7 +620,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     : scanNotice;
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
   const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
-    ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
+    ? { title: failure.title, body: failure.detail, nextAction: `${WRITTEN_IS_KEPT_SENTENCE} ${SEND_NEW_MESSAGE_SENTENCE}`, tone: "danger" as const }
+    : null;
   const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
