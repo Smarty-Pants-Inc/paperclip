@@ -13,7 +13,9 @@ import { hue, isAgent, nameOf } from "./people";
 import type { May, Person, Version } from "./smarts-api";
 
 export type Here = Person & { me: boolean };
-export type SaveState = "saved" | "saving" | "offline" | "full" | "reading";
+export type SaveState = "saved" | "saving" | "offline" | "full" | "partly" | "reading";
+/** What is left of words that can't be put back, to read and copy. Or how to have the browser read them again. */
+export type Help = { left: string } | { again: () => Promise<void> };
 /** `side`: beside the conversation. `full`: on the whole screen. */
 export type View = "side" | "full";
 type Panel = "comments" | "history" | "people" | null;
@@ -32,6 +34,9 @@ export type Page = {
   comments: Comments;
   people$: ReadonlySignal<Here[]>;
   save$: ReadonlySignal<SaveState>;
+  /** Where somebody's words are while they aren't saved. */
+  unsaved$: ReadonlySignal<string | null>;
+  help$: ReadonlySignal<Help | null>;
   may$: ReadonlySignal<May>;
   title$: ReadonlySignal<string>;
   history: () => Promise<Version[]>;
@@ -59,7 +64,7 @@ function ago(at: number | string): string {
 }
 
 const narrow = matchMedia("(max-width: 767px)");
-const SAVE_WORDS: Record<SaveState, string> = { saved: "Saved", saving: "Saving…", offline: "Offline", full: "Not saved", reading: "Read only" };
+const SAVE_WORDS: Record<SaveState, string> = { saved: "Saved", saving: "Saving…", offline: "Offline", full: "Not saved", partly: "Not all saved", reading: "Read only" };
 
 /** What the editor opens over the page: menus, toolbars with a field, a cell being edited. Escape is theirs first. */
 const OPEN_IN_EDITOR = [
@@ -78,6 +83,7 @@ export class Shell {
   private readonly old$ = signal<{ version: Version; store: Store; editor: EditorElement } | null>(null);
   private readonly note$ = signal("");
   private readonly splitting$ = signal(false);
+  private over: ReturnType<typeof setTimeout> | undefined;
   private readonly offs: (() => void)[] = [];
   private readonly gone = new AbortController();
   private page: Page | null = null;
@@ -143,11 +149,10 @@ export class Shell {
   }
   say(text: string, ms = 3_500) {
     this.note$.value = text;
-    setTimeout(() => { if (this.note$.peek() === text) this.note$.value = ""; }, ms);
+    clearTimeout(this.over);
+    this.over = setTimeout(() => this.unsay(text), ms);
   }
-
-  /** What was said is no longer so. */
-  unsay(text: string) { if (text && this.note$.peek() === text) this.note$.value = ""; }
+  unsay(text: string) { if (this.note$.peek() === text) this.note$.value = ""; }
 
   private async split(at: Place) {
     this.splitting$.value = true;
@@ -214,13 +219,14 @@ export class Shell {
   }
 
   private frame(): TemplateResult {
-    const { title$, people$, save$, may$, long$, comments } = this.page!;
+    const { title$, people$, save$, unsaved$, may$, long$, comments } = this.page!;
     const full = this.view$.value === "full";
     const old = this.old$.value;
     const people = people$.value;
     const may = may$.value;
     const count = comments.open$.value.length;
     const save = save$.value;
+    const why = unsaved$.value ?? (save === "reading" ? may.why?.say : undefined);
     const long = may.write && !old ? long$.value : null;
     const splitting = this.splitting$.value;
     return html`
@@ -232,8 +238,8 @@ export class Shell {
           </div>
           <div class="mid"><span>${title$.value || "Untitled"}</span></div>
           <div class="right">
-            ${save === "reading" && may.why
-              ? html`<button class="save" data-testid="smart-save" data-state=${save} title=${may.why.say} @click=${() => this.say(may.why!.say, 8_000)}>${SAVE_WORDS[save]}</button>`
+            ${why
+              ? html`<button class="save" data-testid="smart-save" data-state=${save} title=${why} @click=${() => this.say(why, this.page!.help$.value ? 60_000 : 8_000)}>${SAVE_WORDS[save]}</button>`
               : html`<span class="save" data-testid="smart-save" data-state=${save} role="status">${SAVE_WORDS[save]}</span>`}
             <button class="people" data-testid="smart-people" title="People here" aria-label="People here now: ${people.map(p => p.name).join(", ")}" @click=${() => this.toggle("people")}>${repeat(people.slice(0, 4), p => p.id, avatar)}${people.length > 4 ? html`<span class="avatar more">+${people.length - 4}</span>` : nothing}</button>
             <button class="ib" data-testid="smart-comments" aria-label="Comments" title="Comments" aria-pressed=${this.panel$.value === "comments"} @click=${() => this.toggle("comments")}>${icon.comment}${count ? html`<i>${count}</i>` : nothing}</button>
@@ -255,7 +261,23 @@ export class Shell {
         </div>` : nothing}
         <div class="stage"><div class="live" ?hidden=${!!old}></div><div class="past" ?hidden=${!old}></div></div>
         ${this.panel$.value ? this.panel() : nothing}
-        ${this.note$.value ? html`<p class="toast" role="status">${this.note$.value}</p>` : nothing}`;
+        ${this.note$.value ? html`<div class="toast" role="status"><p>${this.note$.value}</p>${this.note$.value === unsaved$.value ? this.help() : nothing}</div>` : nothing}`;
+  }
+
+  private help() {
+    const help = this.page!.help$.value;
+    if (!help) return nothing;
+    if ("again" in help) {
+      const told = this.note$.peek();
+      const again = () => { this.unsay(told); void help.again().then(() => { if (this.page?.unsaved$.peek() === told) this.say(told, 60_000); }); };
+      return html`<button data-testid="smart-read-again" @click=${again}>Try again</button>`;
+    }
+    // Without a copy from the browser, all of it is selected, for the keyboard or a finger.
+    const copy = (event: Event) => {
+      const all = (event.currentTarget as HTMLElement).previousElementSibling!;
+      void Promise.resolve().then(() => navigator.clipboard.writeText(help.left)).then(() => this.say("Copied."), () => getSelection()?.selectAllChildren(all));
+    };
+    return html`<pre data-testid="smart-left" tabindex="0">${help.left}</pre><button data-testid="smart-copy-left" @click=${copy}>Copy all of it</button>`;
   }
 
   private menu() {
