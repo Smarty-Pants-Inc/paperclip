@@ -1,10 +1,15 @@
 {
-  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
+  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. A config marked journeys also runs in Fix-line CI, which is counted before a merge. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
   "version": 1,
   "configs": [
     {
       "config": "playwright-company-context.config.ts",
       "mode": "strict"
+    },
+    {
+      "config": "playwright-recovered-reply.config.ts",
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-runner-native.config.ts",
@@ -33,6 +38,16 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-own-computer.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-own-computer-who-starts.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-sidebar-follows-mark.config.ts",
       "mode": "strict"
     },
@@ -42,7 +57,8 @@
     },
     {
       "config": "playwright-pinned-navigation.config.ts",
-      "mode": "strict"
+      "mode": "strict",
+      "journeys": true, "seconds": 85
     },
     {
       "config": "playwright-sidebar-chat-filter.config.ts",
@@ -51,17 +67,19 @@
     {
       "config": "playwright-steer-placement.config.ts",
       "mode": "strict",
-      "native": true
+      "native": true,
+      "journeys": true, "seconds": 290
     },
     {
       "config": "playwright-chat-messages-in-a-row.config.ts",
-      "mode": "report",
+      "mode": "strict",
       "native": true,
-      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
+      "journeys": true, "seconds": 40
     },
     {
       "config": "playwright-reasoning-display.config.ts",
-      "mode": "strict"
+      "mode": "strict",
+      "journeys": true, "seconds": 140
     },
     {
       "config": "playwright-composer-stop.config.ts",

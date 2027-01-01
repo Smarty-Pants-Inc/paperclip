@@ -3120,7 +3120,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     if (!existing) return;
     if (existing.credentialPolicy === "per_user") await assertToolConnectionAccess(req, existing);
     else await assertToolConnectionConfigureAccess(req, existing);
-    res.json(await svc.checkHealth(existing.id, connectionRequestActor(req)));
+    res.json(await svc.checkHealth(existing, connectionRequestActor(req)));
   });
 
   router.post(
@@ -3152,7 +3152,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
-    const result = await svc.refreshCatalog(existing.id, connectionRequestActor(req));
+    const result = await svc.refreshCatalog(existing, connectionRequestActor(req));
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),

@@ -8,6 +8,7 @@ import { and, asc, eq, sql, inArray } from "drizzle-orm";
 import { afterAll, expect, afterEach } from "vitest";
 import { environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
@@ -26,7 +27,7 @@ describeEmbeddedPostgres("a conversation whose sandbox is destroyed", () => {
     await db.update(issues).set({ status: "cancelled" });
     await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
   });
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
 
   const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
   /** One answered turn whose every save was refused. */
