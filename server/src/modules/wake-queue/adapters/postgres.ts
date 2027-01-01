@@ -51,6 +51,7 @@ import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
 import { personStoppedBeforeRunner } from "../../../services/native-runtime/stopped-before-runner.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
+import { closeAnsweredSetupHold } from "../../../services/recovery/answered-setup-hold.fork.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -2292,6 +2293,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (run.runtimeMode === "native" && run.status === "succeeded" && contextIssueId &&
             run.nativeIssueId === contextIssueId && lockedIssueIds.includes(contextIssueId)) {
           await resolveRetriedStrandedAction(tx, run, contextIssueId);
+          await closeAnsweredSetupHold(tx, run, contextIssueId);
         }
 
         // A run the fresh-continuation fallback replaced is settled for good: its

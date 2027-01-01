@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -164,16 +164,36 @@ async function sendParkedInputOfOthers(tx: Db, issue: typeof issues.$inferSelect
   }
 }
 
+/** Fork: the messages among `ids` that the next start takes along: still there, written by this person, and of the chat's current session. */
+function takeableParkedCommentCondition(scope: { companyId: string | SQLWrapper; issueId: string | SQLWrapper; person: string | SQLWrapper }, ids: SQL) {
+  return and(
+    eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId), ids,
+    eq(issueComments.authorUserId, scope.person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
+    sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
+  )!;
+}
+
+/** Fork: whether a chat still holds a message of its own person that a fallen start gave back. Its next start takes that message along, whoever asks
+ * for the start, so the server may make one itself. Reads the chat from the outer query's `issues` row. */
+export function chatHoldsParkedMessageSql(): SQL<boolean> {
+  return sql<boolean>`exists (select 1 from ${agentWakeupRequests} inner join ${issueComments}
+    on ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text
+    where ${pendingParkedInputCondition(issues, { companyId: issues.companyId, agentId: issues.conversationAgentId })}
+      and ${takeableParkedCommentCondition({ companyId: issues.companyId, issueId: issues.id, person: issues.conversationUserId }, sql`true`)})`;
+}
+
 // Recovery must recognize the same receipts the next opening can take. An
 // intervening failed opening does not transfer an older receipt to its run.
 export function pendingParkedInputCondition(
-  issue: Pick<typeof issues.$inferSelect, "id" | "conversationAgentId" | "conversationSessionGeneration">,
-  run: { companyId: string; agentId: string },
+  issue: Pick<typeof issues.$inferSelect, "id" | "conversationAgentId" | "conversationSessionGeneration">
+    | Pick<typeof issues, "id" | "conversationAgentId" | "conversationSessionGeneration">,
+  run: { companyId: string | SQLWrapper; agentId: string | SQLWrapper },
 ) {
   return and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}::text`,
     sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
     sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
     issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
@@ -181,7 +201,7 @@ export function pendingParkedInputCondition(
       where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
         and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
         and source_run.status = 'failed'
-        and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
+        and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id}::text)`,
   )!;
 }
 
@@ -216,12 +236,9 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   const copiedAdditions = addedInput.length > 0 || addedMarks.length > 0;
   const ownInputOnly = () => ({ ...withQueuedCommentIdsInRunContext(context, [...new Set(own)]), carriedQuestionCommentIds: carried });
   if (!parked.length) return copiedAdditions ? ownInputOnly() : null;
-  const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, parked),
-    eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
-    isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
-    sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
-  )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
+  const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(
+    takeableParkedCommentCondition({ companyId: run.companyId, issueId: issue.id, person }, inArray(issueComments.id, parked)),
+  ).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
   if (!taken.length) return copiedAdditions ? ownInputOnly() : null;
   const ids = [...taken, ...new Set(own.filter(id => !taken.includes(id)))];
   return { ...withQueuedCommentIdsInRunContext(context, ids), carriedQuestionCommentIds: [...new Set([...taken, ...carried])],
