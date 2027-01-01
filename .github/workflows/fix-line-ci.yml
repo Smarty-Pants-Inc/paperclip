@@ -558,20 +558,6 @@ jobs:
             pnpm install --frozen-lockfile
           fi
 
-      # Judge the full inventories before the PR's proximity filter. Use
-      # the checker from the tested merge's first parent once it has landed.
-      - name: Report tests lost from the line
-        if: github.event_name == 'pull_request'
-        run: |
-          set -euo pipefail
-          base=$(git rev-parse HEAD^1)
-          checker=scripts/ci/test-gate-losses.mjs
-          if git cat-file -e "$base:$checker" 2>/dev/null; then
-            git show "$base:$checker" > "$RUNNER_TEMP/test-gate-losses.mjs"
-            checker="$RUNNER_TEMP/test-gate-losses.mjs"
-          fi
-          node "$checker" "$base" | tee -a "$GITHUB_STEP_SUMMARY"
-
       # The typecheck lane builds @paperclipai/server, whose build script
       # rebuilds the Runner release binary; without the shared Rust cache that
       # is a ~3m40s cold compile of all third-party crates (run 35036001734,

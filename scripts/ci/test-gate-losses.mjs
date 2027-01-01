@@ -2,11 +2,13 @@
 // those tests still run on push. Run from the tested merge, with dependencies
 // installed, passing its first parent (the target branch) as the base.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, globSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 
 const head = process.cwd();
+const { parse } = createRequire(join(head, "package.json"))("yaml");
 const base = process.argv[2];
 if (!/^[a-f0-9]{40}$/.test(base ?? "")) throw new Error("Expected a base commit SHA");
 const run = (cwd, command, ...args) => execFileSync(command, args, {
@@ -35,6 +37,65 @@ function serverPlan(cwd) {
   ]);
 }
 
+// Read the commands, not comments, from the workflow. These are the direct
+// test invocations and the tests[] arrays used by the policy job.
+function commands(job) {
+  return (job?.steps ?? []).filter(step => step.run && step.if !== false)
+    .map(step => step.run.replace(/(^|\s)#.*$/gm, "$1"));
+}
+
+function nodeFiles(cwd, jobs, node) {
+  const direct = [];
+  const launched = [];
+  const patterns = text => [...text.matchAll(/(?:^|[\s('"])(?:\.\/)?((?:scripts|\.github|tests)\/[\w.*?/-]+\.(?:test|node-test)\.[cm]?[jt]s)\b/gm)]
+    .flatMap(([, pattern]) => globSync(pattern, { cwd }));
+  for (const step of [...commands(jobs.policy), ...commands(jobs.docker_context_integrity)]) {
+    for (const [, runner, args] of step.matchAll(/\bnode\s+("\$CI_NODE_TEST"|--test|scripts\/ci-profile\/node-test\.mjs)\s+([^;\n]+)/g)) {
+      const paths = args.includes('${tests[@]}') ? patterns(step) : patterns(args);
+      (runner === "--test" ? direct : launched).push(...paths);
+    }
+  }
+  if (commands(jobs.typecheck_release_registry).some(cmd => cmd.includes("pnpm run test:release-registry"))) {
+    launched.push(...patterns(JSON.parse(read(cwd, "package.json")).scripts["test:release-registry"]));
+  }
+  if (commands(jobs.verify_runner_e2e_support).some(cmd => /run-unit\.mjs|test:e2e:runner:unit/.test(cmd))) {
+    launched.push(...JSON.parse(node("tests/runner-e2e/run-unit.mjs", "--dry-run")).nodeTestFiles);
+  }
+  const prep = JSON.parse(node("packages/paperclip-runner/scripts/run-prep-tests.mjs", "--dry-run"));
+  launched.push(...prep.files.map(file => "packages/paperclip-runner/" + file),
+    ...tracked(cwd, "packages/paperclip-eval-kernel/test/*.test.mjs"));
+  // The older launcher runs everything. Newer trees expose the same selector
+  // that is used when starting node --test.
+  const selected = JSON.parse(node("--input-type=module", "-e",
+    'import * as gate from "./scripts/ci/unit-gate.mjs"; const files = process.argv.slice(1);' +
+    'console.log(JSON.stringify(gate.nodeTestArgs && files.length ? gate.nodeTestArgs(files) : files))',
+    ...launched.filter(file => existsSync(join(cwd, file)))));
+  return [...direct, ...selected];
+}
+
+function browserFiles(cwd, jobs, node) {
+  const files = new Set();
+  function list(config, ...args) {
+    const report = JSON.parse(node("node_modules/@playwright/test/cli.js", "test", "--list", "--reporter=json",
+      "--config", "tests/e2e/" + config, ...args));
+    if (report.errors.length) throw new Error("Playwright discovery failed: " + config);
+    for (const suite of report.suites) files.add(relative(cwd, join(report.config.rootDir, suite.file)));
+  }
+  const line = commands(jobs.e2e_shards).join("\n");
+  if (line.includes("pnpm run test:e2e")) {
+    const specs = node("scripts/e2e-shard.mjs", "--shard-index", "0", "--shard-count", "1").trim().split(/\s+/);
+    list("playwright.config.ts", ...specs);
+  }
+  const projects = ["fork-parallel", "fork-serial"].filter(project => line.includes("--project " + project));
+  if (projects.length) list("fork-journeys.playwright.config.ts", ...projects.map(project => "--project=" + project));
+  if (jobs.own_server_journeys?.with?.journeys) {
+    for (const entry of JSON.parse(read(cwd, "tests/e2e/native-configs.json")).configs) {
+      if (entry.journeys) list(entry.config);
+    }
+  }
+  return files;
+}
+
 function inventory(cwd) {
   const node = (...args) => run(cwd, process.execPath, ...args);
   const files = new Set();
@@ -56,24 +117,13 @@ function inventory(cwd) {
     'console.log(JSON.stringify(providersWithTests({root:process.cwd()})))'));
   for (const provider of providers) vitest("--root", provider);
 
-  const support = JSON.parse(node("tests/runner-e2e/run-unit.mjs", "--dry-run"));
-  const prep = JSON.parse(node("packages/paperclip-runner/scripts/run-prep-tests.mjs", "--dry-run"));
-  const registry = JSON.parse(read(cwd, "package.json")).scripts["test:release-registry"];
-  // Also include direct Node test commands and script arrays from the workflow.
-  const workflow = read(cwd, ".github/workflows/fix-line-ci.yml");
-  const policy = workflow.matchAll(/(?:^|[\s('"])(?:\.\/)?(scripts\/[\w./-]+\.test\.[cm]?[jt]s)\b/gm);
+  const { jobs } = parse(read(cwd, ".github/workflows/fix-line-ci.yml"));
+  for (const file of nodeFiles(cwd, jobs, node)) files.add(file);
+  for (const file of browserFiles(cwd, jobs, node)) files.add(file);
   const packageLauncher = read(cwd, "packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs");
-  const extra = [
-    ...Array.from(packageLauncher.matchAll(/"(server\/test-baselines\/[\w./-]+\.test\.ts)"/g), match => match[1]),
-    ...Array.from(policy, match => match[1]),
-    ...support.nodeTestFiles,
-    ...prep.files.map(file => "packages/paperclip-runner/" + file),
-    ...registry.split(/\s+/).filter(file => /\.test\.[cm]?[jt]s$/.test(file)),
-    ...node("scripts/e2e-shard.mjs", "--shard-index", "0", "--shard-count", "1").trim().split(/\s+/),
-    ...tracked(cwd, "tests/e2e/*.fork.journey.ts", ".github/scripts/tests/*.test.mjs",
-      "packages/paperclip-eval-kernel/test/*.test.mjs"),
-  ];
-  for (const file of extra) if (file && existsSync(join(cwd, file))) files.add(file);
+  for (const [, file] of packageLauncher.matchAll(/"(server\/test-baselines\/[\w./-]+\.test\.ts)"/g)) {
+    if (existsSync(join(cwd, file))) files.add(file);
+  }
   return files;
 }
 
@@ -89,7 +139,7 @@ const sensitive = [
 
 function protects(file, source) {
   if (sensitive.some(rule => rule.test(file))) return true;
-  const titles = source.matchAll(/\b(?:describe|suite|it|test)(?:\.\w+)*\s*\(\s*["'`]([^\n]+)/g);
+  const titles = source.matchAll(/(?:\b(?:describe|suite|it|test)\w*(?:\.\w+)*|\))\s*\(\s*["'`]([^\n]+)/g);
   for (const [, title] of titles) if (sensitive.some(rule => rule.test(title))) return true;
   return /\b(?:toBe|toEqual|expect|status)\(\s*40[13]\s*\)/.test(source);
 }
@@ -106,8 +156,25 @@ function moves() {
   return result;
 }
 
-// Deliberate withdrawals (including reverts) need a visible, file-specific
-// explanation in the reviewed diff. An old entry cannot authorize a new loss.
+// Only an unmodified, conflict-free Git revert of one first-parent change
+// qualifies. Try the last landing touching the missing guard, in the disposable
+// base checkout. A shallow or otherwise unprovable rollback stays red.
+function exactRevert(before, file) {
+  try {
+    if (!run(before, "git", "show", "-s", "--format=%P", base).trim()) {
+      run(before, "git", "fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=64", "origin", base);
+    }
+    const landed = run(before, "git", "log", "--first-parent", "-1", "--format=%H", base, "--", file).trim();
+    if (!landed) return false;
+    run(before, "git", "revert", "--no-commit", "--mainline", "1", landed);
+    const expected = run(before, "git", "write-tree").trim();
+    run(head, "git", "diff", "--quiet", expected, "--");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function retirements(cwd) {
   const file = "scripts/ci/test-retirements.json";
   return existsSync(join(cwd, file)) ? JSON.parse(read(cwd, file)) : {};
@@ -124,29 +191,32 @@ try {
       const modules = join(dirname(manifest), "node_modules");
       if (existsSync(join(head, modules))) symlinkSync(join(head, modules), join(before, modules), "dir");
     }
+    // Listing the reasoning-display journey needs a prebuilt UI on both
+    // sides. No browser or server is started by Playwright --list.
+    if (existsSync(join(head, "server/ui-dist/index.html"))) {
+      symlinkSync(join(head, "server/ui-dist"), join(before, "server/ui-dist"), "dir");
+    }
     const { guards, pendingReview = [] } = JSON.parse(read(before, "scripts/ci/unit-gate-keep.json"));
     const { always } = JSON.parse(read(before, "scripts/ci/near-suites.json"));
     const protectedFiles = new Set([...guards, ...pendingReview, ...always]);
-    const prior = retirements(before);
     const declared = retirements(head);
     const renamed = moves();
     const previous = inventory(before);
     const current = inventory(head);
     const lost = [...previous].filter(file => !current.has(file) && !current.has(renamed.get(file))).sort();
     console.log(`Line test files: base ${previous.size}, change ${current.size}, no longer selected ${lost.length}`);
+    const guardsLost = lost.filter(file => protectedFiles.has(file) || protects(file, read(before, file)));
+    const rollback = guardsLost.length > 0 && exactRevert(before, guardsLost[0]);
     for (const file of lost) {
-      const guard = protectedFiles.has(file) || protects(file, read(before, file));
+      const guard = guardsLost.includes(file);
       const reason = typeof declared[file] === "string" ? declared[file].trim() : "";
-      if (reason && reason !== prior[file]?.trim()) {
-        console.log(`Declared ${guard ? "guard" : "test"} retirement: ${JSON.stringify(file)} — ${JSON.stringify(reason)}`);
-      } else {
-        console.log(`${guard ? "LOST GUARD" : "Not selected"}: ${JSON.stringify(file)}`);
-        if (guard) process.exitCode = 1;
-      }
+      const label = rollback ? "Exact revert" : guard ? "LOST GUARD" : "Not selected";
+      console.log(`${label}: ${JSON.stringify(file)}${reason ? " — " + JSON.stringify(reason) : ""}`);
     }
-    if (process.exitCode) {
-      console.log("Restore the guard. For an intentional retirement, include the exact path and a new reason " +
-        'for review in scripts/ci/test-retirements.json: { "path/to/test": "why this is being removed" }.');
+    if (guardsLost.length && !rollback) {
+      console.log("Restore the lost guards. For intentional removals, ask the merge lead to sign the exact PR head " +
+        "and list of files on the pull request. One signature may cover the whole list. A reason alone is not approval.");
+      process.exitCode = 1;
     }
   } finally {
     run(head, "git", "worktree", "remove", "--force", before);
