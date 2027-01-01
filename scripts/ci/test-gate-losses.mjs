@@ -10,6 +10,11 @@ import { dirname, join, relative } from "node:path";
 const head = process.cwd();
 const { parse } = createRequire(join(head, "package.json"))("yaml");
 const base = process.argv[2];
+const scope = process.argv[3] ?? "--all";
+if (!["--all", "--core", "--browser"].includes(scope)) throw new Error("Unknown inventory scope");
+if (scope === "--core") {
+  console.log("Node and Vitest only: browser files not checked here. See the browser report in the journeys job; if skipped, browser files not checked.");
+}
 if (!/^[a-f0-9]{40}$/.test(base ?? "")) throw new Error("Expected a base commit SHA");
 const run = (cwd, command, ...args) => execFileSync(command, args, {
   cwd, encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, CI: "true" },
@@ -98,6 +103,8 @@ function browserFiles(cwd, jobs, node) {
 
 function inventory(cwd) {
   const node = (...args) => run(cwd, process.execPath, ...args);
+  const { jobs } = parse(read(cwd, ".github/workflows/fix-line-ci.yml"));
+  if (scope === "--browser") return browserFiles(cwd, jobs, node);
   const files = new Set();
   function vitest(...args) {
     const rows = JSON.parse(node("node_modules/vitest/vitest.mjs", "list",
@@ -117,9 +124,8 @@ function inventory(cwd) {
     'console.log(JSON.stringify(providersWithTests({root:process.cwd()})))'));
   for (const provider of providers) vitest("--root", provider);
 
-  const { jobs } = parse(read(cwd, ".github/workflows/fix-line-ci.yml"));
   for (const file of nodeFiles(cwd, jobs, node)) files.add(file);
-  for (const file of browserFiles(cwd, jobs, node)) files.add(file);
+  if (scope === "--all") for (const file of browserFiles(cwd, jobs, node)) files.add(file);
   const packageLauncher = read(cwd, "packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs");
   for (const [, file] of packageLauncher.matchAll(/"(server\/test-baselines\/[\w./-]+\.test\.ts)"/g)) {
     if (existsSync(join(cwd, file))) files.add(file);
@@ -193,7 +199,7 @@ try {
     }
     // Listing the reasoning-display journey needs a prebuilt UI on both
     // sides. No browser or server is started by Playwright --list.
-    if (existsSync(join(head, "server/ui-dist/index.html"))) {
+    if (scope !== "--core" && existsSync(join(head, "server/ui-dist/index.html"))) {
       symlinkSync(join(head, "server/ui-dist"), join(before, "server/ui-dist"), "dir");
     }
     const { guards, pendingReview = [] } = JSON.parse(read(before, "scripts/ci/unit-gate-keep.json"));

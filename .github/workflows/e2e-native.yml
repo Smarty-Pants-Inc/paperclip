@@ -248,7 +248,7 @@ jobs:
       # Playwright discovery of the native journeys requires the built UI.
       # Judge the full inventories before the PR's proximity filter. Use
       # the checker from the tested merge's first parent once it has landed.
-      - name: Report tests lost from the line
+      - name: Report browser tests lost from the line
         if: github.event_name == 'pull_request' && inputs.journeys
         run: |
           set -euo pipefail
@@ -258,7 +258,7 @@ jobs:
             git show "$base:$checker" > "$RUNNER_TEMP/test-gate-losses.mjs"
             checker="$RUNNER_TEMP/test-gate-losses.mjs"
           fi
-          node "$checker" "$base" | tee -a "$GITHUB_STEP_SUMMARY"
+          node "$checker" "$base" --browser | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build runnerd and the deterministic Codex fixture
         working-directory: packages/paperclip-runner/runner
