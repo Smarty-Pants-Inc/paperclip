@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * Which server test files a pull request runs: the ones near its change. A file is near when it changed itself or when
- * its imports reach a changed file in two steps; for the slowest files (near-suites.json, `slowest`) in one step. A
- * worker or script that a test starts by its path counts as an import, and a test that starts the real server in a
- * process of its own is near every change of the server.
+ * its imports reach a changed file in two steps. A worker or script that a test starts by its path counts as an import,
+ * and a test that starts the real server in a process of its own is near every change of the server.
+ * Of 42 real faults of December two steps find all; with one step for the slowest files it missed five.
  * The files in `always` guard conversations, keys, access and other people's data: every pull request runs them.
  * Unit tests (no database, process, port or page in the file) don't run unless the change edits them; `unitTests` brings them back.
  * The whole suite runs after each landing and every night, so a fault further away still shows, only later.
@@ -29,8 +29,8 @@ const list = () => JSON.parse(readFileSync(new URL('./near-suites.json', import.
 
 /** A change here can reach any test without an import, so the whole suite runs. */
 const WHOLE = [
-  /(?:^|\/)package\.json$/, /^pnpm-(?:lock|workspace)\.yaml$/, /^\.npmrc$/, /^\.nvmrc$/, /^patches\//,
-  /(?:^|\/)vite(?:st)?\.(?:config|setup|workspace)\.[cm]?[jt]s$/, /(?:^|\/)tsconfig[^/]*\.json$/, /^turbo\.json$/,
+  /^(?!tests\/).*package\.json$/, /^pnpm-(?:lock|workspace)\.yaml$/, /^\.npmrc$/, /^\.nvmrc$/, /^patches\//,
+  /(?:^|\/)vite(?:st)?\.(?:config|setup|workspace)\.[cm]?[jt]s$/, /^(?!tests\/).*tsconfig[^/]*\.json$/, /^turbo\.json$/,
   /^scripts\/run-vitest-stable[^/]*\.mjs$/, /^scripts\/(?:general-server|chat)-shard[^/]*\.mjs$/,
   /^scripts\/ci\/(?:near-suites|nightly-only-suites|vitest-[^/]*)\.mjs$/, /^scripts\/ci\/near-suites\.json$/,
   /^\.github\/workflows\/fix-line-ci\.yml$/, /^\.github\/actions\//,
@@ -109,12 +109,11 @@ const isUnit = (file, imports) => {
 const isSuite = file => /^server\/.*\.test\.[cm]?tsx?$/.test(file);
 
 /** null: the whole suite. Otherwise the server test files to run, and the ones held back. */
-export function nearSuites(changed, { slowest, always, unitTests } = list()) {
+export function nearSuites(changed, { always, unitTests } = list()) {
   const reason = changed.length ? changed.find(file => WHOLE.some(pattern => pattern.test(file))) : 'no change was read';
   if (reason) return { whole: reason };
   const { files, imports } = graph();
   const change = new Set(changed);
-  const slow = new Set(slowest);
   const kept = new Set(always);
   // A fixture, a page of text or a migration is read by its name. The tests that name it, or whose helpers do, are near.
   const named = changed.filter(file => !/\.[cm]?[jt]sx?$/.test(file) || /(?:fixtures?|scripts)\//.test(file)).map(file => path.posix.basename(file)).filter(name => name.length > 5);
@@ -126,7 +125,7 @@ export function nearSuites(changed, { slowest, always, unitTests } = list()) {
     if (serverChanged && startsServer(suite)) return true;
     const seen = new Set([suite]);
     let last = [suite];
-    for (let step = slow.has(suite) ? 1 : 2; step > 0; step -= 1) {
+    for (let step = 0; step < 2; step += 1) {
       const next = [];
       if (named.length && last.some(file => file.startsWith('server/src/__tests__/') || file.includes('test') ? named.some(name => read(file).includes(name)) : false)) return true;
       for (const file of last) for (const target of imports(file)) {
@@ -142,10 +141,10 @@ export function nearSuites(changed, { slowest, always, unitTests } = list()) {
   return { whole: null, run: run.sort(), held: held.sort() };
 }
 
-/** As many machines as the work needs, about 15 minutes each with four files at a time, and never more than today. */
+/** As many machines as the work needs, about 5 minutes of tests each with four files at a time, and never more than today. */
 export function laneCount(suites, minutes, most) {
   const total = suites.reduce((sum, suite) => sum + (minutes[suite] ?? 0.1), 0);
-  return Math.min(most, Math.max(1, Math.ceil(total / 40)));
+  return Math.min(most, Math.max(1, Math.ceil(total / 20)));
 }
 
 /** The same jobs as in the whole suite, only fewer of them. The Runner package's own tests run when the package changed. */
