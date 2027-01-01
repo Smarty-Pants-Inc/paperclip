@@ -1,4 +1,4 @@
-// test-budget:allow-standalone-db: fork-only real-Postgres case of a queued restart (doc/fork/do-not-copy.md, rule 3).
+// test-budget:allow-standalone-db: fork-only real-Postgres case of a queued restart.
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";

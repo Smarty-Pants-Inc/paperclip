@@ -1,4 +1,4 @@
-// test-budget:allow-standalone-db: fork-only real-Postgres case beside the upstream continuation suite (doc/fork/do-not-copy.md, rule 3).
+// test-budget:allow-standalone-db: fork-only real-Postgres case beside the upstream continuation suite.
 import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
