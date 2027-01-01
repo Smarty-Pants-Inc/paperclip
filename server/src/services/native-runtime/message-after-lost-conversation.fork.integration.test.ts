@@ -12,6 +12,7 @@ import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMembe
   nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { nativeStartsFixture } from "../../__tests__/helpers/native-starts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/cut-line-refusing-sandbox-provider.fork.js";
@@ -247,9 +248,9 @@ describeEmbeddedPostgres("a person's message when the saved conversation can't g
     await expectAnsweredAnew(first, "another person works on this task now", second);
   }, 180_000);
 
-  // The agent works elsewhere, so the Retry waits in line. Its start failed before any Runner was there: only the server's record of the setup proves it.
+  // The Retry waits in line. Its start failed before any Runner was there: only the server's record of the setup proves it.
   boxIt("answers a person's own Retry of a start that got no sandbox when somebody reset the conversation while it was in line", async () => {
-    const first = await firstTurn(), busy = randomUUID();
+    const first = await firstTurn();
     await closeWarm();
     const manager = provider(), call = manager.call;
     manager.call = async (plugin, method, params, ...rest) => {
@@ -260,18 +261,11 @@ describeEmbeddedPostgres("a person's message when the saved conversation can't g
     const failed = (await t.drain())[1]!;
     expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed" });
     manager.call = call;
-    await setAgent(agent => ({ runtimeConfig: { ...agent.runtimeConfig, heartbeat: { maxConcurrentRuns: 1 } } }));
-    await t.db.insert(issues).values({ id: busy, companyId: t.companyId, title: "Elsewhere", status: "in_progress", priority: "medium", assigneeAgentId: t.agentId,
-      responsibleUserId: t.owner, createdByUserId: t.owner });
-    await t.waitForInput();
-    t.workOn(busy);
-    await t.say("Work elsewhere.");
-    t.workOn(t.issueId);
-    await expect.poll(() => t.heard("Work elsewhere."), { timeout: 60_000 }).toBe(1);
+    const start = await holdAgentStarts(t.db, t.agentId);
     await post(t.owner, "retry", { observedRunId: failed.id, idempotencyKey: randomUUID() });
     expect((await t.runs()).at(-1)).toMatchObject({ status: "queued", contextSnapshot: { preTurnRetrySession: { personRetry: true, failedStartId: failed.id } } });
     expect(await reset()).toEqual([]);
-    await t.releaseAnswer();
+    await start();
     const answer = (await t.drain()).at(-1)!;
     expect(answer, answer.error ?? "the answer").toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
     expect(answer.nativeSessionId, "the conversation that was reset is over").not.toBe(first.nativeSessionId);
