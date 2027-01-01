@@ -548,6 +548,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     retryAfterMs?: number;
     /** Holds an order before it reaches the box. */
     beforeOrder?: (order: { command: string; args?: string[] }) => Promise<void>;
+    /** At dispatch, after any hold or refusal, including commands after an upload. */
+    onBoxCommand?: (command: string, args: string[]) => void;
     reopenRecordedFolder?: boolean;
     /** Uploads replace the folder, as the add-on's do: what was in the target is gone. Without it they are laid over it. */
     uploadsReplaceFolder?: boolean;
@@ -635,6 +637,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
+    provider.onBoxCommand?.(command, args);
     // Use the router already inside this box. Forking nsenter from the
     // whole Vitest worker for every command dwarfs many commands themselves.
     return runBoxCommand(box.commands, {
