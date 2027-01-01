@@ -557,6 +557,11 @@ function selectChatSuites(shardIndex = null, shardCount = null) {
   return active;
 }
 
+const LEAVES_SOMETHING = /\bvi\.(?:mock|doMock|unmock|doUnmock|hoisted|resetModules|importActual|importMock|stubEnv|stubGlobal|useFakeTimers|spyOn)\b|\bprocess\.env(?:\.\w+|\[[^\]]+\])\s*(?:\?\?)?=(?!=)|\bdelete process\.env|Object\.assign\(process\.env|\bglobalThis(?:\.\w+|\[[^\]]+\])\s*=(?!=)|process\.(?:chdir|exit)\b/;
+function leavesNothingBehind(file) {
+  return !LEAVES_SOMETHING.test(readFileSync(path.join(repoRoot, file), "utf8"));
+}
+
 async function runGeneralSuites(routeTests, isolateChat) {
   if (isolateChat) {
     await runGeneralGroup(routeTests, generalChatGroupName, null, null);
@@ -685,7 +690,11 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
       }
 
       const workers = resolveWorkers("general");
-      await runVitest(
+      // Files that leave nothing behind share a process with the next one, so the server's modules load once for
+      // each worker instead of once for each file.
+      const alone = hasSharedTestDatabase ? shardFiles : shardFiles.filter((file) => !leavesNothingBehind(file));
+      const together = shardFiles.filter((file) => !alone.includes(file));
+      const play = (chosen, isolation, label) => runVitest(
         [
           "--project",
           "@paperclipai/server",
@@ -695,11 +704,18 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
           // An explicit shared mutable test database cannot be isolated this way.
           ...(hasSharedTestDatabase
             ? serializedServerVitestArgs
-            : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${workers}`]),
-          ...shardFiles,
+            : ["--pool=forks", isolation, "--fileParallelism", `--maxWorkers=${workers}`]),
+          ...chosen,
         ],
-        `${groupName} shard ${shardIndex + 1}/${shardCount}`,
+        label,
       );
+      let failed;
+      for (const [chosen, isolation, label] of [[together, "--no-isolate", " in shared processes"], [alone, "--isolate", ""]]) {
+        if (!chosen.length) continue;
+        try { await play(chosen, isolation, `general-server shard ${shardIndex + 1}/${shardCount}${label}`); }
+        catch (error) { failed = error; }
+      }
+      if (failed) throw failed;
       return;
     }
 
