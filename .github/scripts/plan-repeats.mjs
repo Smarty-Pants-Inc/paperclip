@@ -28,7 +28,7 @@ async function plan() {
   const { counter, known, dirs } = source;
   const files = (await pages('pulls/' + PR + '/files')).flat();
   if (files.length !== pull.changed_files) return 'Missing pull request files.';
-  const ownTests = files.map(f => f.filename).filter(counter.holdsTests);
+  const ownTests = files.filter(f => f.status !== 'removed').map(f => f.filename).filter(counter.holdsTests);
   const records = await pages(`actions/runs/${run}/attempts/${attempt}/jobs`);
   // A passing counterpart can explain a by-design red. Without its log
   // the plan can disagree with the final count about the entire matrix.

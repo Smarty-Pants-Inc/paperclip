@@ -162,7 +162,8 @@ def test():
                        "--reporter=verbose", "--reporter=json", f"--outputFile.json={report}",
                        str(root / path), cwd=package)
             try:
-                suites = json.loads(report.read_text())["testResults"]
+                report_data = json.loads(report.read_text())
+                suites = report_data["testResults"]
                 tests = [t for suite in suites if Path(suite["name"]) == root / path for t in suite["assertionResults"]]
             except (OSError, ValueError, KeyError):
                 tests = []
@@ -172,7 +173,10 @@ def test():
                     title = " > ".join([*case["ancestorTitles"], case["title"]])
                     print("COUNT case " + json.dumps([title, case["status"]]), flush=True)
                 expected = int(any(t["status"] == "failed" for t in tests))
-                complete = tests and code == expected and len(suites) == 1
+                complete = (tests and code == expected and len(suites) == 1
+                            and report_data.get("numTotalTests") == len(tests)
+                            and report_data.get("numFailedTests") == sum(t["status"] == "failed" for t in tests)
+                            and report_data.get("numPassedTests") == sum(t["status"] == "passed" for t in tests))
                 print("COUNT end " + str(len(tests) if complete else -1), flush=True)
                 continue
             failed = [t["fullName"] for t in tests if t["status"] == "failed"]

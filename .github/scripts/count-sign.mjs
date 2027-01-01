@@ -5,7 +5,7 @@ import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { repeatPrefix, resolveRepeats } from './count-repeat.mjs';
+import { repeatPrefix, resolveRepeats, verifiedChances } from './count-repeat.mjs';
 
 const exec = promisify(execFile);
 const { REPO, RUN, ATTEMPT, HEAD_SHA, TIP, LINE, SOURCE, ENDED } = process.env;
@@ -23,12 +23,14 @@ export async function reader(line) {
   const paths = (await exec('git', ['-C', line, 'ls-files', '-z', 'package.json', '*/package.json'])).stdout;
   const dirs = Object.fromEntries(paths.split('\0').filter(Boolean).map(path =>
     [json(resolve(line, path)).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
-  return { counter, known, dirs };
+  // A line-side intermittent record is not an approval from master. Let
+  // the planner and signer see those failures as candidates for repeats.
+  return { counter, known: { ...known, intermittent: [] }, dirs };
 }
 
 // The run's PR entry identifies the line and head, but its base SHA can move.
 // TIP is the first parent of the tested merge, verified by the workflow.
-function planContext(run, pull, paths) {
+function planContext(run, pull, paths, changes) {
   if (run.event !== 'pull_request' || run.path !== '.github/workflows/count-start.yml' ||
       String(run.id) !== RUN || run.head_sha !== HEAD_SHA || !/^[a-f0-9]{40}$/.test(TIP) ||
       !Array.isArray(pull.labels)) return;
@@ -36,7 +38,10 @@ function planContext(run, pull, paths) {
     entry.base.ref === LINE && entry.head.sha === HEAD_SHA &&
     entry.base.repo.id === run.repository.id && entry.head.repo.id === run.repository.id);
   if (matches.length !== 1) return;
-  return { base: TIP, head: HEAD_SHA, files: paths, fullCi: pull.labels.some(label => label.name === 'full-ci') };
+  // Deleted and previous names affect lane selection, but are not tests due.
+  const changedPaths = changes.flatMap(c => c.previous_filename ? [c.previous_filename, c.filename] : [c.filename]);
+  return { base: TIP, head: HEAD_SHA, files: paths, changedPaths,
+    fullCi: changes.length >= 3000 || pull.labels.some(label => label.name === 'full-ci') };
 }
 
 // These are the restores: true rows in native-session-executor.test.ts.
@@ -81,10 +86,10 @@ function hasTrailingError(log) {
   return false;
 }
 
-export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs }) {
+export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs, approvals }) {
   const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
   const ownTests = paths.filter(counter.holdsTests);
-  const pr = run && pull && planContext(run, pull, paths);
+  const pr = run && pull && planContext(run, pull, paths, files);
   // The reusable workflow prefixes names with "suite / "; the line's summaryJobs use bare names.
   const suite = jobs.map(job => {
     const name = job.name.replace(/^suite \/ /, '');
@@ -106,7 +111,8 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   } else if (!pr) {
     verdict.unread.push('Could not confirm the tested pull request.');
   } else if (repeats) {
-    notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits, { counter, known, dirs, ownTests, suite }));
+    notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits,
+      { counter, known, dirs, ownTests, suite, approvals }));
   }
   // An API record proves that a job was skipped, not that skipping it was
   // allowed. Only the trusted reader can confirm that from this run's plan.
@@ -203,6 +209,7 @@ async function main() {
     }));
   }
   const repeats = await verifyRepeats(run, jobs.filter(job => job.name.startsWith(repeatPrefix)));
+  if (repeats) source.approvals = await verifiedChances(pull, api);
   const original = jobs.filter(job => !job.name.startsWith(repeatPrefix));
   return count({ jobs: original, files, conclusion: ENDED, run, pull, repeats }, source);
 }
