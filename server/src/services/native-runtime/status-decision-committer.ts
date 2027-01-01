@@ -2749,7 +2749,7 @@ export async function commitNativeStatusDecision(input: {
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
-    let boardReply: Awaited<ReturnType<typeof readInterruptedPreparationReply>> =
+    let boardReply: (NonNullable<Awaited<ReturnType<typeof readInterruptedPreparationReply>>> & { clientRequestId?: string }) | null =
       reasonCode === "board_response_waiting" ? boardResponseWait : null;
     // The interrupted preparation lane can owe a reply, not a new wait or wake.
     if (reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
@@ -2791,7 +2791,7 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         boardReply.replyText,
         { agentId: boardReply.source.agentId, runId: input.runId },
-        undefined,
+        boardReply.clientRequestId ? { clientRequestId: boardReply.clientRequestId } : undefined,
         tx,
       );
     }

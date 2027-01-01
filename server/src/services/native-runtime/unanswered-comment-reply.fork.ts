@@ -4,11 +4,33 @@ import { heartbeatRuns as runs, issueComments as comments, nativeRunFinalization
   type Db, type issues } from "@paperclipai/db";
 import { redactNativeReplyText } from "../../redaction.js";
 import { isConversation } from "../agent-conversations.js";
-import { holdsClosingMessage, isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
+import { DECISION_REPLY_KEY, isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { readBoundBoardFinal } from "./native-board-response-wait.js";
 import { conversationTurnAnswered } from "./native-governance.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
+
+const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+const hasCode = (text: string) => /```|~~~|(?:^|\n)(?: {4}|\t)/.test(text);
+/** Code counts only as written: a changed indent is another answer. */
+const holdsCode = (text: string, part: string) => text.replace(/\r\n/g, "\n").includes(part.replace(/\r\n/g, "\n").trim());
+
+/** The text holds the part on lines of its own. Spacing and line breaks don't count. */
+function holdsOnItsOwn(text: string, part: string): boolean {
+  if (hasCode(part)) return holdsCode(text, part);
+  const whole = flat(part), lines = text.split(/\r?\n/).map(flat).filter(Boolean), all = lines.join(" ");
+  const starts = new Set<number>(), ends = new Set<number>();
+  let at = 0;
+  for (const line of lines) { starts.add(at); ends.add(at + line.length); at += line.length + 1; }
+  for (let from = whole ? all.indexOf(whole) : -1; from >= 0; from = all.indexOf(whole, from + 1))
+    if (starts.has(from) && ends.has(from + whole.length)) return true;
+  return false;
+}
+
+/** Two texts of one finish: the part also counts inside a line, but not a short one. "No. 42" doesn't say "No.". */
+function repeats(text: string, part: string): boolean {
+  return holdsOnItsOwn(text, part) || (!hasCode(part) && flat(part).split(" ").length >= 4 && ` ${flat(text)} `.includes(` ${flat(part)} `));
+}
 
 /**
  * The reply of a turn that waits for an answer and began with a person's comment that no turn had answered yet, whoever
@@ -63,11 +85,11 @@ export async function readUnansweredCommentReply(tx: Db, issue: typeof issues.$i
   const notes = await tx.select({ body: comments.body, runId: comments.createdByRunId }).from(comments).where(and(
     eq(comments.companyId, companyId), eq(comments.issueId, issueId), eq(comments.authorAgentId, agentId), isNull(comments.deletedAt),
     sql`(${comments.createdByRunId} = ${runId} or ${comments.createdAt} >= ${turn.askedAt}::timestamptz)`));
-  const shown = (part: string, texts: string[]) => texts.some(text => holdsClosingMessage(text, part));
-  const saved = notes.map(note => note.body), own = notes.filter(note => note.runId === runId).map(note => note.body);
-  const summary = turn.summary?.trim() ?? "", asks = Boolean(summary) && !shown(summary, [final, ...saved]);
-  const parts = [...(final.trim() && !shown(final, asks ? [summary, ...own] : own) ? [final] : []), ...(asks ? [summary] : [])];
+  const own = notes.filter(note => note.runId === runId), summary = turn.summary?.trim() ?? "";
+  const asks = Boolean(summary) && !repeats(final, summary) && !notes.some(note => holdsOnItsOwn(note.body, summary));
+  const says = Boolean(final.trim()) && !(asks && repeats(summary, final)) && !own.some(note => holdsOnItsOwn(note.body, final));
+  const parts = [...(says ? [final] : []), ...(asks ? [summary] : [])];
   if (!parts.length) return null;
   const sourceReplyText = parts.join("\n\n");
-  return { source: { agentId }, replyText: redactNativeReplyText(sourceReplyText), sourceReplyText };
+  return { source: { agentId }, replyText: redactNativeReplyText(sourceReplyText), sourceReplyText, clientRequestId: `${DECISION_REPLY_KEY}${runId}` };
 }
