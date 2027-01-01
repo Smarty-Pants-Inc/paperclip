@@ -50,7 +50,6 @@ import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { askedByPersonSql, queuedRunDispatchFacts } from "./queued-run-line.js";
-import { rankQueuedIssues, waitingPriorities } from "./run-priority.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -4103,7 +4102,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   // Gives each free place to the first run in the one line of all waiting runs, until no place is free. A run that cannot
   // start is passed over at once, and rests for some seconds unless its own agent asks.
-  async function giveRunSlots(asks: RunSlotAsks): Promise<void> {
+  async function giveRunSlots(asks: RunSlotAsks) {
     const memory = runSlotMemory(db), share = runSlotShare(), startedOf = new Map<string, number>();
     memory.missed = false;
     const refreshing = refreshRunAdmission();
@@ -4191,13 +4190,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (choice !== "ready") continue;
       }
       if (isRunAdmissionClosed(run.agentId) || (startedOf.get(run.agentId) ?? 0) >= run.agentRoom) continue;
-      // A full agent may have hundreds of waiting runs. Check a borrowed rank
-      // only if the run can take a place, possibly with a different provider.
-      // A withdrawal can change many ranks and the idle-agent tie break at once.
-      if (run.borrowed && !run.person && !run.longestWait && run.issueId
-        && (await waitingPriorities(db, [run.issueId])).get(run.issueId) !== run.priority) {
-        return giveRunSlots(asks);
-      }
       // A start that answers late has its place, too.
       const isRun = ({ id }: { id: string }) => id === run.id;
       const claimed = await offer(run.agentId, new Set([run.id]), answer => { if (answer.some(isRun)) gaveSlot(memory, run); });
@@ -4575,7 +4567,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(and(eq(issues.companyId, agent.companyId), inArray(issues.id, queuedIssueIds)))
             : Promise.resolve([]),
         ]);
-        await rankQueuedIssues(db, issueRows);
         issueById = new Map(issueRows.map((row) => [row.id, row]));
         dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
       }
