@@ -83,7 +83,7 @@ import { claimedWorkspaceRecoveryLease, ownedWorkspaceRecoveryLease, type Worksp
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, prepareUnconfirmedSourceSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
-import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError, readEnvironmentStopFailure } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
@@ -5655,7 +5655,9 @@ export function environmentRuntimeService(
     if (!claim) return false;
     const environment = row.environmentId ? await environmentsSvc.getById(row.environmentId).catch(() => null) : null;
     return runClaimedStopOnlyCleanup(claim, environment, { deadlineAt: performance.now() + ORDERED_STOP_MS }).then(stopped => stopped?.status === "released",
-      error => { logger.info({ err: error, leaseId: row.id }, "an ordered sandbox stop is not confirmed yet"); return false; });
+      // Only the kind: the provider's own error can carry a key in its message, cause or stack.
+      error => { logger.info({ errorKind: "ordered_stop_unconfirmed", providerStopFailure: readEnvironmentStopFailure(error)?.reason ?? null, leaseId: row.id },
+        "an ordered sandbox stop is not confirmed yet"); return false; });
   }
 
   /** Makes a claimed stop-only attempt and settles it by that attempt id only. A failed or timed-out call
