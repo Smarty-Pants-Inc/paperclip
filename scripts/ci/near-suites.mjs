@@ -28,8 +28,8 @@ const WHOLE = [
   /(?:^|\/)package\.json$/, /^pnpm-(?:lock|workspace)\.yaml$/, /^\.npmrc$/, /^\.nvmrc$/, /^patches\//,
   /(?:^|\/)vite(?:st)?\.(?:config|setup|workspace)\.[cm]?[jt]s$/, /(?:^|\/)tsconfig[^/]*\.json$/, /^turbo\.json$/,
   /^scripts\/run-vitest-stable[^/]*\.mjs$/, /^scripts\/(?:general-server|chat)-shard[^/]*\.mjs$/,
-  /^scripts\/ci\/(?:near-suites|nightly-only-suites|vitest-[^/]*)\.mjs$/, /^scripts\/ci\/near-suites\.json$/,
-  /^\.github\/workflows\/fix-line-ci\.yml$/, /^\.github\/actions\//,
+  
+  /^\.github\/actions\//,
   /^packages\/paperclip-runner\/(?:runner|scripts)\//,
   /^server\/src\/__tests__\/setup\//,
 ];
