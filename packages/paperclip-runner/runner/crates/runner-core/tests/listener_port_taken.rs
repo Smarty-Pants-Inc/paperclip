@@ -3,6 +3,7 @@
 // conversation counted as unsettled and was given up. The real program, started again on its own saved state.
 #![cfg(unix)]
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -117,6 +118,21 @@ impl Session {
         }
     }
 
+    /// Another process takes the port. A connection to the Runner that just ended can keep it for a moment.
+    fn hold_port(&self) -> TcpListener {
+        let deadline = Instant::now() + GUARD;
+        loop {
+            match TcpListener::bind(("127.0.0.1", self.port)) {
+                Ok(holder) => return holder,
+                Err(error) => assert!(
+                    error.kind() == ErrorKind::AddrInUse && Instant::now() < deadline,
+                    "the port stayed taken: {error}"
+                ),
+            }
+            std::thread::yield_now();
+        }
+    }
+
     fn state(&self) -> Value {
         let file = fs::read_dir(&self.directory)
             .unwrap()
@@ -153,7 +169,7 @@ fn starts_on_a_port_another_process_holds_leave_no_event_behind() {
     let (session, runner) = Session::first();
     drop(runner);
     let before = session.state();
-    let holder = TcpListener::bind(("127.0.0.1", session.port)).unwrap();
+    let holder = session.hold_port();
     session.refused_starts(3);
     assert_eq!(session.unreceived(), Vec::<String>::new());
     let after = session.state();
