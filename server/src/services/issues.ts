@@ -11860,6 +11860,8 @@ export function issueService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
           updatedAt: issues.updatedAt,
+          completedAt: issues.completedAt,
+          cancelledAt: issues.cancelledAt,
         })
         .from(issues)
         .where(
@@ -11878,9 +11880,18 @@ export function issueService(db: Db) {
         return null;
       }
 
-      const childIdsForSummaries = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => child.id);
+      // Keep the full ID list and uncut wakes in issue order. Pin the trigger
+      // even if clocks disagree; equal end times otherwise keep issue order.
+      const completionRank = (child: (typeof children)[number]) => {
+        if (child.id === completedChildResult?.issueId) return Infinity;
+        const endedAt = child.status === "cancelled" ? child.cancelledAt : child.completedAt;
+        return (endedAt ?? child.updatedAt).getTime();
+      };
+      const summaryChildren = children.length <= MAX_CHILD_COMPLETION_SUMMARIES
+        ? children
+        : [...children].sort((a, b) => completionRank(b) - completionRank(a))
+            .slice(0, MAX_CHILD_COMPLETION_SUMMARIES);
+      const childIdsForSummaries = summaryChildren.map((child) => child.id);
       const commentRows =
         childIdsForSummaries.length > 0
           ? await db
@@ -11905,9 +11916,8 @@ export function issueService(db: Db) {
           latestCommentByIssueId.set(comment.issueId, comment.body);
         }
       }
-      const childIssueSummaries: ChildIssueCompletionSummary[] = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => ({
+      const childIssueSummaries: ChildIssueCompletionSummary[] = summaryChildren
+        .map(({ completedAt: _completedAt, cancelledAt: _cancelledAt, ...child }) => ({
           ...child,
           summary: truncateInlineSummary(
             child.id === completedChildResult?.issueId
@@ -11917,14 +11927,15 @@ export function issueService(db: Db) {
           ),
         }));
 
+      const omitted = children.length - childIssueSummaries.length;
       return {
         onboardingCompletion: parent.originKind === "onboarding_first_task",
         id: parent.id,
         assigneeAgentId: parent.assigneeAgentId,
         childIssueIds: children.map((child) => child.id),
         childIssueSummaries,
-        childIssueSummaryTruncated:
-          children.length > childIssueSummaries.length,
+        childIssueSummaryTruncated: omitted > 0,
+        ...(omitted > 0 ? { childIssueSummaryOmittedCount: omitted } : {}),
       };
     },
 
