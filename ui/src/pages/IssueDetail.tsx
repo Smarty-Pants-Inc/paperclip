@@ -2846,6 +2846,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
+    // A card-wait notice belongs to the asking run, not just the first card linked in its text.
+    const noticePrefix = "card-wait-notice:";
+    const waitingNotices = new Set<string>();
+    if (conversationMode && conversationUserId && issueAssigneeAgentId) for (const card of interactions) {
+      if (card.sourceRunId && card.createdByAgentId === issueAssigneeAgentId && card.status === "pending" && !card.dismissedAt &&
+        (card.kind === "ask_user_questions" || card.kind === "request_confirmation") && !card.addresseeAgentId &&
+        (!card.addresseeUserId || card.addresseeUserId === conversationUserId)) waitingNotices.add(noticePrefix + card.sourceRunId);
+    }
     const resetReceipts = new Map<string, { runId: string; anchorAt: string }>();
     if (conversationMode) for (const event of resolvedActivity) {
       if (event.action !== "issue.conversation_session_started" || !event.runId || !event.createdAt) continue;
@@ -2857,6 +2865,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       });
     }
     const commentsForThread = [...byId.values()].flatMap((comment): IssueDetailComment[] => {
+      if (conversationMode && comment.authorType === "system" && comment.clientRequestId?.startsWith(noticePrefix) &&
+        !waitingNotices.has(comment.clientRequestId)) return [];
       // Gate after reconciliation so neither a queue snapshot nor a retained
       // row can bypass the stamp/receipt pair. Unstamped commands reconcile like ordinary messages.
       if (conversationMode && comment.authorType === "user" && isConversationSessionStartComment(comment)) {
@@ -2938,6 +2948,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
     classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, interactions,
+    conversationUserId, issueAssigneeAgentId,
     expectedSteerRequestRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
