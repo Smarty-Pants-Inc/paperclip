@@ -15,6 +15,7 @@ import { ENVIRONMENT_CLEANUP_RETRY_MS } from "./environment-cleanup-state.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { prepareHistoricalSandboxStopVerification, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
@@ -127,7 +128,7 @@ describe("a saved remote workspace waiting only for its stop", () => {
     expect(f.downloads).toHaveLength(1);
   }, 30_000);
 
-  it("keeps the task's next start back between the save and the booking of its stop", async () => {
+  it.each(["is booked", "is never booked, because another pass resolved the hold"])("keeps the task's next start back after the save, until its stop %s", async then => {
     const f = await scene();
     const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: (await run(f.runId)).agentId,
       status: "queued", nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId } }).returning();
@@ -154,9 +155,19 @@ describe("a saved remote workspace waiting only for its stop", () => {
       expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
       await heartbeatService(db, { environmentRuntime: f.makeRuntime(db) }).resumeQueuedRuns();
       expect(await run(waiting!.id)).toMatchObject({ startedAt: null, resultJson: { executionWait: { recoveryActionId: f.actionId } } });
+      const booked = then === "is booked";
+      if (!booked) expect(await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId, actionId: f.actionId,
+        status: "resolved", outcome: "restored", resolutionNote: "new_source_execution_path" })).not.toBeNull();
       release();
       await holding;
       await saving;
+      if (!booked) {
+        // No rescue takes up a resolved hold any more, so nobody would ever let the start go. The files are saved all the same.
+        expect(await f.saves()).toHaveLength(1);
+        expect(await f.state()).toMatchObject({ state: "running" });
+        expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+        return;
+      }
     } finally {
       release();
       await holding;
