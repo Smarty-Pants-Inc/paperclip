@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+import { agents, authUsers, companyMemberships, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
   nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { waitForReal } from "../__tests__/helpers/deferred-execution-receipt-harness.js";
 import { errorHandler } from "../middleware/index.js";
@@ -216,8 +216,13 @@ describe("a saved remote workspace waiting only for its stop", () => {
   }, 40_000);
 
   // None of these says that the files may be lost. The change itself stands.
-  it.each(["moves the task back to To do", "saves a plan", "asks the agent in a comment to go on"])("goes on with the rescue when a person %s before its second copy", async what => {
-    const f = await scene(false), blocked = what.startsWith("moves");
+  it.each(["moves the task back to To do", "saves a plan", "asks the agent in a comment to go on", "hands it to another agent", "takes it over"])("does not lose the way out of the rescue when a person %s before its second copy", async what => {
+    const f = await scene(false), blocked = what.startsWith("moves"), other = randomUUID(), person = randomUUID();
+    await db.insert(authUsers).values({ id: person, name: "Member", email: `${person}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: person, status: "active", membershipRole: "member" });
+    // Nobody begins a turn here: the sandbox is a stand-in.
+    await db.insert(agents).values({ id: other, companyId: f.companyId, name: "Other", role: "engineer", status: "paused", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, f.companyId));
     await db.update(issues).set({ status: blocked ? "blocked" : "in_progress" }).where(eq(issues.id, f.issueId));
     await f.start();
     expect(await f.state()).toMatchObject({ state: "awaiting_evidence", savedStop: { proof: "needs_recapture" } });
@@ -227,10 +232,18 @@ describe("a saved remote workspace waiting only for its stop", () => {
     }).use("/api", issueRoutes(db, getStorageService())).use(errorHandler);
     const answer = blocked ? await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "todo" })
       : what.startsWith("saves") ? await request(app).put(`/api/issues/${f.issueId}/documents/plan`).send({ title: "Plan", format: "markdown", body: "First the rest." })
+      : what.startsWith("hands") ? await request(app).patch(`/api/issues/${f.issueId}`).send({ assigneeAgentId: other, status: "todo" })
+      : what.startsWith("takes") ? await request(app).patch(`/api/issues/${f.issueId}`).send({ assigneeAgentId: null, assigneeUserId: person, status: "todo" })
       : await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Please go on.", resume: true });
     expect([200, 201], JSON.stringify(answer.body)).toContain(answer.status);
+    // Once the rescue is over nobody would close the hold for a person. Another agent's start waits for the files like any other.
+    if (what.startsWith("takes")) {
+      expect(await action(f.actionId)).toMatchObject({ status: "cancelled" });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      return;
+    }
     expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "system" });
-    if (blocked) expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "todo" });
+    if (blocked || what.startsWith("hands")) expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "todo" });
     await rescued(f);
   }, 40_000);
 
