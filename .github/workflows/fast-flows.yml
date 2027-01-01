@@ -1,0 +1,148 @@
+name: Fast flows
+
+# What people do in the app, in a real browser against the real server: every flow in tests/fast-flows, with every role and window
+# size. One machine builds the app and starts it once; 150 machines take a share each and make the companies of their own flows
+# before the time is taken; the last one gives the verdict. For now it only reports: no merge waits for it.
+
+on:
+  push:
+    branches: [future-line]
+  pull_request:
+    paths: ["tests/fast-flows/**", ".github/workflows/fast-flows.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-flows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  STATE: /tmp/fast-flows-state
+  PLAYWRIGHT_BROWSERS_PATH: /tmp/fast-flows-browser
+
+jobs:
+  prepare:
+    name: Build and start once
+    if: github.repository == 'Smarty-Pants-Inc/paperclip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      run: ${{ steps.make.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          version: 9.15.4
+      - name: Dependencies and shared builds
+        uses: ./.github/actions/setup-ci-dependencies
+      - name: The page as releases build it, the test tool and its browser
+        run: |
+          (cd tests/fast-flows && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install e2e-web install chromium) & tool=$!
+          node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir
+          wait $tool
+          node_modules/.bin/tsc -p tests/fast-flows/tsconfig.json
+        env:
+          NODE_ENV: production
+          E2E_TELEMETRY_DISABLED: "1"
+      - name: The plan and the server's first start
+        id: make
+        working-directory: tests/fast-flows
+        run: |
+          node run.ts make "$STATE" --machines 150 --workers 2
+          echo "run=$(node -p 'require(process.argv[1]).run' "$STATE/plan.json")" >> "$GITHUB_OUTPUT"
+      - name: Pack
+        run: tests/fast-flows/pack.sh "$RUNNER_TEMP/package.tar.zst" && ls -l "$RUNNER_TEMP/package.tar.zst"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: package
+          path: ${{ runner.temp }}/package.tar.zst
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: plan
+          path: ${{ env.STATE }}/plan.json
+          retention-days: 14
+
+  flows:
+    name: Flows ${{ matrix.share }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150]
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # a machine that doesn't get the package in time tries once more: that is no flow's fault
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: package
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: steps.package.outcome != 'success'
+        timeout-minutes: 2
+        with:
+          name: package
+          path: ${{ runner.temp }}/again
+      - name: Unpack
+        run: zstd -dc -T0 "$(ls "$RUNNER_TEMP"/again/package.tar.zst "$RUNNER_TEMP"/package/package.tar.zst 2>/dev/null | head -1)" | tar -x -C /
+      - name: The flows
+        working-directory: tests/fast-flows
+        run: node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "${{ needs.prepare.outputs.run }}" --share "${{ matrix.share }}" --measure
+      # the pictures of red flows only: a green one's are the same as the last time
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: result-${{ matrix.share }}
+          path: ${{ runner.temp }}/results/*.result.json
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: failure()
+        with:
+          name: red-${{ matrix.share }}
+          path: |
+            ${{ runner.temp }}/results/*.log
+            tests/fast-flows/.e2e/
+          include-hidden-files: true
+          retention-days: 14
+
+  verdict:
+    name: Fast flows
+    needs: [prepare, flows]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fast-flows
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: result-*
+          path: ${{ runner.temp }}/results
+      - run: node -e 'import("./tests/fast-flows/kit/sum.ts").then((m) => process.exit(m.sum(...process.argv.slice(1))))' "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/results" "${{ needs.prepare.outputs.run }}"

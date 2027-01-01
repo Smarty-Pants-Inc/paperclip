@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('./line-reds.mjs', import.meta.url));
 const hoursAgo = (hours) => new Date(Date.now() - hours * 3_600_000).toISOString();
 
-/** A real repository with one older commit and three landings; files/late.test.ts comes with the second. */
+/** A real repository with one older commit and three landings; late.test.ts comes with the second, and the third splits split.test.ts. */
 function line() {
   const root = mkdtempSync(join(tmpdir(), 'line-reds-'));
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8',
@@ -17,9 +17,13 @@ function line() {
   git('init', '-q');
   mkdirSync(join(root, 'pkg/src'), { recursive: true });
   writeFileSync(join(root, 'pkg/package.json'), '{"name":"@example/pkg"}');
-  for (const name of ['known', 'broken', 'chance']) writeFileSync(join(root, `pkg/src/${name}.test.ts`), '');
+  for (const name of ['known', 'broken', 'chance', 'split']) writeFileSync(join(root, `pkg/src/${name}.test.ts`), '');
   const shas = ['start', 'One (#11)', 'Two (#12)', 'Three (#13)'].map((subject, index) => {
     if (index === 2) writeFileSync(join(root, 'pkg/src/late.test.ts'), '');
+    if (index === 3) {
+      rmSync(join(root, 'pkg/src/split.test.ts'));
+      for (const part of [1, 2]) writeFileSync(join(root, `pkg/src/split.part-${part}.test.ts`), '');
+    }
     writeFileSync(join(root, 'step'), String(index));
     git('add', '-A');
     git('commit', '-qm', subject);
@@ -29,13 +33,13 @@ function line() {
   return { root, shas };
 }
 
-const failure = (title, error, source) => `\n FAIL  ${title}\nAssertionError: ${error}\n ❯ ${title.split(' > ')[0]}:5:3\n      5|   ${source}\n       |   ^\n`;
+const failure = (title, error, source, { line = 5, got = 'x' } = {}) => `\n FAIL  ${title}\nAssertionError: ${error}\n\n- Expected\n+ Received\n\n- wanted\n+ ${got}\n\n ❯ ${title.split(' > ')[0]}:${line}:3\n      ${line}|   ${source}\n       |   ^\n`;
 const stamp = (text) => text.split('\n').map((row) => `2027-01-01T00:00:00.0000000Z ${row}`).join('\n');
 /** A lane of the full run: it names the package before the file. */
-const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source]) => failure(`@example/pkg src/${name}.test.ts > works`, error, source)).join('')}\n##[error]Process completed with exit code 1.`);
+const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source, more]) => failure(`@example/pkg src/${name}.test.ts > works`, error, source, more)).join('')}\n##[error]Process completed with exit code 1.`);
 /** The same file alone, as selected-vitest.py prints it. */
-const alone = (files) => files.map(([name, error, source]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
-  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source) : ` \u2713 src/${name}.test.ts > works 12ms`].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
+const alone = (files) => files.map(([name, error, source, more]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
+  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source, more) : ` \u2713 src/${name}.test.ts > ${more?.only ?? 'works'} 12ms`, '      Tests  1 passed (1)'].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
 
 /** Only GitHub stands in: `gh` answers from a table, and keeps what is posted. */
 function github(answers) {
@@ -62,6 +66,16 @@ const run = (id, sha, ended, conclusion = 'failure') => ({ id, head_sha: sha, co
 const job = (id, name, conclusion = 'failure') => ({ id, name, conclusion, labels: ['ubuntu-latest'], steps: [{}] });
 const known = { summaryJobs: [], intermittent: [], byDesign: [] };
 
+/** The workflow's own run: one machine for the repeat, then two for each commit from the older run's to the newest. */
+const watched = (again, ...commits) => {
+  const logs = commits.flatMap((entry) => (Array.isArray(entry[0]?.[0]) ? entry : [entry, entry]));
+  return {
+    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...logs.map((_, id) => job(91 + id, `alone ${id}`, 'success'))] },
+    'actions/jobs/90/logs': alone(again),
+    ...Object.fromEntries(logs.map((files, id) => [`actions/jobs/${91 + id}/logs`, alone(files)])),
+  };
+};
+
 function step(root, { bin }, name, ...args) {
   writeFileSync(join(bin, 'known.json'), JSON.stringify(known));
   const done = spawnSync(process.execPath, [script, name, '--repo', 'example/project', '--root', root, '--known', join(bin, 'known.json'), '--state', join(bin, 'state.json'), '--report', join(bin, 'report.json'), ...args],
@@ -86,11 +100,7 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
     'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
     'actions/jobs/20/logs': lane([OLD, OTHER, BROKEN, CHANCE, LATE]),
     'actions/jobs/10/logs': lane([OLD]),
-    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
-    'actions/jobs/90/logs': alone(again),
-    'actions/jobs/91/logs': alone([OLD, ['broken']]),
-    'actions/jobs/92/logs': alone([OTHER, ['broken']]),
-    'actions/jobs/93/logs': alone([OTHER, BROKEN, LATE]),
+    ...watched(again, [OLD, ['broken']], [OTHER, ['broken']], [OTHER, BROKEN, LATE], again),
     'actions/artifacts?name=line-reds': { artifacts: [] },
     ...Object.fromEntries(shas.map((sha) => [`commits/${sha}/pulls`, []])),
     ...Object.fromEntries([11, 12].map((pull) => [`issues/${pull}/comments`, []])),
@@ -100,7 +110,7 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
   assert.deepEqual(compared.read('state.json').reds.map((red) => red.file).sort(), ['broken', 'chance', 'known', 'late'].map((name) => `pkg/src/${name}.test.ts`));
   const narrowed = step(root, hub, 'narrow', '--watch', '9');
   assert.equal(narrowed.status, 0, narrowed.stderr);
-  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => [machine.sha, machine.files.length]), [[shas[0], 2], [shas[1], 2], [shas[2], 3]]);
+  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => [machine.sha, machine.files.length]), [[shas[0], 2], [shas[1], 2], [shas[2], 3], [shas[3], 3]].flatMap((machine) => [machine, machine]));
 
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 0, told.stdout + told.stderr);
@@ -113,6 +123,7 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
   const report = told.read('report.json');
   assert.deepEqual(report.chance.map(({ file, runs: seen, count }) => [file, seen, count]), [['pkg/src/chance.test.ts', [2], 1]]);
   assert.match(told.stdout, /Last full run that finished: \[2\]/);
+  assert.doesNotMatch(told.stdout, /::error/);
 });
 
 test('what has no clear landing accuses nobody, and the step is red', () => {
@@ -124,11 +135,7 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
     'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
     'actions/jobs/20/logs': lane([BROKEN, CHANCE, ['known', 'expected 3 to be 4', 'expect(third()).toBe(4)']]),
     'actions/jobs/10/logs': lane([OLD]),
-    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
-    'actions/jobs/90/logs': alone([BROKEN, CHANCE, OTHER]),
-    'actions/jobs/91/logs': alone([BROKEN, ['chance'], OLD]),
-    'actions/jobs/92/logs': alone([BROKEN, CHANCE, OLD]),
-    'actions/jobs/93/logs': alone([BROKEN, ['chance'], OLD]),
+    ...watched([BROKEN, CHANCE, OTHER], [BROKEN, ['chance'], OLD], [BROKEN, CHANCE, OLD], [BROKEN, ['chance'], OLD], [BROKEN, CHANCE, OTHER]),
     'actions/artifacts?name=line-reds': { artifacts: [] },
   });
   assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
@@ -136,11 +143,86 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 1);
   assert.deepEqual(hub.posted(), []);
+  assert.match(told.stdout, /^::error title=line-reds open::run=2 new reds without a landing=2$/m);
   assert.deepEqual(told.read('report.json').open.map((red) => [red.file, red.why]).sort(), [
     ['pkg/src/broken.test.ts', 'alone it is red on the commit of the older run, too'],
-    ['pkg/src/chance.test.ts', 'it comes and goes between the landings'],
-    ['pkg/src/known.test.ts', 'red before, too, and its error reads differently from run to run'],
+    ['pkg/src/known.test.ts', 'its error reads differently from run to run'],
   ]);
+});
+
+test('a test that fails every other time accuses nobody, and neither does a single run', () => {
+  const { root, shas } = line();
+  const fine = [['broken'], ['chance']];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([BROKEN, CHANCE]),
+    'actions/jobs/10/logs': lane([OLD]),
+    // One machine was lost on the second landing. The chance red looks like the third landing's until its second run there.
+    ...watched([BROKEN, CHANCE], fine, fine, [[['chance']], []], [[BROKEN, CHANCE], [BROKEN, ['chance']]]),
+    'actions/jobs/95/logs': alone(fine),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+  });
+  assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
+  assert.equal(step(root, hub, 'narrow', '--watch', '9').status, 0);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 1);
+  assert.deepEqual(hub.posted(), []);
+  const report = told.read('report.json');
+  assert.deepEqual(report.chance.map((red) => red.file), ['pkg/src/chance.test.ts']);
+  assert.deepEqual(report.open.map((red) => [red.file, red.why]), [['pkg/src/broken.test.ts', 'a machine was lost, and one run on a commit is not enough to name a landing']]);
+});
+
+test('an old red that only moved down, or shows other values each time, accuses nobody', () => {
+  const { root, shas } = line();
+  const moved = [...OLD, { line: 9 }];
+  const varies = (got) => [...CHANCE, { got }];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([moved, varies('two')]),
+    'actions/jobs/10/logs': lane([OLD, varies('one')]),
+    ...watched([varies('three')], ...[1, 2, 3, 4].map((id) => [[varies(`on ${id}`)], [varies(`again on ${id}`)]])),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+  });
+  const compared = step(root, hub, 'compare', '--run', '2');
+  assert.equal(compared.status, 0, compared.stderr);
+  assert.ok(!compared.read('state.json').reds.some((red) => red.file.includes('known')));
+  assert.equal(step(root, hub, 'narrow', '--watch', '9').status, 0);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 0, told.stdout + told.stderr);
+  assert.deepEqual(hub.posted(), []);
+});
+
+test('a file that was split later, or a case that was added to an old file, still leads to the right landing', () => {
+  const { root, shas } = line();
+  const error = CHANCE.slice(1);
+  const split = (name) => [name, ...BROKEN.slice(1)];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([split('split.part-2'), ['chance', ...error]]),
+    'actions/jobs/10/logs': lane([OLD]),
+    ...watched([split('split.part-2'), ['chance', ...error]], [['split'], ['chance', '', '', { only: 'another case' }]], [['split'], ['chance', ...error]], [split('split'), ['chance', ...error]], [split('split.part-2'), ['chance', ...error]]),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+    ...Object.fromEntries(shas.map((sha) => [`commits/${sha}/pulls`, []])),
+    ...Object.fromEntries([11, 12].map((pull) => [`issues/${pull}/comments`, []])),
+  });
+  assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
+  const narrowed = step(root, hub, 'narrow', '--watch', '9');
+  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => machine.files.some((file) => file.endsWith('/split.test.ts'))), [true, true, true, true, true, true, false, false]);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 0, told.stdout + told.stderr);
+  const posted = Object.fromEntries(hub.posted().map(({ path, body }) => [path, body]));
+  assert.deepEqual(Object.keys(posted).sort(), ['issues/11/comments', 'issues/12/comments']);
+  assert.match(posted['issues/11/comments'], /chance\.test\.ts > works/);
+  assert.match(posted['issues/12/comments'], /split\.test\.ts > works/);
 });
 
 test('a line whose full runs are all cut off is red after six hours', () => {
@@ -149,5 +231,6 @@ test('a line whose full runs are all cut off is red after six hours', () => {
   assert.equal(step(root, hub, 'compare', '--run', '3').status, 0);
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 1);
+  assert.match(told.stdout, /^::error title=line-reds stale::last=1 hours=7 landings since=3$/m);
   assert.match(told.stdout, /Too old\.\*\* Last full run that finished: \[1\].*7 h ago; 3 landings since/);
 });
