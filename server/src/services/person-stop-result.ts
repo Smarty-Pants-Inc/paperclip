@@ -14,6 +14,19 @@ export function personStopOutcome(result: unknown): "confirmed" | "pending" | nu
   return Array.isArray(stop.pending) && stop.pending.length ? "pending" : null;
 }
 
+/** Fork: whether a person's own confirmed Stop ended this turn, whatever word the run ended with: one whose computer is lost after the Stop
+ * ends as failed. Not the Stop of a Pause, nor a press that came after the answer or whose interrupt was never confirmed. */
+export function personStopHolds(result: unknown): boolean {
+  if (personStopOutcome(result) !== "confirmed") return false;
+  const marks = result as Record<string, unknown> & { personStop: { afterResult?: unknown; interrupt?: { state?: unknown } } };
+  if (marks.pauseTurnStop || marks.treeHoldTurnStop || marks.pauseStop) return false;
+  const { afterResult, interrupt } = marks.personStop;
+  return afterResult !== true && (!interrupt || interrupt.state === "acknowledged");
+}
+
+/** What `personStopHolds` reads, for a reader that doesn't take the whole result. */
+export const PERSON_STOP_KEYS = ["personStop", "pauseTurnStop", "treeHoldTurnStop", "pauseStop"] as const;
+
 /** Seam 0260 for a decision made once, at run end. A confirmed Stop holds it for good. While a press is still settling,
  * the decision is recorded as owed on the mark and held; the Stop route decides it again if that press found no turn. */
 export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; companyId: string }) {
