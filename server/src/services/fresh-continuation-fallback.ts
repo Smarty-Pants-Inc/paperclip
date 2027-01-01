@@ -241,8 +241,20 @@ export function continuationDecisionCurrent(task: { status: string; statusVersio
 /** Fork: somebody blocked the task after its continuation was recorded and before any run began to work on it, and said what
  * else it waits for. The awaited tasks were done by then: their end is no reason to start it, not for that edit's own wake nor
  * for a sweep. The continuation's own run can still wait for a place, or have been dropped when its turn came. */
-export async function blockedAfterContinuation(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt" | "unblockDescriptor">): Promise<boolean> {
-  if (issue.status !== "blocked" || !issue.unblockDescriptor || !issue.blockedTransitionAt) return false;
+export async function blockedAfterContinuation(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "blockedTransitionAt" | "unblockDescriptor">): Promise<boolean> {
+  if (issue.status !== "blocked") return false;
+  // The dependency was already served. A refusal by Pi or a second crash can put the task
+  // back on the board. That block is not another completion of the same dependency.
+  const [refusal] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    eq(issueRecoveryActions.ownerType, "board"), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,statusVersion}' = ${String(issue.statusVersion)}`,
+    sql`exists (select 1 from issue_recovery_actions prior
+      where prior.company_id = ${issue.companyId} and prior.source_issue_id = ${issue.id}
+        and prior.evidence#>'{freshContinuation,awaitedTasksDone}' = 'true'::jsonb and prior.evidence ? 'crashSession'
+        and prior.evidence->>'continuationRunId' = ${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}')`)).limit(1);
+  if (refusal) return true;
+  if (!issue.unblockDescriptor || !issue.blockedTransitionAt) return false;
   const recordedAt = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}')::timestamptz`;
   const [record] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.status, "resolved"),
