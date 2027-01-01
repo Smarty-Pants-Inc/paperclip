@@ -13,6 +13,10 @@ name: e2e native
 on:
   workflow_call:
     inputs:
+      changed:
+        description: Run the changed browser files in the base plan instead of the full set.
+        type: string
+        default: ''
       journeys:
         description: Run only the configs marked "journeys" in tests/e2e/native-configs.json.
         type: boolean
@@ -26,7 +30,7 @@ permissions:
 
 concurrency:
   # In a call github.workflow is the caller's name, so a call never waits for a push run of this workflow.
-  group: e2e-native-${{ github.workflow }}-${{ github.ref }}
+  group: e2e-native-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -265,6 +269,9 @@ jobs:
 
       - name: Run native e2e configs
         env:
+          CHANGED_BROWSER_FILES: ${{ inputs.changed }}
+          DO_NOT_TRACK: "1"
+          E2E_TELEMETRY_DISABLED: "1"
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server

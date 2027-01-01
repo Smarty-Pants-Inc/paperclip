@@ -29,10 +29,9 @@ env:
   # Empty keeps the default of one Vitest retry (scripts/ci/vitest-retry.mjs).
   PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
 
-# A run in progress finishes: fix-line takes merges every few minutes, and cancelling the running suite on each
-# push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
+# Each landing has its own group: a later push must not replace even a pending suite.
 concurrency:
-  group: fix-line-ci-${{ github.ref }}
+  group: fix-line-ci-${{ github.event_name == 'push' && github.run_id || github.ref }}
   # No line cancels a run that has begun. A pull request runs only the tests near its change, so the whole suite after
   # the landing is what finds the rest, and it has to end.
   cancel-in-progress: false
@@ -51,6 +50,8 @@ jobs:
       # suite runs: on a push, by hand, with the label full-ci, and when the files of a change can't be told.
       near_general: ${{ steps.near.outputs.near_general }}
       near_runner: ${{ steps.near.outputs.near_runner }}
+      # Empty means full. Only a successful comparison can produce [] (no changed browser tests).
+      browser: ${{ steps.browser.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'pull_request'
@@ -64,9 +65,36 @@ jobs:
         run: |
           set -euo pipefail
           git init -q --bare "$RUNNER_TEMP/base.git"
-          git -C "$RUNNER_TEMP/base.git" fetch -q --no-tags --filter=blob:none --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C "$RUNNER_TEMP/base.git" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$RUNNER_TEMP/base.git" fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/base"
           git -C "$RUNNER_TEMP/base.git" archive "$GITHUB_SHA^1" scripts/ci | tar -x -C "$RUNNER_TEMP/base"
+      - name: Browser tests changed by this pull request
+        id: browser
+        if: github.event_name == 'pull_request' && steps.base.outcome == 'success'
+        continue-on-error: true
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/base"
+          git -C ../base.git archive "$GITHUB_SHA^1" .github/scripts/ci-diff.mjs tests/e2e/native-configs.json | tar -x
+          node --input-type=module <<'NODE'
+          import { appendFileSync, existsSync } from 'node:fs';
+          import { mergeDiff } from './.github/scripts/ci-diff.mjs';
+          import { browserPlan } from './scripts/ci/ci-count.mjs';
+          const { GITHUB_SHA, PR_HEAD, FULL, GITHUB_WORKSPACE, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY } = process.env;
+          const { diff, changed } = mergeDiff(GITHUB_SHA, PR_HEAD, '../base.git');
+          const files = changed.filter(file => existsSync(GITHUB_WORKSPACE + '/' + file));
+          const plan = changed.length && browserPlan({ base: diff.base, head: PR_HEAD, files, fullCi: FULL !== 'false' });
+          if (plan) {
+            console.log('ci-count: browser plan ' + JSON.stringify(plan));
+            const why = plan.files.length ? plan.files.length + ' changed browser files run.' : 'No browser test or config changed.';
+            appendFileSync(GITHUB_STEP_SUMMARY, why + ' The full browser suite runs on landing.\n');
+            appendFileSync(GITHUB_OUTPUT, 'files=' + JSON.stringify(plan.files) + '\n');
+          } else console.log('Running the full browser suite.');
+          NODE
       - name: Choose the tests near the change
         id: near
         if: github.event_name == 'pull_request' && steps.base.outcome == 'success' && hashFiles('scripts/ci/near-suites.mjs') != ''
@@ -2089,7 +2117,7 @@ jobs:
   e2e_shards:
     name: e2e shard (${{ matrix.shard_label }})
     needs: [gate]
-    if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.run) }}
+    if: ${{ needs.gate.outputs.full_ci == 'true' && needs.gate.outputs.browser == '' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.e2e_shards.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
     timeout-minutes: 30
     strategy:
@@ -2282,20 +2310,20 @@ jobs:
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           for (const job of ["e2e_shards"]) {
             if (plan) assert.equal(typeof plan.jobs[job]?.run, 'boolean', 'Missing suite decision: ' + job);
-            const selected = process.env.FULL_CI === 'true' && (!plan || plan.jobs[job].run);
+            const selected = !results.gate.outputs.browser && process.env.FULL_CI === 'true' && (!plan || plan.jobs[job].run);
             assert.equal(results[job].result, selected ? 'success' : 'skipped', job);
           }
           NODE
 
-  # The fork's journeys that need the real Runner or a server of their own: the configs marked "journeys" in
-  # tests/e2e/native-configs.json. Fork-only.
+  # This worker can also run ordinary specs. A selected pull request needs only one worker for its edited files.
   own_server_journeys:
     name: fork journeys (own server)
     needs: [gate]
-    if: ${{ needs.gate.outputs.full_ci == 'true' }}
+    if: ${{ needs.gate.outputs.full_ci == 'true' && needs.gate.outputs.browser != '[]' }}
     uses: ./.github/workflows/e2e-native.yml
     with:
       journeys: true
+      changed: ${{ needs.gate.outputs.browser }}
 
   # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what
   # scripts/ci/known-reds.json names, and says what is left in the run's summary. In the shadow for now: it sets no
