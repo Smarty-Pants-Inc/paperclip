@@ -1,3 +1,4 @@
+import { assignmentRecoveryAgents } from "./assignment-recovery-agents.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
@@ -346,6 +347,10 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
   const connection: Record<string, string> = {};
+  // The writer's AFTER triggers are inert unless this fleet opts in. Use
+  // startup parameters, never a SET per transaction or a pooled session toggle.
+  const selected = assignmentRecoveryAgents();
+  if (selected.length) connection["paperclip.assignment_recovery"] = selected.join(",");
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
   if (Object.keys(connection).length) driverOptions.connection = connection;

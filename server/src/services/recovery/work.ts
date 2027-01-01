@@ -1,3 +1,4 @@
+import { assignmentPartition, registerAssignmentOwner } from "./assignment-owner.js";
 import { registerTaskWatchdogWork } from "../task-watchdog-work.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
@@ -16,8 +17,8 @@ import { loadStallWaiterPage } from "./blocker-stall-wakeups.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
-type Scope = { companyId: string; issueId: string; onDeferredDeadline: (at: number, detail?: { unchanged: boolean }) => void;
-  pass?: RecoveryPassReads };
+type Scope = { companyId: string; issueId: string; onDeferredDeadline: (at: number, detail?: { unchanged: boolean; processPaced?: true }) => void;
+  pass?: RecoveryPassReads; admission?: SQL };
 const PAGE_SIZE = 100;
 /** How long past its deadline a saved deferral of a task that left its queue is kept. */
 const STALE_DEFERRAL_MS = 10 * 60_000;
@@ -47,7 +48,7 @@ export function registerIssueRecoveryWork(
     schedulingSuppressed(): Promise<boolean>;
     /** The assigned-work invariant (assigned-work-sweep.ts). */
     assignedWork?: {
-      listSuspects(scope: { companyId?: string; issueId?: string; issueIds?: string[]; changed?: SQL }, cursor: string | null, limit: number):
+      listSuspects(scope: { companyId?: string; issueId?: string; issueIds?: string[]; changed?: SQL; pointAssignee?: string }, cursor: string | null, limit: number):
         Promise<Array<{ id: string; companyId: string; updatedAt: Date }>>;
       prefetchBatch?(companyId: string, issueIds: readonly string[]): Promise<Map<string, PrefetchedAssignedWork>>;
       checkIssue(scope: Scope & { preloaded?: PrefetchedAssignedWork | null }): Promise<unknown>;
@@ -56,6 +57,7 @@ export function registerIssueRecoveryWork(
   canRun: () => boolean,
   options: { backstopMs?: number; fullBackstopMs?: number } = {},
 ) {
+  const partition = owner.assignedWork ? assignmentPartition(db) : undefined;
   const backstopMs = options.backstopMs ?? ISSUE_RECOVERY_BACKSTOP_MS;
   const fullBackstopMs = options.fullBackstopMs ?? options.backstopMs ?? ISSUE_RECOVERY_FULL_BACKSTOP_MS;
   /** A plain company hint: changed rows only, unless no full pass is recent. */
@@ -66,6 +68,7 @@ export function registerIssueRecoveryWork(
    * hourly schedule instead of starting over with a full pass at boot. */
   function fullPasses(queue: DeliveryQueue) {
     const completedAt = new Map<string, number>(), changedAt = new Map<string, number>();
+    const emptyAt = new Map<string, number>();
     type Scan = { filter: SQL | null; startedAt: number; reloadCutoff?: number; unchecked: Set<string>;
       seen: Set<string>; savedDeferrals?: Map<string, number> };
     const scans = new Map<string, Scan>();
@@ -94,10 +97,13 @@ export function registerIssueRecoveryWork(
       if (saved > distrustBefore) completedAt.set(companyId, Math.max(completedAt.get(companyId) ?? 0, saved));
     }
     async function save(startedAt: number, companies: SQL) {
+      const exclude = partition && (queue === DELIVERY_QUEUES.assignedWorkInvariant || queue === DELIVERY_QUEUES.staleIssueLocks)
+        ? sql` and not exists (select from agents a where a.company_id = c.id and a.id = any(${partition.agents}))`
+        : sql``;
       // A lost record costs one extra full pass later, never a missed check, so
       // it must not fail (and repeat) the pass it describes.
       await db.execute(sql`insert into issue_recovery_full_passes (company_id, queue, started_at)
-        select c.id, ${queue}, ${at(startedAt)} from companies c where ${companies}
+        select c.id, ${queue}, ${at(startedAt)} from companies c where ${companies}${exclude}
         on conflict (company_id, queue) do update set started_at = greatest(issue_recovery_full_passes.started_at, excluded.started_at)`)
         .catch(() => undefined);
     }
@@ -105,7 +111,11 @@ export function registerIssueRecoveryWork(
     const recentFull = (companyId: SQL, cutoff: number) => sql`exists (select 1 from issue_recovery_full_passes p
       where p.company_id = ${companyId} and p.queue = ${queue} and p.started_at > ${at(cutoff)})`;
     return {
-      backstop: (scope: IssueRecoveryScope | undefined) => scope?.backstop ? lastLook(scope.companyId) + backstopMs : null,
+      backstop: (scope: IssueRecoveryScope | undefined) => scope?.backstop
+        ? Math.max(lastLook(scope.companyId), emptyAt.get(scope.companyId) ?? 0) + backstopMs : null,
+      empty(scope?: IssueRecoveryScope) {
+        if (scope?.backstop) emptyAt.set(scope.companyId, Date.now());
+      },
       /** The row filter for this load: changed rows, or null to load every task. */
       async filter(scope: IssueRecoveryScope | undefined, key: string, firstPage: boolean): Promise<SQL | null> {
         if (firstPage || !scans.has(key)) {
@@ -220,7 +230,7 @@ export function registerIssueRecoveryWork(
         }
       },
       suppressed() {
-        completedAt.clear(); changedAt.clear(); scans.clear(); unsaved.length = 0;
+        completedAt.clear(); changedAt.clear(); emptyAt.clear(); scans.clear(); unsaved.length = 0;
         distrustBefore = Date.now();
       },
     };
@@ -236,29 +246,33 @@ export function registerIssueRecoveryWork(
   const loadOrigin = (scope: IssueRecoveryScope | undefined) => !workSignalDebug.enabled ? undefined : !scope ? "reload" as const
     : scope.reload ? "reconnect" as const : scope.backstop ? "backstop" as const : scope.everyTask ? "every_task" as const
     : scope.agentId ? "agent" as const : scope.issueId || isGraph(scope) ? "hint" as const : "company" as const;
-  const graphs = new Map<string, { at: number; ids: Promise<string[] | null> }>();
-  async function resolveGraph(scope: IssueRecoveryScope | undefined) {
+  const graphs = new Map<string, { at: number; ids: Promise<string[] | null>; selected?: Set<string> }>();
+  async function resolveGraph(scope: IssueRecoveryScope | undefined, legacyOnly: boolean) {
     if (!scope || (!isGraph(scope) && !scope.agentId)) return;
     const key = scopeKey(scope);
     for (const [other, cached] of graphs) if (cached.at < Date.now() - 2_000) graphs.delete(other);
     let cached = graphs.get(key);
     if (!cached) {
-      cached = { at: Date.now(), ids: scope.agentId ? resolveAgentIssues(db, { companyId: scope.companyId, agentId: scope.agentId })
-        : resolveIssueGraph(db, { companyId: scope.companyId, runId: scope.graphRunId, issueId: scope.graphIssueId }) };
+      const route = partition && { agents: partition.agents, selected: new Set<string>() };
+      cached = { at: Date.now(), selected: route?.selected,
+        ids: scope.agentId ? resolveAgentIssues(db, { companyId: scope.companyId, agentId: scope.agentId }, route)
+          : resolveIssueGraph(db, { companyId: scope.companyId, runId: scope.graphRunId, issueId: scope.graphIssueId }, route) };
       graphs.set(key, cached);
     }
     const ids = await cached.ids.catch(error => { graphs.delete(key); throw error; });
-    scope.issueIds = ids ?? undefined;
+    const selected = cached.selected;
+    scope.issueIds = legacyOnly && selected ? ids?.filter(id => !selected.has(id)) : ids ?? undefined;
     scope.wholeCompany = ids === null;
   }
-  async function toCompany(scope: IssueRecoveryScope | undefined, worker: { invalidate(hint?: string): void }) {
+  async function toCompany(scope: IssueRecoveryScope | undefined, worker: { invalidate(hint?: string): void }, legacyOnly: boolean) {
     if (scope && isGraph(scope)) worker.invalidate(issueRecoveryBackstopHint(scope.companyId));
-    await resolveGraph(scope);
+    await resolveGraph(scope, legacyOnly);
     if (!scope?.wholeCompany) return false;
     worker.invalidate(JSON.stringify({ companyId: scope.companyId, everyTask: true }));
     return true;
   }
   function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL) {
+    const routing = queue === DELIVERY_QUEUES.staleIssueLocks ? partition?.router("locks") : undefined;
     const isStrandedQueue = queue === DELIVERY_QUEUES.strandedAssignments;
     const cursors = new Map<string, { id: string; updatedAtText: string }>();
     const passes = fullPasses(queue);
@@ -269,7 +283,10 @@ export function registerIssueRecoveryWork(
       reconstructionIntervalMs,
       initialHint: ISSUE_RECOVERY_RELOAD_HINT,
       backstop: passes.backstop,
-      beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
+      beforePass: async hints => {
+        enabled = !(await owner.schedulingSuppressed());
+        if (enabled && routing) await routing.prepare(hints);
+      },
       beforeChecks: entries => { pass = createRecoveryPassReads(entries.map(entry => entry.id)); },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
@@ -280,8 +297,18 @@ export function registerIssueRecoveryWork(
         const key = scopeKey(scope);
         if (workSignalDebug.enabled) workSignalDebug.event(queue, "load", { scope: key });
         if (!enabled) { cursors.delete(key); passes.suppressed(); return []; }
-        if (await toCompany(scope, worker)) return { rows: null, complete: true };
+        if (await toCompany(scope, worker, !!routing)) return { rows: null, complete: true };
         if (scope?.issueIds?.length === 0) return { rows: [], complete: true };
+        const routed = routing && await routing.remaining(scope);
+        if (routed?.length === 0) {
+          cursors.delete(key);
+          passes.empty(scope);
+          if (!scope || scope.reload) {
+            await passes.filter(scope, key, true);
+            await passes.loaded(scope, key, true);
+          }
+          return { rows: [], complete: true };
+        }
         const cursor = cursors.get(key);
         const changed = await passes.filter(scope, key, !cursor);
         const rows = await db.select({
@@ -293,7 +320,8 @@ export function registerIssueRecoveryWork(
           scope && !scope.reload ? eq(issues.companyId, scope.companyId) : undefined,
           changed ?? undefined,
           scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
-          scope?.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
+          routing?.legacy,
+          routed ? inArray(issues.id, routed) : scope?.issueIds ? inArray(issues.id, scope.issueIds) : undefined,
           cursor
             ? (isStrandedQueue
                 ? sql`(${issues.updatedAt}, ${issues.id}) > (${cursor.updatedAtText}::timestamptz, ${cursor.id}::uuid)`
@@ -323,7 +351,7 @@ export function registerIssueRecoveryWork(
         if (workSignalDebug.enabled) workSignalDebug.event(queue, "check", { issueId: entry.id, companyId: entry.companyId,
           wake: entry.fromDeadline ? "deadline" : entry.origin ?? "load", dueAt: entry.dueAt });
         let next: number | null = null;
-        await check({ companyId: entry.companyId, issueId: entry.id, pass,
+        await check({ companyId: entry.companyId, issueId: entry.id, pass, admission: routing?.legacy,
           onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); } });
         if (await passes.deferral(entry.id, entry.companyId, next)) await passes.checked(entry.id);
         return next === null ? null : { ...entry, dueAt: next, ...(workSignalDebug.enabled ? { fromDeadline: true as const } : {}) };
@@ -338,6 +366,7 @@ export function registerIssueRecoveryWork(
     type Suspect = Entry & { updatedAt: number; unchanged?: true; fromBackstop?: true };
     const cursors = new Map<string, string>();
     const passes = fullPasses(DELIVERY_QUEUES.assignedWorkInvariant);
+    const routing = partition?.router("assigned");
     let enabled = false;
     let batchIssueIdsByCompany = new Map<string, string[]>();
     let batchPrefetchByCompany = new Map<string, Promise<Map<string, PrefetchedAssignedWork>>>();
@@ -347,7 +376,10 @@ export function registerIssueRecoveryWork(
       initialHint: ISSUE_RECOVERY_RELOAD_HINT,
       backstop: passes.backstop,
       batchSize: 25,
-      beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
+      beforePass: async hints => {
+        enabled = !(await owner.schedulingSuppressed());
+        if (enabled && routing) await routing.prepare(hints);
+      },
       beforeChecks: entries => {
         batchIssueIdsByCompany = new Map();
         batchPrefetchByCompany = new Map();
@@ -366,11 +398,22 @@ export function registerIssueRecoveryWork(
       load: async scope => {
         const key = scopeKey(scope);
         if (!enabled) { cursors.delete(key); passes.suppressed(); return []; }
-        if (await toCompany(scope, worker)) return { rows: null, complete: true };
+        if (await toCompany(scope, worker, !!routing)) return { rows: null, complete: true };
         if (scope?.issueIds?.length === 0) return { rows: [], complete: true };
-        const changed = await passes.filter(scope, key, !cursors.has(key));
+        const routed = routing && await routing.remaining(scope);
+        if (routed?.length === 0) {
+          cursors.delete(key);
+          passes.empty(scope);
+          if (!scope || scope.reload) {
+            await passes.filter(scope, key, true);
+            await passes.loaded(scope, key, true);
+          }
+          return { rows: [], complete: true };
+        }
+        const filter = await passes.filter(scope, key, !cursors.has(key));
+        const changed = routing ? and(filter ?? undefined, routing.legacy) : filter;
         const rows = await sweep.listSuspects(scope && !scope.reload ? { companyId: scope.companyId, issueId: scope.issueId,
-          issueIds: scope.issueIds, ...(changed ? { changed } : {}) } : changed ? { changed } : {}, cursors.get(key) ?? null, PAGE_SIZE);
+          issueIds: routed ?? scope.issueIds, ...(changed ? { changed } : {}) } : changed ? { changed } : {}, cursors.get(key) ?? null, PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
         passes.seen(key, rows.map(row => row.id));
@@ -378,7 +421,7 @@ export function registerIssueRecoveryWork(
         const origin = loadOrigin(scope);
         return { rows: rows.map(row => ({ id: row.id, companyId: row.companyId, updatedAt: row.updatedAt.getTime(), dueAt: Date.now(),
           ...(scope?.backstop ? { fromBackstop: true as const } : {}), ...(origin ? { origin } : {}) })), complete,
-          ...(changed ? { keepUnseen: true as const } : {}) };
+          ...(filter ? { keepUnseen: true as const } : {}) };
       },
       check: async entry => {
         if (!enabled) return null;
@@ -396,7 +439,7 @@ export function registerIssueRecoveryWork(
           preloaded = map.get(entry.id) ?? null;
         }
         let next: number | null = null, unchanged = false;
-        await sweep.checkIssue({ companyId: entry.companyId, issueId: entry.id,
+        await sweep.checkIssue({ companyId: entry.companyId, issueId: entry.id, admission: routing?.legacy,
           ...(preloaded !== undefined ? { preloaded } : {}),
           onDeferredDeadline: (at, detail) => { next = next === null ? at : Math.min(next, at); unchanged ||= detail?.unchanged === true; } });
         if (await passes.deferral(entry.id, entry.companyId, next)) await passes.checked(entry.id);
@@ -564,7 +607,9 @@ export function registerIssueRecoveryWork(
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
+  const owned = partition && owner.assignedWork
+    ? registerAssignmentOwner(db, coordinator, owner, owner.assignedWork, partition, canRun) : null;
+  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs, ...(owned ? [owned] : []),
     ...(assignedWork ? [assignedWork] : [])];
   const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
     DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks, DELIVERY_QUEUES.taskWatchdogs,

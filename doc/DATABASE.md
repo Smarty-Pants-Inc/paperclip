@@ -519,6 +519,54 @@ admit by different tables, so while both builds run, a shared scan can run on
 one controller of each; its writes stay row-guarded. Stop the controllers of
 one build before starting the other's to avoid the duplicate passes.
 
+### Opting agents into durable assignment recovery
+
+`PAPERCLIP_ASSIGNED_RECOVERY_AGENTS` is a comma-separated list of agent UUIDs.
+Empty fields are ignored. A malformed UUID prevents server startup before
+it listens. An empty list keeps the two existing recovery queues, with no owner timer,
+inbox writes, or extra statements. This switch covers only assigned-work
+invariant checks and stale task locks. It does not select a run launcher,
+alter settlement, or replace stranded assignment recovery.
+
+Change the list at an idle boundary. Apply the migration first, drain and stop
+the old processes, then start **all** writers and controllers with the same
+list, on direct PostgreSQL connections. Do not roll out different lists or
+use a pooler that strips startup parameters. With a nonempty list, the DB
+client sends the normalized list in `paperclip.assignment_recovery` at
+connection startup. A separate SQL writer needs that same setting for
+immediate capture. Every five minutes the first lane also reconstructs
+missing inventory rows without postponing existing deadlines. Unset the
+list across the fleet at the same boundary to return to the old searches.
+Only companies with a selected agent lose their two full-pass checkpoints.
+Other companies keep their checkpoints and create no inbox rows.
+
+The inbox stores identifiers only. A transaction writes one of 4,096
+slots per affected company. At more than 32 hints in a slot it records
+a refresh of the company's selected tasks instead. A commit notification
+wakes the queue; the lease deadline also recovers missed notices. The
+owner resolves affected assignments after commit. Each selected agent belongs
+to one of at most twelve lanes, assigned round-robin in sorted UUID order.
+Controllers prefer different lanes so one process's automatic follow-up
+limit does not throttle the entire group. Only the first lane folds inbox
+entries; each lane owns its checks under a renewable 12-second lease. A new
+grant after expiry increments the stored generation even for the same boot.
+Only recent participants in this queue affect placement. The owner
+checks at least every two seconds while admitted and checks sooner
+during a burst. A round stops admitting new checks after six seconds
+and saves completed answers under its generation fence. Due companies
+rotate between pages; a failed batch read falls back to point reads.
+When the process-local automatic follow-up limit holds a check, a peer
+with room can take its lane by advancing the generation in the same
+statement that makes the paced work ready. The new checker must still
+reserve a slot and prove eligibility. Other deadlines, including task
+backoffs, do not offer a lane. A failed check leaves a retry, an unacknowledged
+batch remains due, and held tasks have a five-minute backstop.
+Lease expiry and clock deadlines use PostgreSQL for admission. Check
+`assignment_owner`, `assignment_changes` and `assignment_recovery` to
+inspect the grant, unread changes and deferred work.
+
+### Cross-process notification delivery
+
 Durable delivery queues cross the connection. Any process can publish a queue
 write even if it has no worker for that queue. By default only controllers
 receive it, and it reaches every local worker or observer of that queue. An

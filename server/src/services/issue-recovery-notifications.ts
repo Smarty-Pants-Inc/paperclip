@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
@@ -81,11 +81,16 @@ export function issueRecoveryScopeMatches(entry: { id: string; companyId: string
   return true;
 }
 
+// Resolve the partition in the graph read already shared by all four
+// queues. Only the two assignment queues use this extra projection.
+export type GraphPartition = { agents: SQL; selected: Set<string> };
+
 /** The tasks an agent status change can affect: assigned to the agent, under
  * its current review, or locked by one of its runs. Null when there are too
  * many to list; the caller then re-checks every task of the company. */
-export async function resolveAgentIssues(db: Db, scope: { companyId: string; agentId: string }): Promise<string[] | null> {
-  const rows = await db.execute<{ id: string }>(sql`select i.id::text as id from issues i
+export async function resolveAgentIssues(db: Db, scope: { companyId: string; agentId: string }, partition?: GraphPartition): Promise<string[] | null> {
+  const selected = partition ? sql`, i.assignee_agent_id = any(${partition.agents}) as selected` : sql``;
+  const rows = await db.execute<{ id: string; selected?: boolean }>(sql`select i.id::text as id${selected} from issues i
     where i.company_id = ${scope.companyId}::uuid
       and (i.status not in ('done', 'cancelled') or i.checkout_run_id is not null or i.execution_run_id is not null)
       and (i.assignee_agent_id = ${scope.agentId}::uuid
@@ -95,6 +100,7 @@ export async function resolveAgentIssues(db: Db, scope: { companyId: string; age
         or exists (select 1 from heartbeat_runs r where r.company_id = i.company_id and r.agent_id = ${scope.agentId}::uuid
           and r.id in (i.checkout_run_id, i.execution_run_id)))
     limit ${ISSUE_RECOVERY_MAX_AGENT_ISSUE_IDS + 1}`);
+  if (partition) for (const row of rows) if (row.selected) partition.selected.add(row.id);
   const ids = rows.map(row => row.id).sort();
   return ids.length <= ISSUE_RECOVERY_MAX_AGENT_ISSUE_IDS ? ids : null;
 }
@@ -108,10 +114,12 @@ export async function notifyIssueGraphRecovery(transaction: object,
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, graphHint);
 }
 
-export async function resolveIssueGraph(db: Db, scope: { companyId: string; runId?: string; issueId?: string }): Promise<string[] | null> {
+export async function resolveIssueGraph(db: Db, scope: { companyId: string; runId?: string; issueId?: string }, partition?: GraphPartition): Promise<string[] | null> {
   const company = sql`${scope.companyId}::uuid`;
   const run = scope.runId ? sql`${scope.runId}::uuid` : sql`null::uuid`;
-  const rows = await db.execute<{ id: string }>(sql`with seed(id) as (
+  const selected = partition ? sql`, exists (select 1 from issues i where i.id = affected.id
+    and i.company_id = ${company} and i.assignee_agent_id = any(${partition.agents})) as selected` : sql``;
+  const rows = await db.execute<{ id: string; selected?: boolean }>(sql`with seed(id) as (
       select id from issues where company_id = ${company} and id = ${scope.issueId ?? null}::uuid
       union select issue_id from heartbeat_runs where company_id = ${company} and id = ${run} and issue_id is not null
       union select native_issue_id from heartbeat_runs where company_id = ${company} and id = ${run} and native_issue_id is not null
@@ -125,7 +133,8 @@ export async function resolveIssueGraph(db: Db, scope: { companyId: string; runI
       union select parent_id from issues where company_id = ${company} and id in (select id from seed) and parent_id is not null
       union (select related_issue_id from issue_relations where company_id = ${company} and type = 'blocks'
         and issue_id in (select id from seed) limit ${ISSUE_RECOVERY_MAX_ISSUE_IDS + 1})
-    ) select id::text as id from affected limit ${ISSUE_RECOVERY_MAX_ISSUE_IDS + 1}`);
+    ) select id::text as id${selected} from affected limit ${ISSUE_RECOVERY_MAX_ISSUE_IDS + 1}`);
+  if (partition) for (const row of rows) if (row.selected) partition.selected.add(row.id);
   const issueIds = rows.map(row => row.id).sort();
   if (issueIds.length === 0) return scope.issueId ? null : [];
   return issueIds.length <= ISSUE_RECOVERY_MAX_ISSUE_IDS ? issueIds : null;
