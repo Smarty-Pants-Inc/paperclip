@@ -1,6 +1,19 @@
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { toolActionRequests, toolInvocations, type Db } from "@paperclipai/db";
-import { toolRequestIdentityHash } from "./tool-content-guards.js";
+import { toolRequestIdentityHash, TOOL_ACTION_REQUEST_SIGNING_GRACE_MS } from "./tool-content-guards.js";
+import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
+
+/** Only for a review that ended before dispatch. Never release an interrupted execution. */
+export function undispatchedFileReview() {
+  const calls = toolInvocations;
+  const unstarted = sql`${calls.policyExplanation}->>'mcpFiles' is not null
+    and ${calls.status} = 'awaiting_approval' and ${calls.startedAt} is null`;
+  return {
+    idempotencyKey: sql`case when ${unstarted} then null else ${calls.idempotencyKey} end`,
+    policyExplanation: sql`case when ${unstarted} then ${calls.policyExplanation} || '{"mcpFileAction":"not_run"}'::jsonb
+      else ${calls.policyExplanation} end`,
+  };
+}
 
 /**
  * At admission the caller must insert the invocation (and any review) in this
@@ -13,7 +26,7 @@ import { toolRequestIdentityHash } from "./tool-content-guards.js";
  * first agent's review, answer, error text or authority.
  */
 export async function mcpFileCallConflict(
-  tx: Pick<Db, "select" | "execute">,
+  tx: Pick<Db, "select" | "execute" | "update">,
   scope: { companyId: string; issueId: string; connectionId: string; toolName: string;
     parameters: unknown; fingerprint: string; signingSecret?: string },
   dispatchingId?: string,
@@ -24,7 +37,7 @@ export async function mcpFileCallConflict(
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
 
   const calls = toolInvocations;
-  const [prior] = await tx.select({ status: calls.status }).from(calls).where(and(
+  const prior = await tx.select({ id: calls.id, status: calls.status }).from(calls).where(and(
     eq(calls.companyId, companyId), eq(calls.issueId, issueId), eq(calls.connectionId, connectionId),
     eq(calls.toolName, toolName), eq(calls.argumentsHash, argumentsHash),
     sql`${calls.policyExplanation}->>'mcpFiles' = ${fingerprint}`,
@@ -41,12 +54,29 @@ export async function mcpFileCallConflict(
           and ${toolActionRequests.invocationId} = ${calls.id}
           and ${toolActionRequests.status} in ('pending', 'approved', 'executing'))`),
     ),
-  )).orderBy(desc(sql`${calls.status} <> 'awaiting_approval'`)).limit(1);
-  if (!prior) return null;
-  if (prior.status === "awaiting_approval") return {
-    code: "approval_required", message: "Tool action requires approval. This file call already has a review on this task. No second request was made.",
-  };
-  return heldMcpFileCall(prior.status === "authorized" || prior.status === "executing");
+  ));
+  const held = prior.find(row => row.status !== "awaiting_approval");
+  if (held) return heldMcpFileCall(held.status === "authorized" || held.status === "executing");
+
+  // A successor cannot replay another agent's review. Retire a dead one under
+  // the same claim, rechecking that signing or approval did not win the race.
+  for (const row of prior) {
+    const now = new Date();
+    const [expired] = await tx.update(toolActionRequests).set({ status: "expired", resolvedAt: now, updatedAt: now })
+      .where(and(eq(toolActionRequests.companyId, companyId), eq(toolActionRequests.issueId, issueId),
+        eq(toolActionRequests.invocationId, row.id), eq(toolActionRequests.status, "pending"),
+        or(lte(toolActionRequests.expiresAt, now), and(isNull(toolActionRequests.signedArguments),
+          lte(toolActionRequests.createdAt, new Date(now.getTime() - TOOL_ACTION_REQUEST_SIGNING_GRACE_MS))))))
+      .returning({ id: toolActionRequests.id });
+    if (!expired) return {
+      code: "approval_required", message: "Tool action requires approval. This file call already has a review on this task. No second request was made.",
+    };
+    await tx.update(calls).set({ ...undispatchedFileReview(), status: "failed", approvalState: "expired",
+      errorCode: "action_expired", errorMessage: "The approval request expired before a decision.", completedAt: now, updatedAt: now })
+      .where(and(eq(calls.companyId, companyId), eq(calls.id, row.id), eq(calls.status, "awaiting_approval")));
+    await notifyToolReviewChange(tx, companyId);
+  }
+  return null;
 }
 
 export function heldMcpFileCall(active: boolean) {

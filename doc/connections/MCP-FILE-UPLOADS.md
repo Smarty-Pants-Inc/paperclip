@@ -68,13 +68,21 @@ and final results are screened before projection.
 
 For a write, the bytes of each named file are part of which call it is:
 
-- A corrected file at the same path is a new call, and the app gets it.
-- The same file again, in the same run, returns the first answer. The order of
-  the arguments does not matter.
-- When the action certainly did not run, the record says
-  `mcpFileAction: "not_run"`. A repeat must pass current policy. If approval
-  is needed, it needs a fresh yes. An app question instead continues the
-  existing approval; answering it does not approve a second execution.
+- Changing the bytes at the same path or attachment ID makes a new call.
+  Before returning an approved success, Paperclip checks the current bytes.
+  A new call must pass current policy, including a new review if required.
+- Repeating a successful write in the same run with the same arguments and
+  bytes can replay the saved answer. The order of named fields does not matter.
+- A failure marked `mcpFileAction: "not_run"` permits a new attempt under
+  current policy. For example, a pending review that expired before dispatch,
+  an attachment that could not be reopened as reviewed, a broken first offer
+  and a store refusal do not authorize a transfer. Fix the cause first.
+  An abandoned unsigned review can expire after the signing grace period,
+  including when a different agent takes over.
+- A question from the app continues the same signed review. If an allowed
+  call now needs approval, Paperclip asks before carrying the answer. A
+  `provider_retry_requested` result without a question is different: the
+  agent can continue with the saved state and may need a fresh review.
 - While an attempt is in progress or its outcome is unclear, Paperclip does
   not send it again or ask for another approval. This includes a crash that
   left no outcome mark. The check follows the task, not the run, agent,
@@ -82,16 +90,17 @@ For a write, the bytes of each named file are part of which call it is:
   complete arguments (including the path or attachment ID), and file
   fingerprints. Array order and which file goes in which field matter.
 - Check in the app. Only if it did not run, use a new filename or attach
-  the file again. A recovery run can also have a broader outstanding
-  operation to reconcile (`recovery_effect_outcome_unresolved`).
+  the file again. In a recovery run the broader operation check can still
+  hold even a new attachment (`recovery_effect_outcome_unresolved`).
 
 The gateway serializes the check and the recording of the call in one short
 database transaction. It checks again before dispatch, including when an
 existing signed review runs. It does not share results or approvals between
 agents. No database lock is held while waiting for approval or sending bytes.
 
-An answer a person gave, and the app's state, go out at most once after the app
-has used them or may have used them.
+After upload, sending a person's answer or a retry state can run the action.
+If the app does not confirm the outcome, the gateway spends that answer and
+state. It does not send them again, even after catalog refresh.
 
 ## Where a file may go
 
@@ -113,6 +122,11 @@ be saved count as unusable. Every such message begins with the warning that the
 action may have run, for a call that a person approved too. If the app refuses
 the call before it has the files, the action did not run.
 
+After the upload, HTTP errors (including 400, 401 and 403) do not prove
+non-execution. The gateway does not try another protocol version or issue
+an authentication retry for the same action. This applies to the immediate
+repeat and to later calls carrying input or retry state.
+
 A valid `input_required` means the action is still pending. An app that acts
 and then asks for input violates the draft; the gateway cannot detect that.
 
@@ -125,11 +139,12 @@ the code, but not 5xx messages. Read the warning even without a code prefix.
 | The file no longer matches the reviewed copy | `mcp_file_changed` | No |
 | The store refused the file, or was not reachable | `mcp_file_transfer_failed` | No |
 | The app named a host that is not on the list | `mcp_file_upload_host_refused` | No |
-| The upload request was not valid | `mcp_file_upload_request_invalid` | No |
+| A pending review expired before dispatch | `action_expired` | No |
+| The first offer was empty or the upload request was invalid | `mcp_file_upload_request_invalid` | No |
 | The deadline passed before the repeat | `tool_timeout` | No |
 | The app did not answer before it had the files | `mcp_file_app_unreachable` | No |
 | A question waited after the upload, and the server restarted | `mcp_file_session_expired` | No |
-| The repeat, or a later call of the same upload, got no answer (including Stop or deadline), a malformed one, or a JSON-RPC error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
+| The repeat, or a later call of the same upload, got no answer (including Stop or deadline), a malformed one, an HTTP error, or a JSON-RPC error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
 | The app returns `isError: true` | `tool_error` for an allowed call or one run with `approvedActionRequestId`; `tool_execution_failed` when the server executes on approval | No before upload. Not known after upload. |
 | The answer may not reach the agent, or could not be saved | `prompt_injection_blocked`, `tool_execution_failed` | Not known. Paperclip never repeats the call. |
 | A review is interrupted during execution | `tool_execution_outcome_unknown` | Not known. The stale-review sweep reports it. |
