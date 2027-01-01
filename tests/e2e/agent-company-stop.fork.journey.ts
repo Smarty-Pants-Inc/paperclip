@@ -81,17 +81,6 @@ for (const phone of [false, true]) {
           }
           fs.writeFileSync(info.outputPath("release"), "");
           const overview = `/${company.issuePrefix}/agents/${robin.urlKey}/overview`;
-          await settings.goto(overview);
-          await expect(header(settings)).toContainText(inherited);
-          await press(settings, "Pause");
-          await expect(header(settings)).toContainText(manual);
-          if (undo) {
-            await press(settings, "Resume");
-            await expect(header(settings)).toContainText(inherited);
-            expect((await read(robin.id)).lifecycleHolds).toEqual(["company_paused"]);
-          }
-
-          // A fresh observer has no outstanding refresh from pressing Pause.
           const statuses: string[] = [];
           page.on("websocket", ws => ws.on("framereceived", ({ payload }) => {
             if (!payload.toString().includes('"agent.status"')) return;
@@ -102,12 +91,19 @@ for (const phone of [false, true]) {
             .then(ws => ws.waitForEvent("framereceived"));
           await page.goto(overview);
           await connected;
+          const originalPage = await page.evaluateHandle(() => document);
+          await expect(header(page)).toContainText(inherited);
+          await press(page, "Pause");
+          await expect(header(page)).toContainText(manual);
+          if (undo) {
+            await press(page, "Resume");
+            await expect(header(page)).toContainText(inherited);
+            expect((await read(robin.id)).lifecycleHolds).toEqual(["company_paused"]);
+          }
           const note = undo ? inherited : manual;
           await expect(header(page).getByText(note)).toBeVisible();
-          const originalPage = await page.evaluateHandle(() => document);
           await page.screenshot({ path: info.outputPath("before.png") });
 
-          await settings.goto(`/${company.issuePrefix}/company/settings`);
           const resume = settings.getByRole("button", { name: "Resume company" });
           await expect(resume).toBeEnabled();
           const menu = page.getByRole("menu");
