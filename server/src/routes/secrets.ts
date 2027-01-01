@@ -31,10 +31,13 @@ import { createRunSecretRedactionRegistry } from "../services/run-secret-redacti
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
 import { assertCanResolveProposal } from "../services/secret-proposal-authorization.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
+import { contentFreeError, logger } from "../middleware/logger.js";
 
 type SecretRoutesDeps = {
   heartbeat?: IssueAssignmentWakeupDeps;
   issues?: Pick<ReturnType<typeof issueService>, "getById" | "addComment">;
+  /** The app turns this on: a fetch of a key that the run was not given leaves a record. */
+  recordRefusedFetches?: boolean;
 };
 
 const DEFAULT_PROPOSAL_LIST_LIMIT = 100;
@@ -343,7 +346,17 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const context = agentSecretContext(req);
     const available = await svc.listAgentSecretAccess(context.companyId, context);
     const secret = available.find((entry) => entry.key === req.params.key);
-    if (!secret) throw forbidden("Secret access is not granted for this agent");
+    if (!secret) {
+      if (deps.recordRefusedFetches) {
+        // Every refusal answers the same, recorded or not, so the answer does not tell which keys exist.
+        await svc.recordRefusedAgentSecretFetch(context.companyId, req.params.key as string, context).catch((error) => {
+          // Without the error's words: a database error quotes the values of its statement.
+          logger.warn({ err: contentFreeError(error), agentId: context.agentId, runId: context.heartbeatRunId },
+            "Could not record a refused secret fetch");
+        });
+      }
+      throw forbidden("Secret access is not granted for this agent");
+    }
     const resolution = await svc.resolveSecretValueForAgentAccess(
       context.companyId,
       secret.secretId,

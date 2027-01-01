@@ -1067,7 +1067,7 @@ export async function createApp(
   apiDispatch.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   apiDispatch.use(voiceSessionRoutes(db, chatChannels.voice));
   apiDispatch.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
-  apiDispatch.use(secretRoutes(db, { heartbeat: connectionIntentHeartbeat }));
+  apiDispatch.use(secretRoutes(db, { heartbeat: connectionIntentHeartbeat, recordRefusedFetches: true }));
   apiDispatch.use(managedAgentProfileRoutes(db));
   apiDispatch.use(remoteAgentProfileRoutes(db));
   apiDispatch.use(
