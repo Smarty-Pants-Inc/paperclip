@@ -1,3 +1,4 @@
+import { holdsOnItsOwn } from "./same-text.fork.js";
 import type {
   RunPresentationDecision,
   RunPresentationSource,
@@ -807,7 +808,7 @@ function chooseHeartbeatRunResponse(input: {
   if (input.waitingTurnFinished && explicitProviderFinal && finalAgentText &&
     !isStructuredSemanticResultText(finalAgentText) &&
     !input.runComments?.some(comment => comment.clientRequestId?.startsWith(DECISION_REPLY_KEY) || [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
-      holdsWholeLines(readCommentText(comment.body) ?? "", text)))) {
+      holdsWholeLines(readCommentText(comment.body) ?? "", text) || holdsOnItsOwn(readCommentText(comment.body) ?? "", text)))) {
     return resolveCompletedUpstreamResponse()!;
   }
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer

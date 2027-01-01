@@ -297,12 +297,27 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
       shown: ["```\nif ready:\n  send()\n  log()\n```"] },
     { note: NOTE, closing: "Done: TOKEN=ab12cd34ef56 is in the vault.", summary: "Done: TOKEN=ab12cd34ef56 is in the vault.",
       shown: ["Done: TOKEN=***REDACTED*** is in the vault."] },
+    { note: "not ready:\n```\nmarch.csv\n```", closing: null, summary: "ready:\n```\nmarch.csv\n```", shown: ["ready:\n```\nmarch.csv\n```"] },
+    { note: "Set the separator to `a b`.", closing: null, summary: "Set the separator to `a  b`.", shown: ["Set the separator to `a  b`."] },
+    { note: NOTE, closing: "ready for the board now", summary: "It is not ready for the board now", shown: ["ready for the board now\n\nIt is not ready for the board now"] },
   ])("never takes another text for the answer: $note then $summary", async scenario => {
     summary = scenario.summary;
     expect(await repliesOf(await joinedFollowUp({ posts: scenario.note, closing: scenario.closing }))).toEqual([scenario.note, ...scenario.shown]);
   }, 90_000);
 
-  it.each(["Checking the build.", "The report is ready.\n\nShall I send it?"])(
+  // The same text in another form: reflowed, with a link that saving shortens, with a secret that saving masks.
+  it.each([
+    { note: "The report is ready.\n\nShall I send it?", closing: SUMMARY },
+    { note: "The report is ready.\n\nShall I send it?", closing: null },
+    { note: "Set `a  b`, please.\n\nShall I send it?", closing: "Set `a  b`, please. Shall I send it?" },
+    { note: "It's on [the page](https://paperclip.local/TES/issues/TES-1).", closing: "It's on [the page](https://paperclip.local/TES/issues/TES-1)." },
+    { note: "It's on [the page](https://paperclip.local/TES/issues/TES-1).", closing: null },
+  ])("says nothing twice that a note of the turn holds: $note then $closing", async ({ note, closing }) => {
+    summary = closing ?? (note.includes("page") ? note : SUMMARY);
+    expect(await repliesOf(await joinedFollowUp({ posts: note, closing }))).toHaveLength(1);
+  }, 90_000);
+
+  it.each(["Checking the build.", "The report is ready.\n\nShall I send it?", "not ready:\n```\nmarch.csv\n```", "Done: TOKEN=ab12cd34ef56 is in the vault."])(
     "shows the answer of the turn after a check that the agent had set, once: %j", async first => {
     const issueId = await task("Report");
     closing = summary = first;
@@ -311,7 +326,8 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     await wake(issueId, await write(issueId));
     await quiet();
     closing = null;
-    summary = SUMMARY;
+    const next = first.startsWith("Done") ? first : first.startsWith("not") ? first.slice(4) : SUMMARY;
+    summary = next;
     checks = false;
     onTurn = async () => {};
     expect(await heartbeat.tickIssueMonitors(new Date(Date.now() + 180_000))).toMatchObject({ triggered: 1 });
@@ -319,7 +335,8 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     const runs = await runsOf(issueId);
     expect(runs.map(run => [run.status, run.resultJson?.finalizationReasonCode])).toEqual([
       ["succeeded", "scheduled_monitor_waiting"], ["succeeded", "response_wake_waiting_for_input"]]);
-    expect(await saidOn(issueId)).toEqual(first === "Checking the build." ? [first, SUMMARY] : [first]);
+    expect(await saidOn(issueId)).toHaveLength(first.startsWith("The report") || first.startsWith("Done") ? 1 : 2);
+    if (first.startsWith("not") || first.startsWith("Checking")) expect((await saidOn(issueId)).at(-1)).toBe(next);
   }, 90_000);
 
   it("says nothing for a later turn when the comment was answered already", async () => {

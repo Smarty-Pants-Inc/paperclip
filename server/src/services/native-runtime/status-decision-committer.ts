@@ -2784,6 +2784,7 @@ export async function commitNativeStatusDecision(input: {
         reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress") {
       boardReply = await readUnansweredCommentReply(tx as unknown as Db, issue, {
         runId: input.runId, agentId: originRun.agentId, resultId: coordinator.resultId,
+        asStored: text => storedAgentCommentBody(tx as unknown as Db, input.companyId, text),
       });
     }
     if (boardReply) {
