@@ -13,6 +13,20 @@ import { issueRoutes } from "../routes/issues.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
+import { executionProjectionsForRuns } from "../services/execution-projection.js";
+import { clearAgentQueueLineCache } from "../services/heartbeat/queued-run-line.js";
+
+// The page asks twice: who waits, then which of them wait for a place. `book` happens between the two.
+const page = vi.hoisted(() => ({ book: null as null | (() => Promise<void>) }));
+vi.mock("../services/heartbeat/queued-run-line.js", async original => {
+  const real = await original<typeof import("../services/heartbeat/queued-run-line.js")>();
+  return { ...real, agentQueueLinesForRuns: async (...args: Parameters<typeof real.agentQueueLinesForRuns>) => {
+    const lines = await real.agentQueueLinesForRuns(...args);
+    await page.book?.();
+    return lines;
+  } };
+});
 
 describe("messages saved while the agent was unavailable", () => {
   let pg: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
@@ -126,5 +140,35 @@ describe("messages saved while the agent was unavailable", () => {
     console.info("WAY", name, "=> started", ok, JSON.stringify((await t.runs(id)).map(r => [r.status, r.contextSnapshot?.wakeReason])),
       JSON.stringify((await t.wakes(id)).map(w => [w.status, w.requestedByActorType, w.reason, !!w.payload?.commentId, w.runId ? "run" : null])));
     expect(ok).toBe(true);
+  }, 40_000);
+
+  // An ordinary start waits beside hers in the same look, and goes on saying what it waits for.
+  it.each([
+    { full: "HQ", booked: true, says: "Waiting for server capacity" },
+    { full: "the agent", booked: true, says: "Waiting for Worker 0" },
+    { full: "the agent", booked: false, says: "Waiting for Worker 0" },
+  ])("the page doesn't say that a person's message waits while $full is full (booked between its two questions: $booked)", async ({ full, booked, says }) => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
+    const g = await gate(), t = await setup(1, g.args, full === "HQ" ? { maxConcurrentRuns: 5 } : {});
+    await t.fill();
+    if (full !== "HQ") vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "50");
+    const { id } = await t.issue(), { id: ordinary } = await t.issue();
+    const letStart = await holdAgentStarts(db, t.agentId);
+    try {
+      await heartbeatService(db).wakeup(t.agentId, { source: "assignment", reason: "issue_assigned", requestedByActorType: "system",
+        payload: { issueId: ordinary }, contextSnapshot: { issueId: ordinary } });
+      await t.say(id);
+      await expect.poll(async () => [...await t.runs(id), ...await t.runs(ordinary)].map(run => run.status), { timeout: 10_000 }).toEqual(["queued", "queued"]);
+      const [hers] = await t.runs(id), [other] = await t.runs(ordinary);
+      if (booked) page.book = async () => {
+        page.book = null; await letStart();
+        await expect.poll(async () => (await t.runs(id))[0]!.status, { timeout: 10_000 }).toBe("running");
+      };
+      clearAgentQueueLineCache();
+      const shown = await executionProjectionsForRuns(db, t.companyId, [hers!.id, other!.id]);
+      expect((await t.runs(id))[0]!.status).toBe(booked ? "running" : "queued");
+      expect(shown.get(other!.id)!.label).toBe(says);
+      expect(shown.get(hers!.id)).toMatchObject({ phase: "queued", label: "Queued", cause: null });
+    } finally { page.book = null; await letStart(); g.release(); await heartbeatService(db).drainActiveRunExecutions(); g.close(); }
   }, 40_000);
 });

@@ -180,6 +180,16 @@ export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[
   return new Set(rows.map(({ id }) => id));
 }
 
+/** Which limits hold these starts now, for the line under a task. Absent: it no longer waits, it may have begun since the page was read. */
+export async function readStartHolds(db: Pick<Db, "select">, runIds: string[]) {
+  const r = heartbeatRuns;
+  const rows = await db.select({ id: r.id, person: personStartSql(), reserved: sql<boolean>`${reservedWorkSql()} is true` }).from(r)
+    // With one table drizzle selects columns without its name, and the selects inside would read their own instead.
+    .innerJoin(agents, eq(agents.id, r.agentId))
+    .where(and(inArray(r.id, runIds), sql`${r.status} = 'queued'`));
+  return new Map(rows.map(({ id, person, reserved }) => [id, { byAgent: !person, byServer: !person && !reserved }]));
+}
+
 export const runTaskSql = () => and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, sql`coalesce(${heartbeatRuns.issueId},
   ${heartbeatRuns.nativeIssueId}, ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)})`));
 

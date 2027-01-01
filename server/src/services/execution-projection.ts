@@ -29,7 +29,7 @@ import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { modelLimitsSql, type ModelMaker } from "./heartbeat/run-slot-settings.js";
-import { readModelWaits, readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { readModelWaits, readStartHolds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { runSlotsByPriority } from "./heartbeat/run-slot-priority.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
@@ -510,8 +510,8 @@ export async function executionProjectionsForRuns(
       : Promise.resolve(new Set<string>()),
     unstartedQueuedRuns.length ? read(() => serverRunAtCapacity(db)) : Promise.resolve(false),
   ]);
-  const reservedRunIds = serverAtCapacity
-    ? await read(() => readReservedRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
+  const startHolds = serverAtCapacity || agentQueueByRun.size > 0
+    ? await read(() => readStartHolds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
 
   const models = !serverAtCapacity && unstartedAgentRows[0]?.modelLimits
     ? await read(() => readModelWaits(db, unstartedQueuedRuns.map(run => run.id))) : null;
@@ -561,9 +561,9 @@ export async function executionProjectionsForRuns(
         settlingPredecessorKeys.has(run.id),
         setupByAgent.get(run.agentId),
         currentResponseWait(run),
-        agentQueueByRun.get(run.id),
+        startHolds?.get(run.id)?.byAgent ? agentQueueByRun.get(run.id) : undefined,
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
-        serverAtCapacity && !reservedRunIds?.has(run.id),
+        serverAtCapacity && startHolds?.get(run.id)?.byServer,
         cleanupRequiredKeys.has(run.id),
         models?.waiting.get(run.id),
       ),
