@@ -8,6 +8,7 @@ import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/route
 import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
+import { describeError } from "../api/errors";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
@@ -519,9 +520,10 @@ function ProjectDetailContent() {
         pushToast({ title: `"${name}" has been unarchived`, tone: "success" });
       }
     },
-    onError: (_, archived) => {
+    onError: (error, archived) => {
       pushToast({
         title: archived ? "Failed to archive project" : "Failed to unarchive project",
+        body: describeError(error).body,
         tone: "error",
       });
     },
