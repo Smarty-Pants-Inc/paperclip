@@ -1,4 +1,12 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import { gzipSync } from "node:zlib";
+import { tmpdir as tlTmp } from "node:os";
+// Measurement only, never for the line: which waits a test meets, in this process and in the servers it starts.
+process.env.TL_DIR = fs.mkdtempSync(`${tlTmp()}/waits-`);
+const timelinePath = `${import.meta.dirname}/helpers/wait-timeline.cjs`;
+createRequire(import.meta.url)(timelinePath);
+process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ""} --require=${timelinePath}`;
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { beforeEach, expect } from "vitest";
 import { markServerEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -46,3 +54,10 @@ beforeEach(async () => {
   const { invalidateInstanceSettingsCache } = await import("../services/instance-settings-cache.js");
   invalidateInstanceSettingsCache();
 });
+
+{ const mark = (globalThis as any).__tlmark; if (mark) { const { beforeEach: b, afterEach: a, afterAll: z } = await import("vitest");
+  b(ctx => { mark("test", { name: ctx.task.name }); }); a(ctx => { mark("testend", { name: ctx.task.name, state: ctx.task.result?.state }); }); 
+  z(async () => { await new Promise(resolve => setTimeout(resolve, 1_500)); const dir = process.env.TL_DIR!;
+    const all = fs.readdirSync(dir).map(name => fs.readFileSync(`${dir}/${name}`, "utf8").replaceAll(/^\{/gm, `{"pid":"${name.slice(0, -6)}",`)).join("");
+    const text = gzipSync(all).toString("base64"), file = expect.getState().testPath!.split("/").pop();
+    for (let n = 0; n * 1900 < text.length; n++) process.stdout.write(`TLGZ ${file} ${n} ${text.slice(n * 1900, (n + 1) * 1900)}\n`); }); } }

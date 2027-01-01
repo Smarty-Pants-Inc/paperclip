@@ -156,7 +156,7 @@ describe("a run started again before its provider conversation opened", () => {
       timer = setTimeout(() => reject(new Error("The server was not ready by the deadline")), READY_MS);
       void exited.then(() => reject(new Error("The server exited before it was ready")));
       for (const stream of [child.stdout!, child.stderr!]) createInterface({ input: stream }).on("line", line => {
-        output.push(line.slice(0, 300));
+        output.push(line.slice(0, 300)); (globalThis as any).__tlmark?.("log", { line: line.slice(0, 400) });
         if (output.length > 200) output.shift();
         if (line.includes("Server startup recovery complete")) { started.ready = true; resolve(); }
       });
@@ -214,7 +214,7 @@ describe("a run started again before its provider conversation opened", () => {
     }), { mode: 0o600 });
     // The next server process gets the same secrets, home and port, as the same installation does.
     env = {
-      PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: certificate, TMPDIR: process.env.TMPDIR, HOME: root, NODE_ENV: "test",
+      PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: certificate, ...(process.env.TL_DIR ? { TL_DIR: process.env.TL_DIR, NODE_OPTIONS: process.env.NODE_OPTIONS } : {}), TMPDIR: process.env.TMPDIR, HOME: root, NODE_ENV: "test",
       PAPERCLIP_HOME: root, PAPERCLIP_CONFIG: join(root, "config.json"), PAPERCLIP_INSTANCE_ID: "handoff-after-restart",
       PAPERCLIP_RUNNER_STATE_DIR: join(root, "state"), CODEX_HOME: join(root, "codex"), OPENAI_API_KEY: "fixture-key",
       PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: join(root, "runnerd"), PAPERCLIP_RUNNER_REMOTE_CODEX_PATH: join(root, "provider"),
@@ -226,7 +226,7 @@ describe("a run started again before its provider conversation opened", () => {
       PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: `${randomUUID()}${randomUUID()}`,
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(), BETTER_AUTH_SECRET: randomUUID(),
       PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
-      PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info", HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000",
+      PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: process.env.TL_DIR ? "debug" : "info", HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000",
     };
     await start();
     await api("PATCH", "/instance/settings/experimental", { enableNativeRunner: true });

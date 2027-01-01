@@ -682,6 +682,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const asleep = new Set<string>();
   const NEEDS_A_BOX_AWAKE = ["environmentExecute", "environmentSyncIn", "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
+    const mark = (globalThis as any).__tlmark; if (!mark) return callReal(_plugin, method, params);
+    const s = Date.now(), what = method === "environmentExecute" ? String((params.args ?? [])[2] ?? "").slice(0, 60) + " | " + [params.command, ...(params.args ?? [])].join(" ").replace(/\s+/g, " ").slice(0, 90) : "";
+    try { const r: any = await callReal(_plugin, method, params); mark("call", { s, method, what, out: r?.timedOut ? "timedOut" : r?.exitCode }); return r; }
+    catch (e) { mark("call", { s, method, what, out: "threw " + String((e as Error).message).slice(0, 80) }); throw e; }
+  };
+  const callReal = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await provider.before?.(method, id);
     if (provider.outage) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat could not be reached" });
