@@ -31,6 +31,12 @@ export interface FileEncryptRequest {
   target: string;
   /** Leave the tag out of `target` and return it as `authTag`, for a format that keeps it elsewhere. */
   detachTag?: boolean;
+  /**
+   * Compress the source before it is encrypted. The plaintext digest and size
+   * stay those of the source. The job then reads `target` back, decrypts and
+   * decompresses it, and fails unless it gives the source again.
+   */
+  compress?: "zstd";
   prefix: Uint8Array;
   key: Uint8Array;
   iv: Uint8Array;
@@ -86,6 +92,8 @@ function fileCryptoWorker(require: NodeJS.Require): void {
   const fs = require("node:fs") as typeof import("node:fs");
   const crypto = require("node:crypto") as typeof import("node:crypto");
   const { promisify } = require("node:util") as typeof import("node:util");
+  const { pipeline } = require("node:stream/promises") as typeof import("node:stream/promises");
+  const zlib = require("node:zlib") as typeof import("node:zlib");
   const readFrom = promisify(fs.read), writeTo = promisify(fs.write);
   const chunks = [Buffer.allocUnsafe(1024 * 1024), Buffer.allocUnsafe(1024 * 1024)];
   const cancelled = {};
@@ -128,6 +136,54 @@ function fileCryptoWorker(require: NodeJS.Require): void {
     }
     return position - first;
   };
+  /** Compresses `input` into `output`, one chunk after the other, so memory does not grow with the file. Returns the bytes read. */
+  const pack = async (input: number, output: number, cancel: Int32Array, read: (part: Buffer) => void, each: (part: Buffer) => Uint8Array) => {
+    let count = 0, reading: Promise<unknown> = Promise.resolve(), writing: Promise<unknown> = Promise.resolve();
+    try {
+      // Read the descriptor itself: a stream over it would close it on a stop, and the job closes it too.
+      await pipeline(async function* () {
+        for (;;) {
+          if (Atomics.load(cancel, 0) !== 0) throw cancelled;
+          const next = readFrom(input, Buffer.allocUnsafeSlow(256 * 1024), 0, 256 * 1024, null);
+          reading = next;
+          const { bytesRead, buffer } = await next;
+          if (bytesRead === 0) return;
+          const part = buffer.subarray(0, bytesRead);
+          read(part); count += bytesRead;
+          yield part;
+        }
+      }, zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } }), async (parts: AsyncIterable<Buffer>) => {
+        for await (const part of parts) await (writing = writeAll(output, each(part)));
+      });
+    } catch (error) {
+      // No file is closed while a read or a write of it is still in flight.
+      await Promise.allSettled([reading, writing]);
+      throw Atomics.load(cancel, 0) !== 0 ? cancelled : error;
+    }
+    return count;
+  };
+  /** What lies in `file` now is what gets stored: decrypted and decompressed it must be the source again. */
+  const checkPacked = async (file: string, start: number, end: number, decipher: import("node:crypto").DecipherGCM, source: { sha256: string; bytes: number }, cancel: Int32Array) => {
+    const unpacked = crypto.createHash("sha256");
+    let count = 0;
+    try {
+      await pipeline(fs.createReadStream(file, { start, end: end - 1, highWaterMark: 256 * 1024 }), decipher, zlib.createZstdDecompress(),
+        async (parts: AsyncIterable<Buffer>) => {
+          for await (const part of parts) {
+            if (Atomics.load(cancel, 0) !== 0) throw cancelled;
+            unpacked.update(part); count += part.length;
+            if (count > source.bytes) break;
+          }
+        });
+    } catch (error) {
+      if (Atomics.load(cancel, 0) !== 0) throw cancelled;
+      const { code, syscall } = error as NodeJS.ErrnoException;
+      // A disk that can't be read, or no memory, says nothing about the file.
+      if (syscall || /^(?:ZSTD_error_memory_allocation|Z_MEM_ERROR|ERR_ZLIB_INITIALIZATION_FAILED)$/.test(String(code))) throw error;
+      throw Object.assign(new Error("file_crypto_packed_copy_mismatch"), { code });
+    }
+    if (count !== source.bytes || unpacked.digest("hex") !== source.sha256) throw new Error("file_crypto_packed_copy_mismatch");
+  };
   const close = (fd: number | undefined) => { if (fd !== undefined) fs.closeSync(fd); };
   const run = async (job: Job, cancel: Int32Array): Promise<unknown> => {
     let input: number | undefined, output: number | undefined;
@@ -153,11 +209,20 @@ function fileCryptoWorker(require: NodeJS.Require): void {
           let byteSize = 0;
           const store = (data: Uint8Array) => { stored.update(data); byteSize += data.length; return data; };
           await writeAll(target, store(bytes(job.prefix)));
-          const plaintextBytes = await pump(input, undefined, Infinity, cancel, target, part => { plaintext.update(part); return store(cipher.update(part)); });
+          const plaintextBytes = job.compress
+            ? await pack(input, target, cancel, part => { plaintext.update(part); }, part => store(cipher.update(part)))
+            : await pump(input, undefined, Infinity, cancel, target, part => { plaintext.update(part); return store(cipher.update(part)); });
           await writeAll(target, store(cipher.final()));
           const authTag = new Uint8Array(cipher.getAuthTag());
           if (!job.detachTag) await writeAll(target, store(authTag));
-          return { plaintextSha256: plaintext.digest("hex"), plaintextBytes, sha256: stored.digest("hex"), byteSize,
+          const plaintextSha256 = plaintext.digest("hex");
+          if (job.compress) {
+            const decipher = crypto.createDecipheriv("aes-256-gcm", key, bytes(job.iv));
+            decipher.setAAD(bytes(job.aad)); decipher.setAuthTag(authTag);
+            await checkPacked(job.target, job.prefix.length, byteSize - (job.detachTag ? 0 : authTag.length), decipher,
+              { sha256: plaintextSha256, bytes: plaintextBytes }, cancel);
+          }
+          return { plaintextSha256, plaintextBytes, sha256: stored.digest("hex"), byteSize,
             ...(job.detachTag ? { authTag } : {}) };
         }
         const decipher = crypto.createDecipheriv("aes-256-gcm", key, bytes(job.iv));

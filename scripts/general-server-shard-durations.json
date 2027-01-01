@@ -2074,6 +2074,8 @@
     "server/src/services/native-runtime/native-harness-backup-publication.test.ts": 1357,
     "server/src/services/native-runtime/native-harness-backup-stamp.test.ts": 1039,
     "server/src/services/native-runtime/native-harness-compressed-backup.fork.integration.test.ts": 14000,
+    "server/src/services/native-runtime/native-harness-backup-packing.fork.integration.test.ts": 60000,
+    "server/src/services/native-runtime/packed-save-in-new-sandbox.fork.integration.test.ts": 30000,
     "server/src/services/native-runtime/native-harness-backup-storage.integration.test.ts": 29009,
     "server/src/services/native-runtime/native-harness-filesystem-independence.integration.test.ts": 113053,
     "server/src/services/native-runtime/native-harness-original-volume.test.ts": 1015,
