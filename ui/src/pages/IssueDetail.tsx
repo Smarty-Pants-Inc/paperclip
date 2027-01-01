@@ -2068,6 +2068,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ...polled,
           status: run.status,
           finishedAt: run.finishedAt,
+          // Fork: the end and its next try come together, or the page shows a failure until the slower read is there.
+          nextTrySaved: run.nextTrySaved,
           nativeAnswerCompletions: answerClocks(polled, run),
         });
       } else if (run.nativeAnswerCompletions?.length) {

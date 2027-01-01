@@ -72,6 +72,11 @@ async function start(request: APIRequestContext, page: Page, behaviour: Behaviou
   await page.setViewportSize(DESKTOP);
   await page.route("**/api/announcements/current", (route) => route.fulfill({ json: null }));
   await watchForErrors(page);
+  // On a slow connection the read that holds only the fallen run is drawn well before the one that holds its next try.
+  if (behaviour === "busy") await page.route(/\/runs\?view=recent/, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    await route.continue().catch(() => {});
+  });
 
   let issue: { id: string; identifier?: string };
   const runs = async () => (await json(await request.get(`/api/companies/${company.id}/heartbeat-runs?limit=100`)) as any[])

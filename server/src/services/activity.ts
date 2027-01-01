@@ -463,7 +463,12 @@ export function activityService(db: Db) {
         });
 
     // Fork: the same read that says "failed" says that the next try is saved, so the page never draws an ending between.
-    const nextTryQuery = runsWithSavedNextTry(db, companyId, allRuns.filter((run) => run.status === "failed").map((run) => run.runId));
+    // A next try that waits or works is named here too: this read may hold only the fallen run, and be drawn first.
+    const failedRunIds = allRuns.filter((run) => run.status === "failed").map((run) => run.runId);
+    const nextTryQuery = Promise.all([runsWithSavedNextTry(db, companyId, failedRunIds),
+      failedRunIds.length ? db.selectDistinct({ runId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.retryOfRunId, failedRunIds), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))) : [],
+    ]).then(([saved, rows]) => new Set([...saved, ...rows.map((row) => row.runId)]));
     const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId, nextTrySaved] = await Promise.all([
       exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery, nextTryQuery,
     ]);
