@@ -99,6 +99,12 @@ export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) 
   const lastUser = mark?.lastUserId;
   if (last && typeof lastUser === "string" && !effective.some(p => p.userId === lastUser && p.pressedAt === last))
     effective.push({ userId: lastUser, pressedAt: last });
+  // Local repeats after the run settled have no routed attempt. The first
+  // and last users can be the same person, with another Stop in between.
+  for (const [userId, pressedAt] of Object.entries(object(mark?.byUser))) {
+    if (userId && typeof pressedAt === "string" && Number.isFinite(Date.parse(pressedAt))
+        && !effective.some(p => p.userId === userId && p.pressedAt === pressedAt)) effective.push({ userId, pressedAt });
+  }
   return effective.map(press => press.userId === mark?.userId && mark?.requestedAt && !Number.isFinite(Date.parse(press.pressedAt))
     ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
 }
@@ -139,6 +145,12 @@ async function writeRecords(tx: Tx, companyId: string, runId: string, result: un
     const last = latestPress(stopPress({ personStop: mark }, false), ...counted.map(p => p.pressedAt));
     const press = counted.find(p => p.pressedAt === last);
     if (press) { mark.lastPressedAt = last; mark.lastUserId = press.userId; }
+    const times = new Map(Object.entries(object(mark.byUser)));
+    for (const p of counted) if (p.userId) {
+      const seen = times.get(p.userId);
+      times.set(p.userId, latestPress(typeof seen === "string" ? seen : null, p.pressedAt));
+    }
+    if (times.size) mark.byUser = Object.fromEntries(times);
   }
   await tx.update(heartbeatRuns).set({ resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'personStop') || ${JSON.stringify({
     personStopPresses: records.presses, personStopAttempts: records.attempts, ...(mark ? { personStop: mark } : {}) })}::jsonb` })

@@ -3,8 +3,8 @@
 // before Resume, and afterwards the task goes on in the same sandbox, in the same conversation unless nobody could end his turn in order. Real PostgreSQL, routes, queue, workers,
 // executor and Runner. The provider and the model are the stand-ins of refusing-sandbox-provider.fork.ts.
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { setInterval as samples } from "node:timers/promises";
 import { asc, eq } from "drizzle-orm";
 import { expect, vi } from "vitest";
@@ -19,6 +19,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
 import { emergencyStopCompany, getCompanyStopStatus } from "../company-emergency-stop.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { registerDbPluginWorkerManager } from "../plugin-worker-registry.js";
 
 describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP", () => {
@@ -525,4 +526,93 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
     }
   }, 900_000);
+  // Two servers. The other one holds him, idle; this one prepares her next message when she presses, and the press closes that start
+  // before his stop job does, with its own reason.
+  // His last turn is saved: this server puts his sandbox down at once, before the other's order to suspend has reached the program in it.
+  // At the provider a stopped sandbox keeps its memory for a while: woken, that program lives on, and the close that his own server owes
+  // it can never be proven any more. Not saved: the sandbox waits for that save, which takes longer than the STOP waits.
+  boxIt.each(["saved", "not saved"])("he waits on another server, his last turn %s, while this one prepares her message", async last => {
+    const t = await refusingSandboxTask(fixture, { ownCompany: true, agentFiles: true });
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
+    const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+    const press = emergencyButton(t.db, t.companyId, t.owner), deadline = { timeout: 60_000 };
+    let stopWorkers = async () => {}, pressed = 0;
+    try {
+      const other = await t.otherServer();
+      // Every server has the agent's own files.
+      const files = join(dirname(t.controller), "server0", "home", relative(process.env.PAPERCLIP_HOME!, t.agentFiles));
+      mkdirSync(dirname(files), { recursive: true });
+      cpSync(t.agentFiles, files, { recursive: true });
+      if (last === "not saved") t.provider.refuse = ({ direction, from }) => direction === "out" && from.includes("/.paperclip-checkpoint-");
+      await t.writeMonthOnNextTurn();
+      await t.say("Check March.", {}, other.wakeup);
+      const [held] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId));
+      const id = held!.providerLeaseId!, box = t.boxes.get(id)!;
+      expect(box.runners()).toBe(1);
+      stopWorkers = await startServerWorkers({ ...t, settleNativeHolds: true }, () => pressed > 0 && Date.now() - pressed > 15_000);
+
+      let woken = false, off = false, preparing = false, refusedAt = 0, goOn = () => {};
+      const stopped = new Promise<void>(resolve => { goOn = resolve; });
+      t.provider.freezes = true;
+      t.provider.before = async (method, sandbox) => {
+        if (sandbox !== id) return;
+        if (method === "environmentResumeLease") { woken = true; off = false; }
+        else if (method === "environmentStopLease") off = true;
+        else if (woken && !preparing) { preparing = true; await stopped; }
+        else if (off) {
+          refusedAt = Date.now();
+          throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "the sandbox is stopped" });
+        }
+      };
+      await t.say("Check April.");
+      await expect.poll(() => preparing, deadline).toBe(true);
+      if (last === "saved") box.freeze(true);
+      pressed = Date.now();
+      t.provider.refuse = async ({ direction, from }) => {
+        if (last === "not saved" && direction === "out" && from.includes("/.paperclip-checkpoint-")) await new Promise(resolve => setTimeout(resolve, pressed + 30_000 - Date.now()));
+        return false;
+      };
+      const pressing = press("emergency-stop");
+      await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).emergencyStopped, deadline).toBe(true);
+      goOn();
+      await expect.poll(async () => (await t.runs()).at(-1)!.status, { ...deadline, interval: 50 }).toBe("cancelled");
+      if (last === "saved") off = true;
+      await pressing;
+      await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).verifiedStopped, deadline).toBe(true);
+      expect(box.runners()).toBe(0);
+      // Her message only waits for the Resume: once the cut start is settled, nobody is asked to look after his task.
+      await expect.poll(async () => {
+        const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+        return { task: task!.status, holds: (await t.holds()).filter(hold => hold.outcome !== "false_positive").length };
+      }, { timeout: 45_000 }).toEqual({ task: "in_progress", holds: 0 });
+      // His server tries to close him every five seconds at first, then far less often. She resumes the company after that.
+      if (last === "saved") await expect.poll(() => refusedAt > 0 && Date.now() - refusedAt > 10_000, deadline).toBe(true);
+
+      // Only his own server starts anything now.
+      closeProcessRunAdmission();
+      const before = (await t.runs()).length;
+      await press("emergency-resume");
+      const resumed = Date.now();
+      await expect.poll(() => t.heard("Check April."), { timeout: 120_000, interval: 250 }).toBe(1);
+      console.info("HEARD AFTER RESUME", { ms: Date.now() - resumed });
+      await expect.poll(async () => (await t.runs()).at(-1)!.status, deadline).toBe("succeeded");
+      expect((await t.runs()).slice(before).map(run => run.status), "no start failed").toEqual(["succeeded"]);
+      expect(await t.heard("Check April.")).toBe(1);
+      expect((await t.turns()).map(turn => turn.before), "one conversation").toEqual([0, 1]);
+      const lease = (await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId)).orderBy(asc(environmentLeases.createdAt))).at(-1)!;
+      expect(lease.providerLeaseId, "the same sandbox").toBe(id);
+      const { remoteCwd } = remoteWorkspaceRunReferenceSchema.parse((await t.runs()).at(-1)!.runnerProfileJson?.remoteWorkspace);
+      expect(readFileSync(join(box.outside(remoteCwd), "month.txt"), "utf8"), "the file of the first turn").toBe("March");
+    } finally {
+      t.provider.before = undefined;
+      t.provider.freezes = false;
+      for (const box of t.boxes.values()) box.freeze(false);
+      resetProcessRunAdmissionForTests();
+      await stopWorkers();
+      await leave();
+      await t.close();
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
+    }
+  }, 480_000);
 });

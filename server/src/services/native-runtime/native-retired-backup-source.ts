@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, exists, gt, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { givenUpReason } from "../cleanup-first-reason.fork.js";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
@@ -83,7 +84,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     // Done, Cancelled, or a destroy after the turn, retires the reusable lease even when the provider stops rather than destroys the sandbox.
     const obsoleteStopped = lease.status === "expired"
-      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(lease.failureReason ?? "")
+      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(givenUpReason(lease) ?? "")
       && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
       && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),

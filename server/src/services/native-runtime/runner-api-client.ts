@@ -44,6 +44,7 @@ export const readOnlyApiMethod = (method: string) => ["GET", "HEAD", "OPTIONS"].
 export interface RunnerApiCaptureWait {
   signal: AbortSignal;
   responseBytes?: number;
+  bufferedBytes?: number;
   minimumBytes?: number;
   checkAuthority?: () => Promise<void>;
 }
@@ -375,7 +376,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     const length = Number.isSafeInteger(stated) && stated >= 0 ? stated : 0;
     const known = !response.headers.has("content-encoding") && length >= bufferedBytes;
     return io.reserveResponseCapture?.({ signal: controller.signal, checkAuthority: io.beforeDispatch,
-      minimumBytes: Math.max(bufferedBytes, length), responseBytes: known ? length : undefined });
+      bufferedBytes, minimumBytes: Math.max(bufferedBytes, length), responseBytes: known ? length : undefined });
   };
   // The transport's own error code (ECONNREFUSED, UND_ERR_SOCKET) tells a refused connection from a cut one.
   const failure = (error: unknown) => {

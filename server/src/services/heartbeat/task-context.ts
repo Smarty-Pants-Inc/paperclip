@@ -686,7 +686,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
   context.paperclipCodeModeEnabled = codeModeOn;
   context.paperclipInteractiveDecisionViewsEnabled = experimentalInstanceSettings.enableInteractiveDecisionViews === true;
-  const assignmentPrefix = liveVoiceTaskPrefix;
+  const assignmentPrefix = liveVoiceTaskPrefix + (context.codingProviderChoice === run.id
+    ? "Paperclip assigned this task because your provider had room; disregard older provider preferences in the task.\n\n"
+    : context.codingProviderHandoff && context.nativeStatusWakeIntentId
+      ? "You are continuing this task in a fresh session after a provider refusal. Check the task history and pushed work before continuing.\n\n"
+      : "");
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // Keep other tasks in the shared-connection read record even when their notice travels in compact events.

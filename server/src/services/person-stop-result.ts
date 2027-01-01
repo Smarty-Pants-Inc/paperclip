@@ -59,6 +59,16 @@ export function preservePersonStopResultSql(status: string, incoming: SQL) {
   ))`;
 }
 
+/** Only the Stop handlers own these fields. A cancellation can write a snapshot
+ * from before another press, or before a missed press was withdrawn. */
+export function keepCancellationPressSql(incoming: SQL) {
+  const keys = sql`array['personStop', 'personStopHeld', 'personStopPresses', 'personStopAttempts', 'personStopReadmitted']`;
+  return sql`((${incoming}) - ${keys}) || (
+    select coalesce(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
+    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else '{}'::jsonb end) field
+    where field.key = any(${keys}))`;
+}
+
 const TAKEN_BACK = "[Its sender stopped this ";
 const TAKEN_BACK_UNREAD = `${TAKEN_BACK}before it was read. Don't do it unless they ask for it again, and tell them once that it wasn't done.] `;
 const TAKEN_BACK_READ = `${TAKEN_BACK}after an earlier turn had read it. It's no longer a request unless they ask for it again.] `;

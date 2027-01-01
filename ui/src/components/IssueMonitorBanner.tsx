@@ -50,6 +50,8 @@ export interface MonitorSurfaceCopy {
   stripMeta: string[];
   /** Optional state-specific hint rendered beneath the strip metadata inside the left column. */
   stripHint?: string;
+  /** The note of the check, as it was written. Both surfaces hold it to two lines. */
+  note?: string;
   /** `warning` (amber) once overdue, `info` (blue) while still on schedule. */
   tone: "info" | "warning";
   workspaceWait?: boolean;
@@ -272,18 +274,18 @@ export function buildMonitorSurfaceCopy(
   const attemptLabel = derived.attemptCount >= (isScheduledRetryOnly ? 1 : 2) ? `Attempt ${derived.attemptCount}` : null;
   const serviceLabel = derived.serviceName ? `Watching: ${derived.serviceName}` : null;
 
-  const bannerMeta = [statusHint, `${absolute} (your time)`, attemptLabel, serviceLabel].filter(
-    (piece): piece is string => Boolean(piece),
-  );
-  const stripMeta = [statusHint, absolute, attemptLabel, serviceLabel].filter(
+  // The task keeps this time when the agent books a check of something else, so it says when the agent came back, not what it checked.
+  const checkedLabel = derived.lastCheckedAt ? `Last checked back: ${formatMonitorAbsolute(derived.lastCheckedAt, {}, now)}` : null;
+  const meta = (time: string) => [statusHint, time, checkedLabel, attemptLabel, serviceLabel].filter(
     (piece): piece is string => Boolean(piece),
   );
 
   return {
     bannerTitle,
     stripTitle,
-    bannerMeta,
-    stripMeta,
+    bannerMeta: meta(`${absolute} (your time)`),
+    stripMeta: meta(absolute),
+    note: derived.note,
     tone: derived.state === "overdue" ? "warning" : "info",
     suppressPinnedBanner: isScheduledRetryOnly && derived.state !== "overdue",
   };
@@ -425,6 +427,7 @@ export function IssueMonitorBanner({
       <div className="flex flex-col gap-2">
         {copy.pullRequestReview ? <IssuePullRequestLinks products={reviews} /> : null}
         <span>{copy.bannerMeta.join("  ·  ")}</span>
+        {copy.note ? <span className="line-clamp-2">It will check: {copy.note}</span> : null}
         {checkError ? <p role="alert">{checkError}</p> : null}
       </div>
     </InlineBanner>
@@ -464,6 +467,7 @@ export function IssueMonitorComposerStrip({
               <div className="text-sm font-medium text-foreground">{copy.stripTitle}</div>
               {copy.pullRequestReview ? <IssuePullRequestLinks products={reviews} /> : null}
               <div className="text-xs text-muted-foreground">{copy.stripMeta.join(" · ")}</div>
+              {copy.note ? <div className="line-clamp-2 text-xs text-muted-foreground">It will check: {copy.note}</div> : null}
             </div>
           </div>
           {copy.stripHint ? <p className="text-xs text-muted-foreground">{copy.stripHint}</p> : null}

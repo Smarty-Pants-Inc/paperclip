@@ -583,6 +583,10 @@ function findUnwokenComments(db: Db, scope: SQL, limit: number, recheck = false)
       where (${recheck} or not ${taskRuns("r", sql`(r.status in ('queued', 'running', 'scheduled_retry')
           or (coalesce(r.started_at, r.created_at) >= c.created_at and not ${anotherPersonsRetrySql("r")}))`)})
         and ${taskRuns("prior", sql`true`)}
+        -- A Stop deliberately returned this input. A cancelled or pruned wake
+        -- isn't evidence of a lost send. The locked recheck uses this same query.
+        and not ${taskRuns("returned", sql`returned.result_json#>'{personStop,returned}' ? c.id::text
+          and returned.result_json->'treeHoldTurnStop' is null`)}
     )
     select c.id, c.company_id, c.issue_id, c.created_at::text as created_at from candidate c
     where not ${taskRuns("steered", sql`coalesce(steered.started_at, steered.created_at) <= c.created_at

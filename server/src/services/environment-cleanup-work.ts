@@ -8,7 +8,8 @@ import {
 import type { createInstanceScanLease } from "./instance-scan-lease.js";
 import { isIdleTaskDrainActive } from "./task-admission.js";
 
-type InstanceScanLease = ReturnType<typeof createInstanceScanLease>;
+type InstanceScanLease = Pick<ReturnType<typeof createInstanceScanLease>, "tryAcquire" | "nextCheckAt" | "deniedHolder">
+  & Partial<Pick<ReturnType<typeof createInstanceScanLease>, "subscribe">>;
 
 // Shared by all passes, not a fresh allowance on each wake.
 export const PENDING_CLEANUP_SWEEP_CONCURRENCY = 8;
@@ -60,7 +61,7 @@ export function registerEnvironmentCleanupWork(
     async function admit(signal: AbortSignal) {
       if (signal.aborted || !input.canRun()) { requested++; next = null; return false; }
       if (!lease) return true;
-      sharedDenied = !await lease.tryAcquire();
+      sharedDenied = !await lease.tryAcquire(() => { earliest = 0; sweepComplete = false; });
       if (sharedDenied) next = lease.nextCheckAt()?.getTime() ?? null;
       // Admission may wait on the database while drain or shutdown begins.
       if (signal.aborted || !input.canRun()) return false;
@@ -204,11 +205,12 @@ export function registerEnvironmentCleanupWork(
     await input.sweepPending(backoffMs);
   }, earliest => nextEnvironmentCleanupAt(db, ENVIRONMENT_CLEANUP_RETRY_MS, earliest), spacing, input.instanceScanLease);
   const unsubscribe = subscribeDeferredEnvironmentCleanup(db, pending.wake);
+  const stopScan = input.instanceScanLease?.subscribe?.(pending.wake);
   const historical = input.historical;
   if (historical) register(DELIVERY_QUEUES.historicalCleanup, historical.sweep,
     async () => await historical.hasPending() ? Date.now() + ENVIRONMENT_CLEANUP_RETRY_MS : null,
     Math.max(spacing, ENVIRONMENT_CLEANUP_RETRY_MS));
   // The coordinator tracks and joins historical work; provider checks must not
   // delay server readiness or starting the heartbeat scheduler.
-  return { ready: Promise.race([pending.ready, stillWorking]), stop: unsubscribe };
+  return { ready: Promise.race([pending.ready, stillWorking]), stop: () => { stopScan?.(); unsubscribe(); } };
 }

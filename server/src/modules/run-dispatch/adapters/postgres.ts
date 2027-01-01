@@ -116,6 +116,7 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isRefusalRelayContext,
   isResolvedInteractionContinuationWakeContext,
 } from "../domain/wake-context.js";
 import type {
@@ -295,7 +296,9 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & {
+  cancelOnIssueCompletion(run: HeartbeatRun, issueId: string): Promise<CancelStaleQueuedRunOutcome>;
+} {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -848,7 +851,7 @@ export function createPostgresRunDispatchAdapter(
         eq(issueComments.companyId, input.companyId), eq(issueComments.id, wakeCommentId),
         lt(issueComments.createdAt, issue.cancelledAt), sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.runId}
           and ${heartbeatRuns.resultJson}->'manualPauseKept' = 'true'::jsonb)`))).length > 0;
-    const isInteractionWake = allowsIssueInteractionWake(
+    const isInteractionWake = !isRefusalRelayContext(context) && allowsIssueInteractionWake(
       context,
       ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
     );
@@ -1453,6 +1456,7 @@ export function createPostgresRunDispatchAdapter(
     now: Date,
     providerDispatchNotStarted = false,
     wait?: RemovalWait,
+    completion?: { byAssignee: true },
   ): Promise<CancelStaleQueuedRunOutcome> {
       // A preparation retry can hit generic replacement staleness at either
       // gate. Re-read the verified removal under the same issue → run locks.
@@ -1511,7 +1515,8 @@ export function createPostgresRunDispatchAdapter(
       // the caller's transaction commits, never under this run lock.
       if (expectedStatus === "running") wakeWorkspaceWaitersAfterCommit(db, run.id);
 
-      const restored = await restoreSavedReceipt(tx, row, now);
+      // An explicit completion consumes this start; it must not go back on the queue.
+      const restored = completion?.byAssignee ? null : await restoreSavedReceipt(tx, row, now);
       if (restored) {
         await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
@@ -2142,6 +2147,11 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
+    // The caller owns the issue, wake and unstarted run locks in this transaction.
+    cancelOnIssueCompletion: (run, issueId) => cancelStaleRunInTx(db, run, issueId, {
+      stale: true, errorCode: "issue_terminal_status", details: { issueId, currentStatus: "done" },
+      reason: "The assignee completed the issue before the queued run started.",
+    }, "queued", new Date(), false, undefined, { byAssignee: true }),
     dispatchResolvedInteractionIfCurrent,
     admitReplacementRunnerLaunch,
     promoteOrCancelDueRetry,

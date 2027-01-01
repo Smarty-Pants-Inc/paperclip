@@ -249,8 +249,9 @@ misplaced mark, changed result type, missing statement or duplicate name. A
 marked text takes its slot whatever the 1,000 hold; a pinned SELECT past its
 bounds competes for one of the 1,000 like any other text. The pools share
 these budgets. Demotion frees an ordinary slot but not a pinned or long slot. The
-assigned-work sweep uses the long slot for a company-and-issue lookup, not for
-a page of issues. Other long texts run unprepared. A transaction-mode pooler
+assigned-work sweep uses the long slot for a company-and-issue lookup and pins
+the two- and three-issue lookups separately. Longer lists and paged sweeps stay
+unmarked. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
 SQL text across clients, so after a migration changes a column type, the
 pooler's statement for an affected text keeps failing with `cached plan must
@@ -511,7 +512,10 @@ is missing, through the migration connection when one is set, and adds the
 part of the migration sequence, and its definition lives outside `schema/` so
 `db:generate` does not emit it. The `instance_scan_leases` table, one row per
 shared scan, is created the same way; each row names the controller boot that
-runs that scan and when its hold lapses. A database that an earlier build ran
+runs that scan and when its hold lapses. A second row per scan, named
+`generation:<scan>`, counts in the `holder_boot_id` column how often the scan
+has changed hands. It is a row and not a column, so the table keeps its shape
+and a build that does not know it neither reads nor writes it. A database that an earlier build ran
 with the switch on also has that build's one-row `instance_scan_lease` table. This build neither
 reads nor writes it, and keeps it so that a rollback works: a build before
 `instance_scan_leases` reads the one-row table again. Old and new controllers

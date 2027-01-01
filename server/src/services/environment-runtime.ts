@@ -165,6 +165,7 @@ import {
   getSandboxProvider as getBuiltinSandboxProvider,
   isBuiltinSandboxProvider,
   releaseSandboxProviderLease,
+  RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS,
   sandboxConfigFromLeaseMetadata,
   sandboxConfigFromLeaseMetadataLoose,
 } from "./sandbox-provider-runtime.js";
@@ -1108,16 +1109,6 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
 
   return metadata;
 }
-
-/**
- * Environment keys that decide how a Runner lives on a sandbox (warm or per turn,
- * its idle window, lease reuse), not which sandbox it is. The provider receives the
- * run's current idle window on every acquisition (warmRunnerIdleTimeoutMs), so a
- * change of these keys resumes the same sandbox. A lease fingerprint that hashed
- * them treated the warm Runner's retained sandbox as obsolete and destroyed it
- * before that Runner could save its last turn.
- */
-const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
 
 /**
  * Fork: the setting that holds the sandbox provider's own access key. A new value of the same secret says who asks the provider,
@@ -3026,7 +3017,7 @@ function createSandboxEnvironmentDriver(
           pluginKey: pluginProvider.resolved.plugin.pluginKey,
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
-          ...withoutReplacementMarker(sanitizedProviderMetadata),
+          ...withoutRunnerLifetimeSettings(withoutReplacementMarker(sanitizedProviderMetadata)),
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -4626,6 +4617,15 @@ function sandboxConfigForLeaseMetadata(config: SandboxEnvironmentConfig): Record
   return { ...config };
 }
 
+/**
+ * Fork: a provider may answer a resume with the lease's earlier metadata (CreateOS does). How long a Runner stays is this
+ * server's own setting, so an old value from there must not replace the one that is saved with the lease now.
+ */
+function withoutRunnerLifetimeSettings(metadata: Record<string, unknown>): Record<string, unknown> {
+  const { runnerLifecycleMode: _mode, runnerIdleTimeoutMs: _idle, ...rest } = metadata;
+  return rest;
+}
+
 function tryParseCurrentPluginConfig(environment: Environment): PluginEnvironmentConfig | null {
   if (environment.driver !== "plugin") {
     return null;
@@ -4839,7 +4839,8 @@ function createPluginEnvironmentDriver(
         driver.warmTaskVersion === 1 &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
       const lifecyclePolicy = warm
-        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
+        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+            input.warmRunnerIdleTimeoutMs ?? parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
         : { mode: "per_turn", idleTimeoutMs: null };
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
       const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;

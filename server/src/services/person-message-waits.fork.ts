@@ -169,7 +169,8 @@ async function whatWaits(db: Db, task: Task, asking: string | null): Promise<"an
   return justSent(db, task);
 }
 
-type Change = { status?: unknown; assigneeAgentId?: string | null; blockedByIssueIds?: string[]; /** The task is given back: it has no agent any more. */ givenBack?: boolean };
+type Change = { status?: unknown; assigneeAgentId?: string | null; blockedByIssueIds?: string[]; /** The task is given back: it has no agent any more. */ givenBack?: boolean;
+  /** Only a question before the change, which names the new agent. */ asking?: true };
 /**
  * Whether a change ends the start that is to bring what waits. Nothing starts on a closed task. A task that is put aside, or gets a new blocker, throws
  * an answer's start away, and a next try as well. To do throws an answer's start away once the task has been worked on, unless the task goes to another
@@ -180,10 +181,19 @@ function endsHerStart(task: Task, { status, assigneeAgentId, blockedByIssueIds, 
   const handedOn = task.assigneeAgentId !== null && assigneeAgentId !== undefined && assigneeAgentId !== task.assigneeAgentId;
   if (next === "cancelled") return true;
   if (waits === "answer" && next === "todo" && !handedOn) return true;
-  if (ownRun) return waits === "answer" && ["backlog", "blocked"].includes(String(next));
+  if (ownRun) return waits === "answer" && (["backlog", "blocked"].includes(String(next)) || Boolean(blockedByIssueIds?.length));
   // Handed on by another run, the task leaves the start behind.
   if (handedOn) return true;
   return ["done", "backlog", "blocked"].includes(String(next)) || Boolean(blockedByIssueIds?.length) || givenBack === true;
+}
+
+/** A paused agent reads nothing until somebody resumes it. What waits for it goes along when the task is handed on (hand-over.fork.ts), so whoever
+ * gets the task can answer her. A change that also closes the task or puts it aside, or that leaves it without an agent, is still refused. */
+async function handsOnFromPausedAgent(db: Db, task: Task, { status, assigneeAgentId, blockedByIssueIds, givenBack, asking }: Change) {
+  if (!task.assigneeAgentId || !(assigneeAgentId || asking) || assigneeAgentId === task.assigneeAgentId || givenBack || blockedByIssueIds?.length ||
+    (status !== task.status && ["done", "cancelled", "backlog", "blocked"].includes(String(status)))) return false;
+  const [agent] = await db.select({ status: agents.status }).from(agents).where(and(eq(agents.companyId, task.companyId), eq(agents.id, task.assigneeAgentId)));
+  return agent?.status === "paused";
 }
 
 /**
@@ -200,6 +210,7 @@ export async function assertNoPersonMessageWaits(db: Db, task: Task, change: Cha
   if (ownRun && !endsHerStart(task, change, true, "answer")) return;
   const waits = await whatWaits(db, task, runId);
   if (!waits || !endsHerStart(task, change, ownRun, waits)) return;
+  if (await handsOnFromPausedAgent(db, task, change)) return;
   throw conflict(ownRun
     ? "What a person sent to this task hasn't reached you yet, so this run can't end or put aside the task in this way. Nothing was changed. Report your " +
       "work and end your turn as usual: the next run on this task reads it."

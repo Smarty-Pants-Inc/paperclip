@@ -258,6 +258,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     /** What the first pass after registration reconstructs; an unscoped reload by default. */
     initialHint?: string;
     resetScan?(): void;
+    localHints?(): Promise<string[]>;
     backstop?(scope: Scope | undefined): number | null;
     beforePass?(): Promise<void>;
     beforeChecks?(entries: readonly Entry[]): void;
@@ -371,8 +372,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
       .map(hint => { try { return decode(hint); } catch { return undefined; } });
   }
   function next() {
-    if (!canRun()) return dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
-    let nextAt: number | null = null;
+    if (!canRun()) return probe || dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
+    let nextAt: number | null = probe ? earliest : null;
     for (const hint of dirty) {
       const at = Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0);
       // Fork: neither another hint nor an entry can beat the pass floor.
@@ -397,7 +398,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     return nextAt;
   }
   // Fork: retire between checks, never abort a check in flight. Start again at page one.
-  let carrying = true, reset = false;
+  let carrying = true, reset = false, probe = false;
   function resetPass() {
     reset = false;
     dirty.clear(); versions.clear(); scans.clear(); entries.clear(); decodedScopes.clear();
@@ -406,26 +407,43 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     earliest = 0;
     lastRunFailed = false;
     options.resetScan?.();
+    probe = !carrying && !!options.localHints;
     if (carrying) dirty.add("*");
   }
   const worker = coordinator.register(options.queue, {
-    watchCarrier: change => watchSharedWork(options.queue, active => {
-      if (carrying === active) return;
+    watchCarrier: change => watchSharedWork(options.queue, (active, leased) => {
+      // Without a lease a server starts with its ordinary first hint. A carrier reads everything once it has one: the
+      // carrier before it may have fallen with a hint about a row that did not change.
+      if (carrying === active && !(active && leased)) return;
       carrying = active;
       revision++;
       if (running) reset = true; else resetPass();
-      change(active);
+      change(active || !!options.localHints);
     }),
     retryMs: 30_000,
     pausePassiveMaintenance: true,
     onStop: () => { stopped = true; revision++; options.onStop?.(); },
-    onSettled: hints => { revision++; for (const hint of hints ?? ["*"]) {
-      dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
-    } },
+    onSettled: hints => {
+      revision++;
+      if (!carrying) { probe = true; return; }
+      for (const hint of hints ?? ["*"]) {
+        dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
+      }
+    },
     run: async signal => {
       revision++; running = true;
       try {
         if (!canRun() || Date.now() < earliest) return;
+        // Fork: collapse all announcements to one bit. Only locally provable runs supply keys.
+        if (probe && options.localHints) {
+          probe = false;
+          try {
+            for (const hint of await options.localHints()) dirty.add(hint);
+          } catch (error) { probe = true; earliest = Date.now() + 30_000; throw error; }
+          if (reset) return;
+          // A server with no such run of its own asks rarely: every resting one asks.
+          earliest = Date.now() + 10_000;
+        }
         for (const [hint, until] of reconstructAfter) {
           if (until <= Date.now()) reconstructAfter.delete(hint);
         }
@@ -464,7 +482,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           return [...(byKey.get(key) ?? [])].flatMap(id => entries.get(id) ?? []);
         };
         for (let index = 0; index < requested.length; index++) {
-          if (!carrying || reset || signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
+          if (reset || signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
           const hint = requested[index];
           let scope: Scope | undefined;
           let decoded = false;
@@ -629,14 +647,14 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           });
         };
         const checkGroups = async () => {
-          while (carrying && !reset && !signal.aborted && canRun()) {
+          while (!reset && !signal.aborted && canRun()) {
             const index = nextGroup++;
             const group = pending[index];
             if (group) {
               activeChecks += 1;
               try {
                 for (const entry of group) {
-                  if (!carrying || reset || signal.aborted || !canRun()) return;
+                  if (reset || signal.aborted || !canRun()) return;
                   try { await checkEntry(entry); } finally { owned.delete(entry.id); admission.enqueue(entry.id); }
                 }
               } finally { activeChecks -= 1; admission.release(groupKeys[index]!); notify(); }
@@ -688,7 +706,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     nextRunAtOnError: next,
   });
   function invalidate(hint = "*") {
-    if (!carrying) return;
+    if (!carrying) {
+      if (options.localHints) { probe = true; worker.wake(); }
+      return;
+    }
     revision++;
     dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
     worker.wake();
@@ -696,7 +717,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   return { ...worker,
     reconciliationSnapshot: (): DeadlineReconciliationSnapshot => ({
       revision: `${ownerRevision}:${revision}`,
-      reconciled: !stopped && !running && !lastRunFailed && !anyHint(holdsIdle) && scans.size === 0
+      reconciled: !stopped && !running && !probe && !lastRunFailed && !anyHint(holdsIdle) && scans.size === 0
         && failures.size === 0 && scopeFailures.size === 0,
     }),
     wake() { if (carrying) { revision++; worker.wake(); } },

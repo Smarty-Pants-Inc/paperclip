@@ -64,9 +64,11 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
   const ids = unanswered.filter(id => run?.delivered?.[id]), whole = run?.issueId && ids.length ? (await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt }).from(issueComments)
     .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, run.issueId), inArray(issueComments.id, ids))))
     .filter(message => run.delivered![message.id] === message.updatedAt.toISOString()).map(message => message.id) : [];
+  const { continuationOriginCommentIds } = await import("../execution-continuation.js");
   const said = run?.issueId && missing.length ? await buildNativeSessionHandoff({ db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
     // The messages of this run are in its own text.
     excludeCommentIds: [...new Set([...messagesOf(run.context), ...whole])],
+    openingRun: { id: runId, takenIn: () => continuationOriginCommentIds(run.context) },
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}),
     missing: { runIds, unfinished: pin.ended !== undefined, commentIds: missing.flatMap(turn => messagesOf(turn.context)),

@@ -61,8 +61,11 @@ import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } fro
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { resolveTaskToolArguments } from "./task-ref-resolver.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
-import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
+import { bookWakeWhen } from "../issue-monitor-wake-when.fork.js";
+import { attachGitHubWatches, bookGitHubWatches, reserveBookingLook } from "../github-wake.fork.js";
+import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { ownCardInstruction } from "../answer-first-cards.fork.js";
 import { maskedProjection } from "../withheld-answers.js";
@@ -83,7 +86,6 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
-import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -136,6 +138,7 @@ import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RU
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
+import { pinnedColumn } from "../prepared-pins.js";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { whileRunContinues } from "./waiting-result-runs.fork.js";
@@ -584,6 +587,11 @@ type LockedMutationRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "company
 /** These tools check the chat a file goes to against the run's whole saved wake. */
 const FILE_PREPARATION_TOOLS: ReadonlySet<string> = new Set(["register_deliverable", REUSE_CHAT_ATTACHMENT_TOOL_NAME]);
 
+// Fork: only live saves can return part of their run charge. A failed save can leave a durable
+// reservation behind, so unlinked reservations in the database are not a list of open saves.
+const openRunCaptures = new Set<{ runId: string; refundable: number }>();
+const fullRuns = new Set<string>();
+
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
@@ -928,7 +936,8 @@ export class PaperclipRunnerToolAuthority {
       return this.#recoverPaperclipScript(call, run, context.issue);
     }
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
-    const input = record(call.arguments);
+    const resolvedArguments = await this.#resolveTaskArguments(call.tool, call.arguments);
+    const input = record(resolvedArguments);
     if (call.tool === "create_project") {
       const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
       const token = this.#apiToken(context);
@@ -955,6 +964,7 @@ export class PaperclipRunnerToolAuthority {
     else if (call.tool === "request_human_input") recovered = await this.#requestHumanInput(input, null, true);
     else if (call.tool === "reassign_task") recovered = await this.#reassignTask(input, true);
     else if (call.tool === "set_task_monitor") recovered = await this.#setTaskMonitor(input, true);
+    else if (call.tool === "set_dependencies") recovered = await this.#setDependencies(input, true);
     else if (typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()) {
       // The other semantic mutations retain their original input and use
       // requiredString for their retry key. A null effect is receipt-only.
@@ -968,7 +978,7 @@ export class PaperclipRunnerToolAuthority {
       let request = call.arguments;
       if (Object.hasOwn(TASK_API_PATHS, call.tool)) {
         if (!this.#hasDefinition(call.tool)) return null;
-        const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
+        const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(resolvedArguments);
         if (!parsed.success) return null;
         request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>);
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
@@ -1124,6 +1134,10 @@ export class PaperclipRunnerToolAuthority {
     return nativeToolTelemetryOperation(tool, { assignedMcpTool: Boolean(this.binding.assignedMcpTools?.has(tool)) });
   }
 
+  #resolveTaskArguments(tool: string, args: unknown): Promise<unknown> {
+    return resolveTaskToolArguments(this.db, this.binding.companyId, tool, args);
+  }
+
   #assertToolScope(tool: string): Promise<void> {
     return measureToolPhase("authorize", () => this.#assertToolScopeUntimed(tool));
   }
@@ -1213,7 +1227,7 @@ export class PaperclipRunnerToolAuthority {
       if (!this.#hasDefinition(call.tool)) throw forbidden("Tool is not available to this run");
       const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
-      const input = parsed.data as Record<string, any>;
+      const input = await this.#resolveTaskArguments(call.tool, parsed.data) as Record<string, any>;
       if (call.tool.startsWith("workspace_")) {
         const authorize = async (current?: typeof bound) => {
           current ??= await this.#boundContext({ tool: call.tool });
@@ -1299,11 +1313,6 @@ export class PaperclipRunnerToolAuthority {
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
       } catch (error) {
-        if (error instanceof ToolGatewayHttpError && error.reasonCode === "connection_instructions_changed"
-            && typeof error.details.digest === "string" && this.binding.enqueueWakeup) {
-          await this.#queueConnectionRefresh(error.details.digest);
-          throw new Error("Connection instructions changed. A continuation with updated instructions is queued. Finish independent work, then yield.");
-        }
         throw formatAssignedToolGatewayError(error);
       }
       const presentation = this.binding.assignedToolResultPresentation;
@@ -1383,7 +1392,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_not_advertised");
     }
-    const input = record(call.arguments);
+    let input = record(call.arguments);
     const cachedPage = call.tool === "get_task_context" && input.view === "full" && Number(input.offset) > 0 &&
       input.contextDigest === this.#fullContextSnapshot?.snapshot.contextDigest;
     const context = await this.#boundContext({ tool: call.tool, omitTaskText: cachedPage });
@@ -1451,6 +1460,7 @@ export class PaperclipRunnerToolAuthority {
     // Fork: Plan mode writes the plan and nothing else.
     const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
     if (planRefusal) return planRefusal;
+    input = record(await this.#resolveTaskArguments(call.tool, input));
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -2787,39 +2797,56 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedBytes?: number) {
-    let waited = false;
-    // Fork: the wait for a completed result also ends when the run is stopped or replaced, and when this authority closes.
-    const release = completedBytes !== undefined
-      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
-      : wait
-      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
-          this.binding.companyId, AbortSignal.any([wait.signal, this.#scriptAbortController.signal, signal]),
-          () => { waited = true; }, undefined, { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes },
-        ))
-      : acquireRunnerApiResponseSlot(this.binding.companyId);
+    const { companyId, runId } = this.binding;
+    const canWait = wait !== undefined || completedBytes !== undefined;
+    const run = { startedAt: performance.now(), ready: () => !fullRuns.has(runId) };
+    const capture = { runId, refundable: RUNNER_API_RESPONSE_MAX_BYTES - (completedBytes ?? wait?.bufferedBytes ?? 0) };
+    let releaseSlot: (() => void) | undefined;
+    const release = () => {
+      if (openRunCaptures.delete(capture)) fullRuns.delete(runId);
+      releaseSlot?.();
+    };
     let id: string | undefined;
     let cleanupFailing = false;
+    let attempt = 0;
     try {
-      if (wait) {
-        wait.signal.throwIfAborted();
-        if (waited) await wait.checkAuthority?.();
-        wait.signal.throwIfAborted();
-      }
-      for (let attempt = 0; id === undefined; attempt++) {
-        id = await this.db.transaction(async tx => {
+      while (id === undefined) {
+        if (!releaseSlot) {
+          let waited = false;
+          releaseSlot = canWait ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
+            companyId, AbortSignal.any([this.#scriptAbortController.signal, signal, ...(wait ? [wait.signal] : [])]),
+            () => { waited = true; }, completedBytes,
+            wait && { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes }, run,
+          )) : acquireRunnerApiResponseSlot(companyId);
+          wait?.signal.throwIfAborted();
+          if (waited) await wait?.checkAuthority?.();
+          wait?.signal.throwIfAborted();
+        }
+        const result = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
           const resultJson = record(locked.run.resultJson);
-          // Fork: the run may have been stopped while its completed result waited. Then nothing more is saved.
-          if (completedBytes !== undefined && nativeRunHasStopRequest(resultJson)) throw forbidden("The run was requested to stop.");
+          // A stop may have arrived between the last check of waiting runs and this reservation.
+          if (canWait && nativeRunHasStopRequest(resultJson)) throw forbidden("The run was requested to stop.");
           const used = resultJson.apiResponseCaptureBytes ?? 0;
-          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
-            || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+          const valid = typeof used === "number" && Number.isSafeInteger(used) && used >= 0;
+          if (!valid || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+            const refundable = [...openRunCaptures].reduce((sum, save) => save.runId === runId ? sum + save.refundable : sum, 0);
+            if (valid && canWait && used - refundable + RUNNER_API_RESPONSE_MAX_BYTES <= RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+              fullRuns.add(runId);
+              return null;
+            }
             throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
           }
+          const reserve = async () => {
+            const reservation = await this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            // Publish under the charge's lock. A rollback also goes through release().
+            openRunCaptures.add(capture);
+            return reservation;
+          };
           // Fork: with room to spare, only the newest reservations are read. Every refusal and eviction follows the full sum.
           if (attempt === 0 && await runnerApiCaptureCertainlyFits(tx as unknown as Db, this.binding.companyId, RUNNER_API_RESPONSE_MAX_BYTES, runnerApiCompanyCaptureMaxBytes())) {
-            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            return reserve();
           }
           const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
           const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
@@ -2828,10 +2855,10 @@ export class PaperclipRunnerToolAuthority {
             // Fork: a stored response is deleted only where an operator has said so. Saying nothing keeps it.
             if (process.env.PAPERCLIP_RUNNER_API_CAPTURE_EVICTION !== "on") {
               return await releaseStaleRunnerApiCaptureReservations(tx as unknown as Db, this.binding.companyId) >= overBy
-                ? this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used) : undefined;
+                ? reserve() : undefined;
             }
             const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
-            if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            if (marked.releasedBytes >= overBy) return reserve();
             return undefined;
           }
           if (cleanupFailing && overBy > 0) {
@@ -2843,9 +2870,17 @@ export class PaperclipRunnerToolAuthority {
           if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
             throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
           }
-          return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+          return reserve();
         });
+        if (result === null) {
+          // Rejoin the same bounded queue without holding a connection or a company slot.
+          releaseSlot();
+          releaseSlot = undefined;
+          continue;
+        }
+        id = result;
         if (id === undefined) {
+          attempt++;
           const cleanup = await finishPendingRunnerApiCaptureDeletes(this.db, this.binding.storage ?? getStorageService(), this.binding.companyId);
           cleanupFailing = cleanup.failed > 0 && await runnerApiCaptureCleanupStalled(this.db, this.binding.companyId);
         }
@@ -3475,7 +3510,13 @@ export class PaperclipRunnerToolAuthority {
     // user the previous bind saw, and uses its value only if the actor it
     // decides has the same privacy identity; otherwise it reads privacy itself.
     const privacySelection = issueReadPrivacySelection(this.#privacyActor({ responsibleUserId: this.#boundResponsibleUserId ?? null }));
+    // Fork: reserve one plan for the common repeat bind. The membership and privacy
+    // predicates still run on every call, including after a change of responsible user.
+    const ordinaryBind = this.#boundResponsibleUserId && privacySelection && !this.binding.museRuntime
+      && !this.binding.nativeReview && !options.includeChatWake && !options.includeResultJson
+      && !options.omitTaskText && options.tool !== "get_task_context";
     const [row] = await this.db.select({ issue: { ...getTableColumns(issues),
+      id: ordinaryBind ? pinnedColumn("native.tool-binding", issues.id) : issues.id,
       description: options.omitTaskText ? sql<string | null>`null` : issues.description,
     }, actor: agents, run: {
       id: heartbeatRuns.id,
@@ -3816,13 +3857,16 @@ export class PaperclipRunnerToolAuthority {
       .update(canonicalJson(input))
       .digest("hex");
     /** Why this run may not add a child under `parent`, or null when it may. */
-    const parentWriteDenial = async (tx: Db, run: LockedMutationRun, parent: typeof issues.$inferSelect) => {
+    const parentWriteDenial = async (tx: Db, run: LockedMutationRun, parent: typeof issues.$inferSelect, named = false) => {
       for (const action of ["issue:read", "issue:mutate"] as const) {
         const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(run), action, resource: {
           type: "issue", companyId: this.binding.companyId, issueId: parent.id, projectId: parent.projectId,
           parentIssueId: parent.parentId, assigneeAgentId: parent.assigneeAgentId, assigneeUserId: parent.assigneeUserId, status: parent.status,
         }, scope: { issueId: parent.id, projectId: parent.projectId, parentIssueId: parent.parentId } });
         if (!decision.allowed) {
+          if (action === "issue:read" && named) {
+            throw new Error("paperclip_runner_task_not_found");
+          }
           if (decision.interactionDenial) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
           return decision.explanation;
         }
@@ -3834,6 +3878,7 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }) => {
+      await this.#assertReadableBlockers(tx, context.run, blockedByIssueIds);
       const resolvedResultSchemaRef = rawResultSchemaRef
         ? await assertSchemaExists(tx, this.binding.companyId, rawResultSchemaRef)
         : null;
@@ -3854,11 +3899,11 @@ export class PaperclipRunnerToolAuthority {
           eq(issues.id, requestedParentId), eq(issues.companyId, this.binding.companyId),
         ));
         if (!parent) throw new Error("paperclip_runner_task_not_found");
+        const denied = await parentWriteDenial(tx, context.run, parent, true);
+        if (denied) throw forbidden(denied);
         if (parent.conversationAgentId) {
           throw forbidden("A conversation cannot be a parent; omit parentTaskId to create a top-level task");
         }
-        const denied = await parentWriteDenial(tx, context.run, parent);
-        if (denied) throw forbidden(denied);
         // A watchdog run may only add work inside its watched subtree, as on the
         // issues route.
         if (watchdogScope.kind !== "none") {
@@ -3910,6 +3955,7 @@ export class PaperclipRunnerToolAuthority {
       const decision = await authorizationService(tx).decide({
         actor: this.#privacyActor(context.run),
         action: "tasks:assign",
+        taskHandoff: "new",
         resource: { type: "issue", companyId: this.binding.companyId, ...scope },
         scope,
       });
@@ -3936,6 +3982,7 @@ export class PaperclipRunnerToolAuthority {
             ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
             : undefined;
       return {
+        authorizationReason: decision.reason,
         projectId,
         explicitProjectId,
         createExecutionPolicy,
@@ -3951,6 +3998,7 @@ export class PaperclipRunnerToolAuthority {
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
       const {
+        authorizationReason,
         projectId,
         explicitProjectId,
         createExecutionPolicy,
@@ -4106,6 +4154,7 @@ export class PaperclipRunnerToolAuthority {
           agentId: this.binding.agentId, runId: this.binding.runId, issueId: child.id,
           action: "issue.created", entityType: "issue", entityId: child.id,
           details: { identifier: child.identifier, title: child.title, parentId: child.parentId,
+            ...(child.assigneeAgentId ? { authorizationReason } : {}),
             assigneeAgentId: child.assigneeAgentId, assigneeUserId: child.assigneeUserId, status: childStatus, source: "paperclip_runner_protocol",
             ...(resolvedChannel ? { channel: resolvedChannel.path } : {}),
             ...("parentAdjusted" in child && child.parentAdjusted ? { parentAdjusted: child.parentAdjusted } : {}) },
@@ -4228,13 +4277,17 @@ export class PaperclipRunnerToolAuthority {
       });
       if (!target) throw new Error("paperclip_runner_task_not_found");
       const actor = this.#privacyActor(run);
+      let authorizationReason;
       for (const action of ["issue:read", "tasks:assign"] as const) {
-        const decision = await authorizationService(tx).decide({ actor, action, resource: {
+        const taskHandoff = action === "tasks:assign" && expectedOwner !== assigneeAgentId ? target : undefined;
+        const decision = await authorizationService(tx).decide({ actor, action, taskHandoff, resource: {
           type: "issue", companyId: this.binding.companyId, issueId: taskId, projectId: target.projectId,
           parentIssueId: target.parentId, assigneeAgentId: action === "tasks:assign" ? assigneeAgentId : target.assigneeAgentId,
           assigneeUserId: action === "tasks:assign" ? assigneeUserId : target.assigneeUserId, status: target.status,
         }, scope: { issueId: taskId, projectId: target.projectId, parentIssueId: target.parentId, assigneeAgentId, assigneeUserId } });
+        if (!decision.allowed && action === "issue:read") throw new Error("paperclip_runner_task_not_found");
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+        if (action === "tasks:assign") authorizationReason = decision.reason;
       }
       if (assigneeAgentId) await assertAssignableAgent(tx, this.binding.companyId, assigneeAgentId, { kind: "work" });
       if (assigneeUserId) await this.#assertCompanyPerson(tx, assigneeUserId);
@@ -4242,7 +4295,7 @@ export class PaperclipRunnerToolAuthority {
         eq(chatConversations.companyId, this.binding.companyId), eq(chatConversations.issueId, taskId),
       )).limit(1);
       if (externalChat) throw new Error("paperclip_runner_reassignment_conversation_locked");
-      return target;
+      return { ...target, authorizationReason };
     };
     const validate = async (tx: Db, run: LockedMutationRun, target: typeof issues.$inferSelect) => {
       if (target.conversationAgentId) throw new Error("paperclip_runner_reassignment_conversation_locked");
@@ -4385,6 +4438,7 @@ export class PaperclipRunnerToolAuthority {
         agentId: this.binding.agentId, runId: this.binding.runId, issueId: taskId,
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
         details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint, ...interruption,
+          ...(changed && assigneeAgentId ? { authorizationReason: target.authorizationReason } : {}),
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
           // Fork: the history says who chose the task's model, as for an edit of the task.
           ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
@@ -4478,6 +4532,7 @@ export class PaperclipRunnerToolAuthority {
           type: "issue", companyId: this.binding.companyId, issueId: target.id,
           status: target.status, assigneeAgentId: target.assigneeAgentId, assigneeUserId: target.assigneeUserId,
         } });
+        if (!decision.allowed && action === "issue:read") throw notFound("Task not found");
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }
       const project = target.projectId
@@ -4495,10 +4550,11 @@ export class PaperclipRunnerToolAuthority {
           !["in_progress", "in_review"].includes(target.status)) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
       }
-      return { target, actor };
+      return { target, actor, trusted: taskTrust.kind === "standard" && runTrust.kind === "standard" };
     };
+    const look = receiptOnly ? undefined : reserveBookingLook(this.db, this.binding.agentId, input.monitor?.wakeWhen);
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
-      const { target, actor } = await authorizeTarget(tx, context);
+      const { target, actor, trusted } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
       // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
@@ -4524,8 +4580,13 @@ export class PaperclipRunnerToolAuthority {
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
       }
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
-      const patch = prepareIssueMonitorUpdate(target, input.monitor, actor);
+      validateMonitorDates(input.monitor);
+      const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor,
+        names => bookGitHubWatches(this.db, target, names, trusted, look?.signal));
+      const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
+      attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+      if (booking.github) await notifyDeliveryWork(tx, DELIVERY_QUEUES.githubMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })
         .where(and(eq(issues.id, target.id), eq(issues.companyId, this.binding.companyId))).returning();
@@ -4534,37 +4595,46 @@ export class PaperclipRunnerToolAuthority {
       const activity = await persistActivity(tx, {
         companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
         agentId: this.binding.agentId, runId: this.binding.runId,
-        action: input.monitor ? "issue.monitor_scheduled" : "issue.monitor_cleared",
+        action: booking.monitor ? "issue.monitor_scheduled" : "issue.monitor_cleared",
         entityType: "issue", entityId: target.id,
         details: { identifier: target.identifier, nextCheckAt: monitor.nextCheckAt,
           notes: monitor.notes, scheduledBy: monitor.scheduledBy, serviceName: monitor.serviceName,
           timeoutAt: monitor.timeoutAt, maxAttempts: monitor.maxAttempts, recoveryPolicy: monitor.recoveryPolicy },
       });
       publication = activity.publication;
-      return { taskId: updated.id, status: updated.status, monitor };
+      return { taskId: updated.id, status: updated.status, monitor,
+        ...(booking.notices.length ? { notices: booking.notices } : {}) };
     }, { receiptOnly, beforeReceiptReplay: async (tx, context) => {
       const { target } = await authorizeTarget(tx, context);
       replayed = true;
       replayStatus = target.status;
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
-    } });
+    } }).finally(look?.release);
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
   }
 
-  async #setDependencies(input: Record<string, unknown>): Promise<unknown> {
+  // Reads the whole list in the transaction that saves it, also when a receipt
+  // is replayed.
+  async #assertReadableBlockers(tx: Db, run: LockedMutationRun, blockerIds: string[]) {
+    if (!blockerIds.length) return;
+    const decisions = await authorizationService(tx).decideReads(this.#privacyActor(run),
+      [...new Set(blockerIds)].map(issueId => ({ type: "issue", companyId: this.binding.companyId, issueId })),
+      { requireExistingIssues: true });
+    if (decisions.some(decision => !decision.allowed)) {
+      throw unprocessable("Blocked-by issues must belong to the same company");
+    }
+  }
+
+  async #setDependencies(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
     const idempotencyKey = requiredString(input.idempotencyKey);
     if (!Array.isArray(input.blockedByTaskIds)) {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
     const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
     return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
-      if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
-        const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
-          resource: { type: "issue", companyId: this.binding.companyId, issueId } });
-        if (!decision.allowed) throw forbidden("Dependency task is unavailable");
-      }
+      await this.#assertReadableBlockers(tx, context.run, blockedByIssueIds);
       const updated = await issueService(tx).update(this.binding.issueId, {
         blockedByIssueIds,
         actorAgentId: this.binding.agentId,
@@ -4578,7 +4648,7 @@ export class PaperclipRunnerToolAuthority {
         entityRefs: [updated.id, ...blockedByIssueIds],
         scheduledWakeIds: [],
       };
-    });
+    }, { receiptOnly, beforeReceiptReplay: (tx, context) => this.#assertReadableBlockers(tx, context.run, blockedByIssueIds) });
   }
 
   async #registerDeliverable(input: Record<string, unknown>): Promise<unknown> {

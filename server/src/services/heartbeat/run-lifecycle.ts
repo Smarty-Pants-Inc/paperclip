@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
@@ -319,6 +320,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "pi_model_provider_required",
+  ANTIGRAVITY_MODEL_NOT_GEMINI,
   "project_access_denied",
   "permission_denied",
   "github_repo_not_accessible",
@@ -1326,6 +1328,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      /** Settle the wake only if this queued cancellation wins, before releasing the transaction. */
+      onQueuedCancellation?: (tx: Db, cancelled: HeartbeatRun) => Promise<void>;
       rowFenceAttempts?: number;
     },
   ) {
@@ -1432,8 +1436,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && legacyTerminalization
-        ? terminalizeLegacyExecution({
+      const changed = previousStatus && legacyTerminalization
+        ? await terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
             status,
@@ -1448,7 +1452,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
             ],
           })
-        : writer
+        : await writer
             .update(heartbeatRuns)
             .set({
               status,
@@ -1496,6 +1500,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
             });
+      if (changed && status === "cancelled" && previousStatus?.status === "queued") {
+        await options?.onQueuedCancellation?.(writer, changed);
+      }
+      return changed;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back
@@ -2986,6 +2994,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
     presentationDecision?: RunPresentationDecision | null,
+    /** Fork: this turn ended waiting, so it needs no comment: the agent is never started again to write one. */
+    commentOptional = false,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     // The explicit receipt admitted one turn. A prose-only follow-up cannot
@@ -3095,7 +3105,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // prose-only retry here can seize the issue execution lock before the
     // authoritative continuation is materialized, replacing real recovery
     // with a cheap status-only turn.
-    if (run.status !== "succeeded") {
+    if (run.status !== "succeeded" || commentOptional) {
       await patchRunIssueCommentStatus(run.id, {
         issueCommentStatus: "not_applicable",
         issueCommentSatisfiedByCommentId: null,

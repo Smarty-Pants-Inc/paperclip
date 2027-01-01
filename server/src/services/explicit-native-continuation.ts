@@ -1,4 +1,4 @@
-import { stopPress } from "./person-stop-clock.js";
+import { authorStopPress, stopPress } from "./person-stop-clock.js";
 import { CRASH_START_OWED, CRASH_START_OWED_TEXT, crashStartOwed, crashStoppedAfter } from "./native-runtime/crash-start-owed.fork.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { personStoppedAfterDirection, readAgentDirection } from "./agent-direction.fork.js";
@@ -553,12 +553,15 @@ export async function admitExplicitNativeContinuation(input: {
     const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
     const authorizedAt = pauseSaved && isRunCutByPause(run) ? new Date() : requestedAt;
     // Drizzle's Date loses microseconds. Let the database break ties on the actual comment.
-    const press = stopPress(run.resultJson, false);
-    const afterBoundary = press && comment && authorizedAt.getTime() === stoppedAt.getTime()
-      && Date.parse(press) === stoppedAt.getTime() && comment.createdAt.getTime() === authorizedAt.getTime()
+    const own = !queuedInterrupt && comment?.authorUserId && comment.authorUserId === actorId &&
+      recordedUserStop(run)?.source === "operator" ? authorStopPress(run.resultJson, actorId) : undefined;
+    const press = own ?? stopPress(run.resultJson, false);
+    const cutoff = own ? new Date(own) : stoppedAt;
+    const afterBoundary = own === null || (press && comment && authorizedAt.getTime() === cutoff.getTime()
+      && Date.parse(press) === cutoff.getTime() && comment.createdAt.getTime() === authorizedAt.getTime()
       ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
         eq(issueComments.issueId, issueId), eq(issueComments.id, comment.id), sql`${issueComments.createdAt} > ${press}::timestamptz`))).length > 0
-      : authorizedAt > stoppedAt;
+      : authorizedAt > cutoff);
     if (!queuedInterrupt && !queuedRequest && !(input.answerCameBack && decided && !recordedUserStop(run)) && !afterBoundary &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
