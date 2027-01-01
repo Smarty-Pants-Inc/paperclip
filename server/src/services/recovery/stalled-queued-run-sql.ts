@@ -2,7 +2,7 @@ import { sql, type SQLWrapper } from "drizzle-orm";
 import { OLDEST_DISPATCH_SHARE, QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
 import { taskRankSql } from "../heartbeat/run-priority.js";
 import { askedByPersonSql, personOriginRunSql } from "../heartbeat/queued-run-line.js";
-import { runSlotShare } from "../heartbeat/run-slot-priority.js";
+import { cutOffSql, runSlotShare, waitsSinceSql } from "../heartbeat/run-slot-priority.js";
 import { stalledRunServerLimitClause } from "../heartbeat/stalled-queued-run.js";
 
 /**
@@ -29,7 +29,8 @@ function personWaitingRunSql(alias: string) {
 }
 
 /** While places go by priority, a start of its agent that goes before a run by the order itself does not pass it over: one
- * of a higher priority. A new run in the place of such a one would lose the time it has waited. */
+ * of a higher priority, or within the same one what was cut off, or what goes on with a longer wait. It's the order of
+ * `lineUpForSlots`. A new run in the place of such a one would lose the time it has waited. */
 function startedBeforeByOrderSql(run: StalledRunColumns) {
   if (runSlotShare() === null) {
     return sql`and not (${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
@@ -37,10 +38,14 @@ function startedBeforeByOrderSql(run: StalledRunColumns) {
   }
   const task = (alias: string) => sql.raw(`coalesce(${alias}.issue_id, ${alias}.native_issue_id,
     case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
+  // What a person asked for goes by its wait alone.
   const rank = (alias: string, source: string) => {
     const id = sql.raw(`${alias}.id`), companyId = sql.raw(`${source}.company_id`);
-    return sql`case when ${askedByPersonSql(companyId, sql.raw(`${source}.id`))} then 0
-      else ${taskRankSql(id, sql.raw(`${alias}.priority`))} end`;
+    const run = { id: sql.raw(`${source}.id`), companyId, agentId: sql.raw(`${source}.agent_id`), createdAt: sql.raw(`${source}.created_at`),
+      startedAt: sql.raw(`${source}.started_at`) };
+    return sql`(select row(case when asked.hers then 0 else ${taskRankSql(id, sql.raw(`${alias}.priority`))} end,
+      case when asked.hers then true else ${cutOffSql(run, id)} is not true end, ${waitsSinceSql(run, id)})
+      from (select ${askedByPersonSql(companyId, run.id)} as hers offset 0) asked)`;
   };
   return sql`and not exists (select 1 from heartbeat_runs waits
     left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
