@@ -4356,6 +4356,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: SOURCE_TERMINAL_RESOLUTION,
           sourceTerminal: true,
+          unlessRescued: true,
         });
         if (resolved) {
           result.resolved += 1;
@@ -4433,6 +4434,7 @@ export function recoveryService(
             : healthyChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
+          unlessRescued: true,
         });
         if (resolved) {
           result.resolved += 1;
