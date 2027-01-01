@@ -20349,6 +20349,7 @@ async function executePaperclipNativeSessionAttempt(
           codeModeEnabled: input.codeModeEnabled === true,
           interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         });
+        await emitStartupReuse(input.onEvent, "runner", { state: "fresh", reason: "replacement" });
         runnerdBackend = await createRunnerdBackend({
           ...input,
           onTransportState,
