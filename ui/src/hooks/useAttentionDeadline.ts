@@ -10,9 +10,6 @@ const PAUSES_MS = [1_000, 2_000, 4_000, 5_000, 5_000, 5_000, 10_000, 10_000, 15_
 const LATER_PAUSE_MS = 30_000;
 /** Shorten the wait on a stale answer only during the first few attempts. */
 const EARLY_READS = 6;
-/** The sixth read comes 17 seconds after the first. It alone replaces one that still has no answer. Every other read
- * joins it, so a slow answer arrives, and the page never holds more connections than without a deadline. */
-const REPLACING_READ = 6;
 /** Look at the clock again this often: a timer stands still while the computer sleeps. */
 const MAX_TIMER_MS = 5_000;
 
@@ -35,13 +32,14 @@ function deadlineReads(queryClient: QueryClient, deadlineKey: string): DeadlineR
 /** The cards and their number. The histories lie under the same key, but no deadline waits for them. */
 const showsCards = ({ queryKey }: Query) => queryKey[2] !== "history" && queryKey.at(-1) !== "run-history";
 
-/** Read for the next time since a deadline passed. Only the first read takes the histories along. A later one could drop
- * the older rows that a person has just asked for. */
+/** Read for the next time since a deadline passed. No read calls another off: it joins one that is under way or waits to
+ * be tried again, so a slow answer arrives. Only the first read takes the histories along. A later one could drop the
+ * older rows that a person has just asked for. */
 function readForDeadline(queryClient: QueryClient, companyId: string, reads: DeadlineReads) {
   const queryKey = queryKeys.attention(companyId);
   reads.started += 1;
   void queryClient.invalidateQueries(reads.started === 1 ? { queryKey } : { queryKey, predicate: showsCards },
-    { cancelRefetch: reads.started === REPLACING_READ });
+    { cancelRefetch: false });
 }
 
 /** The badge and each visible list follow their own answer. A new count
