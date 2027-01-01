@@ -16,6 +16,7 @@ import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { answerCustody } from "./question-response-delivery.js";
+import { isPersonDecisionKey } from "./person-own-wake.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -531,6 +532,12 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     await target.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, left),
       ...(left.length || waitingAnswer ? {} : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
   }
+  // A yes or no has no custody: a Stop of its run ends it with that run. It does so, too, when a Pause had stopped the run before it began, and keeps the
+  // answer for the Resume (pause-turn-before-cancel.ts) or is about to.
+  const decision = settleWakeInput && run.status === "cancelled" ? wakes.find(wake => wake.id === run.wakeupRequestId && (!wake.runId || wake.runId === runId) &&
+    ["queued", "deferred_issue_execution", "cancelled"].includes(wake.status) && isPersonDecisionKey(wake.idempotencyKey)) : undefined;
+  if (decision) await target.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), error: "Cancelled by a user", updatedAt: new Date() })
+    .where(eq(agentWakeupRequests.id, decision.id));
   if (mine.length || run.status === "running" || (settleWakeInput && run.resultJson?.personStop)) await target.update(heartbeatRuns).set({ resultJson:
     sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
       ${JSON.stringify({ requestedAt: pressedAt, userId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb) ||
@@ -538,5 +545,5 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, run.status))).returning({ id: heartbeatRuns.id }).then(rows => {
       if (!rows.length) logger.info({ runId }, "Run changed while returning stopped input; returning current Stop state");
     });
-  return mine.length;
+  return mine.length + (decision ? 1 : 0);
 }
