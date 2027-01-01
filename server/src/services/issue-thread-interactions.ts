@@ -19,7 +19,6 @@ import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text"
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
-import { answerStartsTurnCondition, answerWouldStartTurn, markOf, payloadOfNewCard, staysOpenOnDone, withoutMarks } from "./question-answer-mark.fork.js";
 import { resultRevisionSql } from "./queued-interaction-response.js";
 import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
 import {
@@ -185,7 +184,6 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
-import { answerWouldBeHeard } from "./question-answer-reopens.fork.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
 import {
   assertIssueReviewVerdictActorAllowed,
@@ -735,7 +733,7 @@ function isEquivalentCreateRequest(
     (row.summary ?? null) === (input.summary ?? null) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
-    isDeepStrictEqual(withoutMarks(row.payload), input.payload)
+    isDeepStrictEqual(row.payload, input.payload)
   );
 }
 
@@ -812,13 +810,13 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
 
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
-  issue?: { status: string; assigneeAgentId: string | null },
+  issue?: { status: string },
 ): IssueThreadInteraction {
   return hydrateInteraction(
     issue &&
       isTerminalIssueStatus(issue.status) &&
       row.status === "pending" &&
-      !staysOpenOnTerminalIssue(row, issue)
+      !staysOpenOnTerminalIssue(row, issue.status)
       ? {
           ...row,
           status: "expired",
@@ -1178,11 +1176,9 @@ function isDashboardChangesOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kin
 }
 
 /** Cards that stay pending on a finished task instead of reading as expired. */
-function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind" | "payload" | "createdByAgentId">, issue: { status: string; assigneeAgentId: string | null }) {
-  // Ours: a question its own agent left open when it finished the task. The answer opens the task again, as long as the task is still that agent's.
-  if (issue.status === "done" && answerWouldStartTurn(row, issue.assigneeAgentId)) return true;
-  return isRoutineSuggestionOpenOnIssue(row, issue.status) || isBarProposalOpenOnIssue(row, issue.status)
-    || isAutomationProposalOpenOnIssue(row, issue.status) || isDashboardChangesOpenOnIssue(row, issue.status);
+function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind">, issueStatus: string) {
+  return isRoutineSuggestionOpenOnIssue(row, issueStatus) || isBarProposalOpenOnIssue(row, issueStatus)
+    || isAutomationProposalOpenOnIssue(row, issueStatus) || isDashboardChangesOpenOnIssue(row, issueStatus);
 }
 
 function isHeldRoutineSuggestion(row: Pick<IssueThreadInteractionRow, "kind" | "status">, issueStatus: string | undefined) {
@@ -5145,7 +5141,7 @@ export function issueThreadInteractionService(
     },
     listForIssue: async (
       issueId: string,
-      known?: { status: string; companyId: string; executionWorkspaceId: string | null; assigneeAgentId: string | null },
+      known?: { status: string; companyId: string; executionWorkspaceId: string | null },
       // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
       resultRevisions?: Map<string, string>,
     ) => {
@@ -5166,12 +5162,11 @@ export function issueThreadInteractionService(
         : db.select().from(issueThreadInteractions).where(scope).orderBy(...order);
       const [rows, issue] = await Promise.all([
         interactionRows,
-        known ? { status: known.status, companyId: known.companyId, executionWorkspaceId: known.executionWorkspaceId, assigneeAgentId: known.assigneeAgentId } : db
+        known ? { status: known.status, companyId: known.companyId, executionWorkspaceId: known.executionWorkspaceId } : db
           .select({
             status: issues.status,
             companyId: issues.companyId,
             executionWorkspaceId: issues.executionWorkspaceId,
-            assigneeAgentId: issues.assigneeAgentId,
           })
           .from(issues)
           .where(eq(issues.id, issueId))
@@ -5189,7 +5184,7 @@ export function issueThreadInteractionService(
 
     listForIssues: async (
       companyId: string,
-      issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null; assigneeAgentId: string | null }>,
+      issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
     ) => {
       const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
       const uniqueIds = [...issueById.keys()];
@@ -5234,8 +5229,8 @@ export function issueThreadInteractionService(
       interactionIds: readonly string[],
       options?: {
         preloadedIssuesById?:
-          | ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null; assigneeAgentId: string | null }>
-          | Promise<ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null; assigneeAgentId: string | null }>>;
+          | ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>
+          | Promise<ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>>;
       },
     ) => {
       const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
@@ -5250,7 +5245,7 @@ export function issueThreadInteractionService(
       if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
       const issueIds = [...new Set(rows.map((row) => row.issueId))];
       const preloaded = options?.preloadedIssuesById ? await options.preloadedIssuesById : null;
-      const issueById = new Map<string, { id: string; status: string; companyId: string; executionWorkspaceId: string | null; assigneeAgentId: string | null }>();
+      const issueById = new Map<string, { id: string; status: string; companyId: string; executionWorkspaceId: string | null }>();
       if (preloaded) {
         for (const issueId of issueIds) {
           const hit = preloaded.get(issueId);
@@ -5260,7 +5255,6 @@ export function issueThreadInteractionService(
               status: hit.status,
               companyId: hit.companyId,
               executionWorkspaceId: hit.executionWorkspaceId,
-              assigneeAgentId: hit.assigneeAgentId,
             });
           }
         }
@@ -5273,7 +5267,6 @@ export function issueThreadInteractionService(
             status: issues.status,
             companyId: issues.companyId,
             executionWorkspaceId: issues.executionWorkspaceId,
-            assigneeAgentId: issues.assigneeAgentId,
           })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, missingIssueIds)));
@@ -6071,7 +6064,7 @@ export function issueThreadInteractionService(
               addresseeAgentId: data.addresseeAgentId ?? null,
               addresseeUserId: data.addresseeUserId ?? null,
               createdByUserId: actor.userId ?? null,
-              payload: payloadOfNewCard(data, actor), // Ours: the answer to an agent's question starts a turn, also once the task is done.
+              payload: data.payload,
             })
             .returning();
 
@@ -6140,8 +6133,6 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.createdByAgentId, actor.agentId),
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
-            // Ours: a turn goes on after its question, so a second one in it is another question. The first stays, as it does for the card tool.
-            data.kind === "ask_user_questions" && data.sourceRunId ? sql`${issueThreadInteractions.sourceRunId} is distinct from ${data.sourceRunId}` : undefined,
             options.supersedePendingSiblingIdempotencyKeys === undefined ? undefined
               : options.supersedePendingSiblingIdempotencyKeys.length === 0 ? sql`false`
               : inArray(issueThreadInteractions.idempotencyKey, [...options.supersedePendingSiblingIdempotencyKeys]),
@@ -7479,10 +7470,7 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.status, "pending"),
             // Completed work retains ordinary historical questions for later
             // human answers. Cancellation and governed requests still expire.
-            // Ours: a question whose answer would open the task again isn't kept that way. It goes with the task, remark or not,
-            // unless its own agent finished the task.
-            issue.status === "done" ? sql`(not ${historicalQuestionCondition()} or ${answerStartsTurnCondition()})` : undefined,
-            issue.status === "done" ? sql`not ${staysOpenOnDone(actor)}` : undefined,
+            issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
@@ -7768,22 +7756,18 @@ export function issueThreadInteractionService(
           status: issues.status,
           identifier: issues.identifier,
           channelId: issues.channelId,
-          assigneeAgentId: issues.assigneeAgentId,
         }).from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
         if (!issueRow) throw interactionNotFoundError();
-        let historicalAnswer = false, answerReopens = false;
+        let historicalAnswer = false;
         if (isTerminalIssueStatus(issueRow.status)) {
           if (issueRow.status === "done" && actor.userId && !actor.agentId && !actor.runId && !actor.systemId) {
-            const [open] = await tx.select({ startsTurn: sql<boolean>`${answerStartsTurnCondition()}` }).from(issueThreadInteractions)
+            historicalAnswer = (await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
               .where(and(eq(issueThreadInteractions.id, interactionId),
                 eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
-                or(historicalQuestionCondition(), answerStartsTurnCondition()))).limit(1);
-            // Ours: the answer to the agent's own question goes on to its delivery, which opens the task again (reopenForAnswer). It's never kept as history.
-            answerReopens = open?.startsTurn === true && await answerWouldBeHeard(tx as unknown as Db, current, { companyId: issue.companyId, assigneeAgentId: issueRow.assigneeAgentId });
-            historicalAnswer = open?.startsTurn === false;
+                historicalQuestionCondition())).limit(1)).length > 0;
           }
-          if (!historicalAnswer && !answerReopens) throw interactionIssueClosedError();
+          if (!historicalAnswer) throw interactionIssueClosedError();
         }
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
         await notifyChatRunMilestones(tx, current);
@@ -7793,7 +7777,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            payload: { ...normalizeAskUserQuestionsPayloadForStorage(payload), ...markOf(current.payload) },
+            payload: normalizeAskUserQuestionsPayloadForStorage(payload),
             status: "answered",
             result: {
               version: 1,

@@ -186,8 +186,6 @@ import { readNativePlanWait } from "./native-plan-wait.js";
 import { nativeProviderLifecycle } from "./provider-lifecycle.js";
 import { NativePermissionDeclinedError, readCompletedNativePermissionDecline } from "./native-permission-decline.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { answerFirstCardCondition } from "../answer-first-cards.fork.js";
-import { ownAnswerOnTheWay } from "../answers-not-brought.fork.js";
 import { resolveAcpxQualification, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "./acpx-qualification.js";
 import { nativeRunnerHireProvider } from "./native-agent-runtime-inheritance.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
@@ -388,7 +386,6 @@ import {
   isNotNull,
   like,
   lt,
-  not,
   notInArray,
   or,
   sql,
@@ -3870,8 +3867,6 @@ export async function readPendingGovernedWaitInteraction(db: Db, input: {
   agentId: string;
   continuingInteractionIds: readonly string[];
   midTurn: boolean;
-  /** Ours: leaves out the cards of answer-first-cards.fork.ts from the check of a live turn. */
-  answerFirst?: boolean;
 }): Promise<{ id: string; title: string | null; summary: string | null } | null> {
   const rows = await db
     .select({
@@ -3912,8 +3907,6 @@ function pendingGovernedWaitInteractionCondition(input: Parameters<typeof readPe
         ...(input.midTurn
           ? [notInArray(issueThreadInteractions.kind, [...TURN_END_GOVERNED_WAIT_KINDS])]
           : []),
-        // Ours: a live turn goes on to its written answer after a card that only asks.
-        input.midTurn && input.answerFirst ? not(answerFirstCardCondition()) : undefined,
   );
 }
 
@@ -17940,7 +17933,6 @@ async function executePaperclipNativeSessionAttempt(
       ...input.execution.binding,
       continuingInteractionIds: continuingPendingInteractionIds(input.execution),
       midTurn: options.midTurn === true,
-      answerFirst: true,
     };
     if (!await governedWaitMayBePending(input.db, interactionScope)) return null;
     const interaction = await readPendingGovernedWaitInteraction(input.db, interactionScope);
@@ -19169,9 +19161,6 @@ async function executePaperclipNativeSessionAttempt(
                 completionContract: input.execution.completionContract.contract,
               });
               if (conversationReply || isConversation) return conversationReply;
-              // Ours: this turn's own question was answered while it worked. It ended waiting for that answer, which has a turn of its own.
-              const answered = await ownAnswerOnTheWay(input.db, input.execution.binding);
-              if (answered) return nativeGovernedWaitResult({ interaction: answered, completionContract: input.execution.completionContract.contract });
               // A task turn that replied but had every completion report refused ends without an accepted
               // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
               const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,

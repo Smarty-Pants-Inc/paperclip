@@ -99,7 +99,6 @@ import {
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
-import { reopenForAnswerInTransaction } from "../question-answer-reopens.fork.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -7943,9 +7942,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               action: "issue.updated", entityType: "issue", entityId: issue.id,
               details: { status: "todo", previousStatus: "done", source: "queued_comment_send", queueId: opts.queuedCommentInterruptId },
             }, issueActivityPublications);
-          } else if (issue.status === "done" && enrichedContextSnapshot.interactionStatus === "answered" && typeof enrichedContextSnapshot.interactionId === "string") {
-            // Fork: the task was finished in the moment between the person's answer and this wake.
-            await reopenForAnswerInTransaction(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, interactionId: enrichedContextSnapshot.interactionId }, issueActivityPublications);
           }
 
           const owedBySource = personRetryQuestionSource

@@ -184,7 +184,6 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
-  "answersOnTheWay", // Fork: titles of this agent's own cards in the task whose answer comes with this turn or the next one (answers-not-brought.fork.ts).
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "questionResponse",
 ]);

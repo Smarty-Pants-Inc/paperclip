@@ -91,11 +91,8 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
     const [issue] = await db.insert(issues).values({ companyId, title: "Mid-run card answer", status: "in_progress", assigneeAgentId: agentId }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "running",
       responsibleUserId: "person", startedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: issue.id } }).returning();
-    // Fork: an earlier turn asked. The turn that asked itself never counts as having heard the answer (question-leaves-turn.fork.integration.test.ts).
-    const [asking] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "succeeded",
-      startedAt: new Date(Date.now() - 90_000), finishedAt: new Date(Date.now() - 80_000), contextSnapshot: {} }).returning();
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "ask_user_questions", status: "answered",
-      sourceRunId: asking.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
+      sourceRunId: run.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
       payload: { version: 1, questions: [{ id: "price", prompt: "Price?", selectionMode: "single", options: [{ id: "custom", label: "Price", freeText: true }] }] } as never,
       result: { version: 1, answers: [{ questionId: "price", optionIds: [], otherText: "$90" }] } as never }).returning();
     const context = { issueId: issue.id, taskId: issue.id, interactionId: card.id, interactionKind: card.kind,
@@ -207,11 +204,8 @@ describe.skipIf(!support.supported)("release of a decline continuation an earlie
       ...(surface === "Agent Chat" ? { conversationAgentId: agentId, conversationUserId: "person", conversationState: "active" } : {}) }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "automation",
       startedAt: new Date(Date.now() - 60_000), contextSnapshot: { issueId: issue.id } }).returning();
-    // Fork: an earlier turn asked. The turn that asked itself never counts as having heard the answer (question-leaves-turn.fork.integration.test.ts).
-    const [asking] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", status: "succeeded",
-      startedAt: new Date(Date.now() - 90_000), finishedAt: new Date(Date.now() - 80_000), contextSnapshot: {} }).returning();
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue.id, kind: "ask_user_questions", status: "answered",
-      sourceRunId: asking.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
+      sourceRunId: run.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
       payload: { version: 1, questions: [{ id: "price", prompt: "Price?", selectionMode: "single", options: [{ id: "custom", label: "Price", freeText: true }] }] } as never,
       result: { version: 1, answers: [{ questionId: "price", optionIds: [], otherText: "$90" }] } as never }).returning();
     const context = { issueId: issue.id, taskId: issue.id, interactionId: card.id, interactionKind: card.kind,

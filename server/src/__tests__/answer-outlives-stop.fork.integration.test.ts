@@ -298,21 +298,13 @@ describe("an answer given to a card just before the person's Stop", () => {
     expect((await f.heard()).at(-1)).toEqual({ by: f.ann, answers: [[f.cardId, true]] });
   }, 120_000);
 
-  // The turn that asked goes on after its question. A look at its card says nothing about whether it has taken the answer up, so that one is kept.
-  it.each([["a later turn that has read it does not go again", true], ["the turn that asked goes again, though that turn has looked at its card", false]] as const)("an answer given before the Stop of %s", async (_what, later) => {
+  it("an answer the stopped turn has read does not go again", async () => {
     const f = await turnWithCard("task");
-    if (later) {
-      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.cardId)), asking = randomUUID(), at = new Date(Date.now() - 40_000);
-      await db.insert(heartbeatRuns).values({ id: asking, companyId: card!.companyId, agentId: card!.createdByAgentId!, issueId: card!.issueId, status: "succeeded", startedAt: at, createdAt: at, finishedAt: at,
-        contextSnapshot: { issueId: card!.issueId, taskId: card!.issueId } });
-      await db.update(issueThreadInteractions).set({ sourceRunId: asking }).where(eq(issueThreadInteractions.id, f.cardId));
-    }
     await f.answer();
     await f.event(20, "interaction.response_read", { interactionId: f.cardId, status: "answered" });
     await f.stop();
     await f.say("Go on, please");
-    // Without the earlier turn that had asked: nobody had started that one.
-    expect((await f.heard()).filter(run => run.by)).toEqual([{ by: f.ann, answers: later ? [] : [[f.cardId, true]] }]);
+    expect(await f.heard()).toEqual([{ by: f.ann, answers: [] }]);
   }, 120_000);
 
   it("two people: another's Stop lets the answer go on, and another's message does not take it", async () => {

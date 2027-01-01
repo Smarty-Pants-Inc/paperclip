@@ -97,7 +97,6 @@ import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-copies.js";
 import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
-import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { conversationsGoBack, onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
@@ -1274,8 +1273,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issueRef?.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
-            && (chatProseBesideCardEnabled() || (Boolean(finalAgentMessage) && Boolean(issueId)
-              && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
+            && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && (existingRunComment || waitingTurnFinished) && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,

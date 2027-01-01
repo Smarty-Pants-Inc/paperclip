@@ -103,11 +103,8 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
   // full framing would give the session its whole history, messages it has already answered among them.
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
-  const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
-    // Fork: cards that a person has answered while this turn waited, or while the turn that asked was at work (answers-not-brought.fork.ts).
-    ...(answersOnTheWay ? { answersOnTheWay } : {}),
     ...(wake.monitorEvent ? { monitorEvent: wake.monitorEvent } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),

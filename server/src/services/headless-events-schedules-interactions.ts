@@ -79,8 +79,6 @@ import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
-import { markOf, payloadOfNewCard, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
-import { answerWouldBeHeard } from "./question-answer-reopens.fork.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -398,7 +396,7 @@ export async function askOnIssue(
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
-        payload: payloadOfNewCard({ kind: "ask_user_questions", continuationPolicy, payload: payload as IssueThreadInteractionPayload }, actor),
+        payload: payload as IssueThreadInteractionPayload,
       })
       .returning();
 
@@ -876,11 +874,6 @@ async function resolveInteractionOnIssue(
         ? input.answer ?? input.note ?? null
         : input.reason ?? input.note ?? null;
 
-    // Ours: on a finished task this answer would open the task again (reopenForAnswer). If nobody would hear it, it's refused here as on the page.
-    if (isAsk && decision === "approve" && issue.status === "done" && Object.keys(markOf(interaction.payload)).length > 0
-        && (actor.agentId || !await answerWouldBeHeard(tx as unknown as Db, interaction, issue)))
-      throw conflict("Interaction is no longer actionable because the issue is closed", { code: "interaction_issue_closed" });
-
     let result: IssueThreadInteractionResult;
     if (isAsk) {
       const questions = Array.isArray((interaction.payload as AskUserQuestionsPayload)?.questions)
@@ -1109,10 +1102,9 @@ async function resolveInteractionOnIssue(
     const heldInputRestored = restoredHere && cardMayReturnHeldInput(updatedInteraction);
     // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
     // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
-    // So does the answer to a question that the agent left open when it finished the task: the delivery opens the task again.
-    const answerDelivered = isAsk && nextStatus === "answered" && ((issue.status === "done" && personsAnswerStartsTurn(updatedInteraction, issue.assigneeAgentId))
-      || (Boolean(updatedInteraction.sourceRunId) && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
-        runId: updatedInteraction.sourceRunId! })));
+    const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
+      && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
+        runId: updatedInteraction.sourceRunId! });
     if (answerDelivered) {
       await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.question);
       await tx.insert(issueQuestionResponseDeliveries)

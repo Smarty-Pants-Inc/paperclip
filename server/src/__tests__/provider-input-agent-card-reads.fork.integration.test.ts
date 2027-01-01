@@ -98,11 +98,8 @@ describeEmbeddedPostgres("an agent never reads back a card's id that holds a tas
   it("never-OK: a run's read receipt never stores a registered value, and still counts the answer as read", async () => {
     const f = await task();
     await answeredCard(f, REGISTERED);
-    // An earlier turn asked: the one that asked itself never counts as having heard the answer.
-    const [asking] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "automation", status: "succeeded",
-      startedAt: new Date(Date.now() - 90_000), finishedAt: new Date(Date.now() - 80_000), contextSnapshot: {} }).returning();
     const [written] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
-      kind: "ask_user_questions", sourceRunId: asking!.id, status: "answered", continuationPolicy: "wake_assignee",
+      kind: "ask_user_questions", sourceRunId: f.runId, status: "answered", continuationPolicy: "wake_assignee",
       createdByAgentId: f.agentId, resolvedByUserId: f.userId, resolvedAt: new Date(),
       payload: { version: 1, questions: [{ id: "which-key", prompt: "Which key?", selectionMode: "single", required: true, allowOther: true,
         options: [{ id: "something-else", label: "Something else" }] }] },

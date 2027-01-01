@@ -303,7 +303,6 @@ export async function loadTaskQuestions(
       companyId: issue.companyId,
       status: issue.status,
       executionWorkspaceId: issue.executionWorkspaceId ?? null,
-      assigneeAgentId: issue.assigneeAgentId,
       project: issue.project,
       workspace: issue.workspace,
     });

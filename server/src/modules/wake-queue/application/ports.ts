@@ -191,11 +191,10 @@ export interface WakeQueueTransaction {
    * Whether the wake carries a person's saved answer to an interaction on this task that no run has received yet and
    * that was saved before the task was completed. Such an answer is owed input, like the person's own queued message.
    * "deliver" when the task can run now; "blocked" when unresolved blockers keep it from in_progress.
-   * Fork: "while_blocked" for a person's answer to a question of the task's own agent. It's heard while the task goes on waiting (question-answer-reopens.fork.ts).
    * A verified annotation question behind a quota retry reopens like a person's comment, not an answer continuation.
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;
-    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "while_blocked" | "question" | null>;
+    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "question" | null>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;
@@ -224,7 +223,7 @@ export interface WakeQueueTransaction {
     commentIds: string[];
   }): Promise<boolean>;
   /** Reopens to todo, or straight to in_progress for an owed answer, which continues the assignee's own execution. */
-  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress" | "blocked" }): Promise<IssueSnapshot | null>;
+  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress" }): Promise<IssueSnapshot | null>;
   /**
    * Settles a deferred chat wake whose only news an earlier reply in the same conversation
    * already reported (a delegated task's completion, or a declined tool action), so it ends
