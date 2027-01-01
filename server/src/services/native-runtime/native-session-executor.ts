@@ -482,7 +482,7 @@ import {
   savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { lookingForRunnerState, stateNotRead } from "./runner-state-gone.fork.js";
+import { lookingForRunnerState, stateNotRead, staysGone } from "./runner-state-gone.fork.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
@@ -14043,12 +14043,15 @@ function deterministicProviderStartupFailure(error: unknown): boolean {
   );
 }
 
+/** Fork: the end of the text when the sandbox no longer has the conversation's files (fresh-continuation-fallback.ts reads it). */
+const CONVERSATION_FILES_GONE = "its_files_are_gone";
+
 /** Fork: before any Runner signed in, the server itself found that this save cannot be opened. A read that may pass on
  * another try has already failed the run (recoverSession); a closing server keeps its own error. */
 function savedConversationUnusable(failure: { reason?: string; cause?: unknown }): boolean {
   const code = nativeSessionFailureSourceCode(failure.cause);
   return code === NATIVE_HARNESS_STATE_MISMATCH || code === "local_runtime_api_listener_unavailable"
-    || /native_runner_state_quarantined|runner_harness_state_mismatch: provider_state_unreadable/.test(failure.reason ?? "");
+    || /native_runner_state_quarantined|runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable: its_files_are_gone)/.test(failure.reason ?? "");
 }
 
 /** The Runner transport proved the failed runner settled and its process exited. */
@@ -28259,7 +28262,9 @@ async function createRunnerdBackendWithinSessionClaim(
     } catch (error) {
       logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       const refusal = remoteProviderStateUnreadable(error);
-      if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
+      // Fork: only the file's own bytes say something about the save. That it could not be fetched, for whatever reason, can pass.
+      const ownBytes = error instanceof Error && /^runner_remote_provider_state_unavailable: (?!sync_out_timeout$)/.test(error.message);
+      if (transientReadRefused || (source === "host_preparation" && !ownBytes)) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
     if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
@@ -29139,7 +29144,10 @@ async function createRunnerdBackendWithinSessionClaim(
                       } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
                         await logMissingHarnessState();
-                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
+                        // Fork: a sandbox that no longer has them says the same at each start. One that only hides them for a while doesn't.
+                        const gone = state.incompleteReason === "unavailable" && !state.readTimedOut && !!remoteCommandRunner && (await Promise.all(
+                          ["runner-state.json", runnerProviderStateFilename(input.execution)].map(file => staysGone({ runner: remoteCommandRunner, statePath: posix.join(remoteStateDirectory!, file) })))).includes(true);
+                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}${gone ? `: ${CONVERSATION_FILES_GONE}` : ""}`);
                       }
                     } else {
                       await recordInPlaceHarnessReuse(

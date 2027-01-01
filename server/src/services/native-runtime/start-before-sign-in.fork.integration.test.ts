@@ -6,11 +6,12 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { agents, environmentLeases, heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRunEvents, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { RUNNER_STATE_LOOK } from "./runner-state-gone.fork.js";
 
 const WORDS = "Check April too.";
 describeEmbeddedPostgres("a start that fails before its Runner has signed in", () => {
@@ -125,6 +126,44 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 300_000);
+
+  // The provider refuses to hand the conversation's state over once, and then it does.
+  boxIt.each(["nothing", "model"] as const)("the conversation goes on when one read of its state is refused: %s changed", async change => {
+    const first = await finishedTurn(change), refuse = t.provider.refuse;
+    let refused = 0;
+    t.provider.refuse = transfer => transfer.direction === "out" && transfer.from.endsWith("/codex-provider-state.json") ? refused++ === 0 : refuse(transfer);
+    const last = (await untilHeard(WORDS)).at(-1)!;
+    expect(refused, "one read was refused").toBeGreaterThan(0);
+    expect(last).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(last.resultJson?.continuityBreak).toBeUndefined();
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  // Nobody may wait for ever: what can't be opened any more gives way to a new conversation.
+  boxIt.each([["nothing", "the sandbox has lost its file"], ["model", "the sandbox has lost its file"], ["nothing", "every read is refused"], ["model", "every read is refused"]] as const)(
+    "she is answered in a new conversation: %s changed, %s", async (change, fault) => {
+    const look = RUNNER_STATE_LOOK.forMs, first = await finishedTurn(change), refuse = t.provider.refuse;
+    RUNNER_STATE_LOOK.forMs = 4_000;
+    try {
+      if (fault.startsWith("every")) t.provider.refuse = transfer => transfer.direction === "out" && transfer.from.endsWith("/codex-provider-state.json") || refuse(transfer);
+      else {
+        const files = [...t.boxes.values()][0]!.outside("/box"), lost = (await readdir(files, { recursive: true })).filter(name => name.endsWith("/runner/codex-provider-state.json"));
+        expect(lost).toHaveLength(1);
+        await rm(join(files, lost[0]!));
+      }
+      await t.say(WORDS); await t.drain();
+      for (let n = 1; n <= 40 && await t.heard(WORDS) === 0; n++) await pass(n);
+      const runs = await t.runs(), [issue] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId));
+      process.stdout.write(`NEW CONVERSATION, ${change}, ${fault}: ${JSON.stringify({ issue, heard: await t.heard(WORDS), known: (await t.turns()).map(turn => turn.before),
+        runs: runs.map(r => [r.status, r.nativeSessionId?.slice(0, 6), r.contextSnapshot?.forceFreshSession ?? false, r.error?.slice(-110)]) })}\n`);
+      expect(await t.heard(WORDS), "she was heard").toBe(1);
+      expect(runs.at(-1)!.status).toBe("succeeded");
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
+      expect(runs.filter(r => r.status === "failed").length).toBeLessThanOrEqual(fault.startsWith("every") ? 9 : 1);
+      void first;
+    } finally { RUNNER_STATE_LOOK.forMs = look; }
+  }, 900_000);
 
   boxIt.each(["nothing", "instruction"] as const)("when every start fails, her run ends after three with the reason: %s changed", async change => {
     const first = await finishedTurn(change);

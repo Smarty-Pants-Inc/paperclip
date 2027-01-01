@@ -212,6 +212,13 @@ export function runRefusedBackup(run: { errorCode: string | null; error: string 
     /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
 }
 
+/** Fork: the start found the conversation's own files gone from its sandbox, or could not read them. Gone is gone. What could not be read is tried as often
+ * as any run without progress; then a new conversation answers and says why, for else nobody ever would. */
+function conversationFilesGivenUp(run: { error: string | null; resultJson?: unknown }, consecutive: number): boolean {
+  const unread = /runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable(?<gone>: its_files_are_gone)?)$/.exec(currentRunFailureText(run) ?? "");
+  return unread !== null && (unread.groups?.gone !== undefined || consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE);
+}
+
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
 export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined): boolean {
   return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
@@ -1436,7 +1443,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (c) Hard consecutive non-progressing cap across hours and cadences.
   const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, now);
-  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
+  const filesGivenUp = conversationFilesGivenUp(run, consecutive);
+  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE && !filesGivenUp) {
     logger.warn(
       { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
       "Fresh continuation stopped: consecutive non-progressing continuation cap reached",
@@ -1546,7 +1554,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
   // A copy the new box is not authorized to restore cannot satisfy an exact
   // resume. Neither a transient read error nor another mismatch says this.
-  const refusedBackup = runRefusedBackup(run);
+  const refusedBackup = filesGivenUp || runRefusedBackup(run);
   const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const preTurnWriter = refusedBackup ? null : opening;
