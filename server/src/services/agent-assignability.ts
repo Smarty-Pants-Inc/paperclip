@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents } from "@paperclipai/db";
 import {
+  getAgentOrgChainHealth,
   getAgentWorkEligibility,
   type AgentEligibilityAgent,
   type AgentOrgChainHealth,
@@ -99,6 +100,22 @@ function assignmentReasonFromHealth(health: AgentOrgChainHealth): AgentAssignmen
   if (health.reason === "missing_manager") return "ancestor_missing";
   if (health.reason === "cycle") return "ancestor_cycle";
   return "ancestor_missing";
+}
+
+/**
+ * Refuse to save an agent under a manager whose reporting line is broken, with the words that a task for the agent
+ * would get. `agent` is the agent as it would be saved. A change of manager runs a cycle check of its own, which
+ * answers for a manager who reports to the agent.
+ */
+export async function assertSoundReportingLine(
+  db: Db,
+  agent: AssignabilityAgent,
+  options: { cycleCheckFollows?: boolean } = {},
+) {
+  const health = getAgentOrgChainHealth({ agent, agents: await listCompanyAgents(db, agent.companyId) });
+  if (health.status === "healthy") return;
+  if (options.cycleCheckFollows && health.fullChain.slice(1).some((entry) => entry.id === agent.id)) return;
+  throw conflict(health.repairGuidance!);
 }
 
 export async function assertAssignableAgent(

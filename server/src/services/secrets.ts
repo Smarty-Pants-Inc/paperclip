@@ -26,6 +26,7 @@ import {
   toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
+  activityLog,
 } from "@paperclipai/db";
 import type {
   ToolCredentialSecretRef,
@@ -106,7 +107,7 @@ import {
   listSecretRuntimeBindings, lockSecretRuntimeTargets, removeSecretRuntimeBindings,
   secretRuntimeTargetKey, type SecretRuntimeBindings,
 } from "./secret-runtime-binding-removal.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityAfterCommit } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { requestHeldNativeConfigurationEndForTargets, type HeldNativeConfigurationTarget } from "./native-runtime/held-native-turn.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
@@ -2558,6 +2559,96 @@ function createSecretService(db: Db | DbTransaction) {
     ).value;
   }
 
+  /** The task a run works on, as its context names it. */
+  function runContextIssueId(contextSnapshot: unknown): string | null {
+    const runContext = asRecord(contextSnapshot) ?? {};
+    return typeof runContext.issueId === "string"
+      ? runContext.issueId
+      : typeof (asRecord(runContext.paperclipIssue) ?? {}).id === "string"
+        ? String((asRecord(runContext.paperclipIssue) ?? {}).id)
+        : null;
+  }
+
+  /**
+   * A run can ask for any number of keys. It gets this many records of refused fetches, so that a loop does not fill
+   * the tables.
+   */
+  const REFUSED_FETCH_RECORDS_PER_RUN = 50;
+
+  /**
+   * Record a fetch that was refused because the run holds no grant under the key it sent. A company secret with that
+   * key gets the access event and the activity that a fetch which fails later gets. Other text is never written,
+   * because it can be a pasted secret value. Call this only for a run that listAgentSecretAccess has verified.
+   */
+  async function recordRefusedAgentSecretFetch(
+    companyId: string,
+    key: string,
+    context: Omit<AgentSecretReadContext, "configPath" | "bindingId" | "registerForRedaction">,
+  ): Promise<void> {
+    // Postgres takes no NUL byte in a text, so no stored key has one.
+    const secret = key.includes("\0") ? null : await getByKey(companyId, key);
+    const run = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.id, context.heartbeatRunId),
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, context.agentId),
+      ))
+      .then((rows) => rows[0] ?? null);
+    const issueId = context.issueId ?? runContextIssueId(run?.contextSnapshot);
+    const errorCode = "not_granted";
+
+    await db.transaction(async (tx) => {
+      // One writer for a run at a time, so that calls at the same moment do not pass the limit together.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`refused-secret-fetch:${context.heartbeatRunId}`}, 0))`);
+      const [{ recorded }] = await tx
+        .select({ recorded: sql<number>`count(*)::int` })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.runId, context.heartbeatRunId),
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.action, "secret.value.read"),
+          sql`${activityLog.details}->>'errorCode' = ${errorCode}`,
+        ));
+      if (recorded >= REFUSED_FETCH_RECORDS_PER_RUN) return;
+
+      if (secret) {
+        const event = buildAccessEventRow({
+          companyId,
+          secretId: secret.id,
+          version: null,
+          provider: secret.provider as SecretProvider,
+          context: {
+            consumerType: "agent_api",
+            consumerId: context.agentId,
+            responsibleUserId: context.responsibleUserId ?? null,
+            actorType: "agent",
+            actorId: context.agentId,
+            actorSource: context.actorSource,
+            issueId,
+            heartbeatRunId: context.heartbeatRunId,
+          },
+          outcome: "failure",
+          errorCode,
+        });
+        await tx.insert(secretAccessEvents).values(event!);
+      }
+      await logActivityAfterCommit(tx as unknown as Db, {
+        companyId,
+        actorType: "agent",
+        actorId: context.agentId,
+        action: "secret.value.read",
+        entityType: secret ? "secret" : "agent",
+        entityId: secret?.id ?? context.agentId,
+        agentId: context.agentId,
+        runId: context.heartbeatRunId,
+        issueId,
+        details: { outcome: "failure", errorCode },
+      });
+    });
+  }
+
   async function resolveSecretValueForAgentAccess(
     companyId: string,
     secretId: string,
@@ -2651,14 +2742,7 @@ function createSecretService(db: Db | DbTransaction) {
       };
     }
 
-    const runContext = asRecord(run.contextSnapshot) ?? {};
-    const effectiveIssueId = context.issueId ?? (
-      typeof runContext.issueId === "string"
-        ? runContext.issueId
-        : typeof (asRecord(runContext.paperclipIssue) ?? {}).id === "string"
-          ? String((asRecord(runContext.paperclipIssue) ?? {}).id)
-          : null
-    );
+    const effectiveIssueId = context.issueId ?? runContextIssueId(run.contextSnapshot);
     bindingContext.issueId = effectiveIssueId;
 
     const accessContext: SecretConsumerContext = {
@@ -6638,6 +6722,7 @@ function createSecretService(db: Db | DbTransaction) {
     resolveSecretVersionIdentities,
     resolveSecretValueForAgentAccess,
     listAgentSecretAccess,
+    recordRefusedAgentSecretFetch,
     resolveSecretValueForEphemeralAccess,
     resolveSecretValueForReadOnlyEnvironmentInspection,
     resolveSecretValueForSandboxCleanup,

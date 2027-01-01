@@ -1033,7 +1033,7 @@ export async function createApp(
     loadSavedWorkspace: createSavedWorkspaceLoader(db, opts.storageService),
     openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(db, opts.storageService),
   }) }));
-  apiDispatch.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy }));
+  apiDispatch.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy, followAssignmentPolicy: true }));
   apiDispatch.use(tailscaleConnectionRoutes(db));
   apiDispatch.use(workloadIdentityRoutes(db));
   apiDispatch.use(agentSetupProgressBoardRoutes(db));
@@ -1067,7 +1067,7 @@ export async function createApp(
   apiDispatch.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   apiDispatch.use(voiceSessionRoutes(db, chatChannels.voice));
   apiDispatch.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
-  apiDispatch.use(secretRoutes(db, { heartbeat: connectionIntentHeartbeat }));
+  apiDispatch.use(secretRoutes(db, { heartbeat: connectionIntentHeartbeat, recordRefusedFetches: true }));
   apiDispatch.use(managedAgentProfileRoutes(db));
   apiDispatch.use(remoteAgentProfileRoutes(db));
   apiDispatch.use(

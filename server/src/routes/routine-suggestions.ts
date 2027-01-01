@@ -1,8 +1,6 @@
 import { Router, type Request } from "express";
-import { and, eq } from "drizzle-orm";
-import { issueThreadInteractions, type Db } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import {
-  isUuidLike,
   acceptRoutineSuggestionSchema,
   createRoutineFromTaskSchema,
   createRoutineSuggestionSchema,
@@ -21,6 +19,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { assertBoard, getActorInfo } from "./authz.js";
 import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 import { getReadableIssue } from "./readable-issue.js";
+import { assertRoutineAssignmentPolicy, offeredRoutine } from "./routine-assignment-policy.js";
 
 const ISSUE_NOT_FOUND = "Issue not found";
 
@@ -83,15 +82,6 @@ export function routineSuggestionRoutes(
     if (!allowed) throw forbidden("Missing permission: tasks:assign");
   }
 
-  /** The agent an offered routine would assign its runs to. */
-  async function offeredRoutineAgentId(issueId: string, interactionId: string): Promise<string | null> {
-    if (!isUuidLike(interactionId)) return null;
-    const payload = await db.select({ payload: issueThreadInteractions.payload }).from(issueThreadInteractions)
-      .where(and(eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.issueId, issueId)))
-      .then((rows) => rows[0]?.payload as { assigneeAgentId?: unknown } | null | undefined);
-    return typeof payload?.assigneeAgentId === "string" ? payload.assigneeAgentId : null;
-  }
-
   function boardUserId(req: Request) {
     return req.actor.type === "board" ? req.actor.userId ?? "board" : "board";
   }
@@ -124,8 +114,9 @@ export function routineSuggestionRoutes(
       if (!issue) return;
       assertBoard(req);
       await assertBoardCanAssignTasks(req, issue.companyId);
-      await assertMayControlPrimaryAgent(db, req, { companyId: issue.companyId,
-        agentId: await offeredRoutineAgentId(issue.id, req.params.interactionId as string) }, "tasks:assign");
+      const offered = await offeredRoutine(db, issue, req.params.interactionId as string);
+      await assertMayControlPrimaryAgent(db, req, { companyId: issue.companyId, agentId: offered.agentId }, "tasks:assign");
+      await assertRoutineAssignmentPolicy(access, req, { companyId: issue.companyId, ...offered });
       const accepted = await svc.accept(issue, req.params.interactionId as string, req.body, {
         userId: boardUserId(req),
         runId: req.actor.runId ?? null,
@@ -180,6 +171,8 @@ export function routineSuggestionRoutes(
     assertBoard(req);
     await assertBoardCanAssignTasks(req, issue.companyId);
     await assertMayControlPrimaryAgent(db, req, { companyId: issue.companyId, agentId: req.body.assigneeAgentId }, "tasks:assign");
+    await assertRoutineAssignmentPolicy(access, req,
+      { companyId: issue.companyId, agentId: req.body.assigneeAgentId, projectId: issue.projectId });
     const created = await svc.createFromTask(issue, req.body, {
       userId: boardUserId(req),
       runId: req.actor.runId ?? null,
