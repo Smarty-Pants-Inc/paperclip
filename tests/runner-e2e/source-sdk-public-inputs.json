@@ -591,7 +591,7 @@
     "packages/shared/src/portability-hash.ts": "4465c125a08bef6cd78ac4fdff7062989a2d8a25",
     "packages/shared/src/portability-zip.test.ts": "504df61fefd8531443b9fa72d5571e16ef253e80",
     "packages/shared/src/portability-zip.ts": "6cd958dfb3cfe5b007ed21c3f2e7e4e1761704ba",
-    "packages/shared/src/previous-turn-words.ts": "694630b1b028564b4a6a1f595fab24efc29ffe90",
+    "packages/shared/src/previous-turn-words.ts": "e6d84d2b4b47c47dab93677333f57689cede4909",
     "packages/shared/src/primary-agent-listing.ts": "2fedf1bead9282f3faaf516844ca34ca9948440d",
     "packages/shared/src/primary-agent.ts": "26a25e567e051176cd90a2a8d3a5b6972701071f",
     "packages/shared/src/project-mentions.test.ts": "2e93b5f7d1cfec09593f006eea1ef70586669487",
