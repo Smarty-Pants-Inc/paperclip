@@ -302,6 +302,8 @@ Policies run after profile selection. A profile decides *can this agent see the 
 | `rate_limit` | Apply a sliding-window counter. Match → consume; over limit → `rate_limited`. |
 | `trust_rule` | Approval-derived allow rule scoped to specific argument shapes. See [Approval flow and trust rules](#approval-flow-and-trust-rules). |
 
+A `block` policy stops tools. `git` and `gh` in the agent's shell get their GitHub key by another way, so they keep it. To keep the key away as well, set `"config": {"shellGitHub": "refuse"}` on a `block` policy that names an agent, project, routine or task. The agent can still read the private files that the server already has in a clone, and an agent that may change tool policies or create agents can get around the mark. See [Managed GitHub operations](execution-github-identity.md#managed-github-operations).
+
 Order of evaluation:
 1. Catalog status: `quarantined`/`disabled` → immediate deny.
 2. Profile: not in effective set → `deny`.

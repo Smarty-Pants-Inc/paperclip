@@ -32,6 +32,7 @@ import {
   type UncertainProposalReceiptPayload,
 } from "./propose-pull-request-tool.js";
 import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
+import { SHELL_GITHUB_REFUSED } from "../tool-access/shell-github-mark.fork.js";
 import {
   RUN_PAPERCLIP_SCRIPT,
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
@@ -2302,7 +2303,8 @@ export class PaperclipRunnerToolAuthority {
       projectAuthorized: true,
     });
     if (credential.status !== "available") {
-      throw unprocessable("GitHub credentials are currently unavailable to reconcile the uncertain pull request proposal.");
+      throw unprocessable("GitHub credentials are currently unavailable to reconcile the uncertain pull request proposal." +
+        (credential.reason === SHELL_GITHUB_REFUSED ? ` ${SHELL_GITHUB_REFUSED}.` : ""));
     }
     const reconciler = this.binding.reconcileDraftPullRequest ?? findExistingLowTrustDraftPullRequest;
     const existing = await reconciler({

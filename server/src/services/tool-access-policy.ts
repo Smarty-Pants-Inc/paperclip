@@ -66,6 +66,7 @@ import {
   type CompiledPolicySelector,
   type PolicySelectorIndex,
 } from "./tool-access/policy-selector-index.js";
+import { carriesShellGitHubMark } from "./tool-access/shell-github-mark.fork.js";
 import {
   readConnectionAccessBoundaries,
   type ConnectionAccessBoundary,
@@ -1569,9 +1570,11 @@ function assertSupportedGenericPolicyShape(
   policyType: string,
   conditions: Record<string, unknown> | null | undefined,
   config: Record<string, unknown> | null | undefined,
+  selectors: Record<string, unknown>,
 ) {
   assertGenericPolicyType(policyType);
   assertSupportedPolicyConditions(conditions);
+  if (carriesShellGitHubMark({ policyType, selectors, conditions, config })) return;
   if (policyType !== "rate_limit" && hasConfig(config)) {
     throw unprocessable(`Tool policy type '${policyType}' does not support config`);
   }
@@ -1585,8 +1588,8 @@ function assertSupportedGenericPolicyShape(
   }
 }
 
-async function getGenericPolicyRow(db: Pick<Db, "select">, companyId: string, policyId: string) {
-  const [policy] = await db
+async function getGenericPolicyRow(db: Pick<Db, "select">, companyId: string, policyId: string, options: { lock?: boolean } = {}) {
+  const query = db
     .select()
     .from(toolPolicies)
     .where(and(
@@ -1595,6 +1598,7 @@ async function getGenericPolicyRow(db: Pick<Db, "select">, companyId: string, po
       ne(toolPolicies.policyType, "trust_rule"),
     ))
     .limit(1);
+  const [policy] = await (options.lock ? query.for("update") : query);
   if (!policy) throw notFound("Tool policy not found");
   return policy;
 }
@@ -1771,7 +1775,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     managementContext?: ConnectionManagementContext;
   }) {
     const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
-    assertSupportedGenericPolicyShape(existing.policyType, existing.conditions ?? null, existing.config ?? null);
+    assertSupportedGenericPolicyShape(existing.policyType, existing.conditions ?? null, existing.config ?? null, existing.selectors ?? {});
     const rows = await db
       .select({ name: toolPolicies.name })
       .from(toolPolicies)
@@ -1813,7 +1817,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     actor?: { agentId?: string | null; userId?: string | null },
     managementContext?: ConnectionManagementContext,
   ) {
-    assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null);
+    assertSupportedGenericPolicyShape(body.policyType, body.conditions ?? null, body.config ?? null, body.selectors ?? {});
     await managementContext?.reauthorize();
     const now = new Date();
     const [policy] = await db
@@ -1843,29 +1847,36 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     body: UpdateToolPolicy;
     managementContext?: ConnectionManagementContext;
   }) {
-    const existing = await getGenericPolicyRow(db, input.companyId, input.policyId);
-    const nextPolicyType = input.body.policyType ?? existing.policyType;
-    const nextConditions = input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null;
-    const nextConfig = input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null;
-    assertSupportedGenericPolicyShape(nextPolicyType, nextConditions, nextConfig);
+    const check = (existing: Awaited<ReturnType<typeof getGenericPolicyRow>>) => assertSupportedGenericPolicyShape(
+      input.body.policyType ?? existing.policyType,
+      input.body.conditions !== undefined ? input.body.conditions ?? null : existing.conditions ?? null,
+      input.body.config !== undefined ? input.body.config ?? null : existing.config ?? null,
+      input.body.selectors !== undefined ? input.body.selectors ?? {} : existing.selectors ?? {},
+    );
+    check(await getGenericPolicyRow(db, input.companyId, input.policyId));
     await input.managementContext?.reauthorize();
-    const now = new Date();
-    const [policy] = await db
-      .update(toolPolicies)
-      .set({
-        ...(input.body.name !== undefined ? { name: input.body.name } : {}),
-        ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
-        ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
-        ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
-        ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
-        ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
-        ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
-        ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
-        updatedAt: now,
-      })
-      .where(eq(toolPolicies.id, existing.id))
-      .returning();
-    return policy;
+    return db.transaction(async (tx) => {
+      // Fork. The check is about the whole policy, and a request may bring only a part of it. Two requests at the same time could
+      // each pass and together leave what neither may save. So the row is locked, and checked once more as it is now.
+      const existing = await getGenericPolicyRow(tx, input.companyId, input.policyId, { lock: true });
+      check(existing);
+      const [policy] = await tx
+        .update(toolPolicies)
+        .set({
+          ...(input.body.name !== undefined ? { name: input.body.name } : {}),
+          ...(input.body.description !== undefined ? { description: input.body.description ?? null } : {}),
+          ...(input.body.policyType !== undefined ? { policyType: input.body.policyType } : {}),
+          ...(input.body.priority !== undefined ? { priority: input.body.priority } : {}),
+          ...(input.body.enabled !== undefined ? { enabled: input.body.enabled } : {}),
+          ...(input.body.selectors !== undefined ? { selectors: input.body.selectors ?? {} } : {}),
+          ...(input.body.conditions !== undefined ? { conditions: input.body.conditions ?? null } : {}),
+          ...(input.body.config !== undefined ? { config: input.body.config ?? null } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(toolPolicies.id, existing.id))
+        .returning();
+      return policy;
+    });
   }
 
   async function deletePolicy(input: { companyId: string; policyId: string; managementContext?: ConnectionManagementContext }) {

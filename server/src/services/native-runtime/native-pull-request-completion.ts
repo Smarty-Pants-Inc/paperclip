@@ -4,6 +4,7 @@ import { isConversation } from "../agent-conversations.js";
 import { createPullRequestMergeStateResolver, extractGitHubPullRequestReferences } from "../github-pull-request-merge.js";
 import { GIT_CREDENTIAL_TOKEN_ENV_KEY, resolveGitHubApiCredential, type GitHubApiCredential } from "../git-credentials.js";
 import { resolveGitHubCompletionCredentials } from "../github-operation-credentials.js";
+import { SHELL_GITHUB_REFUSED } from "../tool-access/shell-github-mark.fork.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
@@ -229,8 +230,9 @@ export function nativePullRequestCompletionKey(reference: { owner: string; repo:
   return `${reference.owner.toLowerCase()}/${reference.repo.toLowerCase()}#${reference.number}`;
 }
 
-async function resolveCompletionCredential(db: Db, binding: Binding, repository: string): Promise<GitHubApiCredential | null> {
+async function resolveCompletionCredential(db: Db, binding: Binding, repository: string, onPolicyRefusal: () => void): Promise<GitHubApiCredential | null> {
   const credential = await resolveGitHubCompletionCredentials(db, { ...binding, repository });
+  if ("reason" in credential && credential.reason === SHELL_GITHUB_REFUSED) onPolicyRefusal();
   if (credential.status !== "absent") {
     const token = credential.env[GIT_CREDENTIAL_TOKEN_ENV_KEY]?.trim();
     if (credential.status !== "available" || !token) {
@@ -256,17 +258,24 @@ export async function verifyNativePullRequestCompletion(db: Db, binding: Binding
   if (references.length === 0) return new Set();
   const credentials = new Map<string, Promise<GitHubApiCredential | null>>();
   const signal = AbortSignal.timeout(10_000);
+  let refusedByPolicy = false;
   const states = await Promise.all(references.map(async reference => {
     const repository = `${reference.owner}/${reference.repo}`.toLowerCase();
     const resolve = createPullRequestMergeStateResolver(db, {
       credentialProvider: () => {
-        if (!credentials.has(repository)) credentials.set(repository, resolveCompletionCredential(db, binding, repository));
+        if (!credentials.has(repository)) credentials.set(repository, resolveCompletionCredential(db, binding, repository, () => { refusedByPolicy = true; }));
         return credentials.get(repository)!;
       },
     });
     try { return await resolve(binding.companyId, reference, signal); } catch { return "unknown"; }
   }));
   const pending = references.filter((_, index) => states[index] !== "merged");
+  // Waiting for the merge would not help here: the server never gets to see it.
+  if (pending.length && refusedByPolicy) throw new NativePullRequestCompletionError(
+    `${SHELL_GITHUB_REFUSED}, so the server cannot check whether the task's pull request deliverables are merged: ` +
+    `${pending.map(nativePullRequestCompletionKey).join(", ")}. Waiting does not change that. Report a concrete blocker: a person has to ` +
+    "finish the task, or change the policy.",
+  );
   if (pending.length) throw new NativePullRequestCompletionError(
     `Task pull request deliverables have not been verified as merged: ${pending.map(nativePullRequestCompletionKey).join(", ")}. ` +
     "Keep the task active through CI, review, and merge. Fix actionable failures within your authority. Use the existing task monitor for an external wait, or report a concrete blocker. An open, draft, closed-unmerged, or unavailable PR cannot complete the task. Do not request a generic completion approval.",

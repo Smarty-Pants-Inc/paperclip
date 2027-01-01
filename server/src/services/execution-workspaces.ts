@@ -126,7 +126,9 @@ import {
 } from "./github-pull-request-merge.js";
 import { createGitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResolver, type GitHubWorkspaceDeliveryResult } from "./github-workspace-delivery.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
+import { createTaskFolderGitAuthProvider } from "./git-credentials.js";
+import { SHELL_GITHUB_REFUSED_FOR_TASK, shellGitHubRefusedForTask, type ShellGitHubTask } from "./tool-access/shell-github-mark.fork.js";
+import { withoutProjectGitKey } from "./plugin-workspace-replay-context.js";
 import { readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 import { isRuntimeOwnedGitBranch } from "./execution-workspace-branch-ownership.js";
@@ -4821,8 +4823,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       issue: { id: string; companyId: string; projectId: string | null };
       actor: { agentId: string | null; actorType: string };
       authorizationActor: AuthorizationActor;
-    }): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
+    } & Pick<ShellGitHubTask, "startingRunId" | "nextAgentId" | "nextProjectId">): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
       const { issue, actor } = input;
+      const gitHubTask: ShellGitHubTask = { companyId: issue.companyId, issueId: issue.id,
+        startingRunId: input.startingRunId, nextAgentId: input.nextAgentId, nextProjectId: input.nextProjectId };
+      let gitHubRefused = false;
+      const failure = (message: string, cause?: unknown) => gitHubRefused
+        // Without the cause, because a run that ends for want of a GitHub connection asks a person for one, and it would not help here.
+        ? { message: `${message.replace(/\.?$/, ".")} ${SHELL_GITHUB_REFUSED_FOR_TASK}` } : { message, cause };
       const [boundSnapshot] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
         eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
         eq(issues.executionWorkspaceId, input.workspaceId),
@@ -4875,7 +4883,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata);
           if (!isClosedExecutionWorkspaceStatus(row.status)) return { ok: true, reopened: false, workspace: toExecutionWorkspace(row), generation };
           try {
-            const restored = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            gitHubRefused = await shellGitHubRefusedForTask(db, gitHubTask);
+            const restored = await withoutProjectGitKey(gitHubRefused, () => restorePluginWorkspace(db, opts.pluginWorkerManager, row));
             if (restored.kind === "detached") {
               return await tx.transaction(async (commitTx) => {
                 const [boundTask] = await commitTx.select({
@@ -4928,7 +4937,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: row.id,
               issueId: issue.id, companyId: issue.companyId, error: error instanceof Error ? error.message : String(error) },
               "plugin execution workspace reopen failed");
-            return { ok: false, code: "rebuild_failed", message: "Workspace storage restoration is incomplete; retry reopening" };
+            return { ok: false, code: "rebuild_failed", ...failure("Workspace storage restoration is incomplete; retry reopening") };
           }
         });
       }
@@ -4943,13 +4952,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const diagnostic = workspaceReopenDiagnostic(step, error);
         logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: snapshot.id,
           issueId: issue.id, companyId: issue.companyId, ...diagnostic }, "execution workspace reopen rebuild failed");
-        return { ok: false, code: "rebuild_failed", diagnostic, cause: error,
-          message: restoration ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+        return { ok: false, code: "rebuild_failed", diagnostic,
+          ...failure(restoration ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace", error) };
       };
       try { recipe = readGitCacheRestoration(snapshot); }
       catch (error) { return rebuildFailed("recipe", error, true); }
       const freshStart = recipe !== null && isClosedExecutionWorkspaceStatus(snapshot.status) && gitRestorePointExpired(recipe);
-      const gitAuth = createIssueGitRemoteAuthProvider(db, snapshot.companyId, issue.id);
+      const gitAuth = createTaskFolderGitAuthProvider(db, gitHubTask, () => { gitHubRefused = true; });
       const [
         { ensurePersistedExecutionWorkspaceAvailable },
         { workspaceOperationService },
@@ -5011,7 +5020,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                 });
               };
             },
-            resolveGitAuth: createIssueGitRemoteAuthProvider(db, snapshot.companyId, issue.id),
+            resolveGitAuth: gitAuth,
           });
           resolvedBaseCwd = managedWorkspace.cwd;
         } catch (error) {
@@ -5308,8 +5317,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               ...rebuildDiagnostic,
             },
           });
-          return { ok: false, code: "rebuild_failed", cause: rebuildCause, ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
-            message: recipe ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+          return { ok: false, code: "rebuild_failed", ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
+            ...failure(recipe ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace", rebuildCause) };
         }
 
         // The rebuild succeeded. Publish the row as active in one write, and clear

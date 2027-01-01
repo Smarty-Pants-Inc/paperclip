@@ -14,6 +14,17 @@ export function withPluginWorkspaceReplay<T>(scope: WorkspaceReplay, work: () =>
   return replayContext.run(scope, work);
 }
 
+/** Fork. A marked block policy fits the task of the folder, so the person who authorized the project gives no GitHub key for it either. */
+const projectGitKeyRefused = new AsyncLocalStorage<true>();
+
+export function withoutProjectGitKey<T>(refused: boolean, work: () => T): T {
+  return refused ? projectGitKeyRefused.run(true, work) : work();
+}
+
+export function isProjectGitKeyRefused(): boolean {
+  return projectGitKeyRefused.getStore() === true;
+}
+
 export function isPluginWorkspaceReplay(scope: WorkspaceReplay): boolean {
   const replay = replayContext.getStore();
   return !!replay && replay.pluginId === scope.pluginId && replay.companyId === scope.companyId &&

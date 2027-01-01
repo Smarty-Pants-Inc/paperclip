@@ -86,6 +86,81 @@ Read-only access must use separately authorized tools that enforce that boundary
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
 
+A `block` tool policy with `"config": {"shellGitHub": "refuse"}` keeps GitHub
+credentials away from every run it fits: from `git` and `gh` in the shell, from
+the preparation of the run's work folder, from a proposed pull request, and from
+the check of a merged pull request at completion. Such a run also cannot import a
+skill from GitHub, not even from a public repository. The credential status is
+`unavailable`, and there is no fallback to another identity or to a company
+token. A `block` policy without the mark does not change credentials.
+
+A marked agent cannot finish a task that declares a pull request as its result,
+because the server has no credential to see whether it is merged. The error names
+the policy. A person has to finish that task, or change the policy.
+
+The mark also counts when the server prepares a closed work folder again. If a
+marked policy fits the task with the agent and project it has, with those that the
+same request gives it, or the run that starts, the server fetches without any key,
+whoever opens the task again. It goes on with
+what its own clone has. If a commit that was saved for the task is missing there,
+the folder is not prepared, and the error names the policy.
+
+The mark keeps credentials away, not the files that the server already has. A
+marked agent cannot start in a project whose private repository the server has
+not cloned yet: the run fails, and its task becomes `blocked`. Once there is a
+clone, the agent starts and can read the private files in it, also those that the
+runs of other agents fetch later.
+
+A marked policy names an agent, a project, a routine or a task, and it fits the
+runs that match all of these it names. Its other selectors, such as a connection
+or a tool name, only choose which tools are blocked. Its priority does not matter,
+and no `allow` policy overrides the mark. The mark is refused on every other
+policy type, together with conditions, and with a selector that would close the
+shell for others or for nobody: an unknown name, an empty or wrong value, an id
+that is not in lower case, a singular and a plural of the same selector, or an
+actor type other than `agent`. A project or a task that does not exist can be
+named, and fits no run.
+
+To keep one agent away from GitHub, name the agent, and remove its
+`tools:manage_profiles` grant and its right to create agents. A standard agent has
+both by default. With the grant it can change tool policies: take off the mark that
+names it, or set one that closes the shell of others (see [Connection
+administration](agent-permission-defaults.md#connection-administration-2026-10-13)).
+An agent that it creates is not named by the mark and has that grant itself.
+
+A mark for a project, a routine or a task holds only for its runs. An agent that
+may create or move tasks can work in another one:
+
+- What a run started with counts for the whole run: its task, that task's routine
+  and the project the task was in, also when the task moves or is deleted.
+- The project the task is in now counts as well, but only while it is there. If a
+  wake joins the run there, that project counts until the next wake.
+- A mark that fits only a second task, which the agent takes up in the same run,
+  may not reach that run.
+- A run that starts without a task is reached only by a mark that names the agent.
+  A task that it checks out later may not count.
+- A later run of a moved task counts for the new project only.
+- After a task is deleted, nothing says any more which routine it came from. Until
+  its run ends, every marked policy that names a routine then fits that run, if its
+  other selectors do, also a run that never came from a routine. To avoid that, name
+  the routine's agent in the policy as well.
+
+The policy is read for each request: setting the mark, taking it off, or
+switching the policy off counts from the next request on. A command that already
+runs keeps the credential it has. The mark does not reach:
+
+- an execution that uses its host's own GitHub login. That is decided for each
+  agent: it is one for which no managed connection is installed, also when others
+  in the company have one (see [Legacy hosts and
+  networking](#legacy-hosts-and-networking));
+- a GitHub token that somebody has bound to the agent's own environment;
+- the preview of a GitHub link that a signed-in person sees, which uses that
+  person's own connection;
+- the server's own upkeep, which has no run. Before it removes a folder, it compares
+  the commits with GitHub in a temporary place. When an operator moves saved folders
+  to remote storage, it can clone a repository again for that. Upkeep that fetches
+  into the repositories of a folder in use does ask the mark.
+
 Native task completion verifies PR merges with the run's current accepted GitHub
 identity, using the same live grant and trust checks as managed commands. A
 revoked or unavailable managed connection cannot fall back to another identity.
