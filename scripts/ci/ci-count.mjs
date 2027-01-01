@@ -100,6 +100,7 @@ export function readFailures(log, dirs = {}) {
   let root = '';
   let suites = false;
   const heading = /^\s*FAIL\s|^\s+\d+\) \[|^✖ /;
+  const stackLine = /^\s*(?:❯|at)\s+/;
   const errorsAfter = (index, browser) => {
     const errors = [];
     let open = null;
@@ -120,7 +121,9 @@ export function readFailures(log, dirs = {}) {
       const starts = browser
         ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line))
         : errors.length
-          ? !collecting && /^\s*\w*Error(?: \[\w+\])?:/.test(line)
+          // An Error with no message prints only its name, then the stack.
+          ? !collecting && (/^\s*\w*Error(?: \[\w+\])?:/.test(line)
+              || (/^\s*\w*Error\s*$/.test(line) && stackLine.test(lines[next + 1])))
           : next < index + 30 && ERROR_LINE.test(line);
       if (starts) {
         const raw = line.trim();
@@ -142,7 +145,7 @@ export function readFailures(log, dirs = {}) {
         inCause = true;
         collecting = true;
       }
-      const stack = /^\s*(?:❯|at)\s+/.test(line);
+      const stack = stackLine.test(line);
       const frame = /^\s*>?\s*(\d+)\s*\|\s*(.*)$/.exec(line);
       if (stack || frame || /^\s*\|\s*\^/.test(line)) collecting = false;
       if (open && /^\s*Test Files\s+\d+ failed/.test(line)) collecting = false;

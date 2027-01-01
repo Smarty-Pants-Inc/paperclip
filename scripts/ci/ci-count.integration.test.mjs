@@ -112,7 +112,10 @@ AssertionError: expected [ Array(1) ] to deeply equal []
   const extra = 'Error: second independent failure after code frame';
   const original = report + divider;
   const changed = report + extra + '\n' + divider;
-  compare(original, changed);
+  const bare = new Error().stack;
+  compare(original, changed, report + bare + divider);
+  assert.equal(readFailures(report + bare + divider)[0].errors[1].error, 'Error');
+  assert.equal(readFailures(original + bare)[0].errors.length, 1);
   const [first, second] = readFailures(changed)[0].errors;
   assert.deepEqual(first, readFailures(original)[0].errors[0]);
   assert.deepEqual(second, { error: extra, at: '' });
