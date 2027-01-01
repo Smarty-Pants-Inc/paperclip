@@ -4,7 +4,7 @@ import { defineConfig } from "@playwright/test";
 
 // Fork journey: after Stop on a reply, the next message can be sent and that reply can be stopped too.
 // The journey starts and stops its own authenticated server with real runnerd and a scripted Codex provider, and serves
-// the prebuilt UI. No CI job runs it. Before running it, and again after every change to the UI:
+// the prebuilt UI. The native e2e job runs it (tests/e2e/native-configs.json). Before running it, and again after every change to the UI:
 //   node scripts/agent-preflight.mjs && pnpm --filter @paperclipai/server prepare:ui-dist
 // Run: PAPERCLIP_RUNNER_BINARY=<paperclip-runnerd> pnpm exec playwright test --config tests/e2e/playwright-stop-then-send.config.ts
 // PAPERCLIP_E2E_CHROMIUM or PAPERCLIP_PLAYWRIGHT_CHANNEL picks the browser.
