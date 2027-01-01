@@ -28,6 +28,7 @@ vi.mock("../context/DialogContext", () => ({
 }));
 
 vi.mock("../context/CompanyContext", () => ({
+  useOptionalCompany: () => null,
   useCompany: () => ({
     companies: [{ id: "company-1", name: "Ops", status: "active" }],
     selectedCompanyId: "company-1",

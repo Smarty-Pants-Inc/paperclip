@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/tooltip";
 import { ListFilter, Layers, ChevronDown, ChevronRight, User, Settings } from "lucide-react";
 import { timeAgo } from "../lib/timeAgo";
+import { useStoppedWithEverybody } from "@/lib/agent-holds";
 
 /* ------------------------------------------------------------------ */
 /*  Event Tier Classification                                          */
@@ -594,6 +595,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
   /*  Empty state                                                      */
   /* ---------------------------------------------------------------- */
 
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const emptyMessage = useMemo(() => {
     if (!agents) return null;
     if (agents.length === 0) {
@@ -605,7 +607,9 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     const allPaused = agents.every((a) => a.status === "paused");
     if (allPaused) {
       return {
-        text: "All agents are paused. Resume agents from the sidebar to see activity.",
+        text: agents.some(stoppedWithEverybody)
+          ? "All agents are paused."
+          : "All agents are paused. Resume agents from the sidebar to see activity.",
         showPulse: false,
       };
     }
@@ -613,7 +617,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
       text: "Your agents are running — activity will appear here shortly.",
       showPulse: true,
     };
-  }, [agents]);
+  }, [agents, stoppedWithEverybody]);
 
   const isEmpty = visibleItems.length === 0;
 

@@ -43,6 +43,7 @@ import { Button } from "@/components/ui/button";
 import { InlineBanner } from "../components/InlineBanner";
 import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
+import { useStoppedWithEverybody } from "@/lib/agent-holds";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
@@ -172,6 +173,7 @@ export function Dashboard() {
 }
 
 function DashboardContent() {
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const designSandbox = useDesignSandbox();
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();
@@ -553,6 +555,7 @@ function DashboardContent() {
     !agentsRefreshing &&
     agents.every((agent) => agent.status === "terminated" || agent.pauseReason === "setup");
   const pausedBanner = derivePausedAgentBanner(agents);
+  const everybodyStopped = Boolean(agents?.some(stoppedWithEverybody));
   const pausedImportedCount =
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
@@ -563,7 +566,7 @@ function DashboardContent() {
           tone="warning"
           icon={PauseCircle}
           title={`${pausedImportedCount} imported agent${pausedImportedCount === 1 ? " is" : "s are"} paused and will not run.`}
-          actions={
+          actions={everybodyStopped ? undefined : (
             <Button
               size="sm"
               onClick={() => resumeImportedAgents.mutate()}
@@ -572,9 +575,10 @@ function DashboardContent() {
             >
               {resumeImportedAgents.isPending ? "Resuming…" : "Resume all"}
             </Button>
-          }
+          )}
         >
-          Agents from an organization import arrive paused as a safety default. Resume them so assigned tasks can start.
+          Agents from an organization import arrive paused as a safety default.
+          {everybodyStopped ? null : " Resume them so assigned tasks can start."}
         </InlineBanner>
       ) : pausedBanner?.kind === "all-paused" ? (
         <InlineBanner
@@ -587,7 +591,7 @@ function DashboardContent() {
             </Button>
           }
         >
-          Resume at least one agent to let assigned tasks start.
+          {everybodyStopped ? null : "Resume at least one agent to let assigned tasks start."}
         </InlineBanner>
       ) : null}
 

@@ -25,6 +25,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { queryKeys } from "@/lib/queryKeys";
+import { useStoppedWithEverybody } from "@/lib/agent-holds";
 import { cn, formatDateTime, relativeTime } from "@/lib/utils";
 
 const SUMMARIZER_KEY = "summarizer";
@@ -151,6 +152,7 @@ export function SummarySlotCard({
     ? { companyId, scopeKind, scopeId, slotKey }
     : null;
 
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const experimentalQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
@@ -337,7 +339,7 @@ export function SummarySlotCard({
         <InlineBanner
           tone="warning"
           title="Summarizer is paused"
-          actions={
+          actions={stoppedWithEverybody(summarizerState.agent) ? undefined : (
             <Button
               type="button"
               size="sm"
@@ -346,7 +348,7 @@ export function SummarySlotCard({
             >
               {resumeSummarizer.isPending ? "Resuming..." : "Resume agent"}
             </Button>
-          }
+          )}
         >
           Existing summaries remain readable, but new summaries will not be generated until the agent resumes.
         </InlineBanner>

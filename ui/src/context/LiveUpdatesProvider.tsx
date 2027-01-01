@@ -3129,6 +3129,11 @@ function invalidateActivityQueries(
     return;
   }
 
+  // A budget can stop or start the whole company.
+  if (entityType === "budget_incident" || entityType === "budget_policy") {
+    queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+  }
+
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }

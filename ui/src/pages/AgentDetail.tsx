@@ -85,6 +85,7 @@ import {
 import { assetsApi } from "../api/assets";
 import { IssueStatusBadge, StatusBadge } from "../components/StatusBadge";
 import { AgentPausePill, AgentLifecycleStatus, keyCreationBlockReasonFor, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
+import { pausedOnItsOwn, useStoppedWithEverybody } from "../lib/agent-holds";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { CopyText } from "../components/CopyText";
 import { IssueRow } from "../components/IssueRow";
@@ -421,6 +422,7 @@ export function AgentDetail() {
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
   const { pushToast } = useToastActions();
   const { closePanel } = usePanel();
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -1033,6 +1035,7 @@ export function AgentDetail() {
   const characterState = sleeping ? "sleepy" : characterStateForAgent(currentAgent.status);
   const showPausePill = (previewPause || !currentAgent.lifecycleError)
     && (pauseState === "pausing" || pauseState === "paused" || pauseState === "resuming");
+  const keptPaused = stoppedWithEverybody(currentAgent) && pausedOnItsOwn(currentAgent);
 
   return (
     <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`, showConfigActionBar && "agent-settings-with-save-bar")}>
@@ -1123,7 +1126,8 @@ export function AgentDetail() {
             )}
             <PrimaryAgentCrownButton agent={agent} />
             <AssignPrimaryAgentControl agent={agent} enabled={agentRouteCanonical} />
-            <AgentPausePill state={showPausePill ? pauseState : undefined} />
+            <AgentPausePill state={!showPausePill ? undefined : keptPaused ? "paused" : pauseState}
+              pausedLabel={keptPaused ? "Stays paused" : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
             <Link

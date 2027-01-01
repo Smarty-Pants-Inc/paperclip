@@ -3,6 +3,7 @@ import { PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentUrl } from "@/lib/utils";
 import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { pausedOnItsOwn, useStoppedWithEverybody } from "@/lib/agent-holds";
 import { InlineBanner } from "./InlineBanner";
 import { Button } from "@/components/ui/button";
 
@@ -21,6 +22,7 @@ export function IssueAssigneePausedNotice({
   onResume?: () => Promise<void> | void;
   resuming?: boolean;
 }) {
+  const stoppedWithEverybody = useStoppedWithEverybody();
   if (!agent || agent.status !== "paused" || isTerminalIssueDisposition(issueStatus)) return null;
 
   if (agentDisplayStatus(agent) === "verifying") {
@@ -68,6 +70,28 @@ export function IssueAssigneePausedNotice({
   }
 
   const isBudgetPause = agent.pauseReason === "budget";
+
+  // No button while everybody is stopped; a budget pause keeps its own words.
+  if (stoppedWithEverybody(agent) && !isBudgetPause) {
+    const stays = pausedOnItsOwn(agent);
+    return (
+      <div data-testid="issue-assignee-paused-notice" className="mb-3">
+        <InlineBanner
+          tone="warning"
+          icon={PauseCircle}
+          compact
+          title={
+            <>
+              <span className="font-medium">{agent.name}</span> {stays ? "stays paused," : "is paused."}
+            </>
+          }
+        >
+          {stays ? "also when the others go on." : "All agents are paused. Your messages are saved."}
+        </InlineBanner>
+      </div>
+    );
+  }
+
   const canResume = Boolean(onResume) && !isBudgetPause && agent.pauseReason !== "company_archived";
 
   const title = isBudgetPause ? (

@@ -49,6 +49,7 @@ vi.mock("@/api/projects", () => ({ projectsApi: { list: api.listProjects } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.listUserDirectory } }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: vi.fn(async () => ({ user: { id: "user-1" } })) } }));
 vi.mock("@/context/CompanyContext", () => ({
+  useOptionalCompany: () => null,
   useCompany: () => ({
     selectedCompanyId: COMPANY_ID,
     companies: [{ id: COMPANY_ID, name: "Acme", issuePrefix: "ACME" }],

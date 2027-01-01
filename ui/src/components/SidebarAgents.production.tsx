@@ -49,6 +49,7 @@ import {
   writeAgentSortMode,
 } from "../lib/agent-order";
 import { BudgetSidebarMarker } from "./BudgetSidebarMarker";
+import { pausedOnItsOwn, useStoppedWithEverybody } from "@/lib/agent-holds";
 import { SidebarNavItem } from "./SidebarNavItem.production";
 import { SidebarSection, type SidebarSectionRadioChoice } from "./SidebarSection";
 import { StarToggle } from "./StarToggle";
@@ -139,6 +140,7 @@ function SidebarAgentItem({
   onToggleStar?: (agent: Agent, starred: boolean) => void;
   starPending?: boolean;
 }) {
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const routeRef = agentRouteRef(agent);
   const href = activeTab ? `${agentUrl(agent)}/${activeTab}` : agentUrl(agent);
   const editHref = `${agentUrl(agent)}/configuration`;
@@ -146,13 +148,19 @@ function SidebarAgentItem({
   const isPaused = agent.status === "paused";
   const isBudgetPaused = isPaused && agent.pauseReason === "budget";
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
-  const pauseResumeLabel = isPaused ? "Resume agent" : "Pause agent";
-  const pauseResumeDisabled = disabled || agent.status === "pending_approval" || isBudgetPaused || (isPaused && hasInvalidOrgChain);
+  // While everybody is stopped no resume is offered: "Keep paused" takes its
+  // place, or it stays there greyed out (paused on its own already, or set up).
+  const everybodyStopped = stoppedWithEverybody(agent);
+  const offersKeepPaused = everybodyStopped && !pausedOnItsOwn(agent) && !isBudgetPaused && agent.pauseReason !== "setup";
+  const showResume = isPaused && !offersKeepPaused;
+  const pauseResumeLabel = offersKeepPaused ? "Keep paused" : showResume ? "Resume agent" : "Pause agent";
+  const pauseResumeDisabled = disabled || agent.status === "pending_approval" || isBudgetPaused
+    || (showResume && (hasInvalidOrgChain || everybodyStopped));
   const pauseResumeDisabledLabel = disabled
     ? "Updating..."
     : isBudgetPaused
       ? "Budget paused"
-      : isPaused && hasInvalidOrgChain
+      : showResume && hasInvalidOrgChain
         ? "Invalid org chain"
       : pauseResumeLabel;
   const showBuiltInLifecycle = builtInStatus === "needs_setup" || builtInStatus === "pending_approval";
@@ -256,12 +264,12 @@ function SidebarAgentItem({
           <DropdownMenuItem
             onClick={() => {
               if (pauseResumeDisabled) return;
-              onPauseResume(agent, isPaused ? "resume" : "pause");
+              onPauseResume(agent, showResume ? "resume" : "pause");
             }}
             disabled={pauseResumeDisabled}
             title={isBudgetPaused ? "Agent was paused by budget limits" : undefined}
           >
-            {isPaused ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
+            {showResume ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
             <span>{pauseResumeDisabledLabel}</span>
           </DropdownMenuItem>
           <DropdownMenuSeparator />

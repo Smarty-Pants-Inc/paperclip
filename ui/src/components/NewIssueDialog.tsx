@@ -310,6 +310,7 @@ export async function addStagedFilesToIssue(input: {
 }
 
 import { Badge } from "@/components/ui/badge";
+import { useStoppedWithEverybody } from "@/lib/agent-holds";
 import { buildAssigneeAdapterOverrides, type IssueModelLane } from "../lib/issue-assignee-overrides";
 
 function loadDraft(owner: string | undefined): IssueDraft | null {
@@ -472,6 +473,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const dialogBodyRef = useRef<HTMLDivElement>(null);
   const tabPending = useRef(false);
   const { companies, selectedCompanyId: effectiveCompanyId } = useCompany();
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { pushToast } = useToastActions();
@@ -1882,7 +1884,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                           {selectedAssigneeAgent.pauseReason === "import"
                             ? " — it arrived paused from an organization import"
                             : ""}
-                          . You can resume it from the task page after creating the task.
+                          .{stoppedWithEverybody(selectedAssigneeAgent) ? null : " You can resume it from the task page after creating the task."}
                         </InlineBanner>
                       </div>
                     ) : null}

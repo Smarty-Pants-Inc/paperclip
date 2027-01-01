@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { ConfigureBuiltInAgentModal } from "@/components/ConfigureBuiltInAgentModal";
 import { builtInAgentsApi, type BuiltInAgentState } from "@/api/builtInAgents";
 import { agentsApi } from "@/api/agents";
+import { useStoppedWithEverybody } from "@/lib/agent-holds";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
 import { agentUrl } from "@/lib/utils";
@@ -35,6 +36,7 @@ export interface BuiltInAgentGateProps {
  */
 export function BuiltInAgentGate({ agentKey, companyId, featureLabel, children }: BuiltInAgentGateProps) {
   const queryClient = useQueryClient();
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const [configureOpen, setConfigureOpen] = useState(false);
 
   const experimentalQuery = useQuery({
@@ -108,13 +110,15 @@ export function BuiltInAgentGate({ agentKey, companyId, featureLabel, children }
               <Button variant="ghost" size="sm" asChild>
                 <Link to={agentUrl(state.agent)}>View agent</Link>
               </Button>
-              <Button
-                size="sm"
-                onClick={() => state.agent && resume.mutate(state.agent.id)}
-                disabled={resume.isPending}
-              >
-                {resume.isPending ? "Resuming…" : "Resume agent"}
-              </Button>
+              {stoppedWithEverybody(state.agent) ? null : (
+                <Button
+                  size="sm"
+                  onClick={() => state.agent && resume.mutate(state.agent.id)}
+                  disabled={resume.isPending}
+                >
+                  {resume.isPending ? "Resuming…" : "Resume agent"}
+                </Button>
+              )}
             </>
           }
         >

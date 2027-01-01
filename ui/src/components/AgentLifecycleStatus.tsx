@@ -115,7 +115,7 @@ export function useAgentLifecycleStatus(agent?: Agent, options?: { initialDataUp
 
 type PauseState = "pausing" | "paused" | "resuming";
 
-export function AgentPausePill({ state }: { state?: PauseState }) {
+export function AgentPausePill({ state, pausedLabel = "Paused" }: { state?: PauseState; pausedLabel?: string }) {
   const shell = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const element = shell.current;
@@ -126,15 +126,15 @@ export function AgentPausePill({ state }: { state?: PauseState }) {
     const observer = new ResizeObserver(measure);
     observer.observe(label);
     return () => observer.disconnect();
-  }, [state]);
+  }, [state, pausedLabel]);
 
   return (
     <span role="status" aria-live="polite" className="relative inline-flex shrink-0 items-center">
-      <span className="sr-only">{state === "paused" ? "Paused" : state && phases[state][0]}</span>
+      <span className="sr-only">{state === "paused" ? pausedLabel : state && phases[state][0]}</span>
       <span ref={shell} aria-hidden="true" data-visible={Boolean(state)}
         className="agent-pause-status relative inline-flex h-6 min-w-6 items-center overflow-hidden rounded-full bg-secondary px-2 text-xs font-medium whitespace-nowrap text-secondary-foreground">
         {(["pausing", "paused", "resuming"] as const).map((phase) => {
-          const label = phase === "paused" ? "Paused" : phases[phase][0];
+          const label = phase === "paused" ? pausedLabel : phases[phase][0];
           const Icon = phase === "paused" ? Pause : Loader2;
           return (
             <span key={phase} data-active={phase === state} className="agent-pause-label absolute inset-y-0 left-2 flex w-max items-center gap-1">

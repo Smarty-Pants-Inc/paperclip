@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AgentStatusBadge } from "./StatusBadge";
 import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { pausedOnItsOwn, useStoppedWithEverybody } from "@/lib/agent-holds";
 import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
@@ -84,9 +85,11 @@ export function PauseResumeButton({
   onPause,
   onResume,
   disabled,
+  pauseLabel = "Pause",
   size = "sm",
 }: {
   isPaused: boolean;
+  pauseLabel?: string;
   onPause: () => void;
   onResume: () => void;
   disabled?: boolean;
@@ -104,7 +107,7 @@ export function PauseResumeButton({
   return (
     <Button variant="outline" size={size} onClick={onPause} disabled={disabled}>
       <Pause className="h-3.5 w-3.5 sm:mr-1" />
-      <span className="hidden sm:inline">Pause</span>
+      <span className="hidden sm:inline">{pauseLabel}</span>
     </Button>
   );
 }
@@ -236,6 +239,7 @@ export function AgentActionButtons({
   const queryClient = useQueryClient();
   const { openNewIssue } = useDialogActions();
   const { pushToast } = useToastActions();
+  const stoppedWithEverybody = useStoppedWithEverybody();
   const [moreOpen, setMoreOpen] = useState(false);
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false);
   const [terminateConfirmOpen, setTerminateConfirmOpen] = useState(false);
@@ -374,8 +378,17 @@ export function AgentActionButtons({
   const isPendingApproval = agent.status === "pending_approval";
   const disabled = actionsDisabled || agentAction.isPending;
   const assignAndRunDisabled = disabled || isPendingApproval || workActionsDisabled || agent.status === "terminated";
-  const pauseResumeDisabled = disabled || isPendingApproval || (isPaused && workActionsDisabled)
-    || Boolean(agent.lifecycleState && ["pausing", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState));
+  // While everybody is stopped, "Keep paused" stands where a resume would, also
+  // while the stop is still going on. An agent already paused on its own has its
+  // "Resume" there, greyed out.
+  const everybodyStopped = stoppedWithEverybody(agent);
+  const keptPaused = everybodyStopped && pausedOnItsOwn(agent);
+  const showResume = everybodyStopped ? keptPaused : isPaused;
+  const pauseLabel = everybodyStopped ? "Keep paused" : "Pause";
+  const pauseResumeDisabled = disabled || isPendingApproval || keptPaused || (!everybodyStopped && isPaused && workActionsDisabled)
+    || Boolean(agent.lifecycleState && ["pausing", "terminating", "cleaning_up", "terminated", "rejected"]
+      .includes(agent.lifecycleState) && !(everybodyStopped && agent.lifecycleState === "pausing"));
+  const runDisabled = assignAndRunDisabled || everybodyStopped;
   const clearErrorDisabled = disabled;
   const runtimeConfig = agent.runtimeConfig as Record<string, unknown> | null;
   const runtimeDebug =
@@ -483,7 +496,7 @@ export function AgentActionButtons({
               <button
                 type="button"
                 className={item}
-                disabled={assignAndRunDisabled}
+                disabled={runDisabled}
                 title={workActionsDisabled ? workActionsDisabledReason : undefined}
                 onClick={select(() => {
                   if (navigateToRunOnInvoke && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
@@ -505,7 +518,7 @@ export function AgentActionButtons({
                 <CheckCircle2 className={cn(icon, "text-destructive")} />
                 Clear error
               </button>
-            ) : isPaused ? (
+            ) : showResume ? (
               <button type="button" className={item} disabled={pauseResumeDisabled} onClick={select(() => agentAction.mutate("resume"))}>
                 <Play className={icon} />
                 Resume
@@ -518,7 +531,7 @@ export function AgentActionButtons({
                 onClick={select(() => (pauseConfirm ? setPauseConfirmOpen(true) : agentAction.mutate("pause")))}
               >
                 <Pause className={icon} />
-                Pause
+                {pauseLabel}
               </button>
             )}
             <div role="separator" className="-mx-1 my-1 h-px bg-border" />
@@ -618,7 +631,7 @@ export function AgentActionButtons({
           if (navigateToRunOnInvoke && !confirmNavigationStart(agentActionStartedDirtyRef)) return;
           agentAction.mutate("invoke");
         }}
-        disabled={assignAndRunDisabled}
+        disabled={runDisabled}
         label={runLabel}
         size={size}
       />}
@@ -630,7 +643,8 @@ export function AgentActionButtons({
         />
       ) : (
         <PauseResumeButton
-          isPaused={isPaused}
+          isPaused={showResume}
+          pauseLabel={pauseLabel}
           onPause={() => (pauseConfirm ? setPauseConfirmOpen(true) : agentAction.mutate("pause"))}
           onResume={() => agentAction.mutate("resume")}
           disabled={pauseResumeDisabled}

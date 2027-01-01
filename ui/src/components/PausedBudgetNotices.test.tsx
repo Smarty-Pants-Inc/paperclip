@@ -9,6 +9,7 @@ import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
 import { BudgetIncidentCard } from "./BudgetIncidentCard";
 
 vi.mock("@/context/CompanyContext", () => ({
+  useOptionalCompany: () => null,
   useCompany: () => ({
     selectedCompany: { id: "company-1", issuePrefix: "FIF" },
     selectedCompanyId: "company-1",

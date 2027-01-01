@@ -931,6 +931,7 @@ async function watchImportJob(
 
 export function CompanyImport() {
   const {
+    companies,
     selectedCompanyId,
     selectedCompany,
     setSelectedCompanyId,
@@ -1666,13 +1667,17 @@ export function CompanyImport() {
     });
   }
 
+  // Activating an agent is a resume: not offered while the company is paused.
+  const heldByCompanyStop = (item: ActivationItem) => item.kind === "agent" && importOutcome?.kind === "full"
+    && companies.some((company) => company.id === importOutcome.result.company.id && company.status === "paused");
+
   async function handleActivateSelected() {
     if (!importOutcome || importOutcome.kind !== "full" || isActivating) return;
     setIsActivating(true);
     const nextActivated = new Set(activatedKeys);
     const nextFailures: Record<string, string> = {};
     for (const item of buildActivationItems(importOutcome.result)) {
-      if (!activationChecked.has(item.key) || nextActivated.has(item.key)) continue;
+      if (!activationChecked.has(item.key) || nextActivated.has(item.key) || heldByCompanyStop(item)) continue;
       try {
         if (item.kind === "agent") {
           await agentsApi.resume(item.id);
@@ -1890,7 +1895,7 @@ export function CompanyImport() {
     const skillResults = result.skills ?? [];
     const activationItems = importOutcome.pausedAutomations ? buildActivationItems(result) : [];
     const pendingCount = activationItems.filter(
-      (item) => activationChecked.has(item.key) && !activatedKeys.has(item.key),
+      (item) => activationChecked.has(item.key) && !activatedKeys.has(item.key) && !heldByCompanyStop(item),
     ).length;
     return (
       <div className="max-w-6xl space-y-4 px-5 py-5">
@@ -1945,8 +1950,8 @@ export function CompanyImport() {
                   <label key={item.key} className="flex items-center gap-3 px-4 py-2.5 text-sm">
                     <input
                       type="checkbox"
-                      checked={activationChecked.has(item.key)}
-                      disabled={isActivated || isActivating}
+                      checked={activationChecked.has(item.key) && !heldByCompanyStop(item)}
+                      disabled={isActivated || isActivating || heldByCompanyStop(item)}
                       onChange={() => handleToggleActivationItem(item.key)}
                       className="accent-foreground"
                     />
@@ -1982,7 +1987,7 @@ export function CompanyImport() {
           </div>
         )}
 
-        {importOutcome.pausedAutomations ? (
+        {importOutcome.pausedAutomations && !activationItems.some(heldByCompanyStop) ? (
           <p className="text-xs text-muted-foreground">
             Anything left paused here stays visible on the company's Agents and Routines pages, which offer the same resume actions — nothing is lost if you leave this page.
           </p>
