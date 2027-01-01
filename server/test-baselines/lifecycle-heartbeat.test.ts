@@ -6,7 +6,10 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  // Fork setup (ruling C): the synthetic owner needs both a user and membership.
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   issues,
   heartbeatRuns,
@@ -63,6 +66,14 @@ describe("LCA full heartbeat observation", () => {
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("lifecycle-baseline-");
     db = createDb(temporary.connectionString);
+    // Fork setup (ruling C): the responsible user must exist before admission.
+    await db.insert(authUsers).values({
+      id: "fixture-owner",
+      name: "Fixture owner",
+      email: "fixture-owner@example.test",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
     workspace = await mkdtemp(join(tmpdir(), "lifecycle-provider-fixture-"));
   });
   afterAll(async () => {
@@ -70,6 +81,17 @@ describe("LCA full heartbeat observation", () => {
     await temporary?.cleanup();
     if (workspace) await rm(workspace, { recursive: true, force: true });
   });
+
+  // Fork setup (ruling C): admission checks active membership in each company.
+  async function addFixtureOwner(companyId: string) {
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: "fixture-owner",
+      membershipRole: "member",
+      status: "active",
+    });
+  }
 
   async function run(
     mode: "native" | "legacy",
@@ -87,6 +109,8 @@ describe("LCA full heartbeat observation", () => {
       issuePrefix: `L${companyId.slice(0, 6)}`,
       defaultResponsibleUserId: "fixture-owner",
     });
+    // Fork setup (ruling C): enroll the owner of this fixture company.
+    await addFixtureOwner(companyId);
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -406,7 +430,8 @@ describe("LCA full heartbeat observation", () => {
     expect(misleading.issue).toEqual(neutral.issue);
     const repairs = (observed: typeof neutral) => observed.runs.filter(r => r.repairAttempt !== null)
       .map(({ repairAttempt, repairMaxAttempts, repairInstruction }) => ({ repairAttempt, repairMaxAttempts, repairInstruction }));
-    expect(repairs(neutral)).toMatchObject([{ repairAttempt: 1, repairMaxAttempts: 2 }]);
+    // Fork expectation (ruling C): a new episode gets upstream's own DISPOSITION_REPAIR_MAX_ATTEMPTS. Take upstream's line once it says 5.
+    expect(repairs(neutral)).toMatchObject([{ repairAttempt: 1, repairMaxAttempts: 5 }]);
     expect(repairs(misleading)).toEqual(repairs(neutral));
   });
   it.each(["standard", "planning"] as const)("LCA-05 legacy %s mode survives wording changes through heartbeat and repair", async (workMode) => {
@@ -561,6 +586,8 @@ describe("LCA full heartbeat observation", () => {
       issuePrefix: `E${companyId.slice(0, 6)}`,
       defaultResponsibleUserId: "fixture-owner",
     });
+    // Fork setup (ruling C): enroll the owner of this fixture company.
+    await addFixtureOwner(companyId);
     await db.insert(agents).values({
       id: agentId,
       companyId,

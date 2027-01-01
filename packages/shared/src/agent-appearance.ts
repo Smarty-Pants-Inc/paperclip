@@ -67,6 +67,11 @@ export function randomAgentAppearance(): AgentAppearance {
   do { globalThis.crypto.getRandomValues(bytes); } while (bytes[0] >= limit);
   return appearanceForPalette(AGENT_PALETTE_IDS[bytes[0] % AGENT_PALETTE_IDS.length]);
 }
+/** The look an agent of this role wears: a pack can tie the palette of its default set to the role. */
+export function appearanceForRole(appearance: AgentAppearance, role: string): AgentAppearance {
+  const paletteId = AGENT_PALETTE_IDS.find(id => id === PACK_CHARACTER_SETS.rolePalettes?.[role]);
+  return paletteId && appearance.characterVersion === "cap-v1" ? { ...appearance, paletteId } : appearance;
+}
 /** Must match the migration: rolling base-31 hash, modulo 17 at every step. */
 export function legacyAgentAppearance(id: string): AgentAppearance {
   let hash = 0;
