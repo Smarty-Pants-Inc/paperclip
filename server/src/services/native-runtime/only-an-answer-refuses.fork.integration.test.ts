@@ -84,7 +84,7 @@ describeEmbeddedPostgres("the start after one that fell before its turn", () => 
   boxIt("does not go on when the sandbox answers that it holds less than the save", async () => {
     const first = await fallenStart();
     const files = [...t.boxes.values()][0]!.outside("/box");
-    const history = join(files, readdirSync(files, { recursive: true, encoding: "utf8" }).find(name => name.endsWith("pi-sessions/model/session.jsonl"))!);
+    const history = join(files, readdirSync(files, { recursive: true, encoding: "utf8" }).find(name => /(?:^|\/)pi-sessions\/[^/]+\/session\.jsonl$/.test(name))!);
     // The conversation's first line stays: what the turn added is not there.
     writeFileSync(history, `${readFileSync(history, "utf8").split("\n")[0]}\n`);
     await answered();
