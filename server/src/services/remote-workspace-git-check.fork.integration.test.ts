@@ -568,6 +568,45 @@ exec "${realGit}" "$@"
     }
   }, 120_000);
 
+  it("save a repository that borrows objects with what only its index names, after Git has packed it", async () => {
+    const first = await nextRun(), source = path.join(directory, randomUUID()), forms = ["a staged file", "a folder's staged removal", "a split index"];
+    await fs.mkdir(source); await repository(source);
+    for (const file of ["kept/a", "left/b", "left/deep/c"]) { await fs.mkdir(path.dirname(path.join(source, file)), { recursive: true }); await fs.writeFile(path.join(source, file), file); }
+    await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "Folders");
+    const answers = async (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["ls-files", "--stage", "--sparse"],
+      ["diff", "--cached"], ["write-tree"], ["log", "--format=%H"]].map(command => git(root, ...command)));
+    const before: Record<string, string[]> = {};
+    for (const form of forms) {
+      const root = path.join(first.root, form);
+      await git(directory, "clone", "--quiet", "--shared", source, root);
+      if (form === "a folder's staged removal") {
+        // The index names the new list of `left`, which only Git's own store in this clone has.
+        await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+        await git(root, "rm", "--quiet", "-r", "--cached", "--sparse", "left/deep"); await git(root, "sparse-checkout", "reapply");
+      } else { await fs.writeFile(path.join(root, "kept/new"), "staged"); await git(root, "add", "kept/new"); }
+      if (form === "a split index") await git(root, "update-index", "--split-index");
+      await git(root, "gc", "--quiet");
+      before[form] = await answers(root);
+    }
+    await first.save();
+    await fs.rm(source, { recursive: true });
+    const second = await nextRun(first.workspaceId);
+    for (const form of forms) {
+      const root = path.join(second.root, form);
+      expect(await answers(root), form).toEqual(before[form]);
+      await git(root, "commit", "--quiet", "-m", "Next"); await git(root, "fsck", "--full");
+    }
+    await second.save();
+
+    // A staged file that got lost still refuses a save by its own name. The import of a local folder checks nothing and takes it.
+    const lost = path.join(directory, randomUUID()), other = path.join(directory, randomUUID());
+    await fs.mkdir(other); await repository(other); await git(directory, "clone", "--quiet", "--shared", other, lost);
+    await fs.writeFile(path.join(lost, "new"), "staged"); await git(lost, "add", "new"); await fs.rm(loosePath(lost, await git(lost, "rev-parse", ":new")));
+    const capture = (options: object) => workspaceArchive({ kind: "capture", cwd: lost, archivePath: path.join(directory, `${randomUUID()}.pcws`), ...options });
+    await expect(capture({})).rejects.toThrow(/^remote_workspace_archive_git_object_missing: repo=\.$/u);
+    expect(await capture({ singlePass: true })).toMatchObject({ entries: expect.any(Number) });
+  }, 120_000);
+
   it("name the damaged repository, although the capture was reading another one when they failed", async () => {
     const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
     const first = path.join(root, "first"), second = path.join(root, "second"), failed = path.join(directory, randomUUID());
