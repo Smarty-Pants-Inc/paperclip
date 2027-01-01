@@ -1727,6 +1727,8 @@ export function rebindNativeSessionCheckpoint(input: {
     // Settlement evidence belongs to the prior heartbeat run, even when the
     // provider session is reused for the user's response.
     governedWait: undefined,
+    // Fork: said of the run that opened the conversation. This run's input was built with what is known of it.
+    awaitsOpening: undefined,
     providerRecoveryPolicy,
   };
 }

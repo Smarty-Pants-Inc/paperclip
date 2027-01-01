@@ -368,6 +368,8 @@ export interface ExecuteNativeSessionOptions {
    * returns user messages that arrived while the run was preparing.
    */
   getFirstTurnQueuedInput?: () => Promise<string | null>;
+  /** The task opening actually submitted, never a control, replay or disposition-only turn. */
+  onTaskOpeningSent?: (form: "fresh" | "long" | "short") => Promise<void>;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
   /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
   clippedChatWakeComment?: { id: string; body: string };
@@ -856,6 +858,7 @@ async function persistCheckpointWithin(input: {
   onCheckpoint: ExecuteNativeSessionOptions["onCheckpoint"];
   timeoutMs: number;
   externalSignal?: AbortSignal;
+  opening?: CheckpointControlPlaneSessionOptions["opening"];
 }): Promise<void> {
   const checkpointAbort = new AbortController();
   const externalSignal = input.externalSignal;
@@ -880,7 +883,7 @@ async function persistCheckpointWithin(input: {
       })
     : new Promise<never>(() => undefined);
   const checkpointing = (async () => {
-    const checkpointOptions = { signal: checkpointAbort.signal };
+    const checkpointOptions = { signal: checkpointAbort.signal, ...(input.opening ? { opening: input.opening } : {}) };
     await input.controlPlane.checkpointSession?.(
       input.snapshot,
       checkpointOptions,
@@ -3298,13 +3301,18 @@ export async function executeNativeSession(
       persistedSession?.dispositionRecoveryRunId === input.binding.runId
         ? (persistedSession.dispositionRecoveryTurnId ?? null)
         : null;
+    // A conversation that an earlier attempt opened can still be empty: that attempt ended before its first turn was
+    // accepted. Then it needs all that a new one gets, not the news alone.
+    let awaitsOpening = persistedSession?.awaitsOpening === true;
     const persistCheckpoint = (
       snapshot: PersistedNativeSession,
       externalSignal?: AbortSignal,
+      opening?: CheckpointControlPlaneSessionOptions["opening"],
     ) => {
       const {
         dispositionRecoveryTurnId: _staleDispositionTurnId,
         dispositionRecoveryRunId: _staleDispositionRunId,
+        awaitsOpening: _staleAwaitsOpening,
         ...baseSnapshot
       } = snapshot;
       const activeDispositionTurnId =
@@ -3314,6 +3322,7 @@ export async function executeNativeSession(
           ...baseSnapshot,
           ...(piMaintenance && { runStartCursor }),
           ...(governedWait ? { governedWait } : {}),
+          ...(awaitsOpening ? { awaitsOpening: true as const } : {}),
           ...(activeDispositionTurnId
             ? {
                 dispositionRecoveryTurnId: activeDispositionTurnId,
@@ -3325,6 +3334,7 @@ export async function executeNativeSession(
         onCheckpoint: options.onCheckpoint,
         timeoutMs: checkpointTimeoutMs,
         externalSignal,
+        opening,
       });
     };
     // Cursor reconciliation is provisional until both provider recovery and
@@ -3346,6 +3356,8 @@ export async function executeNativeSession(
       return snapshot;
     };
     const recoveredSnapshot = await session.snapshot();
+    awaitsOpening = !recovered || (awaitsOpening && [persistedSession, recoveredSnapshot].every(saved =>
+      !saved?.activeTurnId && !saved?.terminalTurns?.length));
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string, turnLoss?: string | null) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
@@ -3515,7 +3527,9 @@ export async function executeNativeSession(
     // emit the same provider terminal again instead of reconstructing a closed
     // session with no event to finalize.
     if (!adoptedProviderTerminal) {
-      await persistCheckpoint(recoveredSnapshot);
+      // A new conversation gets this run's opening, if any. Say so here: its
+      // normal path adds no checkpoint of its own before turn.start.
+      await persistCheckpoint(recoveredSnapshot, undefined, recovered ? undefined : "new");
     }
 
     const governedTerminal = governedWait ? governedReplay.find(event =>
@@ -3799,10 +3813,10 @@ export async function executeNativeSession(
         } else if (shouldStartFreshTurn && recovered && checkpointedInterruption) {
           await startRestartContinuation();
         } else if (shouldStartFreshTurn) {
-          let modelEnvelope = recovered
-            ? buildNativeModelEnvelope(input, { resumedSession: true })
-            : buildNativeModelEnvelope(input);
-          if (!recovered && options.getFreshSessionHandoff && "task" in modelEnvelope) {
+          let modelEnvelope = awaitsOpening
+            ? buildNativeModelEnvelope(input)
+            : buildNativeModelEnvelope(input, { resumedSession: true });
+          if (awaitsOpening && options.getFreshSessionHandoff && "task" in modelEnvelope) {
             const handoff = await options.getFreshSessionHandoff();
             if (handoff) modelEnvelope.task.prompt = `${handoff}\n\n${modelEnvelope.task.prompt}`;
           }
@@ -3834,6 +3848,8 @@ export async function executeNativeSession(
           if ("workspace" in modelEnvelope && modelEnvelope.workspace && recoveredSnapshot.workingDirectory) {
             modelEnvelope.workspace.cwd = recoveredSnapshot.workingDirectory;
           }
+          const opening = !recovered ? "fresh"
+            : awaitsOpening || ("task" in modelEnvelope && modelEnvelope.task.prompt === input.task.prompt) ? "long" : "short";
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
             const attachments = await options.prepareWakeAttachmentPrompt?.();
             const queuedInput = await options.getFirstTurnQueuedInput?.();
@@ -3847,7 +3863,10 @@ export async function executeNativeSession(
           // A recovered session is shared provider state: prove ownership with
           // the fenced checkpoint right before the submit. A new session's
           // normal path adds nothing before turn.start.
-          if (recovered) await checkpoint();
+          if (recovered) {
+            await persistCheckpoint(await session.snapshot(), undefined,
+              !dispositionOnlyRecovery || effectFreeInitialAcpxTurn ? "kept" : undefined);
+          }
           const originalText = JSON.stringify(modelEnvelope);
           const turnText = options.clippedChatWakeComment &&
             descriptor.kind === "runner" && descriptor.name === "pi_rpc" &&
@@ -3863,7 +3882,11 @@ export async function executeNativeSession(
           });
           // Only a turn carrying this run's task work can be continued after a
           // mid-run runnerd restore. A disposition-only recovery turn cannot.
-          if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) ownTurnId = startedTaskTurn.turnId;
+          awaitsOpening = false;
+          if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
+            ownTurnId = startedTaskTurn.turnId;
+            await options.onTaskOpeningSent?.(opening).catch(() => undefined);
+          }
           if (dispositionOnlyRecovery && !effectFreeInitialAcpxTurn) {
             recordedDispositionRecoveryTurnId = startedTaskTurn.turnId;
           }

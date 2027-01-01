@@ -17,6 +17,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
+import { longWakeLabel, recordRecoveryDelivery, type NativeWakeReceipt } from "./native-wake-receipt.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
@@ -15974,6 +15975,8 @@ type NativeSessionExecutionInput = Omit<Parameters<typeof executePaperclipNative
 export async function executePaperclipNativeSession({ clippedChatWakeComment, ...input }: {
   /** Run-local text attested by heartbeat; not part of the persisted launch input. */
   clippedChatWakeComment?: ClippedChatWakeComment;
+  /** Fork: fixed reason and prepared recovery revisions for this input (runtime-selection.ts). */
+  nativeWake?: NativeWakeReceipt;
   responsibilitiesEnabled?: boolean;
   codeModeEnabled?: boolean;
   interactiveDecisionViewsEnabled?: boolean;
@@ -18155,6 +18158,19 @@ async function executePaperclipNativeSessionAttempt(
   let nativeSessionExecuteStartedAtMs = Date.now();
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
+  // A control can have turn events, as can replay of a turn sent by an earlier
+  // controller. Neither submitted a task opening. Observe the actual start instead.
+  const onTaskOpeningSent = async (form: "fresh" | "long" | "short") => {
+    if (input.nativeWake?.prepared) {
+      await recordRecoveryDelivery(input.db, input.execution.binding, form)
+        .catch(() => undefined);
+    }
+    if (form !== "long" || !input.nativeWake?.reason) return;
+    const reason = longWakeLabel(input.nativeWake.reason);
+    await input.onEvent?.({ eventType: "native.long_wake_message", stream: "system", level: "info",
+      message: `The kept conversation got the long wake message (${reason}).`,
+      payload: { reason, promptChars: input.execution.task.prompt.length } });
+  };
   let turnSubmittedAtMs: number | null = null;
   let turnStartedAtMs: number | null = null;
   let firstAgentEventRecorded = false;
@@ -20084,6 +20100,7 @@ async function executePaperclipNativeSessionAttempt(
             // Fork: asked for right before the first turn, so it is known by then which conversation was opened.
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : async () =>
               [await input.prepareAttachmentPrompt?.(), newConversation ? null : await missingTurnsHandoff(input.db, input.execution.binding)].filter(Boolean).join("\n\n"),
+            onTaskOpeningSent,
             getFirstTurnQueuedInput: async () => {
               // Stop and dispatch share issue -> run ownership. Seal the exact
               // first-turn input in the dispatch commit. Only provider acceptance

@@ -48,8 +48,16 @@ export function settingsChangeFixture() {
     const gate: { duringTurn?: () => Promise<void>; /** Null: the turn ends well without a word. */ says?: string | null; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
       /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
       accepts?: boolean;
+      /** A program that opens the saved session says so, as the real Runner does: only then does the server know which form of the turn it got. */
+      namesResume?: boolean;
       /** While the program is being prepared: the run is the native executor's, and no turn is reserved yet. */
       whileOpening?: () => Promise<void>;
+      /** The turn is about to go out, and the provider has none of its text yet. */
+      beforeSubmit?: (runId: string) => Promise<void>;
+      /** The provider has taken the text. Return a callback for the Runner's next startup checkpoint. */
+      onSubmit?: (runId: string) => Promise<() => void | Promise<void>>;
+      /** The turn that a lost server had sent still runs: who opens the saved session finds it there, and sends nothing. */
+      stillRuns?: boolean;
       /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
       stopsAtToolLimit?: boolean;
       /** The saved session was selected, and the program cannot open it. */
@@ -83,13 +91,17 @@ export function settingsChangeFixture() {
         let how: Turn["how"] = opened;
         let turn = Promise.withResolvers<string>();
         let turnId = "";
-        let fresh = opened === "opened";
+        let onCheckpoint: (() => void | Promise<void>) | undefined;
+        let fresh = opened === "opened", resumed = opened === "recovered";
         let refusal: string | null = null, asked = "";
+        let running: string | null = null;
+        if (gate.stillRuns && resumed) turn.resolve(running = turnId = randomUUID());
         return {
           identity: () => identity,
           capabilities: async () => capabilities,
           attachRun: async input => { identity = input.identity; },
           startTurn: async input => {
+            await gate.beforeSubmit?.(identity.runId);
             const answer = once(child, "message");
             child.send(envKey);
             const [message] = await answer as [{ value: string | null }];
@@ -97,6 +109,7 @@ export function settingsChangeFixture() {
             how = "held";
             turnId = randomUUID();
             asked = input.message.text;
+            if (gate.onSubmit) onCheckpoint = await gate.onSubmit(identity.runId);
             turn.resolve(turnId);
             return { turnId };
           },
@@ -108,7 +121,8 @@ export function settingsChangeFixture() {
               sourceEventId: `${run!.runner}:${identity.runId}:${sourceSeq}`, sourceSeq, runId: identity.runId,
               normalizedSessionId: identity.sessionId, turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
             if (fresh) yield event(1, "session.started", { providerSessionId: "provider-thread" });
-            fresh = false;
+            else if (gate.namesResume && resumed) yield event(1, "session.resumed", { providerSessionId: "provider-thread" });
+            fresh = resumed = false;
             yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
             let seq = 3;
@@ -141,6 +155,7 @@ export function settingsChangeFixture() {
               context: { usedTokens: gate.context, windowTokens: 400_000 } } });
             if (gate.says !== null) yield event(seq, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
             turn = Promise.withResolvers<string>();
+            running = null;
             yield event(seq + 1, "turn.completed", { status: "completed" });
           },
           result: async () => {
@@ -162,8 +177,16 @@ export function settingsChangeFixture() {
               completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
                 criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
           },
-          snapshot: async () => ({ backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
-            cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }),
+          snapshot: async options => {
+            // Event-stream snapshots carry a signal; the post-submit one does not.
+            if (!options && onCheckpoint) {
+              const reached = onCheckpoint;
+              onCheckpoint = undefined;
+              await reached();
+            }
+            return { backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
+              cursor: null, activeTurnId: running, pendingRuntimeRequests: [], lineage: [] };
+          },
           close: async () => {
             if (program.closed) return;
             gate.closes++;
