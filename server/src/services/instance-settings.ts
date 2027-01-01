@@ -331,6 +331,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableSandboxDuplexBridge: parsed.data.enableSandboxDuplexBridge ?? false,
       enableMcpTasks: parsed.data.enableMcpTasks ?? false,
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
+      enableAssistantQuestionCards: parsed.data.enableAssistantQuestionCards ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
       enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,

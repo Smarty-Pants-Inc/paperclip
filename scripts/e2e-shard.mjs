@@ -204,12 +204,23 @@ function main(argv) {
   } catch {}
   const specs = selectE2eSpecsForPlan(listE2eSpecs(), process.env.CI_PLAN, head);
   const durations = loadShardDurations(DURATIONS_MANIFEST);
-  process.stdout.write(
-    `${selectE2eShard(specs, shardIndex, shardCount, durations, {
-      parallelWorkers: effectiveSpeedup,
-      serialSlowdown: effectiveSlowdown,
-    }).join(" ")}\n`,
-  );
+  // The shared weights describe fast, prebuilt machines. On hosted runners
+  // navigation takes over four minutes. Pair it with the light journeys on
+  // shard 4, and give shard 6's long backoff journeys only the onboarding spec.
+  const reserved = argv.includes("--fork-hosted") ? [
+    [3, "tests/e2e/agent-chat-sessions-navigation.spec.ts"],
+    [5, "tests/e2e/onboarding.spec.ts"],
+  ] : [];
+  const remaining = new Set(specs);
+  for (const [index, file] of reserved) {
+    if (index >= shardCount || !remaining.delete(file)) throw new Error(`Cannot reserve shard ${index + 1} for ${file}`);
+  }
+  const shards = partitionE2eShards([...remaining], shardCount - reserved.length, durations, {
+    parallelWorkers: effectiveSpeedup,
+    serialSlowdown: effectiveSlowdown,
+  }).map(shard => shard.files);
+  for (const [index, file] of reserved) shards.splice(index, 0, [file]);
+  process.stdout.write(`${shards[shardIndex].join(" ")}\n`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

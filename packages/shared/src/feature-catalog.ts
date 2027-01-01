@@ -469,6 +469,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableAssistantQuestionCards: {
+    title: "Question cards for personal assistants",
+    description:
+      "Let a person's connected assistant read that person's own question cards and answers on a task, and nobody else's. Only an administrator of the instance can turn it on.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableSandboxDuplexBridge: {
     title: "Sandbox Duplex Bridge",
     description:
