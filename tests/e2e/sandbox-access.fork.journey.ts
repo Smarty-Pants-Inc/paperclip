@@ -28,8 +28,6 @@ async function savedFailure(companyId: string, agentId: string, issueId: string,
   } finally { await sql.end(); }
 }
 
-test.use({ video: "on" });
-
 for (const phone of [false, true]) {
   test.describe(phone ? "phone" : "desktop", () => {
     test.use({ viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
