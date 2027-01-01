@@ -257,6 +257,37 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
       expect({ immediate, settled }).toEqual({ immediate: "blocked", settled: "blocked" });
     }, 120_000);
 
+    it("three answers held one after the other are not reviewers either", async () => {
+      let first = "", second = "";
+      const { t } = await refused({ status: "in_review", before: async task => {
+        first = await asks(task, "a confirmation");
+        second = await asks(task, "a question", "Is the report good?");
+      }, during: task => answers(task, first, "a confirmation") });
+      const third = await asks(t, "a confirmation", "Is the pond open?");
+      await answers(t, second, "a question");
+      await settles(t);
+      expect((await task(t)).status, "the last card is still open").toBe("in_review");
+      await answers(t, third, "a confirmation");
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: HELD } });
+      await t.message("Here is another text.");
+      await settles(t);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(toldOf(t, 2).map(([id]) => id).sort()).toEqual([first, second, third].sort());
+    }, 120_000);
+
+    it.each(WHEN)("one answer is held %s, and a person answers the other card: one turn is told of both", async when => {
+      let first = "", second = "";
+      const { t } = await refused({ status: "in_review", before: async task => {
+        first = await asks(task, "a confirmation");
+        second = await asks(task, "a question", "Is the report good?");
+      }, during: async task => { if (when !== "after it") await answers(task, first, "a confirmation"); } });
+      if (when === "after it") await answers(t, first, "a confirmation");
+      await answers(t, second, "a question", "a person");
+      await settles(t);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(toldOf(t, 2).sort()).toEqual([[first, "accepted"], [second, "answered"]].sort());
+    }, 120_000);
+
     it("somebody else still has its review: it stays there", async () => {
       const { t } = await answered("a confirmation", "after it", { status: "in_review", before: async t => { await asks(t, "a question", "Is the report good?"); } });
       await settles(t);
