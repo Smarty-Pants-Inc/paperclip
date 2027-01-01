@@ -13,7 +13,7 @@ import { objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refu
 import { heartbeatService } from "../heartbeat.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
-import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory, takeNextForSlot } from "./run-slot-priority.js";
+import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory, takeNextForSlot, waitsSinceSql } from "./run-slot-priority.js";
 
 const ago = (minutes: number) => new Date(Date.now() - 60_000 * minutes);
 type Priority = "critical" | "high" | "medium" | "low";
@@ -398,11 +398,11 @@ describe("since when a run counts as waiting", () => {
     if (before) return;
     // Even then it loses no time: the new run stands where the old one stood.
     const marks = [await waits(db, company, 200, { agentId: busy, run: { createdAt: at(200, -1000) } }), await waits(db, company, 200, { agentId: busy, run: { createdAt: at(200, 1000) } })];
-    const tasks = [marks[0]!.issueId, waiting.issueId, marks[1]!.issueId];
+    const tasks: string[] = [marks[0]!.issueId, waiting.issueId, marks[1]!.issueId];
     expect((await line()).map(run => run.issueId).filter(id => tasks.includes(id!))).toEqual(tasks);
   }, 60_000);
   /** A low task's start that a person's message had come with fell, and its next run waits. */
-  async function herMessage(n: number, by: (said: string) => { payload?: object }, context: (said: string) => object) {
+  async function herMessage(n: number, by: (said: string) => { payload?: object; requestedByActorType?: string; requestedByActorId?: string }, context: (said: string) => object) {
     const run = await waits(db, company, 100, { agentId: busy, priority: "low" });
     const [said] = await db.insert(issueComments).values({ companyId: company, issueId: run.issueId, authorType: "user", authorUserId: PERSON, body: "And April, please.", createdAt: ago(150 - n) }).returning();
     const asks = by(said!.id);
@@ -411,6 +411,45 @@ describe("since when a run counts as waiting", () => {
     return run;
   }
   const takesBack = (run: Waits) => db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.issueId, run.issueId));
+
+  // The sweep only puts another run in its place: it's the same wait that goes on, whatever lies before it.
+  const fell = async (run: Waits, times: number, o: object = {}) => { for (let n = 0; n < times; n++) await earlier(run, 245 + 45 * n, 10, n === times - 1 ? o : {}); };
+  const hersToo = async (run: Waits) => ({ wakeupRequestId: await request(run, { requestedByActorType: "user", requestedByActorId: PERSON }, 700) });
+  it.each<[string, number, boolean, (run: Waits) => Promise<unknown>]>([
+    ["nothing", 200, false, () => Promise.resolve()],
+    ["two falls", 220, false, run => fell(run, 2)],
+    ["three falls, after which the time counts anew", 200, false, run => fell(run, 3)],
+    ["four falls", 200, false, run => fell(run, 4)],
+    ["eight falls, the first of them of a person's start", 200, true, async run => fell(run, 8, await hersToo(run))],
+    ["nine falls, the first of them of a person's start", 200, false, async run => fell(run, 9, await hersToo(run))],
+    ["a fall of a person's start, and another agent's work while it waited", 210, true, async run => {
+      await fell(run, 1, await hersToo(run));
+      await earlier(run, 150, 5, { ...WORKED, agentId: await newAgent(db, company) });
+    }],
+    ["a person's words in it that no request of hers brought", 200, true, async run => {
+      const [said] = await db.insert(issueComments).values({ companyId: company, issueId: run.issueId, authorType: "user", authorUserId: PERSON, body: "And April, please.", createdAt: ago(199) }).returning();
+      await db.update(heartbeatRuns).set({ wakeupRequestId: await request(run, { requestedByActorType: "agent", requestedByActorId: busy }, 200),
+        contextSnapshot: { issueId: run.issueId, taskId: run.issueId, wakeReason: "issue_commented", wakeCommentIds: [said!.id] } }).where(eq(heartbeatRuns.id, run.runId));
+    }],
+  ])("puts the new run where the replaced one stood, after %s", async (_what, minutes, isHers, before) => {
+    const waiting = await waits(db, company, 200, { agentId: busy }), sweep = await sweeps(waiting), now = Date.now();
+    await before(waiting);
+    const place = async () => (await db.select({ id: heartbeatRuns.id, since: waitsSinceSql(heartbeatRuns, issues.id) }).from(heartbeatRuns)
+      .innerJoin(issues, eq(issues.id, heartbeatRuns.issueId)).where(sql`${heartbeatRuns.issueId} = ${waiting.issueId} and ${heartbeatRuns.status} = 'queued'`))
+      .map(row => ({ id: row.id, since: new Date(row.since).getTime() }))[0]!;
+    const rank = async (id: string) => { const run = (await line()).find(one => one.id === id)!; return [run.rank, run.lift]; };
+    const old = await place(), stood = await rank(old.id);
+    expect(Math.round((now - old.since) / 60_000)).toBe(minutes);
+    expect(await hers(waiting)).toBe(isHers);
+    await db.update(heartbeatRuns).set({ startedAt: ago(300) }).where(eq(heartbeatRuns.status, "running"));
+    for (let n = 0; n < 5; n++) await waits(db, company, 120 - n, { agentId: busy, priority: "low", run: { status: "succeeded", startedAt: ago(100 - n), finishedAt: ago(99 - n) } as object });
+    expect(await sweep()).toEqual(REPLACED);
+    const next = await place();
+    expect(next.id).not.toBe(old.id);
+    expect(next.since).toBe(old.since);
+    expect(await rank(next.id)).toEqual(stood);
+    expect(await hers({ runId: next.id })).toBe(isHers);
+  }, 60_000);
   const isNew = (at: (minutes: number) => Date) => waits(db, company, 100, { agentId: busy, run: { createdAt: at(100) } });
   /** It waited 100 minutes and some, fell, and its next try has waited the rest of 200 minutes. */
   async function cameBackAt(n: number, at: (minutes: number, ms?: number) => Date, ms: number, runId: string) {

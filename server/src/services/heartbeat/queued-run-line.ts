@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { fellBeforeWorkSql, leftLineSql, nobodyWorkedSinceSql, startsBeforeSql } from "./fallen-starts.js";
+import { fellBeforeWorkSql, leftLineSql, nobodyWorkedSinceSql, replacedSql, startsBeforeSql, tookPlaceOfSql } from "./fallen-starts.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -145,31 +145,33 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
  * or for a pause and a turn without a result the server's own request. A new turn on the task has none, so an old message
  * makes no later turn hers. But a start that fell before its agent could begin left everything unread: the agent's next run of
  * the task goes on with it, whoever or whatever woke that one. From such a step on (`loose`) nobody else may have worked on the
- * task in between, up to the run that is asked about. Her words in a run count only while they are `unread`. With `at`: as it
+ * task in between, up to the run that is asked about. Her words in a run count only while they are `unread`. A run that the
+ * sweep put in the place of another is asked about together with that one, and being replaced is no step back. With `at`: as it
  * was at that time, for a run that still waited then. */
 export function askedByPersonSql(companyId: SQL, runId: SQL, at?: SQL) {
-  const began = at ? sql`coalesce(${leftLineSql("r")}, ${at})` : leftLineSql("r");
+  const began = (row: string) => at ? sql`coalesce(${leftLineSql(row)}, ${at})` : leftLineSql(row);
   const byThen = (column: string) => at ? sql`and ${sql.raw(column)} <= ${at}` : sql.empty();
   // What she took back later counted until then.
   const takenBack = (comment: string) => at ? sql`coalesce(${sql.raw(comment)}.deleted_at <= ${at}, false)` : sql`${sql.raw(comment)}.deleted_at is not null`;
   const linked = sql`cross join lateral (select coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
       case when own.requested_by_actor_id = 'heartbeat' then own.payload->>'sourceRunId' end)`)}
     from agent_wakeup_requests own where own.id = r.wakeup_request_id and own.company_id = r.company_id and own.requested_by_actor_type = 'system')) as id offset 0) linked`;
-  const before = sql`coalesce(linked.id, (select case when last.fell then last.id end
-    from ${startsBeforeSql({ companyId: sql`r.company_id`, agentId: sql`r.agent_id`, startedAt: began }, sql`r.issue_id`)} last
+  const before = (row: string) => sql`coalesce(linked.id, (select case when last.fell then last.id end
+    from ${startsBeforeSql({ id: sql`r.id`, companyId: sql`r.company_id`, agentId: sql`r.agent_id`, startedAt: began(row) }, sql`r.issue_id`)} last
     order by last.started_at desc, last.id desc limit 1))`;
   const quiet = nobodyWorkedSinceSql("r", leftLineSql("r"), { companyId, agentId: sql`turn.agent_id`, createdAt: sql`turn.made`, startedAt: sql`turn.began` }, sql`r.issue_id`,
     sql`and work.id <> all(turn.path)`);
   return sql<boolean>`exists (with recursive turn(run_id, wake_id, before_id, loose, depth, unread, path, agent_id, made, began) as (
-      select r.id, r.wakeup_request_id, ${before}, linked.id is null, 0, true, array[r.id], r.agent_id, r.created_at, ${began}
-        from heartbeat_runs r ${linked} where r.id = ${runId}
-      union all select r.id, r.wakeup_request_id, ${before}, turn.loose or linked.id is null, turn.depth + 1,
+      select r.id, r.wakeup_request_id, ${before("self")}, linked.id is null, 0, true, array[r.id], r.agent_id, r.created_at, ${began("self")}
+        from heartbeat_runs self join heartbeat_runs r on r.id = any(array[self.id, ${tookPlaceOfSql({ companyId: sql`self.company_id`, agentId: sql`self.agent_id`,
+          createdAt: sql`self.created_at`, contextSnapshot: sql`self.context_snapshot` }, sql`self.issue_id`)}]) ${linked} where self.id = ${runId}
+      union all select r.id, r.wakeup_request_id, ${before("r")}, turn.loose or linked.id is null, turn.depth + case when ${replacedSql("r")} then 0 else 1 end,
           case when turn.unread and ${fellBeforeWorkSql("r")} then ${quiet} else false end, turn.path || r.id, turn.agent_id, turn.made, turn.began
         from turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id ${linked}
         where turn.depth < ${PERSON_ORIGIN_CHAIN_DEPTH} and case when turn.loose then ${quiet} else true end)
     select 1 from turn cross join lateral (select * from agent_wakeup_requests own where own.id = turn.wake_id
       union all select * from agent_wakeup_requests joined where joined.company_id = ${companyId} and joined.run_id = turn.run_id
-      union all select * from (${savedBehindRunSql(sql`turn.run_id`)}) behind where turn.depth = 0) asked
+      union all select * from (${savedBehindRunSql(sql`turn.run_id`)}) behind where cardinality(turn.path) = 1) asked
     where asked.company_id = ${companyId} and asked.requested_by_actor_type = 'user' ${byThen("asked.requested_at")}
       and not exists (select 1 from companies c where c.id = ${companyId} and asked.requested_by_actor_id = any(c.service_account_user_ids))
       and not exists (select 1 from issue_comments taken where ${takenBack("taken")}
