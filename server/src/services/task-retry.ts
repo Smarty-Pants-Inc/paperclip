@@ -456,8 +456,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     // An agent's press is decided again here, under the task's lock, by its own basis: the binding, the switch, whose
-    // task it is, the attempt and its agent (switch), or that the grant still counts (grant). By the switch no press
-    // brings a scheduled retry forward. A refusal here leaves the count row and no receipt.
+    // task it is, the attempt and its agent (switch), or that the grant still counts and no person's Stop or Blocked
+    // stands against it (grant). By the switch no press brings a scheduled retry forward. A refusal here leaves the
+    // count row and no receipt.
     if (input.pressedBy?.kind === "agent") {
       const { delegatedRetryAdmissionCheck } = await import("./owner-agent-retry.js");
       await delegatedRetryAdmissionCheck(db, { issue, presser: input.pressedBy, latest });

@@ -14,9 +14,10 @@ records who pressed it, and every reader of a Retry reads that record.
   anybody else saved for your main agent, an admin included, does not count. The switch "Can retry tasks" on your main
   agent's page shows this: it is off for a grant that somebody else saved, and greyed out once you have set your switch.
 - On an agent that is **nobody's** main agent a `tasks:retry` grant counts as before, with two differences. Going on
-  without the saved files is a person's own choice now, so such a press is refused. And its press doesn't start a run that
-  waits on a task which a person has set to Blocked. A grant on a main agent that you
-  replaced counts again for that old agent, once it is nobody's main agent.
+  without the saved files is a person's own choice now, so such a press is refused. And what a person stopped or set to
+  Blocked, only a person can start again: the press is refused until somebody has written on the task, pressed Retry there or
+  changed its status. A grant on a main agent that you replaced counts again for that old agent, once it is nobody's main
+  agent.
 - Off ends the rights that the switch gives. It does not end every read: rights given another way stay.
 - To stop it while it works, write in its chat. That ends its right to answer your cards and approvals in that turn. A
   new message doesn't keep it from pressing Retry. Stop ends that for the turn that is running, and turning the switch
@@ -78,9 +79,20 @@ The owner pass needs all of these (each refusal has its own code):
 
 On the grant path a grant that stopped counting after the press passed the door (the agent became someone's main agent, or
 its person set the switch) is refused with `retry_grant_on_main_agent`. The grant path is plain-only. It brings a
-scheduled retry forward, as before. Condition 12 is not asked of a grant: such an agent, a person's own main agent before the
-first setting included, may still press Retry on work that a person stopped, as before. Only a run that waits on a task which
-a person has set to Blocked isn't started by it.
+scheduled retry forward, as before.
+
+**A person's Stop and a person's Blocked hold against a grant, too,** also for a person's own main agent before the first
+setting. The press is refused with `retry_stopped_by_person` or `retry_blocked_by_person` and the words "A person stopped this.
+Only a person can start it again." It doesn't matter which person it was, or who saved the grant. What counts as a Stop and as a
+Blocked is the same as in condition 12. What opens the task again is wider: anything that any person does there afterwards.
+
+- **A message on the task.** Not the comment that came in the same save as the Blocked: it says why.
+- **Their own Retry.**
+- **A change of the status** to "to do", "in progress" or "in review". One that puts the task aside (Blocked, the backlog, done,
+  cancelled) opens nothing, and neither does the "to do" that the Stop of a waiting run leaves behind.
+
+It is asked at the door, under the task's lock, and before a waiting press starts. A press that the door refuses for this
+doesn't count against the three a day. It leaves one row in the activity list, and no card and no message.
 
 **A task answers to P** when it names P as its responsible member, or is P's own chat, and no column names another
 person, the person assignee included. An empty column is no conflict. An assignment to P alone is no reason, and neither
@@ -142,10 +154,10 @@ The three outcomes stay apart:
 - **Started:** only a run seen to start.
 
 `issue.retry_press_outcome` records each counted press's outcome (accepted, joined, saved result, stale, refused with its
-code, or error). `issue.retry_requested` names the agent as its actor, for P. A replay answers only the same presser,
-person, key and exact request, before the cap; it never counts, admits, dispatches or brings anything forward again. It
-doesn't call a press accepted that was declined since, or that ended without starting a run: then it answers 200 with
-`accepted: false` and the reason.
+code, or error), and a grant's press that the door refused for a person's Stop or Blocked. `issue.retry_requested` names the
+agent as its actor, for P. A replay answers only the same presser, person, key and exact request, before the cap; it never
+counts, admits, dispatches or brings anything forward again. It doesn't call a press accepted that was declined since, or that
+ended without starting a run: then it answers 200 with `accepted: false` and the reason.
 
 ## The readers
 
@@ -192,7 +204,7 @@ make it.
 | 5 | `issue.retry_requested`: actor the agent, for P, with `pressedBy`. The count row and the outcome row |
 | 6 | The run view says "<agent> pressed Retry on the failed run, for <person>", and "accepted, not started yet" while it waits, or that it was declined and started nothing, and why. The task feed shows the agent, for P |
 | 7 | The dispatch and the retried run. A later run is not started by the press. Nothing is delivered outside |
-| 8 | The codes above. A refusal at the door writes nothing. A refusal after the count row leaves the count row and the outcome row |
+| 8 | The codes above. A refusal at the door writes nothing, except a grant's for a person's Stop or Blocked: that leaves an outcome row, with no key. A refusal after the count row leaves the count row and the outcome row |
 | 9 | The answer returns the receipt's fields and the task's interruption presentation, as to a person. It returns no task content and sends nothing to a provider. Nothing is redacted from it, because it holds nothing of the task beyond what the pressing agent may already read. The pressing run gets it as a tool result, which stays in that run's own trace and saved output as any tool result does. The retried run starts with the task's ordinary context and keeps its own trace, saved output and artifacts. Nothing of the press is written to any memory |
 | 10 | The binding, the switch and its confirmation, the task's ownership, that P can open the task, the attempt and the target are read again under the task's lock, and before a delayed dispatch |
 | 11 | The agent's own stops and key apply, and its own access is unchanged. It starts another agent's run again, so the task must answer to P and the target must be nobody else's main agent |

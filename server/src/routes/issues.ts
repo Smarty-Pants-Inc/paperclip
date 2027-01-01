@@ -12391,6 +12391,15 @@ export function issueRoutes(
         // Conditions 10 to 12 at the door; admission decides them again under the task's lock.
         await ownerRetry.ownerAgentRetryTask(db, { issue, forUserId: presser.forUserId, observedRunId: req.body.observedRunId,
           pressing: { agentId: presser.agentId, runId: presser.runId } });
+      } else {
+        // What a person stopped or set to Blocked, only a person opens again. The press isn't counted; the activity list names it.
+        const ownerRetry = await import("../services/owner-agent-retry.js");
+        const held = await ownerRetry.grantRetryHeldByPerson(db, issue, req.body.observedRunId);
+        if (held) {
+          await ownerRetry.recordTaskRetryPressOutcome(db, { companyId: issue.companyId, issueId: issue.id, presser,
+            idempotencyKey: null, outcome: "refused", code: held });
+          throw ownerRetry.grantRetryRefusal(held);
+        }
       }
       const { recordAgentTaskRetry, recordedAgentTaskRetryOutcome } = await import("../services/agent-task-retry.js");
       const counted = await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry!, forUserId: presser.forUserId,

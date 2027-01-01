@@ -32,15 +32,17 @@ describeEmbeddedPostgres("an agent's Retry on a task from a connected chat", () 
   const startedBy = (companyId: string, requestId: string) => h.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
     sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${requestId}`));
 
-  it.each([["stands", true], ["was taken back before the chat admitted it", false]] as const)(
-    "a failed review starts again when the grant %s", async (_what, stands) => {
+  it.each([["stands", true], ["was taken back before the chat admitted it", false], ["stands and a person stopped the review since", false]] as const)(
+    "a failed review starts again only while nothing holds it: the grant %s", async (what, stands) => {
       const f = await fixtures.currentGitHubTaskRetryFixture();
       try {
         const companyId = f.fixture.companyId, pressedBy = await pressedByGrant(companyId, "owner-user");
         const request = await requestTaskRetry({ db: h.db, companyId, issueId: f.issue.id, actorId: "owner-user", actorSource: "board_key",
           observedRunId: f.runId, idempotencyKey: randomUUID(), pressedBy, prepareChatRetry: f.service.prepareFailedChatRunRetry });
         expect(request).toMatchObject({ accepted: true, chatActionId: expect.any(String) });
-        if (!stands) await takeBack(pressedBy.grantId);
+        if (what.includes("stopped")) await h.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId: "owner-user" } })}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+        else if (!stands) await takeBack(pressedBy.grantId);
         expect(await f.service.processFailedChatRunRetry(request.chatActionId!)).toMatchObject({ status: stands ? "queued" : "failed" });
         await reconcileTaskChatRetryReceipts(h.db, { companyId });
         const runs = await startedBy(companyId, request.requestId!);

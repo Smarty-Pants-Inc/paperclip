@@ -1,5 +1,6 @@
-import { and, eq, inArray, max, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, max, or, sql } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   agentWakeupRequests,
   companyMemberships,
@@ -22,7 +23,7 @@ import { personEverSetSwitch } from "./primary-agent.js";
 import { readRunCancellation, subtreeHoldCancellationReason } from "./run-cancellation.js";
 import { liveExecutionOwnerCondition, newestAttemptFirst, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
-import type { AgentTaskRetryPresser } from "./task-retry-presser.js";
+import { personPressedRetryReceiptSql, type AgentTaskRetryPresser } from "./task-retry-presser.js";
 
 /**
  * A person's own main agent presses Retry for that person (the owner pass), and an agent that is nobody's main agent
@@ -53,6 +54,9 @@ import type { AgentTaskRetryPresser } from "./task-retry-presser.js";
  *     pressing turn.
  * Conditions 3, 4 and 10 to 12 are read again under the task's lock when the Retry is admitted, and the switch basis is
  * read again before a delayed dispatch (delegatedRetryStillHolds). The route never makes P its caller.
+ *
+ * A grant is asked one thing of condition 12's kind (grantRetryHeldByPerson): what a person stopped or set to Blocked stays so
+ * until a person, whoever that is, has done something on the task afterwards.
  */
 
 export type OwnerAgentRetryCode =
@@ -111,6 +115,13 @@ const MESSAGES: Record<OwnerAgentRetryCode, string> = {
 
 export function ownerAgentRetryRefusal(code: OwnerAgentRetryCode, details: Record<string, unknown> = {}) {
   return forbidden(MESSAGES[code], { code, ...details });
+}
+
+/** What an agent reads whose press by a grant meets a person's Stop or Blocked. */
+const GRANT_HELD_MESSAGE = "A person stopped this. Only a person can start it again.";
+
+export function grantRetryRefusal(code: GrantRetryHold) {
+  return forbidden(GRANT_HELD_MESSAGE, { code });
 }
 
 export function refusalCode(error: unknown): string | null {
@@ -282,6 +293,69 @@ async function personStoppedAttemptAt(db: Db, run: { id: string; companyId: stri
   return at.length ? Math.max(...at) : row.finishedAt?.getTime() ?? Infinity;
 }
 
+export type GrantRetryHold = "retry_stopped_by_person" | "retry_blocked_by_person";
+
+/**
+ * What a person decided that stands against an agent's press on this attempt, and when: their Stop of it, and their Blocked that
+ * stands on the task now. Not a Blocked that names the tasks to wait for: then the end of those decides, for a Retry too.
+ */
+async function personDecisions(db: Db, issue: { id: string; companyId: string }, attemptId: string) {
+  const stoppedAt = await personStoppedAttemptAt(db, { id: attemptId, companyId: issue.companyId });
+  const [state] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
+    blockedTransitionAt: issues.blockedTransitionAt }).from(issues)
+    .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).limit(1);
+  const blockedAt = state ? (await standingPersonBlock(db, state))?.getTime() ?? null : null;
+  return [{ code: "retry_stopped_by_person" as const, at: stoppedAt }, { code: "retry_blocked_by_person" as const, at: blockedAt }]
+    .filter((decision): decision is { code: GrantRetryHold; at: number } => decision.at !== null);
+}
+
+/**
+ * Whether any person has done something on the task since this time that lets its work go on: written a message, pressed Retry
+ * themselves, or changed the status. Not the comment that came with their Blocked, not a status that puts the task aside, and
+ * not the one that the Stop of a waiting run writes in their name (stopped-waiting-task.ts).
+ */
+async function personActedSince(db: Db, issue: { id: string; companyId: string }, since: number): Promise<boolean> {
+  if (!Number.isFinite(since)) return false;
+  const after = new Date(since);
+  const [wrote] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), gt(issueComments.createdAt, after),
+    isNull(issueComments.deletedAt), sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId),
+    isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.createdByRunId),
+    sql`not exists (select 1 from ${activityLog} said where said.company_id = ${issue.companyId} and said.entity_type = 'issue'
+      and said.entity_id = ${issue.id} and said.action = 'issue.comment_added' and said.details->>'commentId' = ${issueComments.id}::text
+      and (said.details#>>'{changes,status,to}' = 'blocked' or said.details->'changes' ?| array['unblockDescriptor', 'blockedByIssueIds']))`)).limit(1);
+  if (wrote) return true;
+  const [pressed] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.reason, "task_retry"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`, gt(agentWakeupRequests.requestedAt, after),
+    personPressedRetryReceiptSql({ payload: sql`${agentWakeupRequests.payload}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
+      requestedByActorId: sql`${agentWakeupRequests.requestedByActorId}` }))).limit(1);
+  if (pressed) return true;
+  const was = sql`coalesce(${activityLog.details}#>>'{_previous,status}', ${activityLog.details}->>'previousStatus')`;
+  const became = sql`coalesce(${activityLog.details}->>'status', ${activityLog.details}#>>'{patch,status}')`;
+  const [changed] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId),
+    eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), eq(activityLog.actorType, "user"), gt(activityLog.createdAt, after),
+    or(and(eq(activityLog.action, "issue.updated"), sql`${was} <> ${became}`, sql`${became} in ('todo', 'in_progress', 'in_review')`,
+      sql`coalesce(${activityLog.details}->>'reason', '') <> 'stopped_while_waiting'`),
+    // "Retry now" on a planned retry. The same row from the Retry route can be an agent's press; a person's has its receipt above.
+    and(eq(activityLog.action, "issue.scheduled_retry_retry_now"), sql`${activityLog.details}->>'source' is distinct from 'task_retry'`)))).limit(1);
+  return Boolean(changed);
+}
+
+/**
+ * Why an agent's press by a grant may not start this task now, or null: a person stopped its newest attempt or set it to Blocked,
+ * and no person has done anything there since. Asked at the door, under the task's lock, and before a waiting press starts. A
+ * stale press is left to Retry's own stale answer.
+ */
+export async function grantRetryHeldByPerson(db: Db, issue: { id: string; companyId: string; assigneeAgentId: string | null },
+  observedRunId: string | null): Promise<GrantRetryHold | null> {
+  const latest = await latestTaskAttempt(db, issue, observedRunId);
+  if (!latest || latest.id !== observedRunId || latest.agentId !== issue.assigneeAgentId) return null;
+  for (const decision of await personDecisions(db, issue, latest.id))
+    if (!await personActedSince(db, issue, decision.at)) return decision.code;
+  return null;
+}
+
 /** Whether P's own message started the pressing turn and is newer than this time. The test for the message is the one for cards. */
 async function personWroteSince(db: Db, input: { companyId: string; agentId: string; runId: string; forUserId: string }, since: number) {
   const origin = await evaluatePersonMessageOrigin(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId,
@@ -314,26 +388,17 @@ export async function ownerAgentRetryTask(db: Db, input: {
     throw ownerAgentRetryRefusal("retry_attempt_not_eligible", { forUserId: input.forUserId });
   if (await isAnotherPersonsMainAgent(db, input.issue.companyId, latest.agentId, input.forUserId))
     throw ownerAgentRetryRefusal("retry_target_is_another_persons_agent", { forUserId: input.forUserId });
-  const stoppedAt = await personStoppedAttemptAt(db, { id: latest.id, companyId: input.issue.companyId });
-  if (stoppedAt !== null && ("acceptedAt" in input.pressing ? stoppedAt > input.pressing.acceptedAt.getTime()
-    : !await personWroteSince(db, { companyId: input.issue.companyId, forUserId: input.forUserId, ...input.pressing }, stoppedAt)))
-    throw ownerAgentRetryRefusal("retry_stopped_by_person", { forUserId: input.forUserId });
-  // A person's Blocked that stands now holds the work in the same way. Not when they named the tasks to wait for: then
-  // the end of those decides, for a Retry too.
-  const [state] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
-    blockedTransitionAt: issues.blockedTransitionAt }).from(issues)
-    .where(and(eq(issues.companyId, input.issue.companyId), eq(issues.id, input.issue.id))).limit(1);
-  const blockedAt = state ? (await standingPersonBlock(db, state))?.getTime() ?? null : null;
-  if (blockedAt !== null && ("acceptedAt" in input.pressing ? blockedAt > input.pressing.acceptedAt.getTime()
-    : !await personWroteSince(db, { companyId: input.issue.companyId, forUserId: input.forUserId, ...input.pressing }, blockedAt)))
-    throw ownerAgentRetryRefusal("retry_blocked_by_person", { forUserId: input.forUserId });
+  for (const { code, at } of await personDecisions(db, input.issue, latest.id))
+    if ("acceptedAt" in input.pressing ? at > input.pressing.acceptedAt.getTime()
+      : !await personWroteSince(db, { companyId: input.issue.companyId, forUserId: input.forUserId, ...input.pressing }, at))
+      throw ownerAgentRetryRefusal(code, { forUserId: input.forUserId });
   return { stale: false as const, attemptStatus: latest.status };
 }
 
 /**
  * Read again in the admission's transaction, under the task's lock: the binding, P's active non-viewer membership and
  * the switch (both held for share), and conditions 10 to 12 on the attempt admission selected. For a grant: it still counts
- * for this agent (retryGrantCounts).
+ * for this agent (retryGrantCounts), and no person's Stop or Blocked stands against it (grantRetryHeldByPerson).
  */
 export async function delegatedRetryAdmissionCheck(db: Db, input: {
   issue: { id: string; companyId: string; assigneeAgentId: string | null }; presser: AgentTaskRetryPresser;
@@ -343,6 +408,8 @@ export async function delegatedRetryAdmissionCheck(db: Db, input: {
   if (presser.basis === "grant") {
     if (!await retryGrantCounts(db, { companyId: issue.companyId, agentId: presser.agentId, grantorUserId: presser.forUserId }, true))
       throw ownerAgentRetryRefusal("retry_grant_on_main_agent");
+    const held = await grantRetryHeldByPerson(db, issue, input.latest.id);
+    if (held) throw grantRetryRefusal(held);
     return;
   }
   const owners = await primaryAgentOwners(db, issue.companyId, presser.agentId);
@@ -361,7 +428,7 @@ export async function delegatedRetryAdmissionCheck(db: Db, input: {
  *   and P's, its agent is no other person's main agent, and no person has stopped it, or set the task to Blocked,
  *   since the Retry was accepted;
  * - grant: the same grant row, unscoped, by the same grantor, who is still an active member; the grant still counts for
- *   this agent (retryGrantCounts);
+ *   this agent (retryGrantCounts), and no person's Stop or Blocked stands against it (grantRetryHeldByPerson);
  * - both: the task is no person's own chat with an agent (P's own change right is the caller's existing check).
  */
 export async function delegatedRetryStillHolds(db: Db, input: {
@@ -389,7 +456,8 @@ export async function delegatedRetryStillHolds(db: Db, input: {
       true)) return false;
     // The exact eligible attempt, on this basis too: still the latest attempt, and its agent still the assignee.
     const latest = await latestTaskAttempt(db, issue, input.sourceRunId);
-    return latest?.id === input.sourceRunId && latest.agentId === issue.assigneeAgentId;
+    return latest?.id === input.sourceRunId && latest.agentId === issue.assigneeAgentId
+      && !await grantRetryHeldByPerson(db, issue, input.sourceRunId);
   }
   const owners = await primaryAgentOwners(db, input.companyId, presser.agentId);
   if (!owners.some(owner => owner.userId === presser.forUserId)) return false;
@@ -410,9 +478,10 @@ export async function delegatedRetryStillHolds(db: Db, input: {
 
 export type TaskRetryPressOutcome = "accepted" | "joined" | "saved_result" | "stale" | "refused" | "error";
 
-/** The outcome of one counted press, written after the Retry service answers, with the same key as the count row. */
+/** The outcome of one counted press, written after the Retry service answers, with the same key as the count row. A press by a
+ * grant that the door refuses for a person's Stop or Blocked isn't counted and names no key, so no replay answers with it. */
 export async function recordTaskRetryPressOutcome(db: Db, input: {
-  companyId: string; issueId: string; presser: AgentTaskRetryPresser; idempotencyKey: string;
+  companyId: string; issueId: string; presser: AgentTaskRetryPresser; idempotencyKey: string | null;
   outcome: TaskRetryPressOutcome; code?: string | null; requestId?: string | null; joinedRequestId?: string | null;
 }) {
   await logActivity(db, { companyId: input.companyId, actorType: "agent", actorId: input.presser.agentId,

@@ -54,7 +54,7 @@ export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_re
 export const isDeclinedTaskRetryReason = (reason: unknown) => DECLINED_TASK_RETRY_REASONS.some(value => value === reason);
 /** The recheck before an agent's accepted Retry is dispatched found its original basis gone (owner-agent-retry.ts). */
 export const RETRY_DELEGATION_ENDED_MESSAGE =
-  "The agent that pressed this Retry no longer presses it for the person (its switch or grant changed, or the task no longer answers to them). The person can press Retry.";
+  "The agent that pressed this Retry no longer presses it for the person (its switch or grant changed, the task no longer answers to them, or a person stopped the work or set it to Blocked). The person can press Retry.";
 
 const REFUSALS_A_CLICK_CANNOT_CHANGE: ReadonlySet<string> = new Set([
   "github_review_source_unavailable", "cancelled_by_operator", "retry_source_changed", "workspace_owner_stop_required", "previous_execution_unverified",
