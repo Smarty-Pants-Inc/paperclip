@@ -867,6 +867,18 @@ function invalidateCachedQueriesOnly(
   }
 }
 
+/**
+ * Ours. A task that is opened a moment later must not show a run that is over. Only the run is taken out: `setQueryData`
+ * would make this a new answer, and a saved one could then no longer be replaced by the task's next first answer.
+ */
+function dropEndedRunOffScreen(queryClient: QueryClient, issueRef: string, runId: string) {
+  const cache = queryClient.getQueryCache();
+  const live = cache.find<LiveRunForIssue[]>({ queryKey: queryKeys.issues.liveRuns(issueRef) });
+  const active = cache.find<ActiveRunForIssue | null>({ queryKey: queryKeys.issues.activeRun(issueRef) });
+  if (live?.state.data?.some((run) => run.id === runId)) live.setState({ data: removeLiveRunById(live.state.data, runId) });
+  if (active?.state.data?.id === runId) active.setState({ data: null });
+}
+
 function markNonVisibleIssueRunQueriesStale(
   queryClient: QueryClient,
   companyId: string,
@@ -940,6 +952,7 @@ function markNonVisibleIssueRunQueriesStale(
   }
 
   for (const issueRef of refs) {
+    if (runId && status && TERMINAL_RUN_STATUSES.has(status)) dropEndedRunOffScreen(queryClient, issueRef, runId);
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.detail(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.runs(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
@@ -3782,7 +3795,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isLiveReconciledQuery });
       // The server dropped events and says to start over: the chat reads that are not on the page missed them too.
-      const startOver = () => { readChatsAgainAfterOpen(queryClient, Date.now()); recoverQueries(); };
+      const startOver = () => { readChatsAgainAfterOpen(queryClient); recoverQueries(); };
 
       nextSocket.onopen = () => {
         if (closed || socket !== nextSocket) {
@@ -3822,7 +3835,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             readAgainAfterInFlightRead(queryClient, query);
           }
         }
-        readChatsAgainAfterOpen(queryClient, openAt);
+        readChatsAgainAfterOpen(queryClient);
         void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };

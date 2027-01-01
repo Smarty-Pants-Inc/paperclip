@@ -107,9 +107,10 @@ function seedKey(queryClient: QueryClient, key: QueryKey, data: unknown, request
 export function seedIssueChatBootstrap(
   queryClient: QueryClient,
   item: IssueChatBootstrapEntry,
-  options: { companyId: string; requestedAt: number },
+  // `askedAt` is when the request went out, by `performance.now()`. Without it, that was before the page's live line.
+  options: { companyId: string; requestedAt: number; askedAt?: number },
 ) {
-  const { companyId, requestedAt } = options;
+  const { companyId, requestedAt, askedAt = 0 } = options;
   if (!item?.issue || item.issue.companyId !== companyId) return false;
   item.recentComments?.comments.forEach(markIssueReadComment);
   const inputCommentIds = item.recentComments ? issueInputCommentIds(item.recentComments.comments) : [];
@@ -135,12 +136,12 @@ export function seedIssueChatBootstrap(
     );
     seedKey(queryClient, queryKeys.issues.interactions(ref), item.interactions, requestedAt, true);
     seedKey(queryClient, queryKeys.issues.attachments(ref), item.attachments, requestedAt, true);
-    seedKey(queryClient, queryKeys.issues.liveRuns(ref), withoutEndedRuns(queryClient, item.liveRuns, requestedAt), requestedAt, true);
+    seedKey(queryClient, queryKeys.issues.liveRuns(ref), withoutEndedRuns(queryClient, item.liveRuns, askedAt), requestedAt, true);
     // `null` is an answer: the task has no active run.
-    seedKey(queryClient, queryKeys.issues.activeRun(ref), withoutEndedRuns(queryClient, item.activeRun, requestedAt), requestedAt, true);
+    seedKey(queryClient, queryKeys.issues.activeRun(ref), withoutEndedRuns(queryClient, item.activeRun, askedAt), requestedAt, true);
   }
   // Plan document and work-product projections, refreshed only when empty or stale and never with older responses.
   seedIssueDetailProjections(queryClient, item.issue, item.ref, requestedAt);
-  readChatAgainIfOld(queryClient, bootstrapRefs(item), requestedAt);
+  readChatAgainIfOld(queryClient, bootstrapRefs(item), askedAt);
   return true;
 }
