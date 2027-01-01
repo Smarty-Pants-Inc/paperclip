@@ -29,6 +29,15 @@
       "reason": "it came with the merge of the two fork lines and has not run in the native CI job yet"
     },
     {
+      "config": "playwright-short-menus.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-short-sidebar.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-primary-agent-listing.config.ts",
       "mode": "strict"
     },

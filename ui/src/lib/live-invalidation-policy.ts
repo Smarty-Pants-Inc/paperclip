@@ -988,7 +988,9 @@ export function shouldReconcileOnInitialHealthyOpen(
   if (query.state.fetchStatus === "fetching") {
     return startsWithQueryKey(queryKey, ["issues", "interactions"]) ||
       startsWithQueryKey(queryKey, ["issues", "queued-comments"]) ||
-      startsWithQueryKey(queryKey, ["email-thread"]);
+      startsWithQueryKey(queryKey, ["email-thread"]) ||
+      // The redirect home asks once more when its question is marked (useOwnAgentHome).
+      (queryKey[0] === "primary-agent" && queryKey[1] === companyId && queryKey[3] === "home");
   }
   const updatedAt = query.state.dataUpdatedAt;
   if (

@@ -17,7 +17,9 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { userProfilePath } from "@/lib/userProfileLinks";
+import { SETTINGS_HOME_PATH } from "@/lib/settings-short";
 import { useSidebar } from "../context/SidebarContext";
 import { useCompany } from "../context/CompanyContext";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
@@ -128,6 +130,7 @@ export function SidebarAccountMenu({
   // shortcut when the hosting operator hides either surface, and until the
   // health response resolves so a hidden surface never flashes.
   const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
+  const { short } = useShortMenus();
   const footerActionSlotsResult = usePluginSlots({
     slotTypes: ["sidebarFooterAction"],
     companyId: selectedCompanyId,
@@ -146,15 +149,17 @@ export function SidebarAccountMenu({
   const accountMenuActionError = accountMenuActionSlotsResult?.errorMessage ?? null;
   const headerMetaSlots = headerMetaSlotsResult?.slots ?? [];
   const headerMetaError = headerMetaSlotsResult?.errorMessage ?? null;
-  const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
-  const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
-  const hasPluginHeaderMeta = !headerMetaError && headerMetaSlots.length > 0;
+  const hasPluginFooterAction = !short && !footerActionError && footerActionSlots.length > 0;
+  const hasPluginAccountMenuAction = !short && !accountMenuActionError && accountMenuActionSlots.length > 0;
+  const hasPluginHeaderMeta = !short && !headerMetaError && headerMetaSlots.length > 0;
   // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
   // to boards with role-default access (company owner/admin/operator,
   // instance admins, local boards). The server checks the actual grants.
   const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
   const inviteHref = !isCloud && canInviteMembers ? INVITES_PATH : null;
+  // The short menu holds name, Settings, light and dark, and Sign out. Invite stays on the Members page.
   const showInvite =
+    !short &&
     hiddenSettingsLoaded &&
     inviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
@@ -222,12 +227,12 @@ export function SidebarAccountMenu({
           >
             {/* The profile link is a stretched overlay so header metadata links can sit beneath the email without nesting anchors. */}
             <FlyoutHeader data-flyout-profile data-marquee-surface className="relative flex h-(--profile-popover-header-height) shrink-0 items-center gap-2.5 px-3.5">
-              <Link
+              {!short && <Link
                 to={profileHref}
                 aria-label="View profile"
                 onClick={closeNavigationChrome}
                 className="absolute inset-0 transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              />
+              />}
               <Avatar className="pointer-events-none relative size-9">
                 {session?.user.image ? <AvatarImage src={session.user.image} alt={displayName} /> : null}
                 <AvatarFallback className="text-xs text-foreground">{initials}</AvatarFallback>
@@ -236,9 +241,9 @@ export function SidebarAccountMenu({
                 <TruncatedText as="h2" className="truncate text-sm font-semibold leading-(--profile-popover-label-line-height) text-foreground">
                   {displayName}
                 </TruncatedText>
-                <TruncatedText as="p" className="truncate text-(length:--text-micro) leading-(--profile-popover-meta-line-height) text-muted-foreground">
+                {!short && <TruncatedText as="p" className="truncate text-(length:--text-micro) leading-(--profile-popover-meta-line-height) text-muted-foreground">
                   {secondaryLabel}
-                </TruncatedText>
+                </TruncatedText>}
                 {hasPluginHeaderMeta ? (
                   <div className="pointer-events-auto">
                     {headerMetaSlots.map((slot) => (
@@ -293,7 +298,7 @@ export function SidebarAccountMenu({
               <MenuAction
                 label="Settings"
                 icon={Settings}
-                href="/company/settings"
+                href={short ? SETTINGS_HOME_PATH : "/company/settings"}
                 onClick={closeNavigationChrome}
               />
               {showStandaloneInvite && inviteHref ? (
@@ -304,13 +309,13 @@ export function SidebarAccountMenu({
                   onClick={closeNavigationChrome}
                 />
               ) : null}
-              <MenuAction
+              {short ? null : <MenuAction
                 label="Documentation"
                 icon={BookOpen}
                 href={DOCS_URL}
                 external
                 onClick={() => setOpen(false)}
-              />
+              />}
               <ThemeToggle variant="compact-menu-action" onAfterToggle={() => setOpen(false)} />
               {deploymentMode === "authenticated" ? (
                 <button
@@ -330,7 +335,7 @@ export function SidebarAccountMenu({
                   </TruncatedText>
                 </button>
               ) : null}
-              <SidebarServerInfo />
+              {short ? null : <SidebarServerInfo />}
             </FlyoutOptions>
           </FlyoutContent>
         </Popover>
@@ -349,7 +354,7 @@ export function SidebarAccountMenu({
             />
           ))
           : null}
-        {!isCloud ? (
+        {!isCloud && !short ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <a

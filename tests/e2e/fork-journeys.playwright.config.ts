@@ -25,7 +25,7 @@ export default defineConfig({
   outputDir: `./test-results-fork-${RUN}`,
   reporter,
   projects: [
-    { ...chromium, name: "fork-parallel", testIgnore: SERIAL },
+    { ...chromium, name: "fork-parallel", testIgnore: [...SERIAL, "short-menus-*.fork.journey.ts", "short-sidebar.fork.journey.ts"] },
     { ...chromium, name: "fork-serial", testMatch: SERIAL, fullyParallel: false },
   ],
 });

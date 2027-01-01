@@ -165,6 +165,7 @@ import {
 import type { MyUserSecretEntry } from "../api/secrets";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 type CreateMode = "managed" | "external";
 // "value" writes a new secret value (for external references: through to the
@@ -779,16 +780,19 @@ export function Secrets() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
-  const [activeTab, setActiveTab] = useState<SecretsTab>("secrets");
+  const [localTab, setLocalTab] = useState<SecretsTab>("secrets");
   // Operator-hidden sub-tabs (UI-only; the secrets APIs stay live for agents).
   const { hidden: hiddenSettings } = useHiddenSettings();
   const hideVaultsTab = hidesCompanySection(hiddenSettings, "company.secrets.vaults");
   const hideProposalsTab = hidesCompanySection(hiddenSettings, "company.secrets.proposals");
   useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
-      setActiveTab("secrets");
+    if ((localTab === "vaults" && hideVaultsTab) || (localTab === "proposals" && hideProposalsTab)) {
+      setLocalTab("secrets");
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [localTab, hideVaultsTab, hideProposalsTab]);
+  // In the short Settings this page is "Keys". Outside vaults are behind the "Server" door,
+  // which opens this page with `?tab=vaults`.
+  const { short } = useShortMenus();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);
@@ -796,6 +800,32 @@ export function Secrets() {
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
   const [searchParams, setSearchParams] = useSearchParams();
+  // The vaults address and the Keys row use the same mounted page. Don't copy
+  // that address into tab state: Back, reload and the sidebar must agree.
+  const outsideVaults = short && searchParams.get("tab") === "vaults";
+  const activeTab = outsideVaults && !hideVaultsTab ? "vaults" : localTab;
+  // Back can return here from My secrets or Proposals. A later click on the
+  // Keys row must open Secrets, not the tab from that previous visit.
+  useEffect(() => {
+    if (outsideVaults) setLocalTab("secrets");
+  }, [outsideVaults]);
+
+  function setActiveTab(tab: SecretsTab) {
+    const openVaults = short && tab === "vaults";
+    setLocalTab(openVaults ? "secrets" : tab);
+    if (!openVaults && !outsideVaults) return;
+    const next = new URLSearchParams(searchParams);
+    if (openVaults) {
+      next.set("tab", "vaults");
+      // Manage vaults can also be opened from the secret detail sheet.
+      next.delete("secret");
+      next.delete("definition");
+    } else {
+      next.delete("tab");
+    }
+    setSearchParams(next);
+  }
+
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -2310,7 +2340,7 @@ export function Secrets() {
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-muted-foreground" />
-            <h1 className="text-lg font-semibold">Secrets</h1>
+            <h1 className="text-lg font-semibold">{short ? "Keys" : "Secrets"}</h1>
           </div>
           <div className="flex items-center gap-2">
             <DropdownMenu>
@@ -2330,9 +2360,11 @@ export function Secrets() {
                 >
                   <FolderPlus className="h-4 w-4" /> New folder
                 </DropdownMenuItem>
+                {short && activeTab !== "vaults" ? null : (
                 <DropdownMenuItem onSelect={() => openImportFromVault()} data-testid="import-from-vault-button">
                   <Cloud className="h-4 w-4" /> Import from a vault
                 </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
             <Button data-toolbar-primary onClick={openCreateSecret} size="sm">
@@ -2355,7 +2387,7 @@ export function Secrets() {
           items={[
             { value: "secrets", label: "Secrets" },
             { value: "my-secrets", label: "My secrets" },
-            ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
+            ...(hideVaultsTab || (short && activeTab !== "vaults") ? [] : [{ value: "vaults", label: "Vaults" }]),
             ...(hideProposalsTab
               ? []
               : [
@@ -2767,7 +2799,7 @@ export function Secrets() {
                       hideVaultsTab
                         ? undefined
                         : () => {
-                            setDetailSelection(null);
+                            if (!short) setDetailSelection(null);
                             setActiveTab("vaults");
                           }
                     }
