@@ -9,7 +9,7 @@ import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-util
 import { agents, toolConnections, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { unprocessable } from "../errors.js";
-import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
+import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent, withSavedReservedRuns,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
@@ -37,9 +37,13 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
     : await resolveNewAgentRunnerForCompany(db, companyId, {
         ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
+        defaultEnvironmentId: data.defaultEnvironmentId ?? undefined,
       });
   data.adapterType = selection.adapterType;
   data.adapterConfig = selection.adapterConfig;
+  if ("defaultEnvironmentId" in selection && typeof selection.defaultEnvironmentId === "string") {
+    data.defaultEnvironmentId = selection.defaultEnvironmentId;
+  }
   const { ensureManager, assertBuiltInAgentMetadataMutationAllowed } = agentRecordQueries(db);
   if (data.appearance?.customAvatarAssetId) throw unprocessable("Create the agent before uploading its avatar");
   assertBuiltInAgentMetadataMutationAllowed(null, data.metadata, options);
@@ -154,6 +158,8 @@ export async function initializeAgentHireWithMembership(txDb: Db, created: Agent
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
+  // Fork: any member can file and approve a proposal for a waiting agent, so its reserved places stay as they are.
+  if (patch.runtimeConfig) patch.runtimeConfig = withSavedReservedRuns(patch.runtimeConfig, existing.runtimeConfig);
   // The approved hire becomes a live report: serialize with a manager's retirement and refuse a retired manager.
   const managerId = patch.reportsTo !== undefined ? patch.reportsTo
     : (await txDb.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, existing.id)))[0]?.reportsTo;

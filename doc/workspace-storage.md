@@ -514,9 +514,9 @@ covers each path, type, mode, link, and the size and hash of the expanded file.
 **This build reads the second format and does not write it.** The capture has an
 option for it, `compressFiles`, which nothing in the product passes and no
 setting turns on. Do not enable writes until every server, controller and
-cleanup worker runs both this reader and a cleanup check that verifies a
-compressed replacement by restoring it. After the first such save, do not go
-back to a build without this reader: it refuses the save with
+cleanup worker runs both this reader and the cleanup that restores the
+replacement when either save is compressed (below). After the first such save,
+do not go back to a build without this reader: it refuses the save with
 `remote_workspace_archive_invalid_header`.
 
 Before writing anything, a restore expands each compressed file up to its
@@ -526,8 +526,10 @@ A compressed file that fails these checks gives
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
 archive of an unknown format is `remote_workspace_archive_invalid_header`. The
 limits of Files and the time budget of a restore count the expanded size. On the
-server's own disk, restore refuses a compressed archive if its expanded file
-contents would leave less than 256 MiB free (`remote_workspace_archive_no_room_to_expand`).
+server's own disk, restore checks free space once before expanding a compressed
+archive. If the listed file sizes would leave less than 256 MiB free, it refuses
+the restore (`remote_workspace_archive_no_room_to_expand`). It does not reserve
+space: other writers, directories and block rounding can use that margin.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
@@ -541,14 +543,35 @@ published save needs a readable committed descendant in the same workspace
 or an explicit owner retirement receipt. Deleting a workspace, losing its
 pointer or retiring an unfinished upload is not such a receipt.
 
-**Cleanup accepts only v1 for published saves.** It never deletes a published
-v2 (compressed) save, even after owner retirement, and never counts one as
-proof that an older save can be deleted. Publishing v2 can still mark a v1
-save as superseded. If v2 is its only replacement and the owner has not
-retired the v1 save, cleanup returns the v1 save to committed without a
-deadline when it comes due. In a v1 → v2 → v1 chain, the last v1 can still
-release the first. Cleanup verifies the stored replacement object, not each
-file, both at claim and again before deletion.
+**Before a replaced save is deleted, cleanup reads its replacement from the
+store and verifies it,** both at claim and again before deletion, with both rows
+locked. When both saves are v1 this proves the stored object, not each file.
+**If either save is compressed (v2), the replacement must also restore.** Cleanup
+uses the normal restore under a long temporary path so extraction has no more
+room for file names than at a standard cold start. The scratch folder holds the
+decrypted archive and expanded files together. Cleanup removes it on exit from
+the check, but a crash can leave it behind.
+
+The restore runs without a row lock so a new save can publish while it runs.
+The locked checks must then find the same replacement and the same bytes. If
+a different save has taken its place, cleanup checks that save instead. At
+claim and again before deletion, cleanup allows two restores per candidate.
+If a third is needed, it keeps the object, records `snapshot_cleanup_failed` and
+moves on. As after any other cleanup error, the rest depends on the save:
+
+- **It was due, or cleanup had already claimed it:** cleanup tries again 15
+  minutes from the start of the page.
+- **It was not due:** its status and its deadline stay as they were. That is a
+  committed save without a deadline, or a superseded one whose deadline lies
+  ahead. The error sets no timer. A later scan checks the save again. If a
+  replacement then passes, a committed save gets a fresh seven-day grace, and a
+  superseded one keeps its deadline.
+
+If no replacement passes verification, the older save returns to committed
+without a deadline. A worker caches restore results, including refusals, for
+15 minutes from the start of the page and expires them at the start of a later
+page. Expiry does not wake the worker. A later scan can check the save again
+and, if a replacement passes, give the older save a fresh seven-day grace.
 
 Unproven legacy cleanup claims return to committed without a deadline.
 Retention uses committed producer notifications and actual deadlines;
@@ -601,6 +624,7 @@ environment on unchanged. With it, the helper does three things:
   program, a proxy, a certificate rule, or another address. It removes settings
   that it does not know from the server's copy, and the run log names them. The
   first version of the file stays in `saved-repository-settings` for 30 days.
+  That folder keeps at most 1,000 files and 64 MiB. Over that, the oldest go first.
 - **Lock.** Commands share one lock file for each repository, in
   `locks/repositories`. A change of the settings file or a repair uses it alone.
   After 20 seconds the caller gets `workspace_repository_busy`, and the run

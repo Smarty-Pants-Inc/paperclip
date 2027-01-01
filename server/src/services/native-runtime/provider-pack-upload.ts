@@ -27,6 +27,10 @@ export async function uploadVerifiedProviderPack(input: {
   targetPath: string;
   reuseRoots: readonly string[];
   trace?: NativeRunTrace;
+  /** Fork: how long the delete of the old pack may take in this sandbox, and how long the unpacking of the new one. */
+  replacementLimitMs?: number;
+  /** Fork: how long the look for tar and zstd between the two may take. */
+  probeLimitMs?: number;
   verifyDirectory: (root: string) => void | Promise<void>;
   stageDirectory: (root: string) => Promise<void>;
   /** True when `targetPath` already holds a verified core pack for `expectedDigest` and can be supplemented in place. */
@@ -74,6 +78,7 @@ export async function uploadVerifiedProviderPack(input: {
         provider: input.provider,
         manifest: input.manifest,
         supplementAssetsOnly: true,
+        replacementLimitMs: input.replacementLimitMs,
       }));
       if (supplemented) {
         await measure("provider_pack.verify_uploaded", input.verifyUploaded);
@@ -95,7 +100,7 @@ export async function uploadVerifiedProviderPack(input: {
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
     command: "sh", args: ["-c", `rm -rf -- ${quote(input.targetPath)}`],
     // Smarty seam: a multi-gigabyte old pack on a busy sandbox can outlast 10 s (the reason for e1e16dd3, reverted).
-    cwd: input.cwd, bypassSession: true, timeoutMs: 120_000,
+    cwd: input.cwd, bypassSession: true, timeoutMs: input.replacementLimitMs ?? 120_000,
   }));
   if (cleared.exitCode !== 0 || cleared.timedOut) {
     throw stalePackDeleteFailed(cleared); // Fork: with the command's own answer
@@ -104,7 +109,7 @@ export async function uploadVerifiedProviderPack(input: {
     if (archive && input.runner.syncIn && await stageProviderPackArchive({
       archive, runner: input.runner, targetPath: input.targetPath,
       reuseRoots: input.reuseRoots, trace: input.trace,
-      provider: input.provider, manifest: input.manifest,
+      provider: input.provider, manifest: input.manifest, replacementLimitMs: input.replacementLimitMs, probeLimitMs: input.probeLimitMs,
     })) return;
     if (source.archiveOnly) throw Error("runner_remote_provider_archive_transport_unavailable");
     if (archive && input.runner.syncIn) await verifyDirectory();

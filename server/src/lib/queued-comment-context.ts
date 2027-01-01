@@ -1,5 +1,7 @@
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** Fork: why a message waits while the server still owes the task a start after a crash (native-runtime/crash-start-owed.fork.ts). */
+export const CRASH_START_WAIT = "crash_continuation_pending";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";

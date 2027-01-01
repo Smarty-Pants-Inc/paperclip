@@ -24,8 +24,14 @@ import {
   type AiProviderRuntimeRequest,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import {
+  isAiProviderBudgetExhaustedMessage,
+  throwAiProviderBudgetExhausted,
+  withRpcTimeout as withTimeout,
+} from "./ai-provider-exhaustion-signal.js";
 import {
   createAiProviderCatalogReader,
   deleteManagedProvisionedEntry,
@@ -53,6 +59,7 @@ export {
   invalidateAiProviderCatalogCache,
   invalidateManagedConnectionCache,
   isFastResponseExpiresAtValid,
+  isAiProviderBudgetExhaustedMessage,
   resetAiProviderPluginCachesForTest,
   validateFastResponseHeaders,
   validatePluginAiBaseUrl,
@@ -70,18 +77,6 @@ function managedPluginConnectionUid(pluginKey: string): string {
 
 function managedProviderForProtocol(protocol: AiProviderPluginDescriptor["protocol"]): "openai" | "anthropic" {
   return protocol === "messages" ? "anthropic" : "openai";
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
 }
 
 export function aiProviderPluginService(
@@ -447,7 +442,7 @@ export function aiProviderPluginService(
         await ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
-          { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
+          { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
           "Failed to auto-enable managed AI provider connection for company",
         );
       }
@@ -473,7 +468,7 @@ export function aiProviderPluginService(
         await ensureManagedConnection(company.id, plugin.pluginKey, descriptor, catalogState);
       } catch (error) {
         logger.warn(
-          { companyId: company.id, pluginKey, err: error instanceof Error ? error.message : String(error) },
+          { companyId: company.id, pluginKey, ...boundedErrorFields(error) },
           "Failed to auto-enable managed AI provider connection for company",
         );
       }
@@ -560,6 +555,9 @@ export function aiProviderPluginService(
             available: catalogState.available,
             ...(catalogState.reason ? { reason: catalogState.reason } : {}),
             ...(catalogState.defaultModel ? { defaultModel: catalogState.defaultModel } : {}),
+            ...(typeof catalogState.budgetExhausted === "boolean"
+              ? { budgetExhausted: catalogState.budgetExhausted }
+              : {}),
             models: catalogState.models,
           } as AiProviderPluginSummary,
           catalogState,
@@ -587,7 +585,7 @@ export function aiProviderPluginService(
           if (ensured) candidatesByPluginKey.set(plugin.pluginKey, [ensured]);
         } catch (error) {
           logger.warn(
-            { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
+            { companyId, pluginKey: plugin.pluginKey, ...boundedErrorFields(error) },
             "Failed to resolve managed AI provider connection",
           );
         }
@@ -641,7 +639,7 @@ export function aiProviderPluginService(
                 if (candidates.length > 0) candidatesByPluginKey.set(pluginKey, candidates);
               }
             } catch (error) {
-              logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
+              logger.warn({ companyId, ...boundedErrorFields(error) }, "Failed to resolve managed AI provider connection");
             }
           })()
         : Promise.resolve(),
@@ -693,7 +691,7 @@ export function aiProviderPluginService(
         return accessible ? { ...entry.summary, managedConnection: accessible } : entry.summary;
       });
     } catch (error) {
-      logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
+      logger.warn({ companyId, ...boundedErrorFields(error) }, "Failed to resolve managed AI provider connection");
       return prepared.map((entry) => entry.summary);
     }
   }
@@ -764,6 +762,15 @@ export function aiProviderPluginService(
   async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
+    if (currentCatalog.budgetExhausted) {
+      throwAiProviderBudgetExhausted({
+        companyId: request.companyId,
+        agentId: request.agentId,
+        pluginKey,
+        message:
+          currentCatalog.reason || `${descriptor.name} budget has been exhausted. Connect another model provider to continue.`,
+      });
+    }
     if (!currentCatalog.available) {
       throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
     }
@@ -808,6 +815,15 @@ export function aiProviderPluginService(
     } catch (error) {
       abandoned = true;
       const message = error instanceof Error && error.message ? error.message : `${descriptor.name} could not prepare runtime credentials.`;
+      if (isAiProviderBudgetExhaustedMessage(message)) {
+        invalidateAiProviderCatalogCache(workerManager, plugin.id);
+        throwAiProviderBudgetExhausted({
+          companyId: request.companyId,
+          agentId: request.agentId,
+          pluginKey,
+          message,
+        });
+      }
       throw unprocessable(message);
     }
     const parsed = aiProviderRuntimeResultSchema.safeParse(raw);

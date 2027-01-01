@@ -10,12 +10,15 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
 import { retainedRecoveryAncestor } from "./recovery-run-ancestry.js";
+import { WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
+export const REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS = 10 * 60_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
+const MAX_RESTORES_PER_CHECK = 2;
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReadDb = Pick<Db, "select" | "execute"> | Pick<Tx, "select" | "execute">;
@@ -197,6 +200,8 @@ function withoutPin(metadata: Snapshot["metadata"]) {
 function cleanupErrorCode(error: unknown) {
   const storage = storageFailureDiagnosticsFor(error);
   if (storage) return storage.errorCode;
+  // Our own refusals are a fixed text without a code: name the reason, such as a damaged file or a full disk.
+  if (error instanceof Error && /^remote_workspace_[a-z_]{1,64}$/.test(error.message)) return error.message;
   const code = error instanceof Error
     ? Object.getOwnPropertyDescriptor(error, "code")?.value ?? Object.getOwnPropertyDescriptor(error, "name")?.value
     : undefined;
@@ -230,7 +235,26 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
   return !!receipt;
 }
 
-async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal?: AbortSignal) {
+/** Leaves a transaction that has changed nothing yet: the replacement must restore before it counts. */
+class RestoreFirst extends Error {
+  constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
+}
+/** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
+const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
+
+async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
+  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
+  try {
+    await verifyRetentionSnapshot(storage, save, role, signal);
+    return true;
+  } catch (error) {
+    signal?.throwIfAborted();
+    logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
+    return false;
+  }
+}
+
+async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restored: Map<string, { passed: boolean }>, signal?: AbortSignal) {
   if (unpublished(row)) return true;
   const retired = await explicitlyRetired(tx, row);
   // Older generations can already be tombstones. Walk the ledger, not just
@@ -249,23 +273,18 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal
     )`,
   )).for("share");
   if (!retired && !successors.length) return false;
-  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
-  async function verified(save: Snapshot, role: "candidate" | "successor") {
-    try {
-      await verifyRetentionSnapshot(storage, save, role, signal);
-      return true;
-    } catch (error) {
-      signal?.throwIfAborted();
-      logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
-      return false;
-    }
-  }
   // A missing HEAD can hide historical versions. Never interpret it as
   // evidence that an all-versions delete is harmless.
-  if (!await verified(row, "candidate")) return false;
+  if (!await passes(storage, row, "candidate", signal)) return false;
   if (retired) return true;
   for (const successor of successors) {
-    if (!await explicitlyRetired(tx, successor) && await verified(successor, "successor")) return true;
+    if (await explicitlyRetired(tx, successor)) continue;
+    if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
+      const proof = restored.get(restoreKey(successor));
+      if (!proof) throw new RestoreFirst(successor);
+      if (!proof.passed) continue;
+    }
+    if (await passes(storage, successor, "successor", signal)) return true;
   }
   return false;
 }
@@ -275,6 +294,16 @@ async function restoreCommitted(tx: Tx, row: Snapshot) {
   if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim) return;
   await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata })
     .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+}
+
+/** From when on this save may be deleted. The claim and the retry after an error must agree: a retry time that is
+ * written on a save before this moment would become its deadline, days too early. */
+function deletionDeadline(row: Snapshot, at: Date) {
+  if (row.deleteAfter) return row.deleteAfter;
+  if (row.status === "delete_requested") return at;
+  const unfinished = row.status === "pending" || row.status === "uploaded";
+  return (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
+    ?? new Date((unfinished ? row.createdAt : at).getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
 }
 
 /** Producers wake this owner; pinned history carries no speculative retry. */
@@ -289,15 +318,46 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
-  async function tick(signal?: AbortSignal) {
-    scanning = true;
-    const failures = new Map<string, number>();
-    try {
-    const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
+  // A restore can take many seconds, and every save on the server can start a pass. So its answer, a refusal too,
+  // can serve other candidates. Expire answers at page entry; this cache does not schedule a retry.
+  const restored = new Map<string, { passed: boolean; until: number }>();
+  async function tick(
+    signal?: AbortSignal,
+    scope?: { workspaceIds?: readonly string[]; includeOrphanedCommitted?: boolean },
+  ) {
+    const result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
     if (mode === "off") return result;
+    const requestedWorkspaceIds = scope?.workspaceIds?.length ? [...new Set(scope.workspaceIds)] : null;
+    let workspaceScopeFilter: SQL | undefined;
+    let isScoped = false;
+    if (requestedWorkspaceIds) {
+      const resolvedWorkspaces = await db.select({
+        id: executionWorkspaces.id,
+        companyId: executionWorkspaces.companyId,
+      }).from(executionWorkspaces).where(inArray(executionWorkspaces.id, requestedWorkspaceIds));
+      // Only use the indexed (company_id, execution_workspace_id) fast path when
+      // every hinted workspace still exists in execution_workspaces; if any was
+      // hard-deleted, fall through to a full scan so orphaned snapshots are not missed.
+      if (resolvedWorkspaces.length === requestedWorkspaceIds.length) {
+        const companyIds = [...new Set(resolvedWorkspaces.map((row) => row.companyId))];
+        workspaceScopeFilter = and(
+          inArray(executionWorkspaceSnapshots.companyId, companyIds),
+          inArray(executionWorkspaceSnapshots.executionWorkspaceId, requestedWorkspaceIds),
+        );
+        isScoped = true;
+      }
+    }
+    const includeOrphanedCommitted = isScoped || scope?.includeOrphanedCommitted !== false;
+    const trackGlobalCursor = !isScoped && includeOrphanedCommitted;
+    const candidateScope = and(allowed, workspaceScopeFilter);
+    const failures = new Map<string, number>();
+    if (trackGlobalCursor) scanning = true;
+    try {
+    const at = now();
+    for (const [key, proof] of restored) if (proof.until <= at.getTime()) restored.delete(key);
     if (dryRun && after === null) previewStartedAt = at;
     const wouldClaim: { companyId: string; snapshotId: string }[] = [];
-    const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
+    const afterFilter = trackGlobalCursor && after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
     const pinColumns = {
       id: executionWorkspaceSnapshots.id,
       companyId: executionWorkspaceSnapshots.companyId,
@@ -308,7 +368,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     };
     const orphanedCommitted = db.$with("orphaned_committed").as(
       db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
-        allowed,
+        candidateScope,
         eq(executionWorkspaceSnapshots.status, "committed"),
         isNull(executionWorkspaceSnapshots.deleteAfter),
         afterFilter,
@@ -318,14 +378,15 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`,
       )).offset(0),
     );
+    const unscheduled = db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+      candidateScope,
+      inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+      isNull(executionWorkspaceSnapshots.deleteAfter),
+      afterFilter,
+    ));
     const unscheduledCandidates = db.$with("unscheduled_candidates").as(
-      unionAll(
-        db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
-          allowed,
-          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
-          isNull(executionWorkspaceSnapshots.deleteAfter),
-          afterFilter,
-        )),
+      includeOrphanedCommitted ? unionAll(
+        unscheduled,
         db.select({
           id: orphanedCommitted.id,
           companyId: orphanedCommitted.companyId,
@@ -334,18 +395,18 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           status: orphanedCommitted.status,
           metadata: orphanedCommitted.metadata,
         }).from(orphanedCommitted),
-      ),
+      ) : unscheduled,
     );
     const candidates = db.$with("candidates").as(
       unionAll(
         db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId }).from(executionWorkspaceSnapshots).where(and(
-          allowed,
+          candidateScope,
           inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
           lte(executionWorkspaceSnapshots.deleteAfter, at),
           afterFilter,
         )),
         db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId }).from(executionWorkspaceSnapshots).where(and(
-          allowed,
+          candidateScope,
           eq(executionWorkspaceSnapshots.status, "committed"),
           isNotNull(executionWorkspaceSnapshots.deleteAfter),
           afterFilter,
@@ -354,25 +415,40 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
       ),
     );
-    const rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
+    const rows = await db.with(...(includeOrphanedCommitted ? [orphanedCommitted] : []), unscheduledCandidates, candidates)
       .select({ id: candidates.id, companyId: candidates.companyId })
       .from(candidates)
       .orderBy(asc(candidates.id))
       .limit(batch + 1);
     result.truncated = rows.length > batch;
+    // The restore runs between two transactions, so that the workspace's next save, which updates the row that
+    // canRelease locks, does not wait for it. Allow one change of replacement. A further
+    // miss defers this candidate, whether we're trying to claim it or rechecking a claim.
+    const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
+      for (let restores = 0; ; restores++) {
+        try { return await db.transaction(work); }
+        catch (error) {
+          if (!(error instanceof RestoreFirst)) throw error;
+          if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
+          restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
+            until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
+        }
+      }
+    };
     for (const candidate of rows.slice(0, batch)) {
-      signal?.throwIfAborted(); result.checked++; after = candidate.id;
+      signal?.throwIfAborted(); result.checked++;
+      if (trackGlobalCursor) after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
-      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
+      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), candidateScope);
       try {
-        const claimed = await db.transaction(async tx => {
+        const claimed = await transact(async tx => {
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
           const pin = await pinned(tx, row);
           if (!dryRun && !(pin && row.status === "committed")
-            && !await canRelease(tx, options.storage, row, signal)) {
+            && !await canRelease(tx, options.storage, row, restored, signal)) {
             await restoreCommitted(tx, row);
             return null;
           }
@@ -388,16 +464,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             }
             return null;
           }
-          const deadline = row.deleteAfter ?? (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
-            ?? new Date((row.status === "pending" || row.status === "uploaded" ? row.createdAt.getTime() : at.getTime()) + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
-          if (row.status !== "delete_requested" && deadline > at) {
-            if (dryRun) return null;
+          const deadline = deletionDeadline(row, at);
+          if (deadline > at) {
+            if (dryRun || row.status === "delete_requested") return null;
             result.scheduled++;
-            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, ...withoutPin(row.metadata),
+            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, lastError: null, ...withoutPin(row.metadata),
               ...(row.status === "committed" ? { status: "superseded" as const } : {}) }).where(scope);
             return null;
           }
-          if (row.status === "delete_requested" && row.deleteAfter && row.deleteAfter > at) return null;
           if (dryRun) {
             wouldClaim.push({ companyId: row.companyId, snapshotId: row.id });
             return null;
@@ -411,7 +485,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         if (!claimed) continue;
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
-        const deleted = await db.transaction(async tx => {
+        const deleted = await transact(async tx => {
           const [current] = await tx.select().from(snapshot).where(scope).for("update");
           if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
           const uploads = Array.isArray(current.metadata?.uploads) ? current.metadata.uploads : [];
@@ -426,7 +500,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, signal)) {
+          if (!await canRelease(tx, options.storage, current, restored, signal)) {
             await restoreCommitted(tx, current);
             return false;
           }
@@ -459,24 +533,77 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         result.failed++;
         const errorCode = cleanupErrorCode(error);
         failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
-        if (!dryRun) await db.update(executionWorkspaceSnapshots).set({ lastError: "snapshot_cleanup_failed",
-          deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(scope);
+        // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
+        // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
+        if (!dryRun) await db.transaction(async tx => {
+          const [row] = await tx.select().from(snapshot).where(scope).for("update");
+          if (!row || row.status === "deleted") return;
+          await tx.update(snapshot).set({ lastError: "snapshot_cleanup_failed", ...(deletionDeadline(row, at) <= at
+            ? { deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) } : {}) }).where(scope);
+        });
       }
     }
     if (wouldClaim.length) logger.info({ mode, wouldClaim }, "remote workspace snapshot retention preview");
-    if (!result.truncated) {
-      after = null;
-      // Finish the current ordered scan before revisiting a producer that may
-      // have inserted a lower UUID. Repeated hints cannot starve later pages.
-      if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+    if (trackGlobalCursor) {
+      if (!result.truncated) {
+        after = null;
+        // Finish the current ordered scan before revisiting a producer that may
+        // have inserted a lower UUID. Repeated hints cannot starve later pages.
+        if (rescanRequested) { rescanRequested = false; result.truncated = true; }
+      }
+    } else if (rescanRequested) {
+      rescanRequested = false;
+      result.truncated = true;
     }
     return result;
     } finally {
-      scanning = false;
+      if (trackGlobalCursor) scanning = false;
       for (const [errorCode, count] of failures) {
         logger.warn({ code: "snapshot_cleanup_failed", count, errorCode, mode }, "remote workspace snapshot retention failed");
       }
     }
+  }
+  async function resolveHintedWorkspaceIds(input: {
+    issueHints: ReadonlyArray<{ companyId: string; issueId: string }>;
+    runHints: ReadonlyArray<{ companyId: string; runId: string }>;
+  }): Promise<string[]> {
+    const workspaceIds = new Set<string>();
+    const issueCompanyIds = [...new Set(input.issueHints.map(h => h.companyId))];
+    const issueIds = [...new Set(input.issueHints.map(h => h.issueId))];
+    if (issueIds.length > 0) {
+      const [wsRows, recoveryRows] = await Promise.all([
+        db.select({ id: executionWorkspaces.id })
+          .from(executionWorkspaces)
+          .where(and(
+            inArray(executionWorkspaces.companyId, issueCompanyIds),
+            inArray(executionWorkspaces.sourceIssueId, issueIds),
+          )),
+        db.select({ workspaceId: sql<string | null>`${issueRecoveryActions.evidence}->>'workspaceId'` })
+          .from(issueRecoveryActions)
+          .where(and(
+            inArray(issueRecoveryActions.companyId, issueCompanyIds),
+            inArray(issueRecoveryActions.sourceIssueId, issueIds),
+            sql`${issueRecoveryActions.evidence}->>'workspaceId' ~* ${UUID_PATTERN}`,
+          )),
+      ]);
+      for (const row of wsRows) workspaceIds.add(row.id);
+      for (const row of recoveryRows) if (row.workspaceId) workspaceIds.add(row.workspaceId);
+    }
+    const runCompanyIds = [...new Set(input.runHints.map(h => h.companyId))];
+    const runIds = [...new Set(input.runHints.map(h => h.runId))];
+    if (runIds.length > 0) {
+      const runRows = await db.select({
+        workspaceId: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId'`,
+      })
+        .from(heartbeatRuns)
+        .where(and(
+          inArray(heartbeatRuns.companyId, runCompanyIds),
+          inArray(heartbeatRuns.id, runIds),
+          sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' ~* ${UUID_PATTERN}`,
+        ));
+      for (const row of runRows) if (row.workspaceId) workspaceIds.add(row.workspaceId);
+    }
+    return [...workspaceIds];
   }
   async function nextDeadlineAt() {
     if (mode === "off") return null;
@@ -498,7 +625,12 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .from(earliestDeadlines);
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };
+  return {
+    tick,
+    nextDeadlineAt,
+    resolveHintedWorkspaceIds,
+    resetCursor: () => { if (scanning || after !== null) rescanRequested = true; },
+  };
 }
 
 /** Check the whole exclusion list before registering any work. A valid UUID
@@ -518,16 +650,165 @@ export async function canRegisterSnapshotRetention(db: Pick<Db, "select">, setti
   return settings.mode !== "off";
 }
 
+const UUID_CAPTURE = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
+const WORKSPACE_HINT_UUID_RE = new RegExp(`^workspace:${UUID_CAPTURE}$`, "i");
+const ISSUE_HINT_UUID_RE = new RegExp(`^issue:${UUID_CAPTURE}:${UUID_CAPTURE}$`, "i");
+const RUN_HINT_UUID_RE = new RegExp(`^run:${UUID_CAPTURE}:${UUID_CAPTURE}$`, "i");
+const MAX_SCOPED_WORKSPACE_HINTS = 50;
+
 export function registerRemoteWorkspaceSnapshotRetentionWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, service: ReturnType<typeof remoteWorkspaceSnapshotRetentionService>,
   onResult: (result: Awaited<ReturnType<typeof service.tick>>) => void,
+  options?: { globalOrphanSweepIntervalMs?: number; coalesceMs?: number },
 ) {
+  const globalOrphanSweepIntervalMs = options?.globalOrphanSweepIntervalMs ?? REMOTE_WORKSPACE_SNAPSHOT_GLOBAL_ORPHAN_SWEEP_MS;
+  const coalesceMs = options?.coalesceMs ?? REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS;
   let next: number | null = null;
+  let deadlineTimerAt: number | null = null;
+  let fullScanPending = true;
+  let deferredGlobalOrphanSweep = false;
+  let lastGlobalOrphanSweepAt: number | null = null;
+  let orphanSweepInProgress = false;
+  const pendingWorkspaceIds = new Set<string>();
+  const pendingIssueHints = new Map<string, { companyId: string; issueId: string }>();
+  const pendingRunHints = new Map<string, { companyId: string; runId: string }>();
+  const nextScheduledAt = (nowMs: number) => {
+    const orphanDueAt = deferredGlobalOrphanSweep && lastGlobalOrphanSweepAt !== null
+      ? Math.max(nowMs, lastGlobalOrphanSweepAt + globalOrphanSweepIntervalMs)
+      : null;
+    if (deadlineTimerAt === null) return orphanDueAt;
+    if (orphanDueAt === null) return deadlineTimerAt;
+    return Math.min(deadlineTimerAt, orphanDueAt);
+  };
   return coordinator.register(DELIVERY_QUEUES.remoteWorkspaceSnapshots, {
-    retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs: REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS, pausePassiveMaintenance: true,
-    onSettled: () => service.resetCursor(),
-    run: async signal => { next = null; const result = await service.tick(signal); onResult(result);
-      next = result.truncated ? Date.now() + 1000 : await service.nextDeadlineAt(); },
+    retryMs: REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS, coalesceMs, pausePassiveMaintenance: true,
+    onSettled: hints => {
+      if (!hints || hints.size === 0) {
+        fullScanPending = true;
+        service.resetCursor();
+        return;
+      }
+      for (const hint of hints) {
+        const wsMatch = WORKSPACE_HINT_UUID_RE.exec(hint);
+        if (wsMatch) { pendingWorkspaceIds.add(wsMatch[1]!); continue; }
+        const issueMatch = ISSUE_HINT_UUID_RE.exec(hint);
+        if (issueMatch) { pendingIssueHints.set(`${issueMatch[1]}:${issueMatch[2]}`, { companyId: issueMatch[1]!, issueId: issueMatch[2]! }); continue; }
+        const runMatch = RUN_HINT_UUID_RE.exec(hint);
+        if (runMatch) { pendingRunHints.set(`${runMatch[1]}:${runMatch[2]}`, { companyId: runMatch[1]!, runId: runMatch[2]! }); continue; }
+        fullScanPending = true;
+        service.resetCursor();
+      }
+    },
+    run: async signal => {
+      next = null;
+      const nowMs = Date.now();
+      const timerDue = deadlineTimerAt !== null && nowMs >= deadlineTimerAt;
+      const globalOrphanSweepDue = lastGlobalOrphanSweepAt === null
+        || (nowMs - lastGlobalOrphanSweepAt) >= globalOrphanSweepIntervalMs;
+      if (deferredGlobalOrphanSweep && globalOrphanSweepDue) {
+        fullScanPending = true;
+      }
+      if (!fullScanPending && !timerDue && (pendingIssueHints.size > 0 || pendingRunHints.size > 0)) {
+        const issueEntries = [...pendingIssueHints.entries()];
+        const runEntries = [...pendingRunHints.entries()];
+        if (issueEntries.length + runEntries.length > MAX_SCOPED_WORKSPACE_HINTS) {
+          fullScanPending = true;
+        } else {
+          // Separate in-flight hints from newly arriving hints, and restore
+          // in-flight hints on failure so neither concurrent wakes nor retries are lost.
+          pendingIssueHints.clear();
+          pendingRunHints.clear();
+          let resolvedIds: string[];
+          try {
+            resolvedIds = await service.resolveHintedWorkspaceIds({
+              issueHints: issueEntries.map(([, hint]) => hint),
+              runHints: runEntries.map(([, hint]) => hint),
+            });
+          } catch (error) {
+            for (const [key, hint] of issueEntries) pendingIssueHints.set(key, hint);
+            for (const [key, hint] of runEntries) pendingRunHints.set(key, hint);
+            throw error;
+          }
+          for (const id of resolvedIds) pendingWorkspaceIds.add(id);
+          if (pendingWorkspaceIds.size === 0) {
+            next = nextScheduledAt(Date.now());
+            return;
+          }
+        }
+      }
+      const runScoped = !fullScanPending && !timerDue
+        && pendingWorkspaceIds.size > 0 && pendingWorkspaceIds.size <= MAX_SCOPED_WORKSPACE_HINTS;
+      if (runScoped) {
+        const workspaceIds = [...pendingWorkspaceIds];
+        pendingWorkspaceIds.clear();
+        let result: Awaited<ReturnType<typeof service.tick>>;
+        try {
+          result = await service.tick(signal, { workspaceIds });
+        } catch (error) {
+          for (const id of workspaceIds) pendingWorkspaceIds.add(id);
+          throw error;
+        }
+        onResult(result);
+        if (result.truncated) {
+          fullScanPending = true;
+          next = Date.now() + 1000;
+        } else if (result.scheduled > 0 || result.deleted > 0 || result.failed > 0) {
+          deadlineTimerAt = await service.nextDeadlineAt();
+          next = nextScheduledAt(Date.now());
+        } else {
+          next = nextScheduledAt(Date.now());
+        }
+        return;
+      }
+      const wasFullScanPending = fullScanPending;
+      const hadPendingHints = pendingWorkspaceIds.size > 0 || pendingIssueHints.size > 0 || pendingRunHints.size > 0;
+      const includeOrphanedCommitted = orphanSweepInProgress
+        || ((wasFullScanPending || deferredGlobalOrphanSweep || pendingWorkspaceIds.size > MAX_SCOPED_WORKSPACE_HINTS)
+          && globalOrphanSweepDue);
+      if (wasFullScanPending || pendingWorkspaceIds.size > MAX_SCOPED_WORKSPACE_HINTS) {
+        fullScanPending = false;
+        if (includeOrphanedCommitted) {
+          pendingIssueHints.clear();
+          pendingRunHints.clear();
+          if (pendingWorkspaceIds.size > 0) {
+            service.resetCursor();
+            pendingWorkspaceIds.clear();
+          }
+        } else {
+          // A global orphan pass was requested during cooldown; schedule one
+          // deferred orphan pass at cooldown expiry so released committed rows
+          // are never forgotten.
+          deferredGlobalOrphanSweep = true;
+          pendingIssueHints.clear();
+          pendingRunHints.clear();
+          if (pendingWorkspaceIds.size > 0) {
+            service.resetCursor();
+            pendingWorkspaceIds.clear();
+          }
+        }
+      }
+      const result = includeOrphanedCommitted
+        ? await service.tick(signal)
+        : await service.tick(signal, { includeOrphanedCommitted: false });
+      onResult(result);
+      if (result.truncated) {
+        fullScanPending = true;
+        if (includeOrphanedCommitted) orphanSweepInProgress = true;
+        next = Date.now() + 1000;
+      } else {
+        if (includeOrphanedCommitted) {
+          orphanSweepInProgress = false;
+          deferredGlobalOrphanSweep = false;
+          lastGlobalOrphanSweepAt = Date.now();
+        }
+        deadlineTimerAt = await service.nextDeadlineAt();
+        // If timerDue ran a fast non-orphan pass while scoped hints were queued,
+        // run those scoped hints right away instead of dropping them.
+        const stillHasScopedHints = !wasFullScanPending && hadPendingHints
+          && (pendingWorkspaceIds.size > 0 || pendingIssueHints.size > 0 || pendingRunHints.size > 0);
+        next = stillHasScopedHints ? Date.now() : nextScheduledAt(Date.now());
+      }
+    },
     hasPending: async () => false, nextRunAt: () => next,
   });
 }

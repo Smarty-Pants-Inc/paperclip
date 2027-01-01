@@ -67,7 +67,10 @@ import {
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
   effectiveLabelCatalogKey,
+  hasNonAsciiContent,
+  normalizeProjectUrlKey,
   envConfigSchema,
+  isReservedRunsValue,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
@@ -85,7 +88,7 @@ import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
-import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase, readBoundedResponseBuffer, readBoundedResponseJson, readBoundedResponseText, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
 import { agentService } from "./agents.js";
@@ -100,8 +103,11 @@ import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
 import { ownerRuleCoversTask } from "./responsibility-privacy.js";
+import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { assertDotWorkspaceAccessAllowed } from "./managed-sandbox-host-floor.js";
 import { projectService } from "./projects.js";
+import { closedPlace, newPrivateRootsDisabled, operatorRefusal } from "./new-private-root.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
 import { secretService } from "./secrets.js";
@@ -766,6 +772,10 @@ type ImportPlanInternal = {
   include: CompanyPortabilityInclude;
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
+  /** The target's projects as the plan read them. The import goes by the same list: two projects can share a key. */
+  existingProjects: Awaited<ReturnType<ReturnType<typeof projectService>["list"]>>;
+  /** One sentence for each existing project that the import would file tasks in and that takes none. */
+  closedProjects: string[];
 };
 
 type ImportMode = "board_full" | "agent_safe";
@@ -778,6 +788,8 @@ type ImportBehaviorOptions = {
   mode?: ImportMode;
   sourceCompanyId?: string | null;
   pauseAutomations?: boolean;
+  /** Fork: the caller may not set reserved places (maySetReservedRuns), so leave out those in the package. "agent_safe" always does. */
+  dropReservedRuns?: boolean;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
@@ -1344,7 +1356,7 @@ function parseFiniteNumberLike(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRuntimeConfig?: Record<string, unknown>) {
+function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, dropReservedRuns: boolean, existingRuntimeConfig?: Record<string, unknown>) {
   const next = clonePortableRecord(runtimeConfig) ?? {};
   delete next.modelProfiles;
   const heartbeat = isPlainRecord(next.heartbeat) ? { ...next.heartbeat } : {};
@@ -1353,6 +1365,10 @@ function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRunt
     const existingHeartbeat = isPlainRecord(existingRuntimeConfig.heartbeat) ? existingRuntimeConfig.heartbeat : {};
     heartbeat.maxConcurrentRuns = existingHeartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
   }
+  // Fork: reserved places come with a bundle only for a caller who may set them; an agent that has some keeps them.
+  if (dropReservedRuns || !isReservedRunsValue(heartbeat.reservedRuns)) delete heartbeat.reservedRuns;
+  const savedReservedRuns = isPlainRecord(existingRuntimeConfig?.heartbeat) ? existingRuntimeConfig.heartbeat.reservedRuns : undefined;
+  if (heartbeat.reservedRuns === undefined && isReservedRunsValue(savedReservedRuns)) heartbeat.reservedRuns = savedReservedRuns;
   next.heartbeat = heartbeat;
   if (isPlainRecord(next.debug)) {
     const debug = { ...next.debug };
@@ -1879,6 +1895,39 @@ function uniqueProjectName(baseName: string, existingProjectSlugs: Set<string>) 
     if (!existingProjectSlugs.has(candidateSlug)) return candidateName;
     idx += 1;
   }
+}
+
+/**
+ * Where importBundle will file a task that names a project, known before it saves anything: each name, and the id of the
+ * existing project behind it, or null for a project that the import makes. It takes the project plans in the order of the
+ * writes, because each write can give a project another key: a replace can rename it, and a name that is taken gets a
+ * number (resolveProjectNameForUniqueShortname). A plan's own slug goes before the key of any project.
+ */
+function plannedTaskProjects(
+  existing: Array<{ id: string; name: string; urlKey: string }>,
+  plans: CompanyPortabilityPreviewResult["plan"]["projectPlans"],
+): Map<string, string | null> {
+  const byKey = new Map<string, string | null>(existing.map((project) => [project.urlKey, project.id]));
+  const bySlug = new Map<string, string | null>();
+  const shortnames = new Map<string, string | null>(existing.map((project) => [project.id, normalizeProjectUrlKey(project.name)]));
+  plans.forEach((plan, index) => {
+    if (plan.action === "skip") return;
+    const existingId = plan.action === "update" ? plan.existingProjectId : null;
+    const row = existingId ?? `new project ${index}`;
+    const wanted = normalizeProjectUrlKey(plan.plannedName);
+    // A name with other than ASCII letters gets no number. Its key ends in a part of the project's id.
+    const plain = wanted !== null && !hasNonAsciiContent(plan.plannedName);
+    let shortname = wanted;
+    if (plain && wanted !== shortnames.get(row)) {
+      const taken = new Set([...shortnames].flatMap(([id, name]) => id === row ? [] : [name]));
+      for (let suffix = 2; taken.has(shortname); suffix += 1) shortname = `${wanted}-${suffix}`;
+    }
+    shortnames.set(row, shortname);
+    if (plain) byKey.set(shortname!, existingId);
+    else if (existingId) byKey.set(deriveProjectUrlKey(plan.plannedName, existingId), existingId);
+    bySlug.set(plan.slug, existingId);
+  });
+  return new Map([...byKey, ...bySlug]);
 }
 
 function normalizeInclude(input?: Partial<CompanyPortabilityInclude>): CompanyPortabilityInclude {
@@ -2880,7 +2929,7 @@ async function fetchText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchOptionalText(url: string) {
@@ -2889,7 +2938,7 @@ async function fetchOptionalText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchBinary(url: string) {
@@ -2897,7 +2946,7 @@ async function fetchBinary(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  return readBoundedResponseBuffer(response);
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -2909,7 +2958,7 @@ async function fetchJson<T>(url: string): Promise<T> {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.json() as Promise<T>;
+  return readBoundedResponseJson<T>(response);
 }
 
 function dedupeEnvInputs(values: CompanyPortabilityManifest["envInputs"]) {
@@ -3620,6 +3669,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     companyId: string,
     adapterType: string,
     adapterConfig: Record<string, unknown>,
+    defaultEnvironmentId?: string | null,
   ) {
     if (adapterType === "paperclip_runner") {
       let profile;
@@ -3630,6 +3680,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         }
         if (adapterConfig.provider === "openai_dot") {
           validatePaperclipRunnerDotConfig(adapterConfig, false);
+          await assertDotWorkspaceAccessAllowed({
+            adapterType,
+            adapterConfig,
+            instanceSettings: instanceSettingsService(db),
+            environments: environmentService(db),
+            defaultEnvironmentId,
+          });
           return;
         }
         profile = resolvePaperclipRunnerProviderProfile(adapterConfig);
@@ -3723,6 +3780,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       companyId,
       effectiveAdapterType,
       normalizedAdapterConfig,
+      defaultEnvironmentId,
     );
     return {
       adapterType: effectiveAdapterType,
@@ -3856,7 +3914,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const apiBase = gitHubApiBase(parsed.hostname);
     const tree = await fetchJson<{ tree?: Array<{ path: string; type: string }> }>(
       `${apiBase}/repos/${parsed.owner}/${parsed.repo}/git/trees/${ref}?recursive=1`,
-    ).catch(() => ({ tree: [] }));
+    ).catch((err) => {
+      if (err instanceof Error && /exceeds maximum allowed size/i.test(err.message)) {
+        throw err;
+      }
+      return { tree: [] };
+    });
     const basePrefix = parsed.basePath ? `${parsed.basePath.replace(/^\/+|\/+$/g, "")}/` : "";
     const candidatePaths = (tree.tree ?? [])
       .filter((entry) => entry.type === "blob")
@@ -3872,12 +3935,41 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           relative === ".paperclip.yml"
         );
       });
-    for (const repoPath of candidatePaths) {
+    const MAX_GITHUB_PORTABILITY_FILES = 200;
+    const MAX_GITHUB_PORTABILITY_TOTAL_BYTES = 25 * 1024 * 1024;
+    let totalFetchedFiles = 1;
+    let totalFetchedBytes = Buffer.byteLength(companyMarkdown, "utf8");
+    const assertPackageBudget = (additionalBytes: number) => {
+      totalFetchedFiles += 1;
+      if (totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+        throw unprocessable(
+          `GitHub company package contains too many files (maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+        );
+      }
+      totalFetchedBytes += additionalBytes;
+      if (totalFetchedBytes > MAX_GITHUB_PORTABILITY_TOTAL_BYTES) {
+        throw unprocessable(
+          `GitHub company package exceeds maximum total size (${MAX_GITHUB_PORTABILITY_TOTAL_BYTES} bytes)`,
+        );
+      }
+    };
+    const remainingCandidatePaths = candidatePaths.filter((repoPath) => {
+      const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
+      return files[relativePath] === undefined && files[normalizePortablePath(relativePath)] === undefined;
+    });
+    if (remainingCandidatePaths.length + totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+      throw unprocessable(
+        `GitHub company package contains too many files (${remainingCandidatePaths.length + totalFetchedFiles}; maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+      );
+    }
+    for (const repoPath of remainingCandidatePaths) {
       const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
       if (files[relativePath] !== undefined) continue;
-      files[normalizePortablePath(relativePath)] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[normalizePortablePath(relativePath)] = content;
     }
     const companyDoc = parseFrontmatterMarkdown(companyMarkdown);
     const includeEntries = readIncludeEntries(companyDoc.frontmatter);
@@ -3886,9 +3978,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const relativePath = normalizePortablePath(includeEntry.path);
       if (files[relativePath] !== undefined) continue;
       if (!(repoPath.endsWith(".md") || repoPath.endsWith(".yaml") || repoPath.endsWith(".yml"))) continue;
-      files[relativePath] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[relativePath] = content;
     }
 
     const resolved = buildManifestFromPackageFiles(files);
@@ -3899,8 +3993,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const binary = await fetchBinary(
           resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
         );
+        assertPackageBudget(binary.byteLength);
         resolved.files[companyLogoPath] = bufferToPortableBinaryFile(binary, inferContentTypeFromPath(companyLogoPath));
       } catch (err) {
+        if (err instanceof Error && /too many files|exceeds maximum total size/i.test(err.message)) {
+          throw err;
+        }
         warnings.push(`Failed to fetch company logo ${companyLogoPath} from GitHub: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -5074,6 +5172,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const issuePlans: CompanyPortabilityPreviewResult["plan"]["issuePlans"] = [];
     const existingProjectSlugToProject = new Map<string, { id: string; name: string }>();
     const existingProjectSlugs = new Set<string>();
+    let existingProjects: ImportPlanInternal["existingProjects"] = [];
 
     if (input.target.mode === "existing_company") {
       const existingAgents = await agents.list(input.target.companyId);
@@ -5083,7 +5182,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         existingAgentIds.add(existing.id);
         existingSlugs.add(slug);
       }
-      const existingProjects = await projects.list(input.target.companyId);
+      existingProjects = await projects.list(input.target.companyId);
       for (const existing of existingProjects) {
         if (!existingProjectSlugToProject.has(existing.urlKey)) {
           existingProjectSlugToProject.set(existing.urlKey, { id: existing.id, name: existing.name });
@@ -5260,6 +5359,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
+    // A project that takes no new tasks stops the import here, before anything is saved. importIssues asks again.
+    const closedProjects: string[] = [];
+    if (newPrivateRootsDisabled() && include.issues && input.target.mode === "existing_company") {
+      const taskProjects = plannedTaskProjects(existingProjects, projectPlans);
+      const filedIn = new Set(manifest.issues.flatMap((issue) => issue.projectSlug && !issue.recurring ? [issue.projectSlug] : []));
+      for (const slug of filedIn) {
+        const projectId = taskProjects.get(slug);
+        if (!projectId || !await closedPlace(db, input.target.companyId, { projectIds: [projectId] })) continue;
+        closedProjects.push(`This import files tasks in the project "${slug}", which is archived and private, so it takes no new tasks. `
+          + "Take the project out of the archive, or give the tasks another project.");
+      }
+      errors.push(...closedProjects);
+    }
+
     const preview: CompanyPortabilityPreviewResult = {
       include,
       targetCompanyId,
@@ -5289,6 +5402,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       include,
       collisionStrategy,
       selectedAgents,
+      existingProjects,
+      closedProjects,
     };
   }
 
@@ -5375,6 +5490,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
+    if (plan.closedProjects.length > 0) throw operatorRefusal(plan.closedProjects.join(" "));
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
     }
@@ -5397,6 +5513,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       throw unprocessable("Safe import routes only allow create or skip actions.");
     }
 
+    const maySetReservedRuns = mode !== "agent_safe" && options?.dropReservedRuns !== true; // Fork
     const updateImportedAgent = (...args: Parameters<typeof agents.update>) => options?.interactionTransaction
       ? initializeImportedAgentConfigurationInTransaction(db, options.interactionPublications ?? [], args[0], args[1])
       : agents.update(...args);
@@ -5486,6 +5603,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
               { code: "paperclip_runner_dot_disabled" },
+            );
+          } else if (config.provider === "azure_foundry") {
+            if (experimental.enableAzureFoundry !== true) throw unprocessable(
+              "Azure Foundry is experimental and disabled on this instance.",
+              { code: "paperclip_runner_azure_foundry_disabled" },
             );
           } else if (config.provider !== "codex" && config.provider !== "opencode" && config.provider !== undefined && !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", config)) && experimental.enableNativeRunner !== true) {
             throw unprocessable(
@@ -5795,10 +5917,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         preImportExistingAgentIds.add(existing.id);
         agentStatusById.set(existing.id, existing.status);
       }
+      // plannedTaskProjects foretells what these two maps say once the projects are saved. Change them together.
       const importedSlugToProjectId = new Map<string, string>();
       const importedProjectWorkspaceIdByProjectSlug = new Map<string, Map<string, string>>();
       const existingProjectSlugToId = new Map<string, string>();
-      const existingProjects = await projects.list(targetCompany.id);
+      const existingProjects = input.target.mode === "existing_company" ? plan.existingProjects : await projects.list(targetCompany.id);
       for (const existing of existingProjects) {
         existingProjectSlugToId.set(existing.urlKey, existing.id);
       }
@@ -5888,7 +6011,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             reportsTo: null,
             adapterType: normalizedAdapter.adapterType,
             adapterConfig: normalizedAdapter.adapterConfig,
-            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, existingImportAgent?.runtimeConfig),
+            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, !maySetReservedRuns, existingImportAgent?.runtimeConfig),
             budgetMonthlyCents: manifestAgent.budgetMonthlyCents,
             permissions: manifestAgent.permissions,
             metadata: manifestAgent.metadata,
@@ -5913,12 +6036,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
             // The name was applied with the other renames before any write: leave it out of this patch.
             const { name: _renamedBefore, ...updatePatch } = patch;
+            // Fork: only a package that brings a number, and only with an admin of the server, changes the agent's.
+            const reservedRunsOption: [] | [{ maySetReservedRuns: true }] = maySetReservedRuns
+              && isPlainRecord(patch.runtimeConfig.heartbeat) && patch.runtimeConfig.heartbeat.reservedRuns !== undefined ? [{ maySetReservedRuns: true }] : [];
             let updated: Awaited<ReturnType<typeof updateImportedAgent>>;
             if (pauseAutomations && !options?.interactionTransaction) {
-              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, undefined, undefined, "import");
+              updated = await agentsLifecycle().updateAndTransition(planAgent.existingAgentId, "pause", { ...updatePatch }, reservedRunsOption[0], undefined, "import");
             } else {
               if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
-              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch });
+              updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch }, ...reservedRunsOption);
             }
             if (inboxReadBefore && updated && !await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId)) {
               warnings.push(`The inbox:read grant of replaced agent ${planAgent.existingAgentId} was removed because the import lifted its restriction: ${INBOX_READ_DROPPED_WARNING}`);

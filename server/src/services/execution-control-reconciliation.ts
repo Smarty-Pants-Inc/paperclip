@@ -9,7 +9,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { randomUUID } from "node:crypto";
 import { logger } from "../middleware/logger.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "./workspace-busy-wake-after-run-end.js";
-import { and, asc, eq, isNotNull, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { settledHeartbeat } from "./heartbeat/agent-status.js";
 import {
   agents,
@@ -24,11 +24,25 @@ import { hasLiveLegacyController } from "./legacy-controller-lease.js";
 import { emitTerminalRunFailure, isNewTerminalRunFailure } from "./run-failure-report.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
-import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE,
+import { EXECUTION_CONTROL_DEADLINE_MS, EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE,
   EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { releaseAbandonedNativeOwners } from "./native-runtime/native-failed-run-owner-release.js";
+import { nativeRunnerOwnershipNotHeldCondition } from "./native-runtime/native-runner-ownership.js";
+
+/** Fork: when a start fails, its server ends the native record first and gives the run its control deadline after that. A server that dies in between
+ * leaves a running run with no owner, no next try and no deadline, which nothing would ever end. It gets that deadline here. */
+const OWNERLESS_AFTER_MS = 5 * 60_000;
+const recordOfRun = () => and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId));
+const ownerless = () => and(sql`${heartbeatRuns.runtimeMode} = 'native'`, sql`${heartbeatRuns.status} = 'running'`, isNull(heartbeatRuns.executionControlDeadlineAt),
+  nativeRunnerOwnershipNotHeldCondition(), sql`${nativeRunFinalizations.phase} = 'terminal_failure'`, isNull(nativeRunFinalizations.resultId),
+  isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.nextAttemptAt), isNull(nativeRunFinalizations.controlDeadlineAt));
+export async function nextOwnerlessRunAt(db: Db): Promise<Date | null> {
+  const [oldest] = await db.select({ at: nativeRunFinalizations.updatedAt }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, recordOfRun())
+    .where(ownerless()).orderBy(asc(nativeRunFinalizations.updatedAt)).limit(1);
+  return oldest ? new Date(oldest.at.getTime() + OWNERLESS_AFTER_MS) : null;
+}
 
 /** Only newly recorded control deadlines are eligible. Upgrades never replay ambiguous historical runs. */
 export async function reconcileAbandonedExecutionControl(
@@ -36,6 +50,9 @@ export async function reconcileAbandonedExecutionControl(
   now = new Date(),
   options: { startupCleanup?: (scope: { companyId: string; runId: string }) => Promise<unknown> } = {},
 ) {
+  await db.update(heartbeatRuns).set({ executionControlDeadlineAt: new Date(now.getTime() + EXECUTION_CONTROL_DEADLINE_MS) }).where(inArray(heartbeatRuns.id,
+    db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, recordOfRun())
+      .where(and(ownerless(), lte(nativeRunFinalizations.updatedAt, new Date(now.getTime() - OWNERLESS_AFTER_MS)))).for("update", { of: heartbeatRuns, skipLocked: true })));
   const nativeDue = await db
     .select({
       runId: nativeRunFinalizations.runId,

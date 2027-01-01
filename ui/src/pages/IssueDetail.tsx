@@ -1,3 +1,4 @@
+import { bindTaskViewport } from "@/hooks/task-viewport";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
@@ -28,6 +29,7 @@ import {
   useStopStartingRun,
 } from "../hooks/useStopStartingRun";
 import { grokBotApi } from "@/api/grokBot";
+import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
 import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
 import { isLockedIssueStub, LockedIssueChip } from "@/components/LockedIssueChip";
@@ -96,6 +98,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { flushSync } from "react-dom";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
   Link,
@@ -167,7 +170,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useToastActions } from "../context/ToastContext";
-import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs } from "../context/BreadcrumbContext";
 import {
   assigneeValueFromSelection,
   formatUserLabel,
@@ -1225,7 +1228,7 @@ export function IssueDetailLoadingState({
     </div>;
   }
   if (taskChatShellEnabled) {
-    return <div data-task-chat-shell="" className="flex h-full min-h-0 w-full flex-1 flex-col">
+    return <div ref={bindTaskViewport} data-task-chat-shell="" className="flex h-full min-h-0 w-full flex-1 flex-col">
       <TaskDocumentViewport mobile={isMobile} />
       <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
     </div>;
@@ -2191,16 +2194,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
-  // A run's rows say `legacy` until runtime selection commits; its native event frames come
-  // after that commit. On such a frame, read the run rows again (one read at a time) until they say native.
+  // Rows say `legacy` until runtime selection commits. The turn starts after that commit and every page hears it;
+  // native frames reach only a page that asked for the run. On either, read the run rows again until they say native.
   const modeReadRunIds = useRef(new Set<string>());
   useCompanyLiveEvent((event) => {
-    const runId = event.payload.runId;
-    if (event.type !== "heartbeat.run.event" || typeof runId !== "string") return;
-    const inner = event.payload.payload;
-    if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
+    const { runId, payload: inner, stage, issueId: eventIssueId } = event.payload;
+    const turnStarted = event.type === "heartbeat.run.startup_stage" && stage === null && eventIssueId === issueId;
+    const nativeFrame = event.type === "heartbeat.run.event" && !!inner && typeof inner === "object" && "prpEvent" in inner;
+    if (typeof runId !== "string" || !(turnStarted || nativeFrame)) return;
     const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
-    if (!row || row.runtimeMode === "native" || modeReadRunIds.current.has(runId)) return;
+    if ((row ? row.runtimeMode === "native" : !turnStarted) || modeReadRunIds.current.has(runId)) return;
     modeReadRunIds.current.add(runId);
     // A read already in flight may predate the selection commit: read again after it settles.
     void Promise.all([queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)]
@@ -2824,9 +2827,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
     const cardAnswerIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
+    const questionRuns = new Set(interactions.filter(card => card.kind === "ask_user_questions").map(card => card.sourceRunId));
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
+    // Fork: a run has taken the request that this look at the queue names. A message that was queued again after its run has a new one.
+    const queueId = authoritativeQueuedCommentQueue?.queueId;
+    const olderLook = conversationMode && !classicTaskInterfaceEnabled && Boolean(queueId) &&
+      resolvedLinkedRuns.some(run => run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId!));
+    // The page can still wait to hear of that run. A message that was taken after the start of the run this look waits behind shows the same.
+    const lookedBehind = conversationMode && !classicTaskInterfaceEnabled && queueId
+      ? resolvedLinkedRuns.find(run => run.runId === authoritativeQueuedCommentQueue?.targetRunId) : undefined;
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2883,7 +2894,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
-      if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
+      // Fork: an older look at the queue can still name a message that a run has taken since. It stands in the log, and waits for nothing.
+      const takenBy = resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId);
+      const takenAt = new Date(takenBy?.createdAt ?? comment.conversationAnchorAt ?? NaN).getTime();
+      const taken = Boolean(comment.consumedByRunId) && (!takenBy || ["queued", "running", "succeeded"].includes(takenBy.status)) && (olderLook ||
+        Boolean(lookedBehind && comment.consumedByRunId !== lookedBehind.runId && takenAt > new Date(lookedBehind.createdAt).getTime()));
+      // An opening already read by the turn that asked a question keeps its place, even if a
+      // later turn still owes the reply. It is neither a new send nor an unread input at the tail.
+      const openedBeforeQuestion = conversationMode && !classicTaskInterfaceEnabled && comment.authorType === "user" &&
+        queuedIds.has(comment.id) && !cardAnswerIds.has(comment.id) && comment.consumedByRunId && questionRuns.has(comment.consumedByRunId);
+      if (inThread || pendingPlacement || heldForResume || waitsInLog || taken || openedBeforeQuestion) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
@@ -2917,7 +2937,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingInLogCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
-    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
+    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, interactions,
     expectedSteerRequestRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
@@ -3342,6 +3362,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              chatOwnerUserId: conversationUserId,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onStopDeferredRun: onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
                 const agent = agentMap.get(issueAssigneeAgentId);
@@ -3579,7 +3600,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               tryAgainNoLiveExecutionPathPending
             }
             footer={grokWork || stopGrokWork.error || classicQueuedDeliveryError ? <>
-              {grokWork && <p className="text-xs text-muted-foreground">Runs in Grok Bot · Usage not reported. Stop Paperclip work revokes this session’s authority; remote execution may continue. Open the Grok Bot desktop app to inspect it.</p>}
+              {grokWork && <p className="text-xs text-muted-foreground">Runs in Grok Bot · Usage not reported. Stop Paperclip work revokes this session’s authority; remote execution may continue. {interruptibleIssueRun?.status === "running" ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
               {stopGrokWork.error && <p role="alert" className="text-sm text-destructive">{describeError(stopGrokWork.error).body}</p>}
               {classicQueuedDeliveryError && <p role="status" className="text-sm text-destructive">{classicQueuedDeliveryError}</p>}
               {footer}
@@ -4886,7 +4907,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry);
   const noticeExplainsFailure = !issue?.executionBlocker?.workspaceRepairRequired && !issue?.executionBlocker?.savedMessageCount &&
     queuedMessageWait?.reason !== "workspace_repair_required" && issue?.interruption?.retryWait?.reason !== "workspace_repair_required" &&
-    issue?.interruption?.state === "failed" && isConversationRecovery(issue.interruption, interruptionRun?.status);
+    // Fork: missing saved files leave a choice, which only the page's notice offers.
+    issue?.interruption?.state === "failed" && !issue.interruption.savedFilesMissing && isConversationRecovery(issue.interruption, interruptionRun?.status);
   // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
   // names; never a person's Stop, nor a run whose agent no longer has the task.
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
@@ -6454,7 +6476,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        // In the same paint that empties the box: a later commit left the message nowhere for a frame.
+        flushSync(() => setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]));
       }
       if (previousIssue) {
         queryClient.setQueryData(
@@ -7468,6 +7491,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  const conversationAgentName = conversationAgent?.name?.trim();
   const breadcrumbParent = issue?.ancestors?.[0];
   const breadcrumbParentRef = breadcrumbParent && !isLockedIssueStub(breadcrumbParent)
     ? breadcrumbParent.identifier ?? breadcrumbParent.id
@@ -7482,7 +7506,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [breadcrumbParentRef, resolvedIssueDetailState, location.state, location.search]);
   useEffect(() => {
     if (isAgentChatRoute) {
-      setBreadcrumbs([{ label: "All chats", href: "/chats" }, { label: conversationAgent?.name ?? "Chat" }]);
+      setBreadcrumbs([
+        { label: "All chats", href: "/chats" },
+        {
+          label: conversationAgentName || "Chat",
+          documentTitle: conversationAgentName ? `${conversationAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat` : undefined,
+        },
+      ]);
       return;
     }
     setBreadcrumbs([
@@ -7509,7 +7539,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     ]);
   }, [
     isAgentChatRoute,
-    conversationAgent?.name,
+    conversationAgentName,
     coordinatorWorkspaceEnabled,
     breadcrumbTitle,
     breadcrumbIdentifier,
@@ -9947,6 +9977,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       >
       <TaskPanelPeekContext.Provider value={pageTaskPeek}><TaskRecordPanelContext.Provider value={taskChatShellEnabled ? handleOpenRecordInPanel : null}><TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>
         <div
+          ref={bindTaskViewport}
           data-task-chat-shell={taskChatShellEnabled ? "" : undefined}
           data-classic-task-shell={!isMobile && !taskChatShellEnabled && resolvedDetailTab === "chat" ? "" : undefined}
           className={
@@ -10006,10 +10037,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
                   blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
+                  canChangeEnvironment={canConfirmOwnerStop}
                   agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
                   preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
                   canRetry={pageCanRetry && chatViewer === "owner" && verifiedRetry.state !== "removed"}
                   onRetry={verifiedRetry.runId ? () => taskRetry.retryRun(verifiedRetry.runId!) : taskRetry.retry} retryWaiting={verifiedRetry.state === "waiting"}
+                  onGoOnWithoutSavedFiles={() => taskRetry.goOnWithoutSavedFiles(verifiedRetry.runId)}
                   optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
               </TaskStatusBoundary>
             </Suspense>
@@ -10580,7 +10613,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue) ?? null}
                   chatViewer={chatViewer}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"

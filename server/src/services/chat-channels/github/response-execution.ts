@@ -51,6 +51,16 @@ export function awaitsAutomaticContinuation(
   return continuesRequest && latestRun.continuesAutomatically && now - latestRun.updatedAt.getTime() < GITHUB_CONTINUATION_WAIT_MS;
 }
 
+/** Whether a stored final may be a status notice. Receipts saved before
+ * `statusNotice` existed are decided from the provider comment. */
+export const mayHoldStatusNotice = (result: Record<string, unknown> | null | undefined) =>
+  result?.final === true && result.statusNotice !== false;
+/** Whether a run takes up a request that a status notice settled: it started
+ * after that settlement and after the last run the request was parked for. */
+export const takesUpSettledRequest = (result: Record<string, unknown> | null | undefined, runCreatedAt: Date | undefined) =>
+  mayHoldStatusNotice(result) && !!runCreatedAt && runCreatedAt.getTime() > Date.parse(String(result?.versionAt)) &&
+  !(runCreatedAt.getTime() <= Date.parse(String(result?.revisitParkedAt ?? "")));
+
 /** The notice that points a request at the latest response its agent published
  * on the same pull request or issue after the request arrived, if any. */
 export async function latestResponseNotice(db: Db,

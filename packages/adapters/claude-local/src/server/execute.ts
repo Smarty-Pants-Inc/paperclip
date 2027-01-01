@@ -24,6 +24,7 @@ import {
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
@@ -336,7 +337,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? providerFallbackEnv.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? providerFallbackEnv.ANTHROPIC_CUSTOM_HEADERS);
   }
-  if (authToken) {
+  const remoteUsesPaperclipBridge =
+    executionTargetIsRemote && adapterExecutionTargetUsesPaperclipBridge(executionTarget);
+  if (authToken && !remoteUsesPaperclipBridge) {
     env.PAPERCLIP_API_KEY = authToken;
     if (executionTargetIsRemote) commandPrepEnv.PAPERCLIP_API_KEY = authToken;
   }
@@ -431,6 +434,8 @@ export async function runClaudeLogin(input: {
     loginUrl: loginMeta.loginUrl,
   });
 }
+
+export { filterRuntimeMcpServersForExecutionTarget };
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
@@ -594,7 +599,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     instructionsContents: combinedInstructionsContents,
     onLog,
   });
-  const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const rawRuntimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = filterRuntimeMcpServersForExecutionTarget(
+    rawRuntimeMcpServers,
+    executionTarget,
+    authToken,
+  );
   const runtimeMcpIdentity = JSON.stringify(
     runtimeMcpServers.map(({ name, url, connectionId }) => ({ name, url, connectionId })),
   );
@@ -802,7 +812,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         runtimeRootDir: preparedExecutionTargetRuntime?.runtimeRootDir,
         adapterKey: "claude",
         timeoutSec,
-        hostApiToken: env.PAPERCLIP_API_KEY,
+        hostApiToken: authToken ?? env.PAPERCLIP_API_KEY,
         onLog,
       });
       if (paperclipBridge) {

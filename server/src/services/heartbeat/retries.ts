@@ -1,4 +1,6 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
+import { isWorkspacePreparationWait } from "../pre-dispatch-execution-evidence.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
@@ -50,6 +52,7 @@ import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_R
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
+import { PLACE_IN_LINE_KEY, placeInLineAfter } from "./place-in-line.fork.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderUnavailableUntil, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -110,6 +113,11 @@ import { readPredecessorRetirementFallback } from "../native-runtime/predecessor
 import { transferRetryAt } from "../native-runtime/transfer-retry-at.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
+import {
+  nativeAttachmentStagingRefusalAction,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
@@ -551,6 +559,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
       workspaceWait?: StrandedWorkspaceRetry;
+      /** Fork: the caller only found that nothing runs for the task. This is the latest run it saw there: the retry is off if a run after that one has begun. */
+      latestRunSeenId?: string;
     },
   ) {
     if (await refuseCapRetry(db, run)) {
@@ -579,7 +589,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    // Fork: a refused resume of the saved sandbox takes part when its refusal can pass (it then names its environment).
+    if (!opts?.retryReason && (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE || run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE)
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
           // The provider named when it starts sandboxes again, so the quick
@@ -622,6 +633,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         outcome: "not_scheduled" as const,
         reason: "The run was stopped because its issue was reassigned.",
         errorCode: "issue_reassigned" as const,
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
+    if (
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+    ) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: nativeAttachmentStagingRefusalAction(run.errorCode),
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
@@ -710,7 +731,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const transfer = interruptedPreparationLane ? readPredecessorRetirementFallback(run.resultJson)?.transferRetryAfterMs : undefined;
     const transientRetryNotBefore = transfer !== undefined
       ? transferRetryAt({ failedAt: run.finishedAt ?? now, runId: run.id, attempt: nextAttempt, retryAfterMs: transfer })
-      : transientRecovery?.retryNotBefore ?? null;
+      // Fork: a refused resume that waits for the provider keeps the deadline of the sandbox's last writer.
+      : retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
+        ? readTransientRetryNotBeforeFromRun(run)
+        : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -877,7 +901,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
         ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
-        ...contextSnapshot,
+        ...(run.status === "succeeded" || retryReason === MAX_TURN_CONTINUATION_RETRY_REASON ? withoutKeptCrash(contextSnapshot) : contextSnapshot),
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
         // The normal transient backoff must not outlive a newly linked approval.
@@ -945,6 +969,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot[CAP_START_RETRY_KEY];
     if (beforeCapTurn(run)) retryContextSnapshot[CAP_START_RETRY_KEY] = run.id;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    delete retryContextSnapshot[PLACE_IN_LINE_KEY]; // Fork
+    const place = placeInLineAfter(run, retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON);
+    if (place) retryContextSnapshot[PLACE_IN_LINE_KEY] = place;
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
@@ -976,6 +1003,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed"
             | "workspace_wait_changed"
+            | "newer_run_exists"
             | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
@@ -1025,6 +1053,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // Fork: that caller read the task without its lock. A person's message can have started the next run since.
+          if (opts?.latestRunSeenId && lockIssueId) {
+            const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), ne(heartbeatRuns.id, run.id),
+              or(eq(heartbeatRuns.issueId, lockIssueId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${lockIssueId}`),
+              sql`${heartbeatRuns.createdAt} > (select seen.created_at from heartbeat_runs seen where seen.company_id = ${run.companyId} and seen.id = ${opts.latestRunSeenId})`)).limit(1);
+            if (newer) return { outcome: "not_scheduled", errorCode: "newer_run_exists", issueId, details: { newerRunId: newer.id },
+              reason: "Another run of this task has started since, so the older run isn't retried." };
+          }
           if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
               reason: "The task or its shared workspace wait changed before the retry was scheduled." };
@@ -1294,7 +1331,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            // Fork: a run that found the task's folder held never started. Without a next try the person's message would end with it.
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            || (retryReason === WORKSPACE_BUSY_RETRY_REASON && isWorkspacePreparationWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

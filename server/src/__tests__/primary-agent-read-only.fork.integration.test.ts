@@ -1571,4 +1571,67 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       });
     });
   });
+
+  // Another agent's reminder into P's chat with P's main agent, scheduled while P was active, falls due after P's
+  // membership stopped being active. P's main agent's own reminder is the control, and P active is delivered as today.
+  it.each(["active", "suspended", "pending"] as const)("(3x) another agent's scheduled reminder into the private chat of a person who is now %s", async membership => {
+    // P is the signed-in member (the auth endpoint rate-limits further sign-ins); made active again at the end.
+    const owner_ = member;
+    const reactivate = () => server.db.update(companyMemberships).set({ status: "active" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, owner_)));
+    await reactivate();
+    const own = await mainAgent(owner_);
+    const chatId = await chatWith(owner_, own);
+    // Another agent working for P, and another person's main agent working for that person (peer contact).
+    const shared = await agent(admin);
+    const colleague = await person("member", false);
+    const peer = await mainAgent(colleague);
+    const schedule = async (author: string, actingFor: string, message: string) => {
+      // A task-bound run of the author on an open task of its own, as an agent posting in another's chat needs.
+      const runId = randomUUID(), taskId = randomUUID();
+      await server.db.insert(issues).values({ id: taskId, companyId, title: "The author's task", status: "in_progress",
+        assigneeAgentId: author, responsibleUserId: actingFor });
+      await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: author, status: "running", responsibleUserId: actingFor,
+        issueId: taskId, invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: taskId } });
+      const token = createLocalAgentJwt(author, companyId, "paperclip_runner", runId, actingFor)!;
+      const made = await fetch(`${server.apiUrl}/api/companies/${companyId}/schedules`, { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ target: chatId, message, every: "1h" }) });
+      expect(made.status, await made.clone().text()).toBe(201);
+      const id = ((await made.json()) as { id: string }).id;
+      await server.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      const records = await server.db.select({ runId: activityLog.runId, details: activityLog.details }).from(activityLog)
+        .where(and(eq(activityLog.entityId, id), eq(activityLog.action, "schedule.created")));
+      expect(records.map(record => record.runId), "another agent's creation is recorded with its run").toEqual([author === own ? null : runId]);
+      return { id, message, forChatOwner: (records[0]!.details as { forChatOwner?: boolean }).forChatOwner === true };
+    };
+    const forP = await schedule(shared, owner_, `Reminder for P from a shared agent (${membership})`);
+    const fromPeer = await schedule(peer, colleague, `Reminder from a colleague's main agent (${membership})`);
+    const fromOwn = await schedule(own, owner_, `Reminder from P's own main agent (${membership})`);
+    expect([forP.forChatOwner, fromPeer.forChatOwner]).toEqual([true, false]);
+
+    const [row] = await server.db.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, owner_)));
+    if (membership !== "active") {
+      expect(await status(admin, "PATCH", `/companies/${companyId}/members/${row!.id}`, { status: membership })).toBe(200);
+    }
+    const posts = membership === "active" ? [forP, fromPeer, fromOwn] : [forP, fromPeer];
+    const wakes: string[] = [];
+    await server.db.update(scheduledBoardPosts).set({ nextRunAt: new Date(Date.now() - 5_000) })
+      .where(inArray(scheduledBoardPosts.id, posts.map(post => post.id)));
+    await createScheduledBoardPostsWorker(server.db, { onWakeAssignee: async wake => { wakes.push(wake.scheduleId); } }).runDueScheduledPosts();
+    const outcome = await Promise.all(posts.map(async post => ({
+      message: post.message,
+      posted: (await server.db.select({ id: issueComments.id }).from(issueComments)
+        .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, post.message)))).length,
+      woken: wakes.filter(id => id === post.id).length,
+      series: (await server.db.select().from(scheduledBoardPosts).where(eq(scheduledBoardPosts.id, post.id)))[0]!.status,
+      refused: (await server.db.select({ details: activityLog.details }).from(activityLog)
+        .where(and(eq(activityLog.entityId, post.id), eq(activityLog.action, "schedule.occurrence_refused")))).map(record => record.details),
+    })));
+    await reactivate();
+    expect(outcome).toEqual(posts.map(post => membership === "active"
+      ? { message: post.message, posted: 1, woken: 1, series: "scheduled", refused: [] }
+      : { message: post.message, posted: 0, woken: 0, series: "cancelled", refused: [{ reason: "conversation_write_refused" }] }));
+  });
 });

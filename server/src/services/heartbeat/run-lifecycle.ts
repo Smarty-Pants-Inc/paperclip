@@ -1,5 +1,7 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../workspace-recovery-codes.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
@@ -32,7 +34,10 @@ import {
 import {
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
-import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
+import {
+  isHeartbeatRunRuntimeStatusActive,
+  isHeartbeatRunTerminalStatus,
+} from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -54,6 +59,7 @@ import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.j
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
+import { answerLeftItsRun } from "../person-own-wake.js";
 import {
   acknowledgedNativeGitHubSupersessionStopSql,
   hasAcknowledgedNativeGitHubSupersessionStopIntent,
@@ -327,6 +333,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   ...TRUST_PRESET_DENY_REASONS,
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   // Fork: a mode this agent's setup cannot start waits for a person's change.
@@ -363,13 +370,7 @@ interface MaxTurnContinuationPolicy {
 
 const runResultHashSql = sql<string>`md5(coalesce(${heartbeatRuns.resultJson}::text, ''))`;
 
-export { isHeartbeatRunTerminalStatus };
-
-export function isHeartbeatRunRuntimeStatusActive(
-  status: string | null | undefined,
-): boolean {
-  return status === "queued" || status === "running";
-}
+export { isHeartbeatRunRuntimeStatusActive, isHeartbeatRunTerminalStatus };
 
 type HeartbeatRunRuntimeStatusRunLike = {
   id: string;
@@ -709,7 +710,15 @@ export async function persistHeartbeatRunProcessMetadata(
         processStartedAt,
       },
     });
-    return tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
+    // The identity as saved, not the whole row: no caller reads more.
+    return tx.select({
+      id: heartbeatRuns.id,
+      processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId,
+      processHostHash: heartbeatRuns.processHostHash,
+      processStartedAt: heartbeatRuns.processStartedAt,
+      nextEventSeq: heartbeatRuns.nextEventSeq,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
   }));
 }
@@ -752,8 +761,11 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
-function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown> | null, setupFailure = false) {
-  const projected = preservePersonStopResultSql(incoming === null ? sql`null::jsonb` : sql`${JSON.stringify(incoming)}::jsonb`);
+/** The result a run ends with, whatever its end status: a Stop stored on the row at the moment of the write stays. */
+export function runEndResultSql(status: string, incoming: SQL, setupFailure = false) {
+  const projected = preservePersonStopResultSql(status, incoming);
+  // A cancelled or interrupted end settles the cancellation itself (cancellationResultJson).
+  if (status === "cancelled" || status === "interrupted") return projected;
   const result = setupFailure ? sql`case when ${heartbeatRuns.runtimeMode} = 'native'
     and exists (select 1 from ${nativeRunFinalizations}
       where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
@@ -763,19 +775,19 @@ function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown>
     and ${projected}->'executionRecovery'->>'kind' = 'bootstrap'
     and ${projected}->'executionRecovery'->>'providerWorkStarted' = 'false'
     then ${projected} - 'executionRecovery' else ${projected} end` : projected;
-  return sql`case when ${heartbeatRuns.runtimeMode} = 'native'
+  return sql`${result} || case when ${heartbeatRuns.runtimeMode} = 'native'
     and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'schema' = 'paperclip.native-cancellation.v1'
     and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'scope' = 'run'
     and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'reasonCode' = 'cancellation_run_only'
     and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'runId' = ${heartbeatRuns.id}::text
     and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'companyId' = ${heartbeatRuns.companyId}::text
     and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'issueId' = ${heartbeatRuns.nativeIssueId}::text
-    then coalesce(${result}, '{}'::jsonb) || (
+    then (
       select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
       from jsonb_each(${heartbeatRuns.resultJson}) as stop_field(key, value)
       where stop_field.key in ('nativeCancellation', 'executionCancellation', 'startupCancellation',
         'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'reassignmentStopRequested')
-    ) else ${result} end`;
+    ) else '{}'::jsonb end`;
 }
 
 /** Run lifecycle binds status, progress, liveness, and completion operations. */
@@ -1254,7 +1266,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .set({
               status,
               ...patch,
-              ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson) } : {}),
+              ...(isHeartbeatRunTerminalStatus(status) && patch?.resultJson !== undefined
+                ? { resultJson: runEndResultSql(status, sql`${JSON.stringify(patch.resultJson)}::jsonb`) } : {}),
               executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),
             })
@@ -1434,7 +1447,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .set({
               status,
               ...patch,
-              ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson, options?.setupFailure) } : {}),
+              ...(isHeartbeatRunTerminalStatus(status) && patch?.resultJson !== undefined
+                ? { resultJson: runEndResultSql(status, sql`${JSON.stringify(patch.resultJson)}::jsonb`, options?.setupFailure) } : {}),
               ...(patch?.usageJson ? { usageJson: preserveAcceptedRunUsageProjectionSql(patch.usageJson) } : {}),
               executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),
@@ -1705,6 +1719,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     wakeupRequestId: string | null | undefined,
     status: string,
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
+    /** The run whose cancellation this records; see answerLeftItsRun. */
+    cancelledRunId?: string,
   ) {
     if (!wakeupRequestId) return;
     let settledReviewRun: typeof heartbeatRuns.$inferSelect | null = null;
@@ -1715,6 +1731,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         reason: agentWakeupRequests.reason,
         status: agentWakeupRequests.status,
         runId: agentWakeupRequests.runId,
+        idempotencyKey: agentWakeupRequests.idempotencyKey,
         issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
         heldAnswer: wakeHoldsUnsettledAnswer,
       })
@@ -1722,6 +1739,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       // A Stop can reopen the run's own wake as its answer's saved hold. Closing it would let the
       // author's next message join another turn without that answer.
       if (!current || current.status === "cancelled" || current.heldAnswer) return;
+      if (cancelledRunId && answerLeftItsRun(current, cancelledRunId)) return;
       const nextStatus = patch?.status ?? status;
       const runId = patch?.runId ?? current.runId;
       if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {
@@ -2632,7 +2650,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .update(heartbeatRuns)
       .set({ ...patch, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, runId))
-      .returning()
+      .returning({ id: heartbeatRuns.id })
       .then((rows) => rows[0] ?? null);
   }
 
@@ -2802,7 +2820,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
-        ...contextSnapshot,
+        ...withoutKeptCrash(contextSnapshot),
         retryOfRunId: run.id,
         wakeReason: "missing_issue_comment",
         retryReason: "missing_issue_comment",

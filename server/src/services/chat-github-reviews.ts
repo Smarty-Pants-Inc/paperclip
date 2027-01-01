@@ -1,3 +1,4 @@
+import { maskFileKeys } from "./masked-patches.fork.js";
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
 import { githubPublicationActionKey, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
@@ -1010,6 +1011,15 @@ export function githubChatReviewService(
       const result = await api.request<Record<string, unknown>>(
         `/contents/${parsed.path.split("/").map(encodeURIComponent).join("/")}?ref=${parsed.revision === "head" ? pull.head.sha : pull.base.sha}`,
       );
+      // Fork: a file with a NUL byte is binary, as Git decides it. Its bytes say nothing to the reading agent, and as
+      // base64 they are often too large for one tool result.
+      if (result.encoding === "base64" && typeof result.content === "string") {
+        const bytes = Buffer.from(result.content, "base64");
+        if (bytes.includes(0)) {
+          return { untrusted: true, path: parsed.path, encoding: "none", binary: true,
+            content: `binary, ${Math.ceil(bytes.length / 1024)} KB`, sha: result.sha, size: result.size };
+        }
+      }
       // Provider URLs can contain credentials or direct download capabilities.
       return {
         untrusted: true,
@@ -1018,6 +1028,8 @@ export function githubChatReviewService(
         content: result.content,
         sha: result.sha,
         size: result.size,
+        // Fork: the keys that are masked in a patch are masked in the file too.
+        ...(result.encoding === "base64" && typeof result.content === "string" ? maskFileKeys(Buffer.from(result.content, "base64")) : {}),
       };
     }
     if (name === "begin_review") {
@@ -1898,7 +1910,7 @@ export function githubChatReviewService(
             const checkName = resolveGitHubReviewCheckName(
               review.policySnapshot.checkName,
             );
-            type NamedCheckRun = GitHubReviewCheckRun & { name?: string };
+            type NamedCheckRun = GitHubReviewCheckRun & { name?: string; output?: { summary?: string | null } };
             const checkBinding = {
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
@@ -1906,30 +1918,42 @@ export function githubChatReviewService(
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
             };
-            const checks = await api.request<{ check_runs: NamedCheckRun[] }>(
-              `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
-            );
+            // filter=all: a newer run of the same name must not hide this assessment's own.
+            const listChecks = async (query: string, page: number) => (await api.request<{ check_runs: NamedCheckRun[] }>(
+              `/commits/${review.headSha}/check-runs?${query}&filter=all&page=${page}`,
+            )).check_runs;
+            const namedQuery = `check_name=${encodeURIComponent(checkName)}&per_page=100`;
+            const named = await listChecks(namedQuery, 1);
             const { allowBoardMetadata } = await currentHead(review.headSha);
-            const target = githubReviewCheckTarget(checkBinding, allowBoardMetadata, checks.check_runs);
-            const { externalId, nonPrivateDetailsUrl } = target;
-            let check: NamedCheckRun | undefined = target.check;
-            // If checkName was changed after an in_progress check was already
-            // posted (and before review.checkId was saved), locate that exact
-            // unfinished check run by external_id so it is completed rather
-            // than orphaned. Ignore already-completed checks from prior
-            // attempts so a repeat review publishes under the new checkName.
-            if (!check && !review.checkId) {
-              const allChecks = await api.request<{ check_runs: NamedCheckRun[] }>(
-                `/commits/${review.headSha}/check-runs?per_page=100`,
-              );
-              check = githubReviewCheckTarget(checkBinding, allowBoardMetadata,
-                allChecks.check_runs.filter((item) => item.status !== "completed")).check;
-            }
-            const existingCheckId =
-              check?.id ??
-              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
-                ? Number(review.checkId)
-                : null);
+            const { externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget(checkBinding, allowBoardMetadata, []);
+            // Only two checks may be rewritten: the one carrying this assessment's
+            // marker (its write landed but the reply was lost) and an unfinished
+            // one. GitHub sends no event when a completed check is rewritten with
+            // the same conclusion, so an earlier completed check is left as it
+            // was and this assessment gets a new one.
+            const writableCheck = (runs: NamedCheckRun[]): NamedCheckRun | undefined =>
+              runs.find((item) => String(item.app?.id) === checkBinding.appId
+                && item.output?.summary?.includes(publicationMarker)) ??
+              githubReviewCheckTarget(checkBinding, allowBoardMetadata,
+                runs.filter((item) => item.status !== "completed")).check;
+            // Only fall back to a saved ID if neither lookup lists it.
+            let savedCheckId = review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+              ? Number(review.checkId)
+              : null;
+            const findCheck = async (query: string, firstPage?: NamedCheckRun[]) => {
+              // Match the release reader's limit. A partial history is not a miss.
+              for (let page = 1; page <= 10; page++) {
+                const runs = page === 1 && firstPage ? firstPage : await listChecks(query, page);
+                const check = writableCheck(runs);
+                if (check) return check;
+                if (runs.some((item) => item.id === savedCheckId)) savedCheckId = null;
+                if (runs.length < 100) return undefined;
+              }
+              throw conflict("GitHub check history is too large to safely resolve a review publication");
+            };
+            // checkName may have changed after the check was posted.
+            const check = await findCheck(namedQuery, named) ?? await findCheck("per_page=100");
+            const existingCheckId = check?.id ?? savedCheckId;
             const effectiveCheckName = check?.name ?? checkName;
             // Persist a recovered check's ID before sending the completion
             // PATCH so a lost response on retry still targets this exact check
@@ -1966,7 +1990,7 @@ export function githubChatReviewService(
                   title: assessment.complete
                     ? `${assessment.score}/5`
                     : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
+                  summary: `${renderSummary(allowBoardMetadata, !allowBoardMetadata)}\n\n${publicationMarker}`,
                 },
               },
             });

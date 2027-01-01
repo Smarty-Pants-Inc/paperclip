@@ -1,6 +1,13 @@
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
-import { REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
+import {
+  REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE,
+  remoteWorkspaceFailureCause,
+  sandboxProviderFailureLabel,
+} from "../remote-workspace-transport.js";
+import { REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
+import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { HttpError } from "../../errors.js";
+import { isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 
 export type NativeWorkspaceFailureCode =
   | "workspace_sync_out_failed"
@@ -10,6 +17,7 @@ export type NativeWorkspaceFailureCode =
 export type WorkspaceSaveRestCause =
   | "sandbox_disk_full"
   | "git_operation_in_progress"
+  | "git_object_missing"
   | "unsupported_git_setting";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
@@ -45,6 +53,13 @@ export function workspaceGitSettingRefusal(value: unknown): string | null {
   return remoteWorkspaceGitSettingRefusal(value);
 }
 
+/** A Git repository in the workspace has a reachable object missing; the same files give the same refusal. */
+export function isWorkspaceGitObjectMissing(value: unknown): boolean {
+  const text = readFailureText(value);
+  return text === REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE
+    || text.startsWith(`${REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE}:`);
+}
+
 /**
  * Deterministic workspace-save refusals that repeat identically across
  * automatic attempts because the sandbox state does not change between tries.
@@ -53,6 +68,7 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   const text = readFailureText(value);
   if (text.startsWith(`${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}:`)) return "sandbox_disk_full";
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
+  if (isWorkspaceGitObjectMissing(text)) return "git_object_missing";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
   return null;
 }
@@ -72,4 +88,86 @@ export function classifyNativeWorkspaceFailure(error: unknown): {
         ? "workspace_sync_out_unsafe_archive"
         : "workspace_sync_out_failed";
   return { code, failureCode: `native_${code}`, permanent: code !== "workspace_sync_out_failed" };
+}
+
+const SAFE_INTERNAL_WORKSPACE_CAUSE_RE = /^(?:remote_workspace|native_workspace)_[a-z_]{1,80}$/;
+const WORKSPACE_FAILURE_CAUSE_RE = /^(?:remote_workspace|native_post_result|native_workspace|plugin_workspace)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/;
+
+/**
+ * A workspace copy-back cause is server-built text in a fixed grammar (see
+ * remoteWorkspaceFailureCause, workspaceFinalizationFailureCause, and the
+ * native post-result diagnostic). Re-check the shape before it reaches the run:
+ * no line breaks, bounded length. Only a refused Git setting can name a
+ * repository path, in its own closed grammar.
+ */
+export function readWorkspaceFailureCause(value: unknown): string | null {
+  return typeof value === "string" && value.length <= 1024
+    && (WORKSPACE_FAILURE_CAUSE_RE.test(value) || workspaceGitSettingRefusal(value) === value)
+    ? value
+    : null;
+}
+
+function readDetailsCode(details: unknown): string | null {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
+  const code = (details as Record<string, unknown>).code;
+  return typeof code === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(code) ? code : null;
+}
+
+export function boundedRemoteWorkspaceCause(
+  error: unknown,
+  fallbackPrefix: "remote_workspace_save_failed" | "native_workspace_sync_failed" | "remote_workspace_target_failed",
+): string {
+  const remoteCause = remoteWorkspaceFailureCause(error);
+  if (remoteCause) return remoteCause;
+  const message = error instanceof Error ? error.message.trim() : "";
+  if (SAFE_INTERNAL_WORKSPACE_CAUSE_RE.test(message)) return message;
+  if (message === "workspace_sync_out_unrecoverable") {
+    return fallbackPrefix === "remote_workspace_save_failed"
+      ? "remote_workspace_sync_unrecoverable"
+      : "native_workspace_sync_unrecoverable";
+  }
+  const { label, code, status } = sandboxProviderFailureLabel(error);
+  return `${fallbackPrefix}: transport=${label}${code ? ` code=${code}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+export function pluginWorkspaceFailureCause(
+  code: "plugin_workspace_inspection_failed" | "plugin_workspace_branch_mismatch" | "plugin_workspace_owner_mismatch",
+  error: unknown,
+): string {
+  if (isPluginWorkspaceFinalizationError(error)) return error.code;
+  const providerFailure = findWorkspaceProviderFailure(error);
+  if (providerFailure) {
+    return `${code}: kind=${providerFailure.kind}${providerFailure.reason ? ` reason=${providerFailure.reason}` : ""}`;
+  }
+  if (error instanceof HttpError) {
+    const detailCode = readDetailsCode(error.details);
+    return `${code}: status=${error.status}${detailCode ? ` reason=${detailCode}` : ""}`;
+  }
+  const { label, code: errCode, status } = sandboxProviderFailureLabel(error);
+  return `${code}: transport=${label}${errCode ? ` code=${errCode}` : ""}${status !== null ? ` status=${status}` : ""}`;
+}
+
+export function workspaceFinalizationFailureCause(
+  error: unknown,
+  options: {
+    usesPluginWorkspaceFinalization?: boolean;
+    remoteWorkspaceAuthority?: boolean;
+    pluginFailureCode?: "plugin_workspace_branch_mismatch" | "plugin_workspace_owner_mismatch";
+  } = {},
+): string {
+  if (options.pluginFailureCode || isPluginWorkspaceFinalizationError(error)) {
+    return pluginWorkspaceFailureCause(
+      options.pluginFailureCode ?? (isPluginWorkspaceFinalizationError(error) ? error.code : "plugin_workspace_inspection_failed"),
+      error,
+    );
+  }
+  const remoteCause = remoteWorkspaceFailureCause(error);
+  if (remoteCause) return remoteCause;
+  if (options.usesPluginWorkspaceFinalization && !options.remoteWorkspaceAuthority) {
+    return pluginWorkspaceFailureCause("plugin_workspace_inspection_failed", error);
+  }
+  return boundedRemoteWorkspaceCause(
+    error,
+    options.remoteWorkspaceAuthority ? "remote_workspace_save_failed" : "native_workspace_sync_failed",
+  );
 }
