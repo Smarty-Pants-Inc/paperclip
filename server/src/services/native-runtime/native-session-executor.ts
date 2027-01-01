@@ -18,7 +18,8 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
-import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { REUSABLE_SANDBOX_MIN_FREE_BYTES } from "../full-reusable-sandbox.js";
+import { isNativeSandboxDiskFullReport, NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
@@ -25814,10 +25815,15 @@ export function createRemoteRunnerProcessLauncher(input: {
             timeoutMs: 10_000,
           })
           .catch(() => null);
-        const diagnosticTail =
-          diagnostic && diagnostic.exitCode === 0 && !diagnostic.timedOut
-            ? redactSensitiveText(diagnostic.stdout).slice(-16_384).trim()
-            : "";
+        // Both files and saved notes can outlive a run. Only a successful reading can rule out their disk reports.
+        const checked = diagnostic?.exitCode === 0 && !diagnostic.timedOut;
+        const freeKiB = checked ? Number(/(?:^|\n)runnerd\.free-kib=(\d+)\s*$/.exec(diagnostic.stderr)?.[1]) : NaN;
+        const hasRoom = freeKiB * 1024 >= REUSABLE_SANDBOX_MIN_FREE_BYTES;
+        const forThisExit = (line: string) => hasRoom && isNativeSandboxDiskFullReport(line)
+          ? `[disk report omitted: ${freeKiB} KiB free]` : line;
+        const diagnosticTail = checked
+          ? redactSensitiveText(diagnostic.stdout).slice(-16_384).trim().split("\n").map(forThisExit).join("\n")
+          : "";
         const durableState = await readRemoteRunnerState({
           runner,
           stateDirectory: input.stateDirectory,
@@ -25832,19 +25838,20 @@ export function createRemoteRunnerProcessLauncher(input: {
             : typeof durableState?.recoverable_failure === "string"
               ? durableState.recoverable_failure
               : null;
-        const stateDiagnostics = Array.isArray(durableState?.diagnostics)
-          ? durableState.diagnostics
-              .filter((value): value is string => typeof value === "string")
-              .slice(-4)
-              .map((value) => redactSensitiveText(value).slice(-1_000))
+        const savedNotes = Array.isArray(durableState?.diagnostics)
+          ? durableState.diagnostics.filter((value): value is string => typeof value === "string").slice(-4)
           : [];
+        const stateDiagnostics = savedNotes.map((value) => forThisExit(redactSensitiveText(value)).slice(-1_000));
+        // The texts are cut from the front on their way to the classifier. Without proven room, a disk report among them is named last.
+        const diskReport = !hasRoom && [diagnosticTail, ...savedNotes].some(isNativeSandboxDiskFullReport)
+          ? `\n== runnerd.disk-report\nNo space left on device: reported by the Runner, ${Number.isNaN(freeKiB) ? "free space not measured" : `${freeKiB} KiB free`}` : "";
         const stateSummary = `runner_remote_process_exited lifecycle=${lifecycle}${recoverableFailure ? ` recoverableFailure=${redactSensitiveText(recoverableFailure).slice(-1_000)}` : ""}${stateDiagnostics.length > 0 ? ` diagnostics=${JSON.stringify(stateDiagnostics)}` : ""}`;
         return {
           code: null,
           signal: null,
           stdout: "",
           // The durable state names a graceful exit; the files name a panic or what runnerd wrote to stderr.
-          stderr: diagnosticTail ? `${stateSummary}\n${diagnosticTail}` : stateSummary,
+          stderr: (diagnosticTail ? `${stateSummary}\n${diagnosticTail}` : stateSummary) + diskReport,
         };
       }
     })().catch((error: unknown) => {
@@ -30593,9 +30600,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerProcessReconnectGraceMs: remoteTarget ? null : localRunnerProcessReconnectGraceMs(input.execution.session.lifecyclePolicy),
         environment: effectiveRunnerEnvironment,
         observability: input.observability,
-        onDiagnostic: message => diagnostics.record(
-          `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
-        ),
+        onDiagnostic: message => diagnostics.recordRunnerMessage(redactSensitiveText(message)),
         onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
         onCloseTimings: timings => diagnostics.closeTimings(timings),
         onCloseSettled: () => diagnostics.closeSettled(),

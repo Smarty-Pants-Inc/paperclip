@@ -5,7 +5,7 @@ import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:ch
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
@@ -41,7 +41,7 @@ const HOME = "/box";
 export const SERVICE = "sleep 86400";
 const childrenOf = (pid: number) => readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(" ").filter(Boolean).map(Number);
 /** The mounts of a box: the host's own files, its own directory at HOME, and a network of its own; if asked, its own processes too. */
-function boxArguments(files?: string, ownProcesses = false): string[] {
+function boxArguments(files?: string, ownProcesses = false, diskBytes?: number): string[] {
   const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net", ...(ownProcesses ? ["--unshare-pid"] : [])];
   for (const entry of readdirSync("/", { withFileTypes: true })) {
     const source = join("/", entry.name);
@@ -49,7 +49,8 @@ function boxArguments(files?: string, ownProcesses = false): string[] {
     else if (ownProcesses && entry.name === "proc") args.push("--proc", source);
     else if (entry.isDirectory()) args.push("--dev-bind-try", source, source);
   }
-  if (files) args.push("--dir", HOME, "--bind", files, HOME);
+  if (diskBytes) args.push("--size", String(diskBytes), "--tmpfs", HOME);
+  else if (files) args.push("--dir", HOME, "--bind", files, HOME);
   return [...args, "--remount-ro", "/"];
 }
 export const boxSupported = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary())
@@ -87,6 +88,7 @@ if (existsSync(home + "/provider.json")) {
   const saved = JSON.parse(readFileSync(home + "/provider.json", "utf8"));
   lost = saved.activeTurnId;
   if (lost) writeFileSync(home + "/provider.json", JSON.stringify({ ...saved, activeTurnId: null }));
+  if (existsSync(shared + "/lost-turn-unnamed")) lost = null;
 }
 // The next provider process holds its turn open until it is interrupted: the file holds the fake's further options. It ends as Pi's does,
 // as completed with a short last reply. A turn that was cut off with its process is over: only the transcript lives on.
@@ -373,9 +375,9 @@ function runnersOf(pid: number): number[] {
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false) {
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false, diskBytes?: number) {
   const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
-  await mkdir(files, { recursive: true });
+  await mkdir(diskBytes ? root : files, { recursive: true });
   await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), commands = join(root, "run.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
@@ -389,13 +391,15 @@ require("node:child_process").spawnSync("sh", ["-c", "${SERVICE} & ${SERVICE} &"
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
 ${boxCommandServer(commands)}
 `);
-  const init = spawn("bwrap", [...boxArguments(files, ownProcesses), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const init = spawn("bwrap", [...boxArguments(files, ownProcesses, diskBytes), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
   const said = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
   });
   // With processes of its own the box knows itself under another number than the host does.
   const pid = ownProcesses ? childrenOf(childrenOf(init.pid!)[0]!)[0]! : said;
+  // A disk of its own is mounted in the box alone. Its files are reached through the box's first process.
+  if (diskBytes) await symlink(`/proc/${pid}/root${HOME}`, files);
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
     const answer = answers();
@@ -491,7 +495,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
-  ownServices?: boolean } = {}) {
+  ownServices?: boolean;
+  /** Each box gets a disk of its own of this size, so it can really run full. */
+  diskBytes?: number } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -529,7 +535,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** The boxes that run, and so cost money. A wake starts a box also when its answer is "expired". */
   const running = new Set<string>();
   const cleanup: Array<{ method: "environmentStopLease" | "environmentDestroyLease"; providerLeaseId: string }> = [];
-  let made = 0;
+  let made = 0, filler: number | undefined;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** While true the provider answers no call and no box can be reached. */
@@ -558,6 +564,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     stopsAtRelease?: boolean;
     /** How long the box needs for a command, in milliseconds. A command whose limit is shorter is cut, as the provider cuts it. */
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
+    /** An external disk utility that cannot report free blocks or reports exhausted inodes. */
+    df?: "unavailable" | "no inodes";
     retryAfterMs?: number;
     /** Holds an order before it reaches the box. */
     beforeOrder?: (order: { command: string; args?: string[] }) => Promise<void>;
@@ -651,6 +659,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
     provider.onBoxCommand?.(command, args);
+    if (provider.df && args[2] === "paperclip-runner-diagnostics") {
+      const bin = join(root, "bin");
+      await mkdir(bin, { recursive: true });
+      await writeFile(join(bin, "df"), "#!/bin/sh\n" + (provider.df === "unavailable" ? "exit 1" :
+        'if [ "$1" = -Pi ]; then printf "inodes\\nbox 42 42 0 100%% /box\\n"; else exec /bin/df "$@"; fi'), { mode: 0o755 });
+      env = { ...env, PATH: bin + ":" + process.env.PATH };
+    }
     // Use the router already inside this box. Forking nsenter from the
     // whole Vitest worker for every command dwarfs many commands themselves.
     return runBoxCommand(box.commands, {
@@ -699,7 +714,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (await provider.create?.()) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "create refused" });
       const providerLeaseId = randomUUID();
       running.add(providerLeaseId);
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId), () => provider.cutOff?.() === true, () => provider.bootsAnew === true, options.ownProcesses, options.ownServices));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.outage ? "gone" as const : provider.answers(providerLeaseId), () => provider.cutOff?.() === true, () => provider.bootsAnew === true, options.ownProcesses, options.ownServices, options.diskBytes));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -934,6 +949,36 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The next provider process holds its turn open until the turn is interrupted. */
     holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** The next process of Pi's no longer says which turn was lost with the last one. */
+    lostTurnUnnamed: () => writeFile(join(shared, "lost-turn-unnamed"), ""),
+    /** The newest box's disk (`diskBytes`) is full, or has room again. What is on it stays as it is. "still filling": a command
+     * goes on writing, and takes each byte that somebody frees. A number: that many KiB are free. */
+    async disk(state: "full" | "still filling" | "room" | number) {
+      const box = [...boxes.values()].at(-1)!;
+      if (filler) {
+        try { process.kill(filler, "SIGKILL"); } catch { /* the box has stopped */ }
+        filler = undefined;
+      }
+      // Leave headroom for concurrent writes between df and remount. Fill that gap on the smaller disk.
+      const spareKiB = typeof state === "number" ? state : 16384;
+      const size = state === "room" ? options.diskBytes : `$(df -Pk ${HOME} | awk 'NR == 2 { print $3 + ${spareKiB} }')k`;
+      // The Runner can free a block while df starts. Measure at the write, and keep filling until none is free.
+      const fill = `const fs = require("node:fs"), path = process.argv[1], file = fs.openSync(path, "a"), chunk = Buffer.alloc(65536);
+        do {
+          try { fs.writeSync(file, chunk); }
+          catch (error) { if (error.code !== "ENOSPC") throw error; }
+        } while (process.argv[2] || fs.statfsSync(path).bavail > 0);`;
+      const { status, stderr, stdout } = spawnSync("nsenter", ["--preserve-credentials", "--user", "--mount", "--target", String(box.pid), "--", "sh", "-c",
+        `mount -t tmpfs -o remount,size=${size} tmpfs ${HOME} || exit 1
+        case "$1" in full|"still filling")
+          "$2" -e "$3" ${HOME}/disk-filler || exit 1;;
+        esac
+        if [ "$1" = "still filling" ]; then "$2" -e "$3" ${HOME}/disk-filler keep </dev/null >/dev/null 2>&1 & echo $!; fi`,
+        "disk", String(state), process.execPath, fill], { encoding: "utf8", timeout: 60_000 });
+      if (state === "still filling") filler = Number(stdout);
+      expect(stderr).toBe("");
+      expect(status).toBe(0);
+    },
     /** The running turn's report waits until the test lets it go on. */
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),
     releaseAnswer: () => rm(join(shared, "hold-answer"), { force: true }),

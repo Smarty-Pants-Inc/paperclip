@@ -52,7 +52,8 @@ const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_REL
  * to write either file, so its exit evidence named nothing. The script then also
  * reads the free space beside the first existing directory, and only when it is
  * (nearly) gone prints a `runnerd.free-space` section in the words the disk-full
- * classification reads ("No space left on device"). Free space alone prints nothing.
+ * classification reads ("No space left on device"). Otherwise send the block
+ * count on stderr, separate from file contents and the recovery event.
  */
 export const REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT =
   'first=""; for directory in "$@"; do test -d "$directory" && test ! -L "$directory" || continue; ' +
@@ -67,7 +68,8 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT =
   'case "$free_kib" in ""|*[!0-9]*) free_kib="";; esac; ' +
   'if { test -n "$free_kib" && test "$free_kib" -lt 1024; } || { test "$free_inodes" = 0 && test "${inodes:-0}" != 0; }; then ' +
   'printf "== runnerd.free-space\\nNo space left on device: %s KiB and %s inodes free beside the runner state\\n" ' +
-  '"${free_kib:-unknown}" "${free_inodes:-unknown}"; fi; exit 0';
+  '"${free_kib:-unknown}" "${free_inodes:-unknown}"; ' +
+  'elif test -n "$free_kib"; then printf "runnerd.free-kib=%s\\n" "$free_kib" >&2; fi; exit 0';
 
 /** The durable reason an exited Runner recorded, redacted and bounded for a run event. */
 export function describeExitedRemoteRunnerReason(state: Record<string, unknown> | null, redact: (text: string) => string):
