@@ -10523,7 +10523,7 @@ export function createToolGatewayService(
         eq(toolInvocations.status, "executing"), sql`${toolInvocations.policyExplanation}->>'mcpFiles' = ${fileCall.fingerprint}`,
         sql`${toolInvocations.policyExplanation}->>'mcpFileAction' = 'not_run'`));
       if (!active) throw new McpFileUploadError(409,
-        "This file call is no longer current. Check the outcome of its replacement before trying again.",
+        "This file call is no longer current. Another try took its place, and the action may have run. Check in the app before you call it again.",
         "mcp_file_dispatch_interrupted");
     };
     const beforeFileAction = async () => {
