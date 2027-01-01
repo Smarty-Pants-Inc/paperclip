@@ -169,10 +169,10 @@ describe("what is kept while connection content deletion is off, and its limit, 
   const report = async () => {
     const read = await server.api("GET", "/instance/kept-storage");
     expect(read.status, JSON.stringify(read.body)).toBe(200);
-    // What the limit is checked against is the instance's usage row, kept by database triggers from each company's own
+    // What the limit is checked against is the sum of usage rows, kept by database triggers from each company's own
     // writes. At every read it must equal the sums of the queue's kept rows and of the companies' reservations, read in
     // the same snapshot: through claims, refused claims rolled back, stopped teardowns released and teardowns finished.
-    expect(read.body.limitUsedBytes, "the usage row against the sums it stands for")
+    expect(read.body.limitUsedBytes, "usage against the sums it stands for")
       .toBe(Number(read.body.keptBytes) + Number(read.body.reservedByCompanyDeletions?.bytes));
     return read.body;
   };
@@ -311,12 +311,84 @@ describe("what is kept while connection content deletion is off, and its limit, 
     expect((await report()).keptBytes - before.keptBytes).toBe(20);
   }, 120_000);
 
+  it("repairs separate charges for a deleted company's queue and a live company's largest reservation", async () => {
+    const before = await report();
+    const gone = randomUUID();
+    const { companyId } = await company();
+    const key = `${gone}/runner-api/${randomUUID()}.json`;
+    const charges = async () => Array.from(await db.execute(sql`
+      select u.kept_bytes::int as kept, u.reserved_bytes::int as reserved
+      from kept_storage_usage u where u.company_id in (${gone}, ${companyId}) order by kept desc`));
+    try {
+      await db.insert(storedObjectDeletions).values({ companyId: gone, kind: "saved_response", objectKey: key, byteSize: 37 });
+      await db.update(companies).set({ deletionReservations: { first: 11, second: 23 } }).where(eq(companies.id, companyId));
+      // The report must still work when no company's reservation records can be read.
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`lock table companies in access exclusive mode`);
+        let answer: Awaited<ReturnType<typeof server.api>> | undefined;
+        const request = server.api("GET", "/instance/kept-storage").then((read) => { answer = read; });
+        const deadline = Date.now() + DEADLINE_MS;
+        while (!answer) {
+          const blocked = await db.execute(sql`select query from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+              and query ilike '%deletion_reservations%' and query ilike '%sum(%'`);
+          expect(Array.from(blocked), "report summing companies' reservations").toEqual([]);
+          if (Date.now() > deadline) throw new Error("The report did not answer");
+        }
+        await request;
+        expect(answer.status).toBe(200);
+        expect(answer.body.limitUsedBytes).toBe(before.limitUsedBytes + 60);
+      });
+      const expected = [{ kept: 37, reserved: null }, { kept: 0, reserved: 23 }];
+      expect(await charges()).toEqual(expected);
+
+      // Lose just the orphan's charge. An already-running server must not admit against a partial sum,
+      // even when another writer adds to that same company before the next repair.
+      await db.execute(sql`delete from kept_storage_usage where company_id = ${gone}`);
+      await db.execute(sql`update stored_object_deletions set byte_size = 38 where company_id = ${gone}`);
+      const issueId = await task(companyId);
+      const saved = await attachment(companyId, issueId, "saved_response", 5);
+      const path = `/attachments/${saved.attachmentId}`;
+      for (const [method, route] of [["GET", "/instance/kept-storage"], ["DELETE", path]] as const) {
+        expect(await server.api(method, route)).toMatchObject({ status: 503, body: { code: "kept_storage_not_ready" } });
+      }
+      expect(await exists(saved.objectKey)).toBe(true);
+      await whileCountWaits("lock table kept_storage_usage in row exclusive mode", async (second, release) => {
+        expect(await second.api("DELETE", path)).toMatchObject({ status: 503, body: { code: "kept_storage_not_ready" } });
+        // Put a writer behind the pending repair. Its deferred +3 must land on the
+        // corrected charge, not be missed or also appear in the repair's snapshot.
+        const waiting = (mode: string) => sql`select pid from pg_locks where not granted
+          and relation = 'kept_storage_usage'::regclass and mode = ${mode}`;
+        await sessions(waiting("ShareRowExclusiveLock"), "the repair queued on usage");
+        const writer = db.execute(sql`update stored_object_deletions set byte_size = 41 where company_id = ${gone}`)
+          .then(() => "committed", () => "failed");
+        try {
+          await sessions(waiting("RowExclusiveLock"), "the writer queued behind repair");
+        } finally {
+          await release();
+          expect(await writer).toBe("committed");
+        }
+        expect(await second.startupCount()).toBe("corrected");
+        expect(await charges()).toEqual([{ kept: 41, reserved: null }, { kept: 0, reserved: 23 }]);
+        const read = await second.api("GET", "/instance/kept-storage");
+        expect(read.status).toBe(200);
+        expect(read.body.keptBytes).toBe(before.keptBytes + 41);
+        expect(read.body.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes + 23);
+        expect(read.body.limitUsedBytes).toBe(before.limitUsedBytes + 64);
+        expect(JSON.stringify(read.body)).not.toContain(gone);
+      });
+    } finally {
+      await db.update(companies).set({ deletionReservations: null }).where(eq(companies.id, companyId));
+      await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, gone));
+    }
+  }, 240_000);
+
   it("checks the first removals without reading the queue, after repairing a stale total on a pool of one", async () => {
     // The queue holds another company's bytes. Each refusal must be possible with the entire queue
     // unavailable: no write is due, and no admission (even the first after a restore) needs to read it.
     const sums = sql`select
         (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key))::bigint as kept,
-        (select kept_bytes from kept_storage_usage where id)::bigint as row`;
+        (select coalesce(sum(kept_bytes), 0) from kept_storage_usage)::bigint as row`;
     const read = async () => {
       const result = await db.execute(sums);
       const [row] = (Array.isArray(result) ? result : (result as { rows: unknown[] }).rows) as Array<{ kept: unknown; row: unknown }>;
@@ -334,7 +406,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const response = await attachment(companyId, issueId, "saved_response", 20);
       // Simulate an old table-by-table dump *before* starting the new server. The stale row would
       // allow all three actions. Don't prime this server with an admin report.
-      await db.execute(sql`update kept_storage_usage set kept_bytes = kept_bytes - 30 where id`);
+      await db.execute(sql`update kept_storage_usage set kept_bytes = kept_bytes - 30
+        where company_id = (select company_id from kept_storage_usage order by kept_bytes desc limit 1)`);
       const stale = await read();
       expect(stale.row).toBe(stale.kept - 30);
       const fresh = await startServerProcess(database.connectionString, poolHome, {
@@ -385,11 +458,9 @@ describe("what is kept while connection content deletion is off, and its limit, 
     } finally {
       await poolServer?.stop();
       await removeFill();
-      // Whatever happened above, the row is left equal to its sums for the cases after this one.
-      await db.execute(sql`update kept_storage_usage set
-          kept_bytes = (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
-          reserved_bytes = (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
-        where id`);
+      await db.execute(sql`update kept_storage_usage u set kept_bytes =
+        (select coalesce(sum(q.byte_size), 0) from stored_object_deletions q
+          where q.company_id = u.company_id and stored_object_deletion_kept(q.kind, q.object_key))`);
       await rm(poolHome, { recursive: true, force: true });
     }
   }, 240_000);
@@ -407,9 +478,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }
   /**
-   * Starts a second server on the same database while `statement`, in a transaction of the test's own, holds the usage
-   * row: the server is up, and its count at startup waits for that row. `release` commits the statement. Whatever
-   * happens, the row is there and equal to its sums for the cases after this one.
+   * Starts a second server on the same database while `statement`, in a transaction of the test's own, holds a write lock
+   * on the usage table: the server is up, and its count at startup waits. `release` commits the statement.
    */
   async function whileCountWaits(statement: string,
     act: (second: Awaited<ReturnType<typeof startServerProcess>>, release: () => Promise<void>) => Promise<void>) {
@@ -433,19 +503,15 @@ describe("what is kept while connection content deletion is off, and its limit, 
       await release().catch(() => undefined);
       holder.release();
       await second?.stop();
-      await db.execute(sql`insert into kept_storage_usage (id, kept_bytes, reserved_bytes) select true,
-          (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
-          (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
-        on conflict (id) do update set kept_bytes = excluded.kept_bytes, reserved_bytes = excluded.reserved_bytes`);
       await rm(secondHome, { recursive: true, force: true });
     }
   }
 
-  it("deletes a company and finishes a starting server's count when the usage row is missing", async () => {
-    // As after a restore that left the usage table out: the row is gone when a second server counts, while the first
+  it("deletes a company and finishes a starting server's count when the usage rows are missing", async () => {
+    // As after a restore that left the usage table out: the rows are gone when a second server counts, while the first
     // tears a company down. The teardown has written the queue and deletes the company last; a lock this test has on the
-    // company's asset holds it in between. The count then asks for both tables. Neither may end the other: the company
-    // is deleted, and the count puts the row back with its sums.
+    // company's asset holds it in between. The count must finish even with
+    // the teardown still open: it locks neither source against writers, and the later commit updates the repaired sum.
     const removeFill = await keepUpTo(LIMIT - 10);
     try {
       const { companyId } = await company();
@@ -453,7 +519,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
         companyId, provider: "local_disk", objectKey: await put(`${companyId}/uploads/notes.txt`, 9), contentType: "text/plain",
         byteSize: 9, sha256: "uploaded",
       }).returning();
-      await whileCountWaits("delete from kept_storage_usage where id", async (second, release) => {
+      await whileCountWaits("delete from kept_storage_usage", async (second, release) => {
         const assetHolder = await db.$client.reserve();
         let answer: { status: number; body: Record<string, any> } | null = null;
         let deletion: Promise<{ status: number; body: Record<string, any> }> | null = null;
@@ -468,14 +534,12 @@ describe("what is kept while connection content deletion is off, and its limit, 
             where wrote.relation = 'stored_object_deletions'::regclass and wrote.mode = 'RowExclusiveLock' and wrote.granted`,
           "the teardown waiting for the asset after it wrote the queue", () => answer);
           await release();
-          await sessions(sql`select l.pid from pg_locks l join pg_stat_activity a on a.pid = l.pid and a.datname = current_database()
-            where l.relation = 'stored_object_deletions'::regclass and l.mode = 'ShareLock' and not l.granted`,
-          "the count waiting for the queue", () => answer);
+          expect(await second.startupCount()).toBe("corrected");
+          expect(answer).toBeNull();
           held = false;
           await assetHolder`commit`;
           const removed = await deletion;
-          expect({ deletion: removed.status, count: await second.startupCount() }, JSON.stringify(removed.body))
-            .toEqual({ deletion: 200, count: "corrected" });
+          expect(removed.status, JSON.stringify(removed.body)).toBe(200);
         } finally {
           if (held) await assetHolder`rollback`.catch(() => undefined);
           assetHolder.release();
@@ -493,9 +557,9 @@ describe("what is kept while connection content deletion is off, and its limit, 
   }, 240_000);
 
   it("logs the driver's code and no error text when a starting server's count loses its database session", async () => {
-    await whileCountWaits("select 1 from kept_storage_usage where id for update", async (second) => {
+    await whileCountWaits("lock table kept_storage_usage in row exclusive mode", async (second) => {
       const [pid] = await sessions(sql`select l.pid from pg_locks l join pg_stat_activity a on a.pid = l.pid and a.datname = current_database()
-        where not l.granted and a.query like '%from kept_storage_usage where id for update'`, "the count waiting for the usage row");
+        where not l.granted and a.query like '%lock table kept_storage_usage in share row exclusive mode%'`, "the count waiting for usage writers");
       const [ended] = await db.execute(sql`select pg_terminate_backend(${pid}) as ended`) as unknown as Array<{ ended: unknown }>;
       expect(ended?.ended).toBe(true);
       // The whole message: nothing of the driver's text or of the statement it was running.
@@ -1214,7 +1278,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const d = await demoCompany();
       const savedD = await savedResponse(d.companyId, 10);
       removeFill = await keepUpTo(LIMIT - 5);
-      await db.execute(sql`update kept_storage_usage set kept_bytes = kept_bytes - 30 where id`);
+      await db.execute(sql`update kept_storage_usage set kept_bytes = kept_bytes - 30
+        where company_id = (select company_id from kept_storage_usage order by kept_bytes desc limit 1)`);
 
       reseed = startDemoReseed();
       const dArchived = async () => (await db.select().from(companies).where(eq(companies.id, d.companyId)))[0]?.status === "archived";
@@ -1230,11 +1295,9 @@ describe("what is kept while connection content deletion is off, and its limit, 
     } finally {
       await reseed?.stop();
       await db.update(companies).set({ name: "Kept storage" }).where(eq(companies.name, DEMO_NAME));
-      // Whatever happened above, the row is left equal to its sums for the cases after this one.
-      await db.execute(sql`update kept_storage_usage set
-          kept_bytes = (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
-          reserved_bytes = (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
-        where id`);
+      await db.execute(sql`update kept_storage_usage u set kept_bytes =
+        (select coalesce(sum(q.byte_size), 0) from stored_object_deletions q
+          where q.company_id = u.company_id and stored_object_deletion_kept(q.kind, q.object_key))`);
       await removeFill?.();
     }
   }, 180_000);

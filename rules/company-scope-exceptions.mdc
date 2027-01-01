@@ -44,19 +44,20 @@ company scope here.
   instance's storage budget and most kept rows belong to companies already
   deleted. Only an instance admin can read it; it returns kinds, counts, bytes
   and timestamps only: no object keys, names or IDs. The report is read-only.
-- **The kept-storage usage row** (`kept_storage_usage`, migration 0648, read
-  by `kept-storage.ts`: `refuseOverKeptStorageLimit` and
-  `reserveCompanyDeletionKeptStorage`) is one instance-owned row: the bytes of
-  kept queue rows and the bytes reserved by company deletions. Company scope does
-  not fit, because the limit bounds one instance's storage, whichever companies
-  the bytes came from. Database triggers keep it in step with each company's own
-  writes, at their commit; a company's task removal, attachment removal or
-  company deletion compares only this row and its own records, never another
-  company's queue rows or reservations. A limit refusal names only what
-  the caller's action would add, never the totals or the limit.
-  Instance maintenance (`reconcileKeptStorageUsage`) sums all kept queue
-  bytes and each company's largest reservation to correct a possibly stale
-  restore. It writes only the usage row and logs only instance figures.
+  It combines counts and date ranges computed with a company predicate, and
+  reads reservation figures only from usage, in one repeatable-read snapshot.
+- **The kept-storage sum and readiness marker** (migration 0648,
+  `kept-storage.ts`) apply to the instance because there is one storage limit.
+  `kept_storage_usage` has a row per company, including owners no longer in
+  `companies`. Deferred triggers maintain the charge from the company's own
+  writes. Task and attachment removals and company claims read the sum and
+  only their own records, never another company's queue or reservations.
+  A refusal names only what the action would add, not the totals or limit.
+  Removing usage rows clears `kept_storage_ready`, a marker with no company
+  data, so no server can use a partial sum. Only maintenance sets it.
+  Startup maintenance (`reconcileKeptStorageUsage`) enumerates owner IDs,
+  then recomputes each owner's kept bytes and largest reservation by that ID
+  to repair stale or missing usage after restore. It logs instance totals only.
   Every server starts this work independently of requests, in the background
   at startup. Until it commits, checked removals and the report return 503;
   after a failure, fix the cause and restart that server. The standalone demo

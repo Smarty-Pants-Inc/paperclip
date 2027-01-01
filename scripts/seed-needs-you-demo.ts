@@ -164,8 +164,8 @@ async function main() {
   const db: Db = createDb(url);
   console.log(`[seed] database: ${url.replace(/:[^:@/]*@/, ":***@")}`);
 
-  // This script claims and deletes companies without a server, so it sets the kept-storage usage row from the rows it
-  // counts first, as a server does at startup: a restored database's row may have been copied apart from them.
+  // This script claims and deletes companies without a server, so first repair each company's kept-storage
+  // charge as at server startup. A restore may have copied charges apart from what they count.
   await reconcileKeptStorageUsage(db);
   await teardown(db);
   const summary = await seed(db);

@@ -1,5 +1,5 @@
 {
-  "id": "2d35b6de-e61d-49c9-8df3-abb2f95e7a35",
+  "id": "e5addfb2-1068-4c85-b2c9-745888431161",
   "prevId": "0598e20b-a0ab-543b-b887-75c13f92b54d",
   "version": "7",
   "dialect": "postgresql",
@@ -54661,16 +54661,40 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.kept_storage_usage": {
-      "name": "kept_storage_usage",
+    "public.kept_storage_ready": {
+      "name": "kept_storage_ready",
       "schema": "",
       "columns": {
-        "id": {
-          "name": "id",
+        "ready": {
+          "name": "ready",
           "type": "boolean",
           "primaryKey": true,
           "notNull": true,
           "default": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "kept_storage_ready_true": {
+          "name": "kept_storage_ready_true",
+          "value": "\"kept_storage_ready\".\"ready\""
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.kept_storage_usage": {
+      "name": "kept_storage_usage",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
         },
         "kept_bytes": {
           "name": "kept_bytes",
@@ -54683,8 +54707,7 @@
           "name": "reserved_bytes",
           "type": "bigint",
           "primaryKey": false,
-          "notNull": true,
-          "default": 0
+          "notNull": false
         }
       },
       "indexes": {},
@@ -54692,12 +54715,7 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {
-        "kept_storage_usage_one_row": {
-          "name": "kept_storage_usage_one_row",
-          "value": "\"kept_storage_usage\".\"id\""
-        }
-      },
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.labels": {

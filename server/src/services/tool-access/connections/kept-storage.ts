@@ -19,8 +19,8 @@
 // The limit refuses an action that would take what is kept past
 // PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES, and says so. It never deletes anything: no run log, run record, session trace
 // or saved response is touched to make room. While deletion is on, nothing is kept and the limit does not apply.
-import { and, count, eq, inArray, max, min, sql, type SQL } from "drizzle-orm";
-import { assets, companies, issueAttachments, keptStorageUsage, storedObjectDeletions, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { assets, companies, issueAttachments, storedObjectDeletions, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { conflict, HttpError } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { CONNECTION_CONTENT_DELETION_VARIABLE, connectionContentDeletionDisabled } from "./content-deletion-policy.js";
@@ -46,28 +46,35 @@ export function keptStorageLimit(): { bytes: number; from: "setting" | "default"
 
 // Parenthesized: notTraceSql is a conjunction.
 const kept = sql`not (${notTraceSql})`;
-const bytesOf = sql<number>`coalesce(sum(${storedObjectDeletions.byteSize}), 0)`.mapWith(Number);
 
 /** One company's reserved bytes: its largest claim entry, as only one teardown of a company queues its rows. */
 const companyReservedSql = (deletionReservations: SQL) =>
   sql`(select coalesce(max(entry.value::bigint), 0) from jsonb_each_text(${deletionReservations}) entry)`;
 
-/**
- * What counts against the limit, from the instance-owned row kept_storage_usage: the kept queue rows' recorded bytes and
- * the bytes reserved by claimed company deletions. Database triggers (migration 0648) keep that row in step with every
- * write to the queue and to companies.deletion_reservations, when the writing transaction commits; so an admission
- * compares this one row without summing other companies' records. A teardown queues a company's rows and deletes
- * its reservation in one commit, moving its bytes from reserved to kept: never missed, never counted twice.
- * Each admission runs before its own transaction queues or reserves anything, so the row's committed figures are all
- * that is already kept.
- */
-async function keptUsage(tx: Tx) {
-  const [row] = await tx.select({ keptBytes: keptStorageUsage.keptBytes, reservedBytes: keptStorageUsage.reservedBytes })
-    .from(keptStorageUsage).where(eq(keptStorageUsage.id, true));
+// Only the derived figures cross company boundaries. The marker and the sum must come
+// from one statement snapshot: a lost charge invalidates the sum for all servers.
+const usageTotals = sql`select coalesce(sum(kept_bytes), 0) as kept_bytes,
+    coalesce(sum(reserved_bytes), 0) as reserved_bytes, count(reserved_bytes) as reservations,
+    exists (select 1 from kept_storage_ready where ready) as ready
+  from kept_storage_usage`;
+
+async function readTotals(tx: Pick<Db, "execute">) {
+  const [row] = await tx.execute(usageTotals);
   if (!row) throw usageUnavailable();
-  const keptBytes = Number(row.keptBytes);
-  const reservedBytes = Number(row.reservedBytes);
-  return { keptBytes, reservedBytes, bytes: keptBytes + reservedBytes };
+  const keptBytes = Number(row.kept_bytes);
+  const reservedBytes = Number(row.reserved_bytes);
+  return {
+    ready: row.ready === true,
+    totals: { keptBytes, reservedBytes, reservations: Number(row.reservations), bytes: keptBytes + reservedBytes },
+  };
+}
+
+// Admissions precede their transaction's writes. Deferred triggers move the charge from
+// reserved to kept at teardown commit, so other transactions see one or the other.
+async function keptUsage(tx: Tx) {
+  const usage = await readTotals(tx);
+  if (!usage.ready) throw usageUnavailable();
+  return usage.totals;
 }
 
 // Readiness belongs to this database client, not to a process that might start another server.
@@ -85,8 +92,8 @@ function requireUsage(db: Pick<Db, "transaction">) {
 
 /**
  * Instance maintenance, once at server startup and before the standalone demo reseed claims.
- * An old table-by-table backup can restore the usage row from a different moment than the rows
- * it counts. Only a committed repair opens admission. Use a dedicated session so even a slow
+ * An old table-by-table backup can restore the usage rows from a different moment than the rows
+ * they count. Only a committed repair opens admission. Use a dedicated session so even a slow
  * count leaves the server's request pool free, including when it has just one connection.
  */
 export async function reconcileKeptStorageUsage(db: Db) {
@@ -100,7 +107,7 @@ export async function reconcileKeptStorageUsage(db: Db) {
   ready.add(db);
   if (usage.changed) {
     logger.warn({ before: usage.before, after: usage.after },
-      "Kept-storage usage row differed from the kept queue and reservations; corrected the instance totals");
+      "Kept-storage usage differed from the kept queue and reservations; corrected the instance totals");
   }
 }
 
@@ -118,28 +125,34 @@ function failureCode(error: unknown): string | null {
 }
 
 async function reconcileKeptStorageUsageIn(tx: Pick<Db, "execute">) {
-  const figures = (row: Record<string, unknown>) =>
-    ({ keptBytes: Number(row.kept_bytes), reservedBytes: Number(row.reserved_bytes) });
-  // Every byte-changing trigger needs this row lock at commit. A separate statement after the
-  // lock sees all earlier commits; later ones apply their deltas to the repaired row.
-  const lock = sql`select kept_bytes, reserved_bytes from kept_storage_usage where id for update`;
-  let [row] = await tx.execute(lock);
-  if (!row) {
-    // A restore excluding the usage table leaves no row for triggers to lock. Only then, drain
-    // concurrent writers and exclude new ones until the replacement row is visible to them. The locks
-    // are taken in the order written. The queue comes first, as in a company's teardown, which writes the
-    // queue and later deletes the company: in the other order each could hold what the other waits for.
-    await tx.execute(sql`lock table stored_object_deletions, companies in share mode`);
-    await tx.execute(sql`insert into kept_storage_usage (id) values (true) on conflict (id) do nothing`);
-    [row] = await tx.execute(lock);
-  }
-  const [updated] = await tx.execute(sql`update kept_storage_usage set
-      kept_bytes = (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
-      reserved_bytes = (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
-    where id returning kept_bytes, reserved_bytes`);
-  if (!row || !updated) throw usageUnavailable();
-  const before = figures(row);
-  const after = figures(updated);
+  // Queue before companies, as in teardown. Only fence writes to the derived table:
+  // even a first insert for a missing company needs ROW EXCLUSIVE there. In READ COMMITTED
+  // the next statement sees all earlier commits; later triggers apply to the repaired rows.
+  // Neither the source tables' writers nor readers of a good count need a second connection.
+  await tx.execute(sql`lock table stored_object_deletions, companies in access share mode`);
+  await tx.execute(sql`lock table kept_storage_usage in share row exclusive mode`);
+  const { totals: before } = await readTotals(tx);
+  // Discover IDs only. The queue has owners no longer in companies; a stale restore may
+  // also have a charge with neither source left, which must be reset to zero. Group the
+  // company join before looking up reservations: PostgreSQL can use one pass over the
+  // queue instead of revisiting the same pages for every owner after a large restore.
+  await tx.execute(sql`with owners as (
+      select distinct company_id from stored_object_deletions
+      union select id from companies
+      union select company_id from kept_storage_usage
+    )
+    insert into kept_storage_usage (company_id, kept_bytes, reserved_bytes)
+    select owner.company_id, coalesce(sum(q.byte_size), 0),
+      (select kept_storage_reserved(c.deletion_reservations) from companies c where c.id = owner.company_id)
+    from owners owner left join stored_object_deletions q
+      on q.company_id = owner.company_id and stored_object_deletion_kept(q.kind, q.object_key)
+    group by owner.company_id
+    on conflict (company_id) do update
+      set kept_bytes = excluded.kept_bytes, reserved_bytes = excluded.reserved_bytes
+      where kept_storage_usage.kept_bytes <> excluded.kept_bytes
+        or kept_storage_usage.reserved_bytes is distinct from excluded.reserved_bytes`);
+  await tx.execute(sql`insert into kept_storage_ready (ready) values (true) on conflict do nothing`);
+  const { totals: after } = await readTotals(tx);
   return { before, after, changed: before.keptBytes !== after.keptBytes || before.reservedBytes !== after.reservedBytes };
 }
 
@@ -151,30 +164,28 @@ export async function keptStorageReport(db: Pick<Db, "transaction">) {
   requireUsage(db);
   // One snapshot for every read below (REPEATABLE READ), so the kinds, the files and the reservations agree.
   return db.transaction(async (tx) => {
-    const byKind = await tx
-      .select({
-        kind: storedObjectDeletions.kind,
-        rows: count(),
-        bytes: bytesOf,
-        rowsWithoutSize: sql<number>`count(*) filter (where ${storedObjectDeletions.byteSize} is null)`.mapWith(Number),
-        oldest: min(storedObjectDeletions.createdAt),
-        newest: max(storedObjectDeletions.createdAt),
-      })
-      .from(storedObjectDeletions)
-      .where(kept)
-      .groupBy(storedObjectDeletions.kind)
-      .orderBy(storedObjectDeletions.kind);
-    const [files] = await tx.select({ rows: count(), bytes: bytesOf }).from(storedObjectDeletions).where(notTraceSql);
-    const [reserved] = await tx.select({
-      companies: count(),
-      bytes: sql<number>`coalesce(sum(${companyReservedSql(sql`${companies.deletionReservations}`)}), 0)`.mapWith(Number),
-    }).from(companies).where(sql`${companies.deletionReservations} is not null`);
-    // The figures the limit is checked against, from the same snapshot: they equal keptBytes plus the reserved bytes.
     const usage = await keptUsage(tx);
+    // Usage includes owners already deleted. Only a
+    // company's counts, bytes and date range feed the outer aggregation. A legacy
+    // "file" can be a trace, so keep the classification separate from the kind.
+    const groups = await tx.execute<{
+      kind: string; kept: boolean; rows: string; bytes: string; unknown: string; oldest: string; newest: string;
+    }>(sql`select kind, kept, sum(rows) as rows, sum(bytes) as bytes, sum(unknown) as unknown,
+        min(oldest) as oldest, max(newest) as newest
+      from (
+        select q.kind, stored_object_deletion_kept(q.kind, q.object_key) as kept,
+          count(*) as rows, coalesce(sum(q.byte_size), 0) as bytes,
+          count(*) filter (where q.byte_size is null) as unknown,
+          min(q.created_at) as oldest, max(q.created_at) as newest
+        from kept_storage_usage owner join stored_object_deletions q on q.company_id = owner.company_id
+        group by owner.company_id, q.kind, kept
+      ) company_counts
+      group by kind, kept order by kind`);
+    const byKind = groups.filter((row) => row.kept);
+    const files = groups.find((row) => !row.kept);
     const limit = keptStorageLimit();
     const keptRows = byKind.reduce((sum, row) => sum + Number(row.rows), 0);
     const keptBytes = byKind.reduce((sum, row) => sum + Number(row.bytes), 0);
-    const reservedBytes = Number(reserved?.bytes ?? 0);
     return {
       connectionContentDeletion: connectionContentDeletionDisabled() ? "off" as const : "on" as const,
       limitBytes: limit.bytes,
@@ -183,19 +194,19 @@ export async function keptStorageReport(db: Pick<Db, "transaction">) {
       keptRows,
       keptBytes,
       // Rows queued before sizes were recorded: counted in keptRows, not in keptBytes.
-      keptRowsWithoutSize: byKind.reduce((sum, row) => sum + Number(row.rowsWithoutSize), 0),
+      keptRowsWithoutSize: byKind.reduce((sum, row) => sum + Number(row.unknown), 0),
       kinds: byKind.map((row) => ({
         kind: row.kind,
         rows: Number(row.rows),
         bytes: Number(row.bytes),
-        rowsWithoutSize: Number(row.rowsWithoutSize),
-        oldest: row.oldest,
-        newest: row.newest,
+        rowsWithoutSize: Number(row.unknown),
+        oldest: new Date(row.oldest),
+        newest: new Date(row.newest),
       })),
       queuedFiles: { rows: Number(files?.rows ?? 0), bytes: Number(files?.bytes ?? 0) },
       // Company deletions claimed but not yet torn down: their saved responses' bytes, held against the limit.
-      reservedByCompanyDeletions: { companies: Number(reserved?.companies ?? 0), bytes: reservedBytes },
-      // What the limit is checked against, from the instance's usage row: keptBytes plus the reserved bytes.
+      reservedByCompanyDeletions: { companies: usage.reservations, bytes: usage.reservedBytes },
+      // What the limit is checked against, from the usage rows: keptBytes plus the reserved bytes.
       limitUsedBytes: usage.bytes,
     };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
@@ -288,13 +299,13 @@ export async function reserveCompanyDeletionKeptStorage(db: Pick<Db, "transactio
   if (total.rows === 0) return;
   const now = await keptUsage(tx);
   // The claimed companies' rows are locked by the claim, so no teardown or release changes their entries meanwhile:
-  // their committed entries, read here, are the ones the usage row already counts. Only the claimed companies are read.
+  // their committed entries, read here, are the ones the usage rows already count. Only the claimed companies are read.
   const held = await tx.select({
     id: companies.id,
     bytes: sql<number>`${companyReservedSql(sql`${companies.deletionReservations}`)}`.mapWith(Number),
   }).from(companies).where(inArray(companies.id, companyIds));
   const heldBytes = new Map(held.map((row) => [row.id, Number(row.bytes)]));
-  // The usage row already counts each claimed company at its largest held entry; the claim adds only what goes beyond it.
+  // The sum already counts each claimed company at its largest held entry; the claim adds only what goes beyond it.
   const charged = each.reduce((sum, row) => sum + Math.max(0, row.bytes - (heldBytes.get(row.id) ?? 0)), 0);
   const limit = keptStorageLimit();
   // A claim that adds nothing beyond the entries its companies already hold is never refused, even while the count is past
