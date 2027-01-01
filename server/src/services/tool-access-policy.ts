@@ -3400,7 +3400,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const argumentsHash = input.request.sideEffecting ? requestIdentityHash! : ctx.argumentsHash;
     const sessionOpener = input.runContext?.sessionOpenedByUserId ?? null;
     const unscopedIdempotencyKey = input.request.idempotencyKey
-      ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, requestIdentityHash!) : null);
+      // The same arguments with other content (a corrected file at the same path) are another request.
+      ?? (input.request.sideEffecting ? sideEffectIdempotencyKey(ctx, input.request.contentIdentity
+        ? sha256([requestIdentityHash, input.request.contentIdentity]) : requestIdentityHash!) : null);
     const idempotencyKey = unscopedIdempotencyKey && sessionOpener
       ? `${unscopedIdempotencyKey}:opened_by:${sha256(sessionOpener)}`
       : unscopedIdempotencyKey;

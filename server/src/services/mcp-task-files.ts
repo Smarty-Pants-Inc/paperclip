@@ -16,8 +16,8 @@ import { getStorageService } from "../storage/index.js";
 import { McpFileUploadError, mcpFileFromDisk, type McpFileOpener, type McpLocalFile } from "./mcp-file-uploads.js";
 
 /** Opens a file in the calling run's work folder. Present only while that run is the caller. */
-export type RunWorkspaceFileOpener = (path: string, maxBytes: number) => Promise<{
-  filePath: string; filename: string; contentType: string; byteSize: number; cleanup: () => Promise<void>;
+export type RunWorkspaceFileOpener = (path: string, maxBytes: number, spoolLeaseToken?: string) => Promise<{
+  filePath: string; filename: string; contentType: string; byteSize: number; spoolLeaseToken?: string; cleanup: () => Promise<void>;
 }>;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -31,7 +31,7 @@ function contentTypeOf(name: string, known: string | null | undefined): string {
   return known && known !== DEFAULT_ATTACHMENT_CONTENT_TYPE ? known : inferAttachmentContentTypeFromFilename(name) ?? DEFAULT_ATTACHMENT_CONTENT_TYPE;
 }
 
-async function openTaskAttachment(db: Db, scope: { companyId: string; issueId: string | null }, attachmentId: string, maxBytes: number): Promise<McpLocalFile> {
+async function openTaskAttachment(db: Db, scope: { companyId: string; issueId: string | null }, attachmentId: string, maxBytes: number, spoolLeaseToken?: string): Promise<McpLocalFile> {
   const [asset] = scope.issueId && UUID.test(attachmentId) ? await db
     .select({ objectKey: assets.objectKey, byteSize: assets.byteSize, contentType: assets.contentType, name: assets.originalFilename })
     .from(issueAttachments)
@@ -42,7 +42,7 @@ async function openTaskAttachment(db: Db, scope: { companyId: string; issueId: s
   if (asset.byteSize > maxBytes) throw tooLarge(maxBytes);
   const name = asset.name ?? "attachment";
   // Snapshot once. A second storage read after validation could send different bytes.
-  const lease = recordUploadSpoolLimiter.acquire(scope.companyId);
+  const lease = recordUploadSpoolLimiter.acquire(scope.companyId, spoolLeaseToken);
   let dir: string | undefined;
   const cleanup = async () => {
     try { if (dir) await rm(dir, { recursive: true, force: true }); }
@@ -63,7 +63,7 @@ async function openTaskAttachment(db: Db, scope: { companyId: string; issueId: s
       },
     }), createWriteStream(filePath, { flags: "wx", mode: 0o600 }));
     if (size !== asset.byteSize) throw changedMcpFile();
-    return mcpFileFromDisk({ filePath, name, byteSize: size, contentType: contentTypeOf(name, asset.contentType), cleanup });
+    return mcpFileFromDisk({ filePath, name, byteSize: size, contentType: contentTypeOf(name, asset.contentType), cleanup, spoolLeaseToken: lease.token });
   } catch (error) {
     await cleanup();
     throw error;
@@ -125,12 +125,12 @@ export function watchMcpFileRun(db: Db, scope: { companyId: string; runId?: stri
 
 /** Opens what the agent named, for this session's own task and run only. */
 export function mcpTaskFileOpener(db: Db, scope: { companyId: string; issueId: string | null }, openWorkspaceFile?: RunWorkspaceFileOpener): McpFileOpener {
-  return async (handle, maxBytes) => {
-    if ("attachmentId" in handle) return openTaskAttachment(db, scope, handle.attachmentId, maxBytes);
+  return async (handle, maxBytes, spoolLeaseToken) => {
+    if ("attachmentId" in handle) return openTaskAttachment(db, scope, handle.attachmentId, maxBytes, spoolLeaseToken);
     if (!openWorkspaceFile) {
       throw new McpFileUploadError(422, "This call can't read a work folder. Attach the file to the task and name it with attachmentId. The action did not run.", "mcp_file_path_unavailable");
     }
-    const file = await openWorkspaceFile(handle.path, maxBytes).catch((error: unknown) => {
+    const file = await openWorkspaceFile(handle.path, maxBytes, spoolLeaseToken).catch((error: unknown) => {
       const code = error instanceof HttpError ? (error.details as { code?: unknown } | undefined)?.code : undefined;
       throw typeof code === "string" && code.endsWith("_too_large") ? tooLarge(maxBytes) : error;
     });
