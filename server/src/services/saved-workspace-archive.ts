@@ -7,7 +7,7 @@ import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { COMPRESSED_ARCHIVE_ROW_BYTES, COMPRESSED_ARCHIVE_TOTAL_BYTES, DELTA_ARCHIVE_MAX_NOTES_BYTES, DELTA_ARCHIVE_NOTES_LENGTH_BYTES,
-  DELTA_WORKSPACE_ARCHIVE_FORMAT, expandedWorkspaceArchiveBytes, WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_HEAD_BYTES, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+  DELTA_WORKSPACE_ARCHIVE_FORMAT, expandedWorkspaceArchiveBytes, untilAborted, WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_HEAD_BYTES, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { BASE_INVALID, DELTA_INVALID, getWorkspaceSnapshot, openWorkspaceSnapshotRanges, unlessDamaged, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
@@ -17,17 +17,6 @@ const DEFAULT_INDEX_CACHE_BYTES = 256 * 1024 * 1024;
 const MAX_CONCURRENT_INDEX_BUILDS = 2;
 let activeIndexBuilds = 0;
 const indexBuildWaiters: Array<() => void> = [];
-
-function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return work;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    work.then(value => { signal.removeEventListener("abort", abort); resolve(value); },
-      error => { signal.removeEventListener("abort", abort); reject(error); });
-  });
-}
 
 async function withIndexBuildSlot<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();

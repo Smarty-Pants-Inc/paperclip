@@ -85,3 +85,15 @@ export async function inspectWorkspaceArchiveFile(archivePath: string) {
       expandedBytes: await expandedWorkspaceArchiveBytes(size, read) };
   } finally { await handle.close(); }
 }
+
+/** The work's answer, or the signal's reason as soon as that comes. Work that takes no signal goes on, and nobody hears of it. */
+export function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) { work.catch(() => undefined); return Promise.reject(signal.reason); }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(value => { signal.removeEventListener("abort", abort); resolve(value); },
+      error => { signal.removeEventListener("abort", abort); reject(error); });
+  });
+}
