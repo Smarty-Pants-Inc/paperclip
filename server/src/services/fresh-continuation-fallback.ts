@@ -21,6 +21,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { finalizationEnded, stoppedExecutionProven } from "./superseded-review-stop.js";
+import { stoppedAt, stopUndecided } from "./native-runtime/crash-start-stop.fork.js";
 import { personStopOutcome, personStoppedTurn } from "./person-stop-result.js";
 import { isCompanyEmergencyStop, isOrdinaryCompanyPauseStop, isRunCutByPause } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -1023,8 +1024,8 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
     || stopAskedFor(object(run.resultJson))
     || object(run.resultJson).operatorInterrupted === true
-    // Fork: a Stop that ended the turn only, and the run fell after it.
-    || personStoppedTurn(run.resultJson)
+    // Fork: a Stop that ended the turn only, and the run fell after it. One that is still undecided ends nothing for good (below).
+    || (personStoppedTurn(run.resultJson) && !stopUndecided(run.resultJson))
     || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
     // A cancellation that recorded neither its cause nor a system initiator may
     // be a person's Stop saved by an older release; it is never undone.
@@ -1319,6 +1320,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     });
   const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || newWork });
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
+  // Fork: a press that another server still has to carry out has no `pending` claim on the mark, only its interrupt says so
+  // (native-person-stop-delivery.ts). Nothing starts before it is decided, and it counts as a Stop when that takes too long.
+  if (personStoppedTurn(run.resultJson)) return pending("person_stop_undecided", recheck) ?? { kind: "person_owned", reason: "stopped_on_request" };
   // A task in review waits for its reviewer.
   if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
   // A recorded operator reconciliation that already delivered a continuation
@@ -1424,7 +1428,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: a person's Stop reached the run while it fell. It ended as failed, but the Stop is not undone.
   // While a press can still turn out to have missed, the start waits for that, and nothing is ended for good.
   if (providerCrash) {
-    const { stoppedAt, stopUndecided } = await import("./native-runtime/crash-start-stop.fork.js");
     if (await stoppedAt(run) !== null) return stopUndecided(run.resultJson) && pending("person_stop_undecided", recheck)
       || { kind: "person_owned", reason: "stopped_on_request" };
   }
