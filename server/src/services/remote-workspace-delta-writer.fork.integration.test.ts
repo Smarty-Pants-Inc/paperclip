@@ -504,7 +504,7 @@ describe("a save that keeps only what has changed", () => {
   }, 120_000);
 
   describe("beside the whole save", () => {
-    type Beside = { id: string; objectKey: string; byteSize: number; manifestDigest: string; base: { snapshotId: string }; compared?: Record<string, unknown> };
+    type Beside = { id: string; objectKey: string; byteSize: number; manifestDigest: string; base: { snapshotId: string }; comparing?: string; compared?: Record<string, unknown> };
     const beside = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.beside as Beside | undefined;
     type Outcome = { result: string; reason: string; base: { snapshotId: string }; heldMs: number; objectKey?: string };
     const outcome = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.besideResult as Outcome | undefined;
@@ -684,7 +684,9 @@ describe("a save that keeps only what has changed", () => {
           bytes: { whole: row.byteSize, delta: beside(row)!.byteSize, base: work.base.byteSize } });
         expect(await counted(work)).toEqual([["equal", null, 2]]); expect((await save(first.id)).metadata).not.toHaveProperty("besideResult");
         // Nothing of it stays on the server's disk, and the rest of the row is as it was.
-        const { compared: _, comparing: __, ...left } = beside(await save(first.id))! as Beside & { comparing?: string }; expect(left).toEqual(beside(first));
+        // The server may have begun to compare before the turn's own row was read.
+        const without = (row: typeof first | Awaited<ReturnType<typeof save>>) => { const { compared: _, comparing: __, ...left } = beside(row)!; return left; };
+        expect(without(await save(first.id))).toEqual(without(first));
         await opens(work);
       }, 240_000);
 
