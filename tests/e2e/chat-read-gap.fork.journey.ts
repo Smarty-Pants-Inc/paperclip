@@ -414,6 +414,138 @@ for (const [size, viewport] of Object.entries({ desktop: { width: 1280, height: 
     await expect(panel.getByText("tiles.txt", { exact: true }).first()).toBeVisible();
   });
 
+  // No chat yet when the early answer is made; it is made, and written in, before the line is open.
+  for (const comes of ["the line opens after it", "it arrives after the line opened", "it arrives after the line opened, before the page knows the agent"] as const) test(`a chat's first message; the early answer says there is no chat, and ${comes}`, async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const agent = await call(request, "POST", `companies/${companyId}/agents`, { name: "Gardener", adapterType: "process",
+      adapterConfig: { command: "true", args: [] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } });
+    const early = gate(), made = gate(), arrived = gate();
+    const line = await pageLine(page, () => made.opened);
+    await page.route(({ pathname }) => pathname.endsWith(`/chats/${agent.id}/bootstrap`), async route => {
+      const response = await route.fetch();
+      expect((await response.json()).chat).toBeNull();
+      early.open();
+      if (comes.startsWith("it arrives")) await line.opened[0]!.opened;
+      await route.fulfill({ response });
+      await (await route.request().response())?.finished();
+      arrived.open();
+    });
+    if (comes.endsWith("knows the agent")) await page.route(({ pathname }) => pathname === `/api/companies/${companyId}/agents`, async route => {
+      await arrived.opened;
+      await frames(page);
+      await route.continue();
+    });
+
+    await page.goto(`/${issuePrefix}/chats/${agent.id}`, { waitUntil: "commit" });
+    await early.opened;
+    const chat = await call(request, "POST", `companies/${companyId}/chats/${agent.id}`, {});
+    await call(request, "POST", `issues/${chat.id}/comments`, { body: NEW, clientRequestId: randomUUID() });
+    line.muted = true;
+    made.open();
+
+    await expect(history(page).getByText(NEW)).toHaveCount(1, { timeout: 60_000 });
+  });
+
+  // The early answer for a chat that was left is on its way. It is older than the message by the time the chat is opened again.
+  test("message in a chat left while its early answer was late, and opened again as that answer arrives", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const one = await newChat(request, companyId, "Gardener"), two = await newChat(request, companyId, "Mason");
+    await one.say(FIRST);
+    await two.say("The second chat.");
+    const asked = gate(), release = gate(), arrived = gate(), told = gate();
+    const line = await pageLine(page);
+    line.heard = data => { if (CHANGES.message.said.test(data) && data.includes(two.chat.id)) told.open(); };
+    let old = "";
+    await page.clock.install();
+    await page.route(url => /\/chat-bootstrap$/.test(url.pathname) && url.search.includes(two.chat.id), async route => {
+      const response = await route.fetch();
+      old ||= await response.text();
+      asked.open();
+      await release.opened;
+      await route.fulfill({ response });
+      await (await route.request().response())?.finished();
+      arrived.open();
+    });
+
+    await page.goto(`/${issuePrefix}/chats/${one.agent.id}`);
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    await line.opened[0]!.opened;
+    // The second chat's page is there once it asks for something of its own.
+    const there = page.waitForRequest(sent => sent.url().includes(`${two.chat.id}/pending-questions`));
+    await go(page, "Mason");
+    await Promise.all([asked.opened, there]);
+    await go(page, "Gardener");
+    await expect(history(page).getByText(FIRST).first()).toBeVisible();
+    await two.say(NEW);
+    await told.opened;
+    // The page acts on such an event in a batch, a moment later. The clock of the page is moved past it.
+    await page.clock.fastForward(1_000);
+    await frames(page);
+    line.muted = true;
+    expect(CHANGES.message.has(old), "the answer for the second chat was too old").toBe(false);
+    release.open();
+    await arrived.opened;
+    await frames(page);
+    await go(page, "Mason");
+
+    await expect(history(page).getByText("The second chat.").first()).toBeVisible();
+    await expect(history(page).getByText(NEW)).toHaveCount(1);
+  });
+
+  // The list of chats loads each chat beforehand. A waiting turn that starts meanwhile must say which chat it is for.
+  test("a waiting turn that starts while its chat is loaded beforehand shows that it runs", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const one = await newChat(request, companyId, "Gardener"), two = await newChat(request, companyId, "Mason", ["sleep", "600"]);
+    await call(request, "PATCH", `agents/${two.agent.id}`, { runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    const task = await call(request, "POST", `companies/${companyId}/issues`, { title: "Tile the wall", assigneeAgentId: two.agent.id, status: "todo" });
+    let busy = "";
+    await expect.poll(async () => {
+      busy = (await call(request, "GET", `issues/${task.id}/live-runs`)).find((run: { status: string }) => run.status === "running")?.id ?? "";
+      return busy ? Boolean((await call(request, "GET", `heartbeat-runs/${busy}`)).processStartedAt) : false;
+    }, { timeout: 30_000 }).toBe(true);
+    await one.say(FIRST);
+    await two.say("The second chat.");
+
+    const asked = gate(), release = gate(), arrived = gate(), started = gate();
+    const line = await pageLine(page);
+    line.heard = data => { if (data.includes('"type":"heartbeat.run.status"') && data.includes('"status":"running"') && data.includes(two.agent.id)) started.open(); };
+    let open = false, old = "";
+    void line.opened[0]!.opened.then(() => { open = true; });
+    // The list comes once the line is open, so what it loads beforehand is asked for after that.
+    await page.route(({ pathname }) => pathname === `/api/companies/${companyId}/chats`, async route => {
+      await line.opened[0]!.opened;
+      await route.continue();
+    });
+    await page.route(url => /\/chat-bootstrap$/.test(url.pathname) && url.search.includes(two.chat.id), async route => {
+      expect(open, "the chat is loaded beforehand with the line open").toBe(true);
+      const response = await route.fetch();
+      old = await response.text();
+      asked.open();
+      await release.opened;
+      await route.fulfill({ response });
+      await (await route.request().response())?.finished();
+      arrived.open();
+    });
+
+    await page.goto(`/${issuePrefix}/chats/${one.agent.id}`);
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    // The list of chats loads each of its chats beforehand.
+    await page.getByRole("button", { name: size === "phone" ? "Browse chats" : "Show chat list" }).click();
+    await asked.opened;
+    expect(old, "the answer says that the turn waits").toContain('"status":"queued"');
+    await call(request, "POST", `heartbeat-runs/${busy}/cancel`, {});
+    await started.opened;
+    await frames(page);
+    release.open();
+    await arrived.opened;
+    if (size === "phone") await page.getByRole("option", { name: /^Mason/ }).click();
+    else await go(page, "Mason");
+
+    await expect(history(page).getByText("The second chat.").first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Stop/ }).first()).toBeVisible();
+    await expect(page.getByText(/^Waiting: your agent is finishing/)).toHaveCount(0);
+  });
+
   // The line drops and comes back while a read is under way: that read must still be repeated.
   for (const change of ["message", "file"] as const) test(`${change} saved while the line is down, during a read that the line had opened on`, async ({ page, request }) => {
     const { id: companyId, issuePrefix } = await company(request);

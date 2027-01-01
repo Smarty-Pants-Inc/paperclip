@@ -1,4 +1,4 @@
-import type { Query, QueryClient } from "@tanstack/react-query";
+import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import type { LiveEvent } from "@paperclipai/shared";
 import { isTerminalRunStatus } from "./heartbeat-run-cache";
 import { taskChatFirstFrameRef } from "./persisted-query-cache";
@@ -27,6 +27,15 @@ function readAgain(client: QueryClient, query: Query, line: Line) {
   else line.due.add(query);
 }
 
+/** "No chat yet" can be old too: the chat may have been made, and written in, since that answer was asked for. */
+export function readNoChatAgain(client: QueryClient, queryKey: QueryKey = ["agent-chat"]) {
+  if (!lines.has(client)) return;
+  for (const query of client.getQueryCache().findAll({ queryKey })) {
+    if (query.state.fetchStatus === "fetching") readAgainAfterInFlightRead(client, query, () => readNoChatAgain(client, query.queryKey));
+    else if (query.state.data === null) void client.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  }
+}
+
 /** An effect of the page: a chat has its first picture. */
 export function chatPictureShown(client: QueryClient) {
   pictures += 1;
@@ -49,6 +58,7 @@ export function readChatsAgainAfterOpen(client: QueryClient) {
     // A change that arrives during a first read only joins it.
     if (event.action.type === "invalidate" && event.query.state.data === undefined && event.query.state.fetchStatus === "fetching" && chatRef(event.query) !== null) readAgain(client, event.query, line);
   });
+  readNoChatAgain(client);
   for (const query of cache.findAll({ predicate: (query) => chatRef(query) !== null })) {
     if (query.state.fetchStatus === "fetching" || query.getObserversCount() === 0) readAgain(client, query, line);
   }
@@ -69,9 +79,15 @@ export function withoutEndedRuns<T>(client: QueryClient, answer: T, askedAt: num
   return hasEnded(answer) ? null as T : answer;
 }
 
-/** An early answer for this task, known by these refs, has arrived. It can be older than the line, or than the last change. */
-export function readChatAgainIfOld(client: QueryClient, refs: readonly string[], askedAt: number) {
+/** Whether an answer about this task, asked for then, can be older than the line, or than the last change. */
+export function isOldAnswer(client: QueryClient, refs: readonly string[], askedAt: number) {
   const line = lines.get(client);
-  if (!line || askedAt > Math.max(line.openedAt, ...refs.map((ref) => line.changedAt.get(ref) ?? 0))) return;
+  return !!line && askedAt <= Math.max(line.openedAt, ...refs.map((ref) => line.changedAt.get(ref) ?? 0));
+}
+
+/** An early answer for this task, known by these refs, has arrived. */
+export function readChatAgainIfOld(client: QueryClient, refs: readonly string[], askedAt: number) {
+  if (!isOldAnswer(client, refs, askedAt)) return;
+  const line = lines.get(client)!;
   for (const query of client.getQueryCache().findAll({ predicate: (query) => refs.includes(chatRef(query) ?? "") })) readAgain(client, query, line);
 }
