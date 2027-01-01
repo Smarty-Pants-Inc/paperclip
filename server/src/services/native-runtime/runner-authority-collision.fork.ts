@@ -104,6 +104,9 @@ function sameRunner(header: string | null | undefined, prior: DurableRecoveryIde
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
+/** Every event of a turn, its items and its tool calls, also those that `PROVIDER_WORK_EVENT_TYPES` does not name. */
+const OF_A_TURN = /^(turn|item|tool|semantic_tool)\./;
+
 /** What a Runner says after it opened the saved conversation, when no turn is under way in it. */
 const openedWithoutTurn = (result: unknown) => (result as { status?: unknown } | undefined)?.status === "resumed"
   && (result as { activeProviderTurnId?: unknown }).activeProviderTurnId === null;
@@ -146,7 +149,7 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   // Cut off while it ended: what it could not deliver or finish may only belong to those orders, never to a turn.
   const open = [live.pendingTerminalDelivery, live.pendingProviderCleanup].filter(value => value != null) as Record<string, unknown>[];
   if (open.some(value => !commands.some((command, index) => index > 0 && command.commandId === value.commandId)) ||
-      live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType))) return null;
+      live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType) || OF_A_TURN.test(entry.eventType))) return null;
   return await gone(runId) ? identity : null;
 }
 
