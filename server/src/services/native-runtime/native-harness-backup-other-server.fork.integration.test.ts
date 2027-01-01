@@ -117,7 +117,7 @@ describeEmbeddedPostgres("the full read before a sandbox goes, when another serv
     expect(f.store.sent()).toEqual(["POST start sum", "PUT part sum", "POST complete", "HEAD version sum"]);
     f.store.taking = (taken, part) => part !== null && taken > 4 * 1024 * 1024 ? new Promise(() => {}) : Promise.resolve();
     await expect(takeOverAndSave(f.db, f.binding, conversation(), limitMs)).rejects.toThrow("native_harness_storage_upload_stalled");
-    expect(Object.values(await f.receipts()).map(([status]) => status).sort()).toEqual(["current", "pending"]);
+    expect(Object.values(await f.receipts()).map(([status]) => status).sort()).toEqual(["current", "upload_failed"]);
     const backupRoot = join(f.runtimeRoot, randomUUID(), "failover-backups");
     expect(await restoreDurableNativeHarnessBackup({ db: f.db, storage: durableNativeHarnessStorage()!, companyId: f.binding.companyId,
       scopeDigest: stamp.sessionScopeSha256, backupRoot })).toBe(true);
