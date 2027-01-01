@@ -7158,6 +7158,10 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     if (exposureConfig) {
       await persistRuntimeServiceRecord(record.db, record).catch(() => undefined);
     }
+    // spawn reports ENOENT for either the shell or the working directory.
+    if (!child.pid && err?.code === "ENOENT" && !(await directoryExists(serviceCwd))) {
+      throw unprocessable(`Failed to start runtime service "${serviceName}": working directory not found.`);
+    }
     if (bindCollision && port) throw new RuntimeServicePortBindCollision(port);
     if (exposureHostCollision && port) {
       // A verified host listener holds the assigned exposure port. Quarantine the
@@ -7195,6 +7199,9 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     );
   });
 
+  // Persistence can delay or skip the caller's await. Observe rejection now,
+  // but return the original promise so the caller still receives the failure.
+  void readinessPromise.catch(() => undefined);
   return { record, readiness: readinessPromise };
 }
 
@@ -7426,6 +7433,18 @@ async function stopRuntimeServiceRecord(serviceId: string) {
   }
   await removeLocalServiceRegistryRecord(record.serviceKey);
   await persistRuntimeServiceRecord(record.db, record);
+}
+
+function markRuntimeServiceReused(record: RuntimeServiceRecord) {
+  record.lastUsedAt = new Date().toISOString();
+  record.stoppedAt = null;
+  clearIdleTimer(record);
+  void touchLocalServiceRegistryRecord(record.serviceKey, {
+    runtimeServiceId: record.id,
+    lastSeenAt: record.lastUsedAt,
+  }).catch((err) => {
+    logger.warn({ err, runtimeServiceId: record.id }, "Failed to refresh reused runtime service registry entry");
+  });
 }
 
 async function findHealthyRunningRuntimeService(reuseKey: string | null) {
@@ -7878,13 +7897,7 @@ async function ensureRuntimeServicesForRunInvocation(
         const existing = await findHealthyRunningRuntimeService(reuseKey);
         if (existing) {
           existing.leaseRunIds.add(input.runId);
-          existing.lastUsedAt = new Date().toISOString();
-          existing.stoppedAt = null;
-          clearIdleTimer(existing);
-          void touchLocalServiceRegistryRecord(existing.serviceKey, {
-            runtimeServiceId: existing.id,
-            lastSeenAt: existing.lastUsedAt,
-          });
+          markRuntimeServiceReused(existing);
           await persistRuntimeServiceRecord(input.db, existing);
           acquiredServiceIds.push(existing.id);
           refs.push(toRuntimeServiceRef(existing, { reused: true }));
@@ -8132,13 +8145,7 @@ async function startRuntimeServicesForWorkspaceControlUnlocked(
             .delete(workspaceRuntimeServices)
             .where(eq(workspaceRuntimeServices.id, prepared.record.id));
         }
-        existing.lastUsedAt = new Date().toISOString();
-        existing.stoppedAt = null;
-        clearIdleTimer(existing);
-        void touchLocalServiceRegistryRecord(existing.serviceKey, {
-          runtimeServiceId: existing.id,
-          lastSeenAt: existing.lastUsedAt,
-        });
+        markRuntimeServiceReused(existing);
         await persistRuntimeServiceRecord(persistenceDb, existing);
         refs.push(toRuntimeServiceRef(existing, { reused: true }));
         continue;
@@ -8182,10 +8189,8 @@ async function startRuntimeServicesForWorkspaceControlUnlocked(
     await persistRuntimeServiceRecord(persistenceDb, started.record);
     refs.push(toRuntimeServiceRef(started.record));
 
-    if (options?.deferReadiness && started.record.status === "starting" && !started.record.reused) {
-      // Attach a rejection handler immediately; the caller awaits the same promise after
-      // the DB transaction commits, but transaction failures may skip that wait path.
-      started.readiness.catch(() => undefined);
+    // A fast failure may already have changed the status to stopped during persistence.
+    if (options?.deferReadiness && !started.record.reused) {
       pendingReadiness.push({ ...started, service });
       startedServiceIds.push(started.record.id);
     }
