@@ -212,10 +212,15 @@ async function startFastDisposablePostgres(
           try {
             await closeRegisteredClients(connectionString).catch(() => {});
           } finally {
-            // A database that others start from has to end cleanly, with everything written; if it doesn't, it isn't kept.
-            if (DATABASE_KEEP) await instance.stopGracefully();
-            else if (DATABASE_FROM) await instance.stop();
-            else await instance.stop().catch(() => {});
+            if (DATABASE_KEEP || DATABASE_FROM) {
+              await instance.stopGracefully();
+              // Even SIGQUIT can exit 0 and log "database system is shut down". Only an orderly stop
+              // finishes a shutdown checkpoint. Embedded Postgres runs with C messages.
+              const log = recentLogs.join("");
+              if (log.includes("received immediate shutdown request") || !/checkpoint starting: shutdown[\s\S]*checkpoint complete:/.test(log)) {
+                throw new Error("Test PostgreSQL did not complete an orderly shutdown checkpoint");
+              }
+            } else await instance.stop().catch(() => {});
             if (DATABASE_KEEP) await fs.promises.cp(dataDir, DATABASE_KEEP, { recursive: true });
             await fs.promises.rm(dataDir, { recursive: true, force: true });
           }
