@@ -3392,7 +3392,7 @@ export function heartbeatService(
                 run.retryOfRunId || context.retryOfRunId
                   ? null
                   : (readNonEmptyString(context.originIdentityContextId) ??
-                    (run.triggerDetail === "manual" || context.parentRunId
+                    (run.triggerDetail === "manual" || context.parentRunId || context.confirmationGivenBack === true
                       ? null
                       : (issueContext?.continuationIdentityContextId ??
                         issueContext?.originIdentityContextId))),

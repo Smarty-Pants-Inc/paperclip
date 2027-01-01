@@ -522,6 +522,7 @@ async function promoteDeferredWake(
   // (it requires in_progress), so the task stays done and the wake is
   // cancelled with that reason; it never fails or stalls this drain.
   let reopenForAnswer = false;
+  let confirmationId: string | undefined;
   if (
     !shouldReopen &&
     currentIssue.status === "done" &&
@@ -537,7 +538,8 @@ async function promoteDeferredWake(
       });
       return null;
     }
-    if (owed === "deliver") shouldReopen = reopenForAnswer = true;
+    if (owed === "confirmation") confirmationId = String(workingCandidate.payload.interactionId);
+    if (owed === "deliver" || owed === "confirmation") shouldReopen = reopenForAnswer = true;
     if (owed === "question") shouldReopen = true;
   }
 
@@ -579,7 +581,7 @@ async function promoteDeferredWake(
       companyId: run.companyId,
       issueId: currentIssue.id,
       runId: run.id,
-      ...(reopenForAnswer ? { status: "in_progress" as const } : {}),
+      ...(reopenForAnswer ? { status: "in_progress" as const, confirmationId } : {}),
     });
     if (reopened) {
       postCommitEffects.push({

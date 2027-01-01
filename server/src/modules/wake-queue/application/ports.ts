@@ -195,7 +195,7 @@ export interface WakeQueueTransaction {
    * A verified annotation question behind a quota retry reopens like a person's comment, not an answer continuation.
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;
-    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "question" | null>;
+    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "question" | "confirmation" | null>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;
@@ -223,7 +223,7 @@ export interface WakeQueueTransaction {
     commentIds: string[];
   }): Promise<boolean>;
   /** Reopens to todo, or straight to in_progress for an owed answer, which continues the assignee's own execution. */
-  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress" }): Promise<IssueSnapshot | null>;
+  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress"; confirmationId?: string }): Promise<IssueSnapshot | null>;
   /**
    * Settles a deferred chat wake whose only news an earlier reply in the same conversation
    * already reported (a delegated task's completion, or a declined tool action), so it ends

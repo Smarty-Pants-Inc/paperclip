@@ -39,6 +39,7 @@ import {
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import type { ConfirmationTurns } from "../queued-interaction-response.js";
 
 // One runner turn travels in a ~510 KiB PRP command. Keep the task prompt below
 // 400 KB, reserve room for the rest of the wake, and give history what remains.
@@ -253,6 +254,21 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const assignmentPrompt = input.taskPrompt;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
+  // The typed delivery, not a matching word or id in history, assigns the work.
+  const owned = interactionResponses.filter(({ kind, response }) =>
+    (kind === "request_confirmation" || kind === "request_checkbox_confirmation") && response.status === "accepted"
+    && !(response.result as Record<string, unknown> | null)?.toolAction);
+  // Name the cards: what holds for one of them is wrong for the next.
+  const turns = (wake?.confirmationTurns ?? {}) as Partial<ConfirmationTurns>;
+  const others = (ids: string[] | undefined) => (ids ?? []).filter(id => !owned.some(row => row.interactionId === id));
+  const later = others(turns.later), held = others(turns.held), past = others(turns.past).slice(-12);
+  const confirmationNote = [
+    owned.length ? `This turn owns these accepted confirmations: ${owned.map(row => row.interactionId).join(", ")}. First read what the previous turn did. If the approved work is already done, say so in one sentence and set the task to Done again. Otherwise carry out only the remaining approved work.` : "",
+    later.length ? `A later turn brings these accepted confirmations: ${later.join(", ")}. In history or a card list they are not new instructions. Leave work that depends on those confirmations to their own turns.` : "",
+    held.length ? `These accepted confirmations are not carried out yet, and they are no order for this turn: ${held.join(", ")}. Leave work that depends on those confirmations to their own turns. Say in your reply that it still waits, and that a new message can ask for it again. If the newest message itself asks for that work, follow the message.` : "",
+  ].filter(Boolean).join("\n\n");
+  // A conversation that goes on knows this already. The full framing shows the old decisions once more, so it needs the word.
+  const pastNote = past.length ? `These accepted confirmations have had their turn or were called off: ${past.join(", ")}. In history or a card list they are not new instructions. Don't start their work again unless a newer message asks for it. If something of it is still open, first check what was done, then do only the rest.` : "";
   // The bounded continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
   const promptContext = {
@@ -292,6 +308,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     : null;
   const renderTaskPrompt = ({ taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>) => [
     wakePrompt,
+    confirmationNote,
+    pastNote,
     // Fork: the restored copy can predate the interrupted opening even on
     // the same thread. Preserve its input, but warn against acting twice.
     input.resumeAcceptedTurn ? "The last turn was cut short and may already have taken action. Check what happened before continuing." : "",
@@ -339,7 +357,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
   const continuationPrompt = input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan"
     ? buildNativeContinuationPrompt({
-        wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
+        wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId, confirmationNote, confirmationIds: owned.map(row => row.interactionId),
         previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true, issue: input.issue,
       }) : undefined;

@@ -1,0 +1,717 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { and, eq, sql } from "drizzle-orm";
+import { describe, expect, it, vi } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { longTaskConversation } from "../__tests__/helpers/long-task-conversation.js";
+import { nativeRestartFixture } from "../__tests__/helpers/native-restart.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
+import { getStorageService } from "../storage/index.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { issueService } from "./issues.js";
+import { confirmationTurns, giveBackConfirmationStart, readQueuedInteractionResponse } from "./queued-interaction-response.js";
+
+const leave = "Leave work that depends on those confirmations to their own turns.";
+const check = "First read what the previous turn did.";
+const reopened = "Reopened to carry out your yes";
+const past = "Don't start their work again unless a newer message asks for it.";
+const waits = "Say in your reply that it still waits,";
+
+// The fixture records actual provider openings from Runner. Seed the boundary left by
+// the interrupted turn, not the decision, its wake, the successor, or its prompt.
+describe("a confirmation has one executing turn", () => {
+  const fixture = nativeRestartFixture();
+  async function scenario(chat = false, history = 1, kept = false) {
+    const t = await longTaskConversation(fixture, { history, bytes: 80, runs: history, actionsPerRun: 0 });
+    const { db, companyId, issueId, agentId, person } = t;
+    if (chat) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: person, conversationState: "active" }).where(eq(issues.id, issueId));
+    // A conversation that goes on is given only what is new, so nothing from its history stands in for a yes it never got.
+    if (kept) await t.send("Begin with February.");
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", invocationSource: "automation", responsibleUserId: person,
+      startedAt: new Date(), contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: busy!.id, phase: "observed",
+      controllerBootId: randomUUID(), leaseOwner: randomUUID(), leaseExpiresAt: sql`now() + interval '5 minutes'` });
+    await db.update(issues).set({ executionRunId: busy!.id, executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    const path = `/api/issues/${issueId}`;
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      const runId = req.get("x-test-run");
+      req.actor = runId ? { type: "agent", source: "agent_jwt", companyId, agentId, runId }
+        : { type: "board", source: "session", userId: person, companyIds: [companyId], isInstanceAdmin: false,
+            memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", issueRoutes(db, getStorageService(), {}), errorHandler);
+    const page = request(app);
+    async function decide(kind: "request_confirmation" | "request_checkbox_confirmation" | "ask_user_questions" = "request_confirmation", accept = true, asked: Partial<typeof issueThreadInteractions.$inferInsert> = {}) {
+      const box = kind === "request_checkbox_confirmation", question = kind === "ask_user_questions";
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind,
+        createdByAgentId: agentId, sourceRunId: t.earlierRuns[0], continuationPolicy: "wake_assignee", title: "File the ledger?",
+        payload: question ? { version: 1, questions: [{ id: "month", prompt: "Which month?", selectionMode: "single", required: true,
+          options: [{ id: "march", label: "March" }, { id: "may", label: "May" }] }] }
+          : { version: 1, prompt: "File the ledger?", ...(box ? { options: [{ id: "march", label: "March" }] } : {}) }, ...asked }).returning();
+      const saved = await page.post(`${path}/interactions/${card!.id}/${question ? "respond" : accept ? "accept" : "reject"}`)
+        .send(question ? { answers: [{ questionId: "month", optionIds: ["march"] }] } : box ? { selectedOptionIds: ["march"] } : {});
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      const wake = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.payload}->>'interactionId' = ${card!.id}`)))[0]!;
+      const receipt = await wake();
+      expect(receipt?.status).toBe("deferred_issue_execution");
+      return { id: card!.id, wake, queued: () => readQueuedInteractionResponse(db, companyId, issueId, receipt.payload) };
+    }
+    // The route records the read asynchronously after HTTP finish. Await its commit before the unrelated reply.
+    async function list(runId: string, id: string) {
+      const channel = `listed_${runId.replaceAll("-", "")}`;
+      await db.execute(sql.raw(`create function ${channel}() returns trigger language plpgsql as $$begin
+        perform pg_notify('${channel}', 'read'); return new; end$$;
+        create trigger ${channel} after insert on heartbeat_run_events for each row when
+        (new.event_type = 'interaction.response_read' and new.run_id = '${runId}' and new.payload->>'interactionId' = '${id}')
+        execute function ${channel}()`));
+      let resolve!: () => void;
+      const event = new Promise<void>(ready => { resolve = ready; });
+      const sub = await db.$client.listen(channel, resolve);
+      try {
+        const visible = await page.get(`${path}/interactions`).set("x-test-run", runId).expect(200);
+        expect(visible.body).toContainEqual(expect.objectContaining({ id, status: "accepted" }));
+        await event;
+      } finally { await sub.unlisten(); }
+    }
+    async function settle(how: "lost" | "listed" | "stop-lost" | "stopped" | "closed") {
+      const stop = how === "stop-lost" || how === "stopped";
+      const lost = how === "lost" || how === "stop-lost";
+      await db.update(nativeRunFinalizations).set({ phase: lost ? "terminal_failure" : "committed", leaseOwner: null, leaseExpiresAt: null })
+        .where(eq(nativeRunFinalizations.runId, busy!.id));
+      if (!lost) await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
+        createdByRunId: busy!.id, body: stop ? "Stopped." : "Checked May." });
+      await db.update(heartbeatRuns).set({ status: lost ? "failed" : "succeeded", finishedAt: new Date(),
+        ...(stop ? { resultJson: { personStop: { userId: person, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } } } : {}),
+        ...(lost ? { errorCode: stop ? "native_workspace_sync_out_retry_exhausted" : "native_provider_terminal_failed" } : {})
+      }).where(eq(heartbeatRuns.id, busy!.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null,
+        ...(how === "closed" ? { status: "done", completedAt: new Date() } : {}) }).where(eq(issues.id, issueId));
+    }
+    const notes = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, reopened)));
+    const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;
+    const message = async () => t.wake((await t.say("And check June.")).id);
+    /** The card's own turn begins and its sandbox doesn't come up. */
+    async function fall() {
+      t.hooks.beforeSelection = async () => { throw new Error("The sandbox didn't come up"); };
+      await t.drain();
+      t.hooks.beforeSelection = async () => {};
+    }
+    /** Another member of the company writes on the same task. */
+    async function other(body: string, wakesAgent: string = agentId) {
+      const id = randomUUID();
+      await db.insert(authUsers).values({ id, name: "Blair", email: `blair-${id.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "owner" });
+      const [said] = await db.insert(issueComments).values({ companyId, issueId, body, authorType: "user", authorUserId: id }).returning();
+      await t.heartbeat.wakeup(wakesAgent, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: id,
+        payload: { issueId, commentId: said!.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, commentId: said!.id, wakeCommentId: said!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      return id;
+    }
+    /** The yes is older than the sweep's two minutes. */
+    const age = (id: string) => db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, id));
+    const sweep = async () => { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId }); await t.drain(); };
+    return { ...t, fall, other, age, sweep, page, path, decide, list, settle, message, notes, status, live: busy!.id };
+  }
+
+  for (const chat of [false, true]) {
+    const surface = chat ? "chat" : "task";
+    it.each(["1a", "1b", "1c", "1d", "6a"])(`%s ${surface}: the history in front is not a second instruction`, async cell => {
+      const t = await scenario(chat);
+      const joined = cell === "1c" || cell === "1d";
+      const write = async () => {
+        const comment = await t.say("Check April too.");
+        if (joined) await t.db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentIds: [comment.id] })}::jsonb` }).where(eq(heartbeatRuns.id, t.live));
+        return comment;
+      };
+      const earlier = cell === "1b" || cell === "1c" ? await write() : null;
+      const card = await t.decide();
+      const message = earlier ?? await write();
+      await t.settle("lost");
+      let first = true;
+      t.hooks.beforeSelection = async run => {
+        if (first && cell !== "6a") await t.list(run, card.id);
+        first = false;
+      };
+      await t.wake(message.id);
+      await t.drain();
+      const turns = await t.turns();
+      expect(turns[0]?.text).toContain("Check April too.");
+      expect(turns[0]?.text).toContain(leave);
+      expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(1);
+      expect(turns[1]?.text).toContain(card.id);
+      expect(await card.queued()).toBeNull();
+    }, 120_000);
+
+    it.each(["4", "6b"])(`%s ${surface}: listing then replying does not acknowledge another turn's card`, async cell => {
+      const t = await scenario(chat);
+      const card = await t.decide();
+      await t.list(t.live, card.id);
+      if (cell === "6b") await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+        authorType: "agent", authorAgentId: t.agentId, createdByRunId: t.live, body: "The ledger was filed." });
+      await t.settle("listed");
+      const waiting = await card.queued();
+      const atStart: boolean[] = [];
+      t.hooks.beforeSelection = async () => { atStart.push(Boolean(await card.queued())); };
+      await t.drain();
+      expect(waiting?.source.interactionId).toBe(card.id);
+      expect(atStart).toEqual([false]);
+      const [own] = await t.turns();
+      expect(own?.text).toContain(check);
+      expect(own?.text).not.toContain(leave);
+      expect((await t.runs()).at(-1)?.contextSnapshot?.interactionId).toBe(card.id);
+      expect(await card.queued()).toBeNull();
+      // The card has had its turn. No other one comes, so the next turn may go on with what that one left open.
+      await t.continueTask();
+      await t.drain();
+      expect((await t.turns()).at(-1)?.text).not.toContain(leave);
+      expect((await t.turns()).at(-1)?.text).not.toContain(check);
+    }, 120_000);
+
+    it.each(chat ? ["message"] : ["message", "reopen"])(`2b ${surface}: %s after Stop and a lost save carries the stranded yes once`, async mode => {
+      const t = await scenario(chat);
+      const card = await t.decide();
+      await t.list(t.live, card.id);
+      await t.settle("stop-lost");
+      expect(await card.queued()).not.toBeNull();
+      if (mode === "reopen") {
+        const { issueId, companyId, agentId, person } = t;
+        const { id: commentId } = await t.say("And check June.");
+        // A person's comment reopens the blocked task before waking the agent.
+        await t.db.update(issues).set({ status: "todo" }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+        await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_reopened_via_comment",
+          requestedByActorType: "user", requestedByActorId: person,
+          payload: { issueId, commentId, mutation: "comment", reopenedFrom: "blocked" },
+          contextSnapshot: { issueId, taskId: issueId, commentId, wakeCommentId: commentId, reopenedFrom: "blocked",
+            source: "issue.comment.reopen", wakeReason: "issue_reopened_via_comment" } });
+      } else await t.message();
+      await t.drain();
+      await t.heartbeat.resumeDeferredExecutionReceipts();
+      const turns = await t.turns();
+      expect(turns[0]?.text).toContain("And check June.");
+      expect(turns[0]?.text).toContain(check);
+      expect(turns[0]?.text).toContain(card.id);
+      expect(turns).toHaveLength(1);
+      expect((await card.wake()).status).toBe("cancelled");
+      expect(await card.queued()).toBeNull();
+    }, 120_000);
+
+    it.each(["turn", "start"])(`s2 ${surface}: the card's own %s falls, then she writes, and that turn brings the yes, once`, async how => {
+      const t = await scenario(chat, 1, true);
+      const card = await t.decide();
+      await t.settle("listed");
+      const fall = async (on: boolean) => {
+        if (how === "turn") await t.failTurns(on);
+        else t.hooks.beforeSelection = on ? async () => { throw new Error("The sandbox didn't come up"); } : async () => {};
+      };
+      await fall(true);
+      await t.drain();
+      expect((await card.wake()).status).toBe("failed");
+      await fall(false);
+      const before = (await t.turns()).length;
+      await t.message();
+      await t.drain();
+      const after = (await t.turns()).slice(before);
+      expect(after).toHaveLength(1);
+      expect(after[0]?.text).toContain("And check June.");
+      expect(after[0]?.text).toContain(check);
+      expect(after[0]?.text).toContain(card.id);
+      expect(after[0]?.text).not.toContain(leave);
+      await t.message();
+      await t.drain();
+      expect((await t.turns()).at(-1)?.text).not.toContain(check);
+      expect((await t.runs()).filter(run => run.contextSnapshot?.interactionId === card.id)).toHaveLength(1);
+    }, 120_000);
+  }
+
+  it("s3: Done by mistake, back to Todo, and the turn of her next message brings the yes, once", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    // The page's route saves both through this service. It also starts the queue in a heartbeat of its own, without the played provider.
+    for (const status of ["done", "todo"]) await issueService(t.db).updateForCompany(t.issueId, t.companyId, { status, actorUserId: t.person });
+    await t.settle("listed");
+    await t.message();
+    await t.drain();
+    await t.message();
+    await t.drain();
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.text.includes(check))).toEqual([true, false]);
+    expect(turns[0]?.text).toContain("And check June.");
+    expect(turns[0]?.text).toContain(card.id);
+    expect(turns[0]?.text).not.toContain(leave);
+    expect((await card.wake()).status).toBe("cancelled");
+  }, 120_000);
+
+  it("s2: the turn of a second yes brings the first one along when that one's own turn fell", async () => {
+    const t = await scenario();
+    const a = await t.decide(), b = await t.decide("request_checkbox_confirmation");
+    await t.settle("listed");
+    await t.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date(), error: "The start fell" }).where(eq(agentWakeupRequests.id, (await a.wake()).id));
+    await t.drain();
+    const [turn, ...more] = await t.turns();
+    expect(turn?.text).toContain(check);
+    expect(JSON.parse(turn!.text).interactionResponses.map((x: { interactionId: string }) => x.interactionId).sort()).toEqual([a.id, b.id].sort());
+    expect(more).toHaveLength(0);
+  }, 120_000);
+
+  it.each(["its own turn", "the turn that brought it along"])("s1: she stops %s, and the yes comes back only with her word", async which => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.failTurns(true);
+    await t.drain();
+    if (which !== "its own turn") { await t.message(); await t.drain(); }
+    await t.failTurns(false);
+    const brought = (await t.runs()).filter(run => run.contextSnapshot?.interactionId === card.id || (run.contextSnapshot?.interactionIds as string[] | undefined)?.includes(card.id));
+    await t.db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: t.person, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } } })
+      .where(eq(heartbeatRuns.id, (which === "its own turn" ? brought[0] : brought.at(-1))!.id));
+    const before = (await t.turns()).length;
+    await t.message();
+    await t.drain();
+    const after = (await t.turns()).slice(before);
+    expect(after).toHaveLength(1);
+    expect(after[0]?.text).not.toContain(check);
+    expect(after[0]?.text).not.toContain(leave);
+    // Nor does the server's sweep order it again.
+    await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, card.id));
+    await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+    await t.drain();
+    expect((await t.turns()).slice(before).some(turn => turn.text.includes(check))).toBe(false);
+  }, 120_000);
+
+  it("a yes that an earlier version's turn has heard doesn't come back, not to the task's next agent either", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const [next] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Successor", role: "engineer", adapterType: "paperclip_runner" }).returning();
+    const told = () => confirmationTurns(t.db, { companyId: t.companyId, issueId: t.issueId, runId: randomUUID(), personId: t.person, mode: "standard", givesBack: true, ownIds: [] });
+    expect(await told()).toEqual({ own: [], bring: [card.id], later: [], held: [], past: [] });
+    await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "succeeded", runtimeMode: "native", invocationSource: "automation",
+      startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: t.issueId } });
+    const past = { own: [], bring: [], later: [], held: [], past: [card.id] };
+    expect(await told()).toEqual(past);
+    await t.age(card.id);
+    await t.sweep();
+    expect((await t.turns()).some(turn => turn.text.includes(check))).toBe(false);
+    await t.db.update(issues).set({ assigneeAgentId: next!.id }).where(eq(issues.id, t.issueId));
+    expect(await told()).toEqual(past);
+  }, 120_000);
+
+  it("the yes's own turn gets the full framing after a turn that was told to leave it, and the turn after it needn't", async () => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.db.update(agentWakeupRequests).set({ requestedAt: sql`now() + interval '1 minute'` }).where(eq(agentWakeupRequests.id, (await card.wake()).id));
+    const before = (await t.turns()).length;
+    await t.message();
+    await t.drain();
+    await t.message();
+    await t.drain();
+    const turns = (await t.turns()).slice(before);
+    const own = turns.findIndex(turn => turn.text.includes(check));
+    expect(turns[own]?.compact).toBe(false);
+    expect(turns[own + 1]?.compact).toBe(true);
+  }, 120_000);
+
+  it.each(["stays open", "waits for an answer", "is done"])("another member writes and the task then %s: her yes gets its own turn back, in her name, once", async then => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const blair = await t.other("Check April.");
+    t.hooks.beforeSelection = async () => {
+      t.hooks.beforeSelection = async () => {};
+      if (then !== "stays open") await t.db.update(issues).set(then === "is done" ? { status: "done", completedAt: new Date() } : { status: "in_review" }).where(eq(issues.id, t.issueId));
+    };
+    await t.drain();
+    const from = (await t.runs()).findIndex(run => run.responsibleUserId === blair);
+    const runs = (await t.runs()).slice(from), turns = (await t.turns()).slice(-runs.length);
+    expect(turns[0]?.text).toContain("Check April.");
+    expect(turns[0]?.text).not.toContain(check);
+    expect(turns[0]?.text).toContain(leave);
+    const own = runs.filter(run => run.contextSnapshot?.interactionId === card.id);
+    expect(own.map(run => [run.status, run.responsibleUserId])).toEqual([["succeeded", t.person]]);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(1);
+    await t.age(card.id);
+    await t.sweep();
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it("her yes gets its start back once; if that falls, too, no sweep starts it in another name, and her own message brings it", async () => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const blair = await t.other("Check April.");
+    t.hooks.beforeSelection = async run => {
+      if ((await t.runs()).find(one => one.id === run)?.contextSnapshot?.interactionId === card.id) throw new Error("The sandbox didn't come up");
+    };
+    await t.drain();
+    t.hooks.beforeSelection = async () => {};
+    await t.say("Check May, too.");
+    await t.other("Check July.");
+    await t.drain();
+    await t.age(card.id);
+    await t.sweep();
+    expect((await t.runs()).filter(run => run.responsibleUserId !== t.person && (run.contextSnapshot?.interactionId === card.id || (run.contextSnapshot?.interactionIds as string[] | undefined)?.includes(card.id)))).toEqual([]);
+    expect(blair).toBeTruthy();
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it("a start that is given back before it ever had an identity works under hers, not under the turn's in front of it", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    for (const status of ["done", "todo"]) await issueService(t.db).updateForCompany(t.issueId, t.companyId, { status, actorUserId: t.person });
+    await t.settle("listed");
+    const blair = await t.other("Check April.");
+    await t.drain();
+    const [theirs, hers, ...more] = (await t.runs()).slice(2);
+    expect(more.filter(run => run.contextSnapshot?.interactionId === card.id)).toEqual([]);
+    const identity = async (run: typeof hers) => (await t.db.select({ id: runIdentityContexts.responsibleUserId }).from(runIdentityContexts).where(eq(runIdentityContexts.id, run!.activeIdentityContextId!)))[0]?.id;
+    expect([theirs?.responsibleUserId, await identity(theirs)]).toEqual([blair, blair]);
+    expect([hers?.contextSnapshot?.interactionId, hers?.responsibleUserId, await identity(hers)]).toEqual([card.id, t.person, t.person]);
+  }, 120_000);
+
+  it("her Cancelled that is saved while another turn waits for the task's lock keeps the start from coming back", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const [row] = await t.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+    let given!: Promise<string>;
+    await t.db.transaction(async tx => {
+      await issueService(t.db).updateForCompany(t.issueId, t.companyId, { status: "cancelled", actorUserId: t.person }, tx);
+      given = giveBackConfirmationStart(t.db, { companyId: t.companyId, issueId: t.issueId, card: row! });
+      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length, { timeout: 20_000 }).toBeGreaterThan(0);
+    });
+    expect(await given).toBe("past");
+    expect((await card.wake()).status).toBe("failed");
+  }, 120_000);
+
+  it("a card whose one reopening is spent promises no later turn: it waits for her, and then comes as her order", async () => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "system", clientRequestId: `confirmation-reopen:${card.id}`, body: reopened });
+    await t.settle("listed");
+    await t.fall();
+    await t.other("Check April.");
+    await t.drain();
+    expect((await t.turns()).at(-1)?.text).toContain(waits);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["in_progress", "in_review"])("a card asked in another member's turn that she accepts survives lost starts with nobody writing (%s)", async status => {
+    const t = await scenario(false, 1, true);
+    const asker = randomUUID();
+    await t.db.insert(authUsers).values({ id: asker, name: "Casey", email: `casey-${asker.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: asker, principalType: "user", status: "active", membershipRole: "owner" });
+    const [identity] = await t.db.insert(runIdentityContexts).values({ companyId: t.companyId, runId: t.earlierRuns[0]!, responsibleUserId: asker, cause: "instruction", correlationId: "dispatch", revision: 1, status: "accepted" }).returning();
+    const card = await t.decide("request_confirmation", true, { sourceIdentityContextId: identity!.id });
+    await t.settle("listed");
+    await t.fall();
+    await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    await t.age(card.id);
+    for (let n = 0; n < 3; n++) {
+      // The server's own next try has its time.
+      await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await t.heartbeat.promoteDueScheduledRetries();
+      await t.sweep();
+    }
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+    const brought = (await t.runs()).filter(run => run.status === "succeeded" && (run.contextSnapshot?.interactionId === card.id || (run.contextSnapshot?.interactionIds as string[] | undefined)?.includes(card.id)));
+    expect(brought.map(run => run.responsibleUserId)).toEqual([asker]);
+  }, 120_000);
+
+  it("in Planning mode her next message brings the yes to a question that the planning asked", async () => {
+    const t = await scenario();
+    await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    await t.db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, t.issueId));
+    await t.message();
+    await t.drain();
+    await t.message();
+    await t.drain();
+    const turns = (await t.turns()).map(turn => [turn.text.includes(check), turn.text.includes(waits)]);
+    expect(turns[0]).toEqual([true, false]);
+    expect(turns.slice(1).flat()).not.toContain(true);
+  }, 120_000);
+
+  it("a yes that has been carried out is history for the agent who takes the task over", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.drain();
+    const [mine] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+    const [next] = await t.db.insert(agents).values({ ...mine!, id: randomUUID(), name: "Successor" }).returning();
+    await t.db.update(issues).set({ assigneeAgentId: next!.id }).where(eq(issues.id, t.issueId));
+    await t.other("Take over and check June.", next!.id);
+    await t.drain();
+    const turn = (await t.turns()).at(-1)!;
+    expect(turn.text).toContain("Take over and check June.");
+    expect(turn.text).not.toContain(check);
+    expect(turn.text).toContain(past);
+    const plain = turn.text.replaceAll("\\", ""), given = plain.slice(plain.indexOf('"humanResponses":['), plain.indexOf('"unresolvedInteractionIds"'));
+    expect(given).not.toContain(card.id);
+  }, 120_000);
+
+  it("4: a turn that only lists the card and finishes the task with its own work leaves the yes its turn", async () => {
+    const t = await scenario();
+    // Her yes came while that turn was already with the model.
+    await appendHeartbeatRunEvent(t.db, { companyId: t.companyId, agentId: t.agentId, runId: t.live, eventType: "turn.submitted", stream: "system", level: "info", payload: {} });
+    const card = await t.decide();
+    await t.list(t.live, card.id);
+    await t.settle("closed");
+    await t.drain();
+    expect((await t.turns()).map(turn => turn.text.includes(check))).toEqual([true]);
+    expect((await t.runs()).at(-1)?.contextSnapshot?.interactionId).toBe(card.id);
+    expect(await t.notes()).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["waits", "has failed"])("s3, but Cancelled while her yes's start %s: the yes stays called off when she takes the task up again", async when => {
+    const t = await scenario();
+    const card = await t.decide();
+    if (when === "has failed") { await t.settle("listed"); await t.fall(); }
+    for (const status of ["cancelled", "todo"]) await issueService(t.db).updateForCompany(t.issueId, t.companyId, { status, actorUserId: t.person });
+    if (when === "waits") await t.settle("listed");
+    await t.message();
+    await t.drain();
+    await t.age(card.id);
+    await t.sweep();
+    const [turn] = await t.turns();
+    expect((await t.turns()).some(one => one.text.includes(check))).toBe(false);
+    expect(turn?.text).toContain(past);
+  }, 120_000);
+
+  it("s2 in Ask mode: the answer carries nothing out, and the next working turn does", async () => {
+    const t = await scenario(false, 1, true);
+    await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const mode = (workMode: string) => t.db.update(issues).set({ workMode }).where(eq(issues.id, t.issueId));
+    await mode("ask");
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).at(-1)?.text).not.toContain(check);
+    expect((await t.turns()).at(-1)?.text).toContain(waits);
+    // The server's sweep doesn't order it in Ask mode either.
+    await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.issueId, t.issueId));
+    await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+    await t.drain();
+    expect((await t.turns()).some(turn => turn.text.includes(check))).toBe(false);
+    await mode("standard");
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).at(-1)?.text).toContain(check);
+  }, 120_000);
+
+  it.each(["in_progress", "in_review"])("recovery doesn't order the yes again after the turn that brought it along left the task %s", async status => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).at(-1)?.text).toContain(check);
+    await t.db.update(issues).set({ status, completedAt: null }).where(eq(issues.id, t.issueId));
+    await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, card.id));
+    await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it("2b chat, then /new: the yes from before begins nothing in the new conversation", async () => {
+    const t = await scenario(true);
+    const card = await t.decide();
+    await t.list(t.live, card.id);
+    await t.settle("stop-lost");
+    const reset = await t.say("/new");
+    await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", idempotencyKey: `conversation-comment:${reset.id}`,
+      requestedByActorType: "user", requestedByActorId: t.person, payload: { issueId: t.issueId, commentId: reset.id },
+      contextSnapshot: { issueId: t.issueId, taskKey: t.issueId, commentId: reset.id, wakeCommentId: reset.id, wakeCommentIds: [reset.id], source: "issue.comment" } });
+    await t.drain();
+    expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]?.conversationBoundaryCommentId).toBe(reset.id);
+    expect(await t.turns()).toHaveLength(0);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).map(turn => turn.text.includes(check))).toEqual([false]);
+  }, 120_000);
+
+  it("s2 chat: a goal check that opens no turn doesn't count as the turn that brought the yes", async () => {
+    const t = await scenario(true, 1, true);
+    await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, issueId: t.issueId, agentId: t.agentId, status: "succeeded", runtimeMode: "native", invocationSource: "automation",
+      startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: t.issueId, taskKey: t.issueId, resumeSessionGoalHeartbeat: true, skipIssueComment: true } });
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).at(-1)?.text).toContain(check);
+  }, 120_000);
+
+  it.each(["request_confirmation", "request_checkbox_confirmation"] as const)("%s: a saved result nobody can read stops no later turn and is no order", async kind => {
+    const t = await scenario();
+    const card = await t.decide(kind);
+    await t.settle("listed");
+    await t.fall();
+    await t.db.update(issueThreadInteractions).set({ result: sql`${JSON.stringify(kind === "request_confirmation" ? { outcome: "accepted" } : { version: 1, outcome: "accepted", selectedOptionIds: ["march", "march"] })}::jsonb` })
+      .where(eq(issueThreadInteractions.id, card.id));
+    const before = (await t.runs()).length;
+    for (let n = 0; n < 2; n++) { await t.message(); await t.drain(); }
+    expect((await t.runs()).slice(before).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+    await t.age(card.id);
+    await t.sweep();
+    expect((await t.runs()).slice(before).filter(run => run.contextSnapshot?.interactionId === card.id || run.status === "failed")).toEqual([]);
+    const [first] = (await t.turns()).filter(turn => turn.text.includes("And check June.")), plain = first!.text.replaceAll("\\", "");
+    expect(first?.text).toContain(waits);
+    expect(plain.slice(plain.indexOf('"humanResponses":['), plain.indexOf('"unresolvedInteractionIds"'))).not.toContain(card.id);
+  }, 120_000);
+
+  it("a yes that never gets a turn of its own is not left to one", async () => {
+    const t = await scenario();
+    const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, kind: "request_confirmation",
+      createdByAgentId: t.agentId, sourceRunId: t.earlierRuns[0], continuationPolicy: "none", title: "File the ledger?", payload: { version: 1, prompt: "File the ledger?" } }).returning();
+    await t.page.post(`${t.path}/interactions/${card!.id}/accept`).send({}).expect(200);
+    await t.settle("listed");
+    await t.message();
+    await t.drain();
+    const [turn] = await t.turns();
+    expect(turn?.text).not.toContain(leave);
+    expect(turn?.text).toContain(card!.id);
+  }, 120_000);
+
+  it("5: reopens once into work, explains why without a message wake and checks the previous result", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.settle("lost");
+    const states: string[] = [];
+    t.hooks.beforeSelection = async run => {
+      states.push(await t.status());
+      if (states.length === 1) await t.list(run, card.id);
+    };
+    await t.message();
+    await t.drain();
+    const turns = await t.turns();
+    expect(turns[0]?.text).toContain(leave);
+    expect(states[1]).toBe("in_progress");
+    expect(turns[1]?.text).toContain(check);
+    expect(turns).toHaveLength(2);
+    expect(await t.notes()).toMatchObject([{ authorType: "system", authorUserId: null, authorAgentId: null }]);
+    await t.heartbeat.resumeDeferredExecutionReceipts();
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+    expect(await t.notes()).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["done", "cancelled"])("5x: the person's %s after a yes stands", async status => {
+    const t = await scenario();
+    await t.decide();
+    await t.page.patch(t.path).send({ status }).expect(200);
+    await t.settle("lost");
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(await t.status()).toBe(status);
+    expect((await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"))))).toHaveLength(0);
+    expect(await t.turns()).toHaveLength(0);
+    expect(await t.notes()).toHaveLength(0);
+  }, 120_000);
+
+  it("two confirmations: each own opening checks only its card, never the other or an old decision", async () => {
+    const t = await scenario();
+    const a = await t.decide(), b = await t.decide("request_checkbox_confirmation");
+    await t.settle("listed");
+    await t.drain();
+    const own = (await t.turns()).filter(turn => turn.text.includes(check));
+    // The note stands in the full framing and in the short form of a conversation that goes on.
+    expect(own.map(turn => /This turn owns these accepted confirmations: ([^.]+)\./.exec(turn.text)?.[1])).toEqual([a.id, b.id]);
+  }, 120_000);
+
+  it.each(["request_confirmation", "ask_user_questions"] as const)("%s: a no or a question keeps the existing answer continuation", async kind => {
+    const t = await scenario();
+    await t.decide(kind, false);
+    await t.settle("closed");
+    await t.drain();
+    const turns = await t.turns();
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.text).not.toContain(check);
+    expect(await t.notes()).toHaveLength(0);
+  }, 120_000);
+
+  it("2b: an automatic follow-up after the lost save is not the person's message", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.list(t.live, card.id);
+    await t.settle("stop-lost");
+    await t.continueTask();
+    await t.drain();
+    const turns = await t.turns();
+    expect(turns[0]?.text).toContain(leave);
+    expect(turns[1]?.text).toContain(check);
+    expect(turns).toHaveLength(2);
+  }, 120_000);
+
+  it("5: a failed first reopening cannot reopen the same completed task a second time", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    // The state a previous reopen left behind: its stamped line survives even if
+    // the provider failed and the same wake was left waiting for recovery.
+    await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "system",
+      clientRequestId: `confirmation-reopen:${card.id}`, body: reopened });
+    await t.settle("closed");
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(await t.status()).toBe("done");
+    expect(await t.turns()).toHaveLength(0);
+    expect(await t.notes()).toHaveLength(1);
+  }, 120_000);
+
+  it("an old consumed wake stays closed after a recovery sweep and a new message", async () => {
+    const t = await scenario();
+    const card = await t.decide();
+    await t.list(t.live, card.id);
+    await t.settle("listed");
+    // Prior releases cancelled an acceptance after a read and a reply, without
+    // a bound run. That receipt is the only lasting evidence of delivery.
+    await t.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
+      error: "Interaction response consumed by the successful live run" }).where(eq(agentWakeupRequests.id, (await card.wake()).id));
+    vi.setSystemTime(Date.now() + 600_000);
+    try {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await t.drain();
+    } finally { vi.useRealTimers(); }
+    await t.message();
+    await t.drain();
+    expect((await t.runs()).some(run => run.contextSnapshot?.interactionId === card.id)).toBe(false);
+    expect((await t.turns()).at(-1)?.text).not.toContain(leave);
+    expect((await t.turns()).at(-1)?.text).not.toContain(check);
+    expect(await card.queued()).toBeNull();
+  }, 120_000);
+
+  it("a read followed by a confirmed Stop stays settled in a long conversation", async () => {
+    const t = await scenario(false, 1000);
+    const card = await t.decide();
+    await t.list(t.live, card.id);
+    await t.settle("stopped");
+    const samples: number[] = [];
+    for (let i = 0; i < 21; i++) {
+      const start = performance.now();
+      expect(await card.queued()).toBeNull();
+      samples.push(performance.now() - start);
+    }
+    console.log("1,000 runs, 1,000 messages: median queue lookup ms", samples.sort((a, b) => a - b)[10]);
+  }, 120_000);
+});

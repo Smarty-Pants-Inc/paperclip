@@ -266,6 +266,14 @@ export async function prepareConversationTurn(
         eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.status, "pending"),
         eq(issueThreadInteractions.kind, "ask_user_questions"))).returning({ id: issueThreadInteractions.id });
       await answerCustody.resetConversation(tx, { companyId: issue.companyId, issueId: issue.id });
+      // A yes that still waits here lost its start with a stopped turn. It must not begin the new conversation.
+      const { NEW_CONVERSATION, wakeBearingConfirmation } = await import("./interaction-response-consumption.js");
+      await tx.update(agentWakeupRequests).set({ status: "cancelled", error: NEW_CONVERSATION, updatedAt: new Date(), finishedAt: new Date() })
+        .where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}
+            AND ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'
+            AND ${agentWakeupRequests.payload}->>'interactionId' IN (SELECT id::text FROM issue_thread_interactions
+              WHERE company_id = ${issue.companyId} AND issue_id = ${issue.id} AND resolved_at < ${comment.createdAt.toISOString()}::timestamptz AND ${wakeBearingConfirmation})`));
       publication = (
         await persistActivity(tx as unknown as Db, {
           companyId: issue.companyId,
