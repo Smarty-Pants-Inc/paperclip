@@ -562,7 +562,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await turn.answered(other);
   }
 
-  // The brake: the agent takes its card back again and again. Nobody does anything, so the two come back once.
+  // The brake: the agent takes its card back again and again. No person does anything, so the two come back once.
   for (const shape of ["both opened it", "one joined it"] as const) for (const first of [undefined, "mint"]) for (const again of [false, true])
     it(`the agent takes back its card twice (${shape}), ${first ? "during the next turn" : "before the end"}, then ${again ? "during the next turn" : "before the end"}: one return`, async () => {
       const turn = await oneTurn(shape), waits = ["mint", "roses"].filter(name => name !== first);
@@ -576,6 +576,14 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await asksInVain(turn, turn.runId, "a newer card", "mint", yesOrNo);
     await asksInVain(turn, await turn.next("beans", "peas"), "a newer card", "roses", yesOrNo);
     expect(await turn.rest()).toEqual([]);
+  }, 60_000);
+
+  it("the system closes the first card and the agent takes back the next: one return", async () => {
+    const turn = await oneTurn(), [other] = await db.insert(agents).values({ companyId: turn.companyId, name: "Neighbour", status: "idle", adapterType: "process" }).returning();
+    await turn.close(await turn.ask(turn.runId, yesOrNo, { addresseeAgentId: other!.id }), "the other agent is deleted", turn.runId);
+    await turn.end(turn.runId);
+    await asksInVain(turn, await turn.next("beans", "peas"), "withdraw");
+    expect(await turn.rest()).toEqual(["mint", "roses"]);
   }, 60_000);
 
   // What he does after the return counts: then they come back once more, and no oftener.

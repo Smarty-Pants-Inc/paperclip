@@ -4,7 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadI
 import { isUuidLike } from "@paperclipai/shared";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { beganWithMore, beganWithMoreSql } from "./pending-steered-wake-release.js";
-import { agentClosedAgainSql, inSavedOrder, ownClosedCardId, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { closedAgainSql, inSavedOrder, ownClosedCardId, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
@@ -257,7 +257,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   if (!scope.issueId && !scope.cardId) return [];
   const now = scope.now ?? new Date();
   const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status,
-      ${agentClosedAgainSql} as repeated,
+      ${closedAgainSql} as repeated,
       card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id,
       card.continuation_policy as "continuationPolicy", card.payload
     from issue_thread_interactions card
