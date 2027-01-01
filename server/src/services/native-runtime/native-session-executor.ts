@@ -59,6 +59,7 @@ import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fo
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
+import { newSandboxNotice } from "./new-sandbox-notice.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
@@ -20083,7 +20084,8 @@ async function executePaperclipNativeSessionAttempt(
             // no wake attachments, queued messages or handoff text join it (upstream).
             // Fork: asked for right before the first turn, so it is known by then which conversation was opened.
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : async () =>
-              [await input.prepareAttachmentPrompt?.(), newConversation ? null : await missingTurnsHandoff(input.db, input.execution.binding)].filter(Boolean).join("\n\n"),
+              [await input.prepareAttachmentPrompt?.(), ...(newConversation ? [] : [await missingTurnsHandoff(input.db, input.execution.binding),
+                await newSandboxNotice(input.db, input.execution.binding)])].filter(Boolean).join("\n\n"),
             getFirstTurnQueuedInput: async () => {
               // Stop and dispatch share issue -> run ownership. Seal the exact
               // first-turn input in the dispatch commit. Only provider acceptance
