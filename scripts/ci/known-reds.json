@@ -363,12 +363,6 @@
    "at": "163: ).toBe(true);"
   },
   {
-   "title": "@paperclipai/server src/__tests__/instance-settings-service.fork.test.ts > instance settings service > ignores retired experimental flags without resetting current settings",
-   "error": "AssertionError: expected { enableEnvironments: true, …(62) } to deeply equal { enableEnvironments: true, …(60) } | detail 335ab7aae1de34af0f6f",
-   "file": "server/src/__tests__/instance-settings-service.fork.test.ts",
-   "at": "27: })).toEqual({"
-  },
-  {
    "title": "@paperclipai/server src/__tests__/instance-settings-service.test.ts > instance settings service > ignores retired experimental flags without resetting current settings",
    "error": "AssertionError: expected { enableEnvironments: true, …(62) } to deeply equal { enableEnvironments: true, …(61) } | detail 0d02ef05b9f60a22894f",
    "file": "server/src/__tests__/instance-settings-service.test.ts",
