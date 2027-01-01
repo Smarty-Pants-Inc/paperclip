@@ -572,7 +572,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const proof = booked ? "after_stop" : ended ? "lineage_ended" : "needs_recapture";
           await progress({ phase: "preserve_files" });
           if (reopened.sources.length === 1 && reopened.run.driverKind === "pi_rpc") {
-            conversation = await keepEarlierConversation(db, reopened.run, target.runner, remoteCwd, mustProve)
+            conversation = await keepEarlierConversation(db, reopened.run, target.runner, remoteCwd, ended)
               .catch(() => ({ earlierConversation: "unreadable" as const }));
           }
           let operationId: string;
