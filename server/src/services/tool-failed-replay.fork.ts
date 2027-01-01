@@ -55,6 +55,17 @@ export function remoteCallNeverSent(phase: RemoteCallPhase, error: unknown): boo
   return phase === "opening_session" || (phase === "sending_call" && neverConnected(error));
 }
 
+const SESSION_TIMEOUT = "This call was NOT sent: the app's session did not open. Send it again.";
+const CONNECTION_TIMEOUT = "This call was NOT sent: the connection did not open. Send it again.";
+const WRITE_TIMEOUT = "This call was sent and may have finished or may still be running. Check what happened before you send it again.";
+
+export function remoteTimeoutMessage(ms: number, readOnly: boolean, phase: RemoteCallPhase, error: unknown): string {
+  const advice = remoteCallNeverSent(phase, error)
+    ? phase === "opening_session" ? SESSION_TIMEOUT : CONNECTION_TIMEOUT
+    : readOnly ? "This call only reads, so you can send it again." : WRITE_TIMEOUT;
+  return `No answer within ${ms / 1000} ${ms === 1000 ? "second" : "seconds"}. ${advice}`;
+}
+
 type EarlierCall = { status: string; policyDecision: string | null; approvalState: string; errorCode: string | null; errorMessage: string | null; resultSummary: unknown };
 
 /** The provider refused these before running them, and the message asks for an explicit retry. */
@@ -65,9 +76,19 @@ export function refusedByOwnLimit(call: EarlierCall): boolean {
   return call.status === "rate_limited" && call.policyDecision === "rate_limited";
 }
 
+// Match only the gateway's own timeout sentences. Old or unknown errors never authorize another write.
+function timeoutAdvice(call: EarlierCall) {
+  if (call.status !== "timed_out" || call.errorCode !== "tool_timeout") return null;
+  return call.errorMessage?.match(/^No answer within \d+(?:\.\d+)? seconds?\. (.+)$/)?.[1];
+}
+
 export function earlierCallNeverRan(call: EarlierCall): boolean {
   if (call.approvalState !== "not_required") return false;
   if (refusedByOwnLimit(call)) return true;
+  if (call.status === "timed_out") {
+    const advice = timeoutAdvice(call);
+    return advice === SESSION_TIMEOUT || advice === CONNECTION_TIMEOUT;
+  }
   if (call.status !== "failed") return false;
   if (call.errorCode && REFUSED_BEFORE_RUNNING.has(call.errorCode)) return true;
   return (call.errorCode === "mcp_remote_status" && call.errorMessage === REMOTE_SESSION_EXPIRED_MESSAGE)
@@ -93,6 +114,9 @@ export function failedCallNotRepeatedMessage(call: EarlierCall, approvalNow: str
   if (call.status === "rate_limited") {
     return `This exact call was refused in this run with "too many requests" and was NOT sent again. The earlier error: ${
       call.errorMessage ?? "not recorded"} Wait as long as it says and look whether a part of it went through. Then send it with changed arguments, for example one word more in its text.`;
+  }
+  if (timeoutAdvice(call) === WRITE_TIMEOUT) {
+    return `This exact call was NOT sent again. The earlier error: ${call.errorMessage} If it did not go through, retry with changed arguments.`;
   }
   if (!["failed", "timed_out"].includes(call.status)) return null;
   return `This exact call already failed in this run and was NOT sent again, because it may have gone through. The earlier error: ${

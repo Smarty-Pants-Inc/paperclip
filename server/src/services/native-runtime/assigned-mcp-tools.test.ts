@@ -686,7 +686,7 @@ describe("assigned MCP runner tools", () => {
     expect(JSON.stringify(definitions)).not.toMatch(/private-|gateway-fixture|https:/);
     const args = { query: "synthetic memory" };
     expect(await assigned.execute({ tool: definitions[0]!.name as string, arguments: args })).toEqual({ memories: [] });
-    expect(f.executeTool).toHaveBeenCalledExactlyOnceWith({ gatewayPublicId: f.gatewayPublicId, sessionToken: f.bearerToken, tool: "recall", parameters: args });
+    expect(f.executeTool).toHaveBeenCalledExactlyOnceWith({ gatewayPublicId: f.gatewayPublicId, sessionToken: f.bearerToken, assignedAgentCall: true, tool: "recall", parameters: args });
     expect(() => { (definitions[0]!.inputSchema as Record<string, unknown>).type = "string"; }).toThrow(TypeError);
     expect(assigned.definitions()[0]!.inputSchema).toEqual(tool.parametersSchema);
   });
@@ -934,6 +934,7 @@ describe("assigned MCP runner tools", () => {
     expect(f.executeTool).toHaveBeenLastCalledWith({
       gatewayPublicId: f.gatewayPublicId,
       sessionToken: "tok-run-2",
+      assignedAgentCall: true,
       tool: "recall",
       parameters: { q: "hi" },
     });
@@ -944,6 +945,7 @@ describe("assigned MCP runner tools", () => {
     expect(f.executeTool).toHaveBeenLastCalledWith({
       gatewayPublicId: f.gatewayPublicId,
       sessionToken: f.bearerToken,
+      assignedAgentCall: true,
       tool: "recall",
       parameters: { q: "from-t1" },
     });

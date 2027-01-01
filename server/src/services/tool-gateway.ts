@@ -30,7 +30,7 @@ import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
-  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, remoteTimeoutMessage, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
@@ -356,6 +356,7 @@ import { agentGrantPreference, agentGrantScope } from "./tool-access/connections
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_SESSION_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_TOOL_TIMEOUT_MS = 10_000;
+const ASSIGNED_REMOTE_MCP_TIMEOUT_MS = 120_000;
 
 export function resolveCredentialGrantKind(
   policy: "shared" | "per_user" | "per_user_with_fallback" | "per_agent",
@@ -694,6 +695,8 @@ type ExecuteGatewayToolInput = (
   gatewayId?: string | null;
   gatewayPublicId?: string | null;
   parameters?: unknown;
+  /** Only the agent-facing assigned tools opt in. Background reads share the same gateway and token. */
+  assignedAgentCall?: true;
   timeoutMs?: number;
   approvedActionRequestId?: string | null;
   idempotencyKey?: string | null;
@@ -9908,7 +9911,7 @@ export function createToolGatewayService(
       eq(toolCatalogEntries.toolName, toolName), eq(toolCatalogEntries.status, "active"),
     )).limit(1);
     if (!entry) return null;
-    return (await executeRemoteHttpTool(session, { ...tool, catalogEntryId: entry.id }, parameters, ms, invocationId, callerHeaders, false,
+    return (await executeRemoteHttpTool(session, { ...tool, catalogEntryId: entry.id }, parameters, ms, invocationId, callerHeaders, undefined,
       { run: signals.run, caller: signals.caller })).result;
   }
 
@@ -9919,7 +9922,7 @@ export function createToolGatewayService(
     ms: number,
     invocationId: string,
     callerHeaders?: ExecuteGatewayToolInput["callerHeaders"],
-    useDefaultTimeout = false,
+    defaultTimeout?: "standard" | "assigned",
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
     taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; resumesSentCall?: boolean } = {},
   ): Promise<RemoteHttpExecutionResult> {
@@ -9936,8 +9939,8 @@ export function createToolGatewayService(
     // and connections whose stored grant/catalog predates scope reduction.
     assertGoogleChatToolArgumentsSupported(connection, entry.toolName, parameters);
     assertGmailArchiveToolArgumentsSupported(connection, entry.toolName, parameters);
-    if (useDefaultTimeout) ms = DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS;
-    if (useDefaultTimeout && isRailwayConnection(connection) && entry.toolName === `${RAILWAY_TOOL_PREFIX}run-command`) {
+    if (defaultTimeout) ms = DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS;
+    if (defaultTimeout && isRailwayConnection(connection) && entry.toolName === `${RAILWAY_TOOL_PREFIX}run-command`) {
       ms = railwayCommandBudgetMs(parameters);
     }
     const grant = await resolveConnectionGrant(session, connection);
@@ -9996,6 +9999,11 @@ export function createToolGatewayService(
     }
     const workspaceTarget = isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)
       ? googleWorkspaceToolTarget(entry.toolName) : null;
+    const railwayApi = isRailwayEndpoint(connection.config.url) && normalizeRailwayToolName(entry.toolName).startsWith(RAILWAY_TOOL_PREFIX);
+    // REST and native connectors returned above. The Google REST and Railway bridges share the timer below.
+    if (defaultTimeout === "assigned" && tool.providerType === "mcp_remote_http" && !railwayApi && workspaceTarget?.transport !== "paperclip_rest") {
+      ms = ASSIGNED_REMOTE_MCP_TIMEOUT_MS;
+    }
     // One service's call failure is not evidence that every Google endpoint is
     // unhealthy. The invocation still records/returns its error; catalog refresh
     // handles service availability, and grant checks remain authoritative.
@@ -10158,7 +10166,7 @@ export function createToolGatewayService(
         }
         return await completeRemoteMcpCall(outcome.result);
       }
-      if (isRailwayEndpoint(connection.config.url) && normalizeRailwayToolName(entry.toolName).startsWith(RAILWAY_TOOL_PREFIX)) {
+      if (railwayApi) {
         if (!isRailwayConnection(connection) || connection.config.railwayApiStatus !== "available") {
           throw new ToolGatewayHttpError(422, "Railway API access is not verified. Refresh actions or reconnect this Railway connection.", "railway_api_not_verified");
         }
@@ -10836,7 +10844,7 @@ export function createToolGatewayService(
         execution.failureKind = "invocation_timeout";
         const timeoutMessage = workspaceTarget?.write
           ? "The Google action timed out. The change may or may not have been made; check before trying again."
-          : "Remote MCP tool call timed out";
+          : remoteTimeoutMessage(ms, tool.risk === "read", callPhase, error);
         throw new ToolGatewayHttpError(504, timeoutMessage, "tool_timeout", {
           connectionId: connection.id, catalogEntryId: entry.id, execution, failureKind: "invocation_timeout",
         });
@@ -12117,7 +12125,7 @@ export function createToolGatewayService(
               executionTimeoutMs,
               args.invocationId,
               undefined,
-              args.timeoutMs === undefined,
+              args.timeoutMs === undefined ? "standard" : undefined,
             ))
           : args.tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
@@ -16291,7 +16299,10 @@ export function createToolGatewayService(
           && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
           && earlierCallNeverRan(recorded.invocation)
           && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status)))
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status),
+              // A competing retry may already have timed out again, this time after sending the write.
+              sql`${toolInvocations.errorCode} is not distinct from ${recorded.invocation.errorCode}`,
+              sql`${toolInvocations.errorMessage} is not distinct from ${recorded.invocation.errorMessage}`))
             .returning({ id: toolInvocations.id })).length > 0;
         resumesSentCall = recorded.replayed && !retryingUnsentCall;
         if (retryingGitHubPublication) {
@@ -16492,7 +16503,7 @@ export function createToolGatewayService(
                 executionTimeoutMs,
                 invocationId,
                 input.callerHeaders,
-                input.timeoutMs === undefined,
+                input.timeoutMs !== undefined ? undefined : input.assignedAgentCall ? "assigned" : "standard",
                 {
                   // Approved actions keep their run's attribution, not its lifetime.
                   run: session.runId && !input.approvedActionRequestId

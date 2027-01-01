@@ -170,7 +170,7 @@ export function createLiveAssignedMcpTools(input: {
       const { sessionToken } = await catalog.authenticate();
       let review = false;
       return executeAssignedAction(() => gateway.executeTool({
-        sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
+        sessionToken, assignedAgentCall: true, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
           // Fork: only a listed direct name uses a server-owned reference. A wrapper's ref is always the caller's.
           ...binding, ref, deliveredInstructions, refreshedInstructions: delivered, preparedDirect: wrapped ? undefined : direct,

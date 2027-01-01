@@ -856,6 +856,7 @@ export async function createAssignedMcpTools(input: {
         return executeAssignedAction(() => input.gateway.executeTool({
             gatewayPublicId: bound.gatewayPublicId,
             sessionToken: bound.bearerToken,
+            assignedAgentCall: true,
             tool: descriptor.name,
             parameters,
           }),
