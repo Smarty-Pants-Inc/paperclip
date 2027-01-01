@@ -194,11 +194,16 @@ test("a waiting message that is being edited keeps its new text over a reload", 
     const chat = await json(await request.get(f.chatPath));
     const stored = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries.map((entry: { comment: { body: string } }) => entry.comment.body);
     await expect.poll(stored, { timeout: 20_000 }).toEqual(["Book the large room, with a screen."]);
-    // Saved: the next reload opens no editor.
+    // A separate API read can see the commit before the browser gets the
+    // PATCH response. A reload during that gap intentionally keeps the edit.
+    const editing = page.getByText(/^(Editing queued message|Queued message changed)$/);
+    await expect(editing).toHaveCount(0);
+    const queueRead = page.waitForResponse(response =>
+      response.request().method() === "GET" && new URL(response.url()).pathname === `/api/issues/${chat.id}/queued-comments`);
     await page.reload();
+    expect((await queueRead).ok()).toBe(true);
     await expect(page.getByTestId("task-chat-scroller").getByText("Book the large room, with a screen.")).toBeVisible({ timeout: 30_000 });
-    await page.waitForTimeout(2_000);
-    await expect(page.getByText("Editing queued message")).toHaveCount(0);
+    await expect(editing).toHaveCount(0);
     await expect(composer(page)).toHaveText("");
   } finally { await door.close(); await f.restore(); }
 });
