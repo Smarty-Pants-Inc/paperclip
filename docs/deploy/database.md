@@ -69,11 +69,19 @@ provider's configuration before you enable it. Preparation caches statement
 metadata, not query results. Unset preserves the existing ORM behavior and the
 driver default for tagged SQL. Explicit per-query options still apply.
 Each database client and its private pools admit up to 1,000 distinct SQL
-texts for preparation. The usual limit is 8,192 characters. One slot can
-hold an application-marked SELECT up to 22,528 characters. If a prepared
-statement fails because the pooler's copy is stale after a schema change or
-was lost, Paperclip stops preparing that statement and retries it once
-unprepared. The long SELECT slot is not reused after demotion.
+texts for preparation, of up to 8,192 characters each, at their first use.
+`DATABASE_PREPARE_AFTER_USES` can keep the slots for texts that are used
+often. Some SELECTs that the application marks have slots of their own.
+
+A prepared statement can be lost, or its copy in the pooler can be stale after a
+schema change. The database driver may then prepare it again by itself. If the
+driver still reports the error, Paperclip stops preparing that statement. In
+some cases, such as a statement sent on its own through the pool, it also
+attempts to run the statement once more, unprepared. That attempt can fail too.
+In other cases, such as a later statement in a transaction, the caller gets the
+error at once. `doc/DATABASE.md` in the repository lists the cases. Paperclip
+does not give the slot of such a statement to another one, so an ordinary text
+that comes later may run unprepared until the server restarts.
 
 Related optional client tuning: `DATABASE_POOL_MAX`, `DATABASE_IDLE_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS`, `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, `DATABASE_MAX_LIFETIME_SECONDS`, `DATABASE_APPLICATION_NAME`. Driver defaults apply when unset, except that idle pooled connections close after 60 seconds (`DATABASE_IDLE_TIMEOUT_SECONDS=0` keeps them open), each address of the database host gets 2 seconds to answer a connection attempt, and the server's main pool reports `application_name=paperclip:<boot id>` (other pools use names that start with `paperclip`). See [Connection pool settings](#connection-pool-settings).
 
@@ -92,6 +100,7 @@ The server opens one postgres.js pool for its own queries (and a second one when
 | `DATABASE_DEDICATED_CONNECTION_MAX` | `24` | Dedicated lock connections in use at once per process before new callers wait. Nested callers do not wait. |
 | `DATABASE_DEDICATED_CONNECTION_WAIT_MS` | `30000` | After this wait, a queued caller gets a dedicated connection over the limit. |
 | `DATABASE_PREPARED_STATEMENTS` | Unset | `true` opts parameterized ORM queries into preparation. `false` disables preparation. Use `false` when the pooler does not support named statements. Unset preserves existing behavior. |
+| `DATABASE_PREPARE_AFTER_USES` | `1` | With `DATABASE_PREPARED_STATEMENTS=true`, prepare a statement text from this use on, counted within ten minutes. `1` prepares it at its first use. A higher number, such as `30`, keeps the slots for texts that are used often. More of these may then run on one plan for all values, which can be slower. A marked statement with a slot of its own does not wait. |
 
 The server ends its pools during shutdown (SIGINT/SIGTERM) and when startup fails after the pool was opened, so a restarting server does not leave idle backends behind. Size `max_connections` on the PostgreSQL side for at least `DATABASE_POOL_MAX` per server process plus your other clients. Each server process also opens private pools and dedicated lock connections. With the defaults, one process can open up to 90 connections: `DATABASE_POOL_MAX` (25), 11 in private pools (lease renewal, checkpoints, file storage, health probes), 2 notification listeners, and up to 52 dedicated lock connections (`application_name=paperclip-workspace-finalization-lock`). `DATABASE_DEDICATED_CONNECTION_MAX` (default 24) bounds the dedicated connections in use; the worst case is twice that value plus 4 idle. Count all of these per process when you size `max_connections`, or lower `DATABASE_DEDICATED_CONNECTION_MAX` to fit.
 
