@@ -1446,6 +1446,97 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
   });
 }
 
+// A run that only waits in the queue changes the sign too, and its event names the run, not a change to the task.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`an open Board follows a run that is queued for a task, and one that is called off (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(300_000);
+    await page.setViewportSize(viewport);
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const get = async (url: string) => json(await request.get(url));
+    const company = await post("/api/companies", { name: `Queued ${Date.now()}` });
+    const project = await post(`/api/companies/${company.id}/projects`, { name: "Spring event" });
+    const worker = await post(`/api/companies/${company.id}/agents`, {
+      name: "Busy one", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    const create = (title: string): Promise<Task> => post(`/api/companies/${company.id}/issues`, { title, status: "todo", projectId: project.id });
+    const runsOf = async (task: Task) => (await get(`/api/issues/${task.id}/live-runs`)).map((run: { status: string }) => run.status);
+    const worked = await create("Book the hall");
+    await json(await request.fetch(`/api/issues/${worked.id}`, { method: "PATCH", data: { assigneeAgentId: worker.id } }));
+    await expect.poll(() => runsOf(worked), { timeout: 60_000 }).toContain("running");
+
+    const venue = await create(VENUE);
+    const day = await create("Pick the day");
+    await json(await request.fetch(`/api/issues/${venue.id}`,
+      { method: "PATCH", data: { status: "blocked", unblockDescriptor: { owner: "board", action: VENUE } } }));
+    await post(`/api/issues/${day.id}/interactions`, QUESTION);
+    // Both are already the busy worker's, without the run that an assignment starts.
+    const sql = await database();
+    try {
+      await sql`update issues set assignee_agent_id = ${worker.id} where company_id = ${company.id} and id in (${venue.id}, ${day.id})`;
+      await sql`update issues set status = 'in_progress' where company_id = ${company.id} and id = ${day.id}`;
+    } finally {
+      await sql.end();
+    }
+    expect(await runsOf(venue)).toEqual([]);
+    expect(await runsOf(day)).toEqual([]);
+
+    // A second project's Board holds neither task: their runs must not make it read its list again.
+    const other = await post(`/api/companies/${company.id}/projects`, { name: "Autumn fair" });
+    await post(`/api/companies/${company.id}/issues`, { title: "Print the posters", status: "todo", projectId: other.id });
+    const elsewhere = await page.context().newPage();
+    // A page that has just subscribed reads its lists again for a while, which would hide a change that it never asks for.
+    let readAt = Date.now();
+    let elsewhereReads = 0;
+    for (const open of [page, elsewhere]) {
+      open.on("request", (sent) => {
+        const { pathname, searchParams } = new URL(sent.url());
+        if (sent.method() !== "GET" || !pathname.endsWith("/issues")) return;
+        readAt = Date.now();
+        if (searchParams.get("projectId") === other.id) elsewhereReads += 1;
+      });
+    }
+    await openLive(elsewhere, `/${company.issuePrefix}/projects/${other.urlKey}/issues`);
+    await elsewhere.getByRole("button", { name: "Board view" }).first().click();
+    await expect(main(elsewhere).getByText("Print the posters").first()).toBeVisible({ timeout: 60_000 });
+    const quiet = () => expect.poll(() => Date.now() - readAt, { timeout: 90_000 }).toBeGreaterThan(12_000);
+    await openLive(page, `/${company.issuePrefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "Board view" }).first().click();
+    const card = (task: Task) => sign(rowSign(main(page), task)).catch(() => "no sign");
+    const shows = async (task: Task, expected: string, message: string) => {
+      await expect.soft.poll(() => card(task), { message, timeout: 20_000 }).toBe(expected);
+    };
+    await shows(venue, `red · Person: ${VENUE}`, "before a run, the venue");
+    await shows(day, RED_ANSWER, "before a run, the day");
+    await picture(page, info, `${device}-before-the-runs`);
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    await quiet();
+    expect(elsewhereReads, "the other project's Board has read its list").toBeGreaterThan(0);
+    elsewhereReads = 0;
+    const queue = async (task: Task) => {
+      await quiet();
+      const run = await post(`/api/agents/${worker.id}/heartbeat/invoke`, { payload: { issueId: task.id } });
+      await expect.poll(() => runsOf(task), { timeout: 60_000 }).toEqual(["queued"]);
+      return run as { id: string };
+    };
+
+    const venueRun = await queue(venue);
+    expect((await get(`/api/issues/${venue.id}`)).actionRequired).toBeNull();
+    await shows(venue, BLUE, "a run is queued for the venue");
+    await queue(day);
+    await shows(day, RUNNING, "a run is queued for the day");
+    await picture(page, info, `${device}-runs-queued`);
+    await quiet();
+    await post(`/api/heartbeat-runs/${venueRun.id}/cancel`, {});
+    await shows(venue, `red · Person: ${VENUE}`, "the venue's run is called off");
+    expect(await page.evaluate(() => (window as any).__notReloaded), "the Board was not reloaded").toBe(true);
+    await picture(page, info, `${device}-run-called-off`);
+    await quiet();
+    expect(elsewhereReads, "reads of the list of a project that holds neither task").toBe(0);
+  });
+}
+
 // Where no blocked task is shown, nothing that happens to another task can change a sign.
 test("views that show no blocked task read nothing again when another task changes", async ({ browser, request, baseURL, storageState }, info) => {
   test.setTimeout(300_000);

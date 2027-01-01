@@ -2428,7 +2428,7 @@ function taskSignChange(action: string, payload: Record<string, unknown>, parent
 
 /** Signed-in approvals omit linked IDs; tree operations name only the root. */
 function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, refs: string[] | undefined,
-  source: "issue" | "approval" | "wait" | "comment" | "tree") {
+  source: "issue" | "run" | "approval" | "wait" | "comment" | "tree") {
   const changed = refs && new Set(refs);
   const matches = (task: IssueSignFields & { id?: string; issueId?: string; identifier?: string | null; status: string }) => {
     if (source === "tree" || (source === "wait" && task.status === "blocked")) return true;
@@ -2477,9 +2477,11 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
     if (root === "records" && kind === "detail") return (data as CompanyRecordDetail).linkedIssues?.some(matches);
     if (root === "user-profile") return (data as UserProfileResponse).recentIssues?.some(matches);
     if (root === "company-search" && queryKey[6] !== "preview") return search(data as CompanySearchResponse);
-    // Other changes reach the company's task reads through their own refreshes. Two cases those miss: a read that was
-    // on its way, and task summaries after a change to another task: a blocker, or a tree that the task belongs to.
-    const missed = wasReading || ((source === "wait" || source === "tree") && kind === "summaries");
+    // Other changes reach the company's task reads through their own refreshes. Three cases those miss: a read that was
+    // on its way, task summaries after a change to another task (a blocker, or a tree that the task belongs to), and a
+    // run that is queued, starts or ends. The mention pools only feed pickers and are spared a read for each run.
+    const missed = wasReading || (source === "run" && !String(kind).startsWith("mention-pool"))
+      || ((source === "wait" || source === "tree") && kind === "summaries");
     if ((source !== "approval" && !missed) || root !== "issues" || kind === "visible-row-details") return false;
     // The Mine index read also supplies its context rows under a separate, disabled key.
     if (kind === "mine-by-me" && tab === "index" && typeof queryKey.at(-1) === "string") {
@@ -3349,7 +3351,7 @@ function handleLiveEvent(
         toastEligible,
         inboxMineUrgency: options?.inboxMineUrgency,
       });
-      if (taskId) invalidateTaskSignViews(queryClient, expectedCompanyId, [taskId], "issue");
+      if (taskId) invalidateTaskSignViews(queryClient, expectedCompanyId, [taskId], "run");
       if (!liveRunsPatched) queryClient.invalidateQueries({ queryKey: queryKeys.liveRuns(expectedCompanyId) });
     }
     const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
@@ -3980,7 +3982,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       const next = liveTasks();
       const changed = [...previous, ...next].filter(id => previous.has(id) !== next.has(id));
       previous = next;
-      if (changed.length) invalidateTaskSignViews(invalidationBatcher.clientForEvent(false), liveCompanyId, changed, "issue");
+      if (changed.length) invalidateTaskSignViews(invalidationBatcher.clientForEvent(false), liveCompanyId, changed, "run");
     });
 
     return () => {
