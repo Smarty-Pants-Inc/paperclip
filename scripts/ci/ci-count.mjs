@@ -8,6 +8,7 @@
  *   intermittent  red by chance; the whole title (with its file), the error AND the failing line of the test have to match.
  *                 runs lists failing run IDs, count is its length, observedRuns lists runs that showed the file.
  *                 reviewOnly records history without excusing the failure, in particular for message delivery.
+ *                 tracking links a suspected product failure to its work item in the internal count report.
  *   byDesign      red on purpose; matched the same way, and the named twin has to be green in this run
  *   jobs          steps that are red without a test title; every error in the step has to be a named one
  *   unhandled     errors outside any test that Vitest reports on the line's own full run
@@ -79,7 +80,7 @@ export const holdsTests = (file) => /\.(?:test|spec|journey)\.[cm]?[jt]sx?$|\.rs
 const COMMON = /\b(?:to[A-Z]\w*|expect|locator|failed|AssertionError|TypeError|Error|expected|received|to|be|not|have|deeply|equal|a|length|of|but|got|Object|is|equality|Test|timed|out|in|ms|less|greater|than|null|undefined|true|false)\b|[\W_]/g;
 
 /** Does the row say more than "something was not as expected"? */
-export const telling = (row) => (row.at ?? '').replace(/\.(?:not\.)?to\w+\([^)]*\);?|\bawait\b|\s/g, '').length >= 8 || Boolean(row.error && legacyShape(row.error.split(' | diff ')[0]).replace(COMMON, '').length >= 6);
+export const telling = (row) => (row.at ?? '').replace(/^\d+: /, '').replace(/\.(?:not\.)?to\w+\([^)]*\);?|\bawait\b|\s/g, '').length >= 8 || Boolean(row.error && legacyShape(row.error.split(' | detail ')[0]).replace(COMMON, '').length >= 6);
 
 /** `dirs` maps a package name to its folder. Vitest prints the project and a path inside it, or a path below the folder it runs in. */
 const placed = (project, path, root, dirs) => (dirs[project] !== undefined ? [dirs[project], path] : [root, path]).filter(Boolean).join('/');
@@ -98,12 +99,16 @@ export function readFailures(log, dirs = {}) {
     const errors = [];
     let open = null;
     let source = '';
-    for (let next = index + 1; next < lines.length && (browser || next < index + 70); next += 1) {
+    let collecting = false;
+    let inCause = false;
+    // A rendered value can span hundreds of lines. Stop at report boundaries,
+    // not a line budget, and keep looking for nested causes after a stack.
+    for (let next = index + 1; next < lines.length; next += 1) {
       const line = lines[next];
       if (heading.test(line)) { if (errors.length || browser) break; continue; }
       // After a failure with no code frame, the job summary can repeat a
       // different test's diff. It is not part of the last error.
-      if (!browser && errors.length && /^\s*(?:⎯{3,}|##\[error\])/.test(line)) break;
+      if (!browser && /^\s*(?:⎯{3,}|##\[error\]|test at |\[check:static\] --- )/.test(line)) break;
       if (browser && /^\s+\d+ (?:failed|flaky|passed|skipped|did not run|interrupted)\b|^##\[/.test(line)) break;
       const starts = browser ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line)) : !errors.length && next < index + 30 && ERROR_LINE.test(line);
       if (starts) {
@@ -113,18 +118,37 @@ export function readFailures(log, dirs = {}) {
         // "toBeVisible() failed", then "element(s) not found": one error in two lines. Every other line starts one of its own,
         // and an error without a code frame cannot match a row with an assertion.
         if (open && /^Error: element\(s\) not found/.test(text)) open.error = `${open.error} | ${text}`.slice(0, 400);
-        else errors.push(open = { error: text, at: '' });
+        else {
+          errors.push(open = { error: text, at: '', detail: [] });
+          source = '';
+          collecting = true;
+        }
         continue;
       }
-      if (open && browser && /^    (Expected|Received)\b[^:]*:/.test(line)) {
-        open.error += ' | ' + (line.length > 300 ? fingerprint(line) : line.trim());
+      if (!open) continue;
+      if (/^\s*Caused by:/.test(line)) {
+        inCause = true;
+        collecting = true;
       }
-      if (open && !browser && !source && /^\s*(?:[-+] |Expected:|Received:)/.test(line)) {
-        open.diff = (open.diff ?? '') + '\n' + line.trim();
+      const stack = /^\s*(?:❯|at)\s+/.test(line);
+      const frame = /^\s*>?\s*(\d+)\s*\|\s*(.*)$/.exec(line);
+      if (stack || frame || /^\s*\|\s*\^/.test(line)) collecting = false;
+      if (open && /^\s*Test Files\s+\d+ failed/.test(line)) collecting = false;
+      // Preserve multiline values, not just the +/- headings. Do not include
+      // browser attachments or elapsed call-log timings in the comparison.
+      if (browser && /^\s*(?:Call [Ll]og|Error Context|attachment #)/.test(line)) collecting = false;
+      if (collecting && line.trim()) open.detail.push(line);
+      if (inCause) continue;
+      if (stack && !open.at) {
+        const site = /([^/\\\s()]+\.[cm]?[jt]sx?):(\d+):\d+\)?\s*$/.exec(line);
+        if (site) open.at = site[1] + ':' + site[2];
       }
-      // The code frame: the failing source line, with a caret below it. The hosted log mixes in lines of the other stream.
-      source = /^\s*>?\s*\d+\s*\|\s*(.*)$/.exec(line)?.[1].trim() ?? source;
-      if (open && /^\s+\|\s+\^/.test(line)) { open.at = plain(source); open = null; if (!browser) break; }
+      if (frame) source = frame[1] + ': ' + plain(frame[2]);
+      if (source && /^\s+\|\s+\^/.test(line)) {
+        open.at = source;
+        if (browser) open = null;
+        else source = '';
+      }
     }
     return errors.length ? errors : [{ error: '', at: '' }];
   };
@@ -150,8 +174,10 @@ export function readFailures(log, dirs = {}) {
       }
     }
     const file = vitest ? placed(vitest[2], vitest[3], root, dirs) : browser ? browser[2] : nodePath || '';
-    const errors = errorsAfter(index, Boolean(browser)).map(({ error, at, diff }) => ({
-      error: diff ? error + ' | diff ' + fingerprint(diff) : error, at,
+    const errors = errorsAfter(index, Boolean(browser)).map(({ error, at, detail }) => ({
+      error: detail?.some(line => !/^\s*(?:[-+] (?:Expected|Received):?|\+ actual - expected)\s*$/.test(line))
+        ? error + ' | detail ' + fingerprint(detail.join('\n')) : error,
+      at: at || (browser && /:(\d+):\d+ ›/.exec(hit[1])?.[1]) || '',
     }));
     // Node repeats a name in a short summary, without an error. Do not let that
     // summary erase a real failure; a missing error in a test report stays unknown.
@@ -228,8 +254,14 @@ export function outsideErrors(log) {
 /** The annotated error lines of a job, for jobs that fail without a test title. */
 export const jobErrors = (log) => [...new Set(strip(log).split('\n').filter((line) => /^##\[error\]/.test(line)).map((line) => line.slice(9).trim()))];
 
+// A bare assertion heading is not evidence, nor is a hash of just two labels.
+const hasEvidence = row => Boolean(row.at?.trim() || / \| detail [a-f0-9]{20}$/.test(row.error ?? ''));
+
 /** A row that can't tell faults apart would wave through a new one: refuse the whole list. */
 export function checkKnown(known) {
+  for (const row of known.standing ?? []) {
+    if (!row.title?.trim() || !row.error?.trim() || !hasEvidence(row)) throw new Error('Missing error, assertion or values: ' + row.title);
+  }
   const exceptions = [...(known.intermittent ?? []).filter(row => !row.reviewOnly), ...(known.byDesign ?? [])];
   const loose = exceptions.filter(row => !row.title || !row.error || !row.at || /length of #|to deeply equal \{[^}]*: #/.test(row.error) || !telling(row));
   if (loose.length) throw new Error(`Rows that would cover other faults too: ${loose.map((row) => `${row.title}: ${row.error ?? 'no error'}`).join('; ')}`);
@@ -240,7 +272,10 @@ export function checkKnown(known) {
  * @param {{ jobs: { name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string> }} input
  */
 export function judge({ jobs, known, ownTests = [], dirs = {} }) {
-  const standing = new Set((known.standing ?? []).map(failureKey).filter(Boolean));
+  const standing = new Set((known.standing ?? []).filter(hasEvidence).map(failureKey).filter(Boolean));
+  const review = new Set((known.standing ?? []).filter(row => row.reviewOnly).map(failureKey));
+  const tracked = new Map([...(known.standing ?? []), ...(known.intermittent ?? [])]
+    .filter(row => row.tracking).map(row => [plain(row.title), row.tracking]));
   // A recorded observation is not permission to ignore a missing message or an unread assertion.
   const chance = new Set((known.intermittent ?? []).filter(row => !row.reviewOnly && row.at).map(failureKey).filter(Boolean));
   const listed = new Set((known.standing ?? []).map(row => plain(row.title)));
@@ -264,7 +299,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
     if (job.log) for (const file of filesRun(job.log, dirs)) ran.add(file);
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
     if (job.conclusion !== 'failure') { verdict.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`); continue; }
-    if (known.summaryJobs?.includes(job.name)) continue;
+    if (known.summaryJobs?.includes(job.name) || known.summaryJobs?.includes(job.name.replace(/^suite \/ /, ''))) continue;
     if (!job.log) { verdict.unread.push(`${job.name}: no log`); continue; }
     // The watchdog of a stuck file cancels the rest of the run (scripts/ci/stalled-file-reporter.mjs).
     if (/^\[stalled-file-reporter\] stopping the run/m.test(strip(job.log))) { verdict.unread.push(`${job.name}: stopped at a stuck file`); continue; }
@@ -301,9 +336,14 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
     return didRun(file) && ![...seen.values()].some((failure) => failure.file === file && failure.title.includes(plain(title.at(-1) ?? '')));
   };
   for (const failure of seen.values()) {
+    if (tracked.has(failure.title)) failure.tracking = tracked.get(failure.title);
     if (listed.has(failure.title)) {
       const newErrors = failure.errors.filter(shown => !shown.error || !standing.has(failureKey({ title: failure.title, ...shown })));
-      if (!failure.suite && !newErrors.length) { verdict.standing += 1; continue; }
+      if (!failure.suite && !newErrors.length) {
+        if (failure.errors.some(shown => review.has(failureKey({ title: failure.title, ...shown })))) verdict.own.push(failure);
+        else verdict.standing += 1;
+        continue;
+      }
       const changed = { ...failure, error: (newErrors[0] ?? failure).error };
       verdict.changed.push(changed);
       verdict.own.push(changed);
@@ -338,7 +378,7 @@ export function describe(verdict, runId, tip) {
 }
 
 export function report(verdict, line) {
-  const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows.map((row) => (typeof row === 'string' ? `- ${row}` : `- ${row.title}\n  - \`${row.error || 'no error line found'}\` (${row.job})`)), ''] : []);
+  const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows.map((row) => (typeof row === 'string' ? `- ${row}` : `- ${row.title}${row.tracking ? ' (' + row.tracking + ')' : ''}\n  - \`${row.error || 'no error line found'}\` (${row.job})`)), ''] : []);
   return [`## ${line}`, '', `${verdict.titles} failing titles, ${verdict.standing} of them standing on the line.`, '',
     ...list('To read: the change\'s own until cleared', verdict.own), ...list('No result', verdict.unread),
     ...list('Own test files of which no log shows that they ran', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
@@ -366,6 +406,33 @@ async function jobLog(path) {
   }
 }
 
+export function learn({ jobs, known, dirs, run, base }) {
+  const learned = judge({ jobs, known: { ...known, standing: [], intermittent: [], byDesign: [], unhandled: [] }, dirs });
+  const incomplete = [...learned.unread, ...learned.notRun];
+  if (incomplete.length) throw new Error(`Not a whole run: ${incomplete.join('; ')}`);
+  // Never turn a conditional exception into a permanent one on the next refresh.
+  const conditional = new Set([...(known.byDesign ?? []), ...(known.intermittent ?? [])].map(row => plain(row.title)));
+  const tracked = new Map((known.standing ?? []).filter(row => row.reviewOnly).map(row => [row.title, row.tracking]));
+  const rows = new Map();
+  for (const failure of learned.own) {
+    if (failure.file === undefined || conditional.has(failure.title)) continue;
+    if (failure.suite || failure.errors.some(shown => !shown.error)) throw new Error('Cannot learn a suite or a missing error: ' + failure.title);
+    for (const shown of failure.errors) {
+      const row = { title: failure.title, error: errorShape(shown.error), file: failure.file, at: shown.at };
+      if (!hasEvidence(row)) throw new Error('Cannot learn a failure without a line or values: ' + row.title);
+      if (tracked.has(row.title)) Object.assign(row, { reviewOnly: true, tracking: tracked.get(row.title) });
+      rows.set(failureKey(row), row);
+    }
+  }
+  const standing = [...rows.values()].sort((one, two) => one.title < two.title ? -1 : one.title > two.title ? 1 : 0);
+
+  const unhandled = [...new Set(learned.own.filter(row => row.title.startsWith('outside any test')).map(row => legacyShape(row.error)))];
+  return {
+    list: checkKnown({ ...known, line: base || known.line, run: Number(run), standing, unhandled }),
+    unnamed: learned.own.filter(row => row.title.startsWith('job ')),
+  };
+}
+
 async function main() {
   const { values } = parseArgs({ options: { run: { type: 'string' }, repo: { type: 'string', default: process.env.GITHUB_REPOSITORY },
     pr: { type: 'string' }, base: { type: 'string', default: '' }, line: { type: 'string', default: 'fix-line' }, out: { type: 'string' }, post: { type: 'string' }, learn: { type: 'string' },
@@ -388,24 +455,9 @@ async function main() {
     }));
   }
   if (values.learn) {
-    const learned = judge({ jobs: listed, known: { ...known, standing: [], intermittent: [], byDesign: [], unhandled: [] }, dirs });
-    const incomplete = [...learned.unread, ...learned.notRun];
-    if (incomplete.length) throw new Error(`Not a whole run: ${incomplete.join('; ')}`);
-    // Never turn a conditional exception into a permanent one on the next refresh.
-    const conditional = new Set([...(known.byDesign ?? []), ...(known.intermittent ?? [])].map(row => plain(row.title)));
-    const rows = new Map();
-    for (const failure of learned.own) {
-      if (failure.file === undefined || conditional.has(failure.title)) continue;
-      if (failure.suite || failure.errors.some(shown => !shown.error)) throw new Error('Cannot learn a suite or a missing error: ' + failure.title);
-      for (const shown of failure.errors) {
-        const row = { title: failure.title, error: errorShape(shown.error), file: failure.file, at: shown.at };
-        rows.set(failureKey(row), row);
-      }
-    }
-    const standing = [...rows.values()].sort((one, two) => one.title < two.title ? -1 : one.title > two.title ? 1 : 0);
-    writeFileSync(values.learn, `${JSON.stringify({ ...known, line: values.base || known.line, run: Number(run), standing,
-      unhandled: [...new Set(learned.own.filter((entry) => entry.title.startsWith('outside any test')).map((entry) => legacyShape(entry.error)))] }, null, 1)}\n`);
-    console.log(`${standing.length} standing errors; jobs without a title: ${learned.own.filter((entry) => entry.title.startsWith('job ')).map((entry) => `${entry.job}: ${entry.error}`).join(' | ') || 'none'}`);
+    const { list, unnamed } = learn({ jobs: listed, known, dirs, run, base: values.base });
+    writeFileSync(values.learn, JSON.stringify(list, null, 1) + '\n');
+    console.log(`${list.standing.length} standing errors; jobs without a title: ${unnamed.map(row => row.job + ': ' + row.error).join(' | ') || 'none'}`);
     return;
   }
   const verdict = judge({ jobs: listed, known, ownTests, dirs });

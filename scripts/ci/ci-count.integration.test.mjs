@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { checkKnown, readFailures } from './ci-count.mjs';
 
 const count = fileURLToPath(new URL('./ci-count.mjs', import.meta.url));
 const job = 'fork journeys (own server)';
@@ -17,17 +18,21 @@ const title = '[chromium] › tests/e2e/pinned-navigation.journey.ts › a pin s
 const red = `  1) ${title}
 
     Error: pin not visible
+    > 18 | expect(pin).toBeVisible();
+         | ^
 
   1 failed
 ##[error]${configs[0]} failed: exit 1
 ` + ended(configs[0], 1);
 
 // Only GitHub stands in. The count reads a real checkout, fetches the jobs and their logs, and writes its verdict.
-function run(jobs, env = {}) {
+function run(jobs, env = {}, baseline = red) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-count-'));
   const out = join(dir, 'result.json');
   const known = join(dir, 'known.json');
-  writeFileSync(known, JSON.stringify({ standing: [{ title, error: 'Error: pin not visible' }] }));
+  const standing = readFailures(baseline).flatMap(failure =>
+    failure.errors.map(shown => ({ title: failure.title, file: failure.file, ...shown })));
+  writeFileSync(known, JSON.stringify({ standing }));
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const jobs = JSON.parse(process.env.JOBS);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
@@ -43,6 +48,64 @@ else throw new Error(path);
   assert.ok(stdout.includes(result.line));
   return result;
 }
+
+// Keep the three failing report formats that previously allowed a different
+// failure through. Exercise the whole counter, including the final job state.
+function compare(baseline, ...plants) {
+  const countRun = log => run([{ name: 'reported tests', conclusion: 'failure', log }], { FULL_CI: 'false' }, baseline);
+  assert.equal(countRun(baseline).standing, 1);
+  for (const log of plants) {
+    const result = countRun(log);
+    assert.equal(result.state, 'failure');
+    assert.equal(result.standing, 0);
+    assert.equal(result.own.length, 1);
+    assert.equal(result.changed.length, 1);
+  }
+}
+
+test('a Node assertion compares the actual value and its location independently', () => {
+  const log = `test at scripts/probe-antigravity-metadata.test.mjs:116:1
+✖ probe environment has only explicit sterile settings and cannot inherit credentials (1.2ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  'true' !== '1'
+
+      at TestContext.<anonymous> (file:///checkout/scripts/probe-antigravity-metadata.test.mjs:121:10)
+`;
+  compare(log, log.replace("'true'", "'0'"), log.replace(':121:', ':120:'));
+  assert.throws(() => checkKnown({ standing: [{ title, error: 'AssertionError: Expected values to be strictly equal:' }] }), /Missing/);
+});
+
+test('identical HTTP policy assertions at different sites are distinct', () => {
+  const log = ` FAIL  src/__tests__/http-log-policy.test.ts > shouldSilenceHttpSuccessLog > silences successful polling endpoints
+AssertionError: expected false to be true // Object.is equality
+- Expected
++ Received
+- true
++ false
+ ❯ src/__tests__/http-log-policy.test.ts:163:7
+    163|     ).toBe(true);
+       |       ^
+`;
+  compare(log, log.replaceAll('163', '149'), log + 'Caused by: Error: another fault');
+});
+
+test('a changed queued message inside a multiline received value stays red', () => {
+  const log = ` FAIL  src/components/TaskChatThread.test.tsx > TaskChatThread Paperclip Runner queue > keeps a chat follow-up in the conversation while its previous turn finishes
+AssertionError: expected <div …(2)>…(2)</div> to be null
+- Expected:
+null
++ Received:
+<div>
+  ${'  <br/>\\n'.repeat(80)}
+  <span>waiting message</span>
+</div>
+ ❯ src/components/TaskChatThread.test.tsx:6599:71
+    6599|     expect(pane?.closest('section')).toBeNull();
+        |     ^
+`;
+  compare(log, log.replace('waiting message', '(message lost)'));
+});
 
 test('a skipped own-server job is not a result', () => {
   assert.equal(run([{ name: job, conclusion: 'skipped' }]).state, 'pending');
