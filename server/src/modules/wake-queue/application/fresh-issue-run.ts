@@ -84,6 +84,8 @@ type FreshIssueRunInput = {
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
   queuedCommentRequestId?: string;
+  /** Fork: the saved answer that keeps its own wake. No message that comes with it is left out as delivered: that rule is for a resumed message. */
+  keptAnswerId?: string;
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
@@ -192,7 +194,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // Chat keeps separate batches, but an exact resumed receipt must be consumed with its successor.
     const canCoalesceComments = !durableChatReceiptId && !issue.isConversation && input.allowRunCoalescing !== false;
     const isPromotedDurableChat = Boolean(durableChatReceiptId && durableChatReceiptId === executionWaitRequestId);
-    const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.boardRetryReceiptId ?? null;
+    const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.keptAnswerId ?? input.boardRetryReceiptId ?? null;
     if (isPromotedDurableChat && rawRequiredReceiptId && rawRequiredReceiptId !== durableChatReceiptId) {
       throw new Error("wake-queue: promoted durable chat wake cannot require a separate resumed receipt");
     }
@@ -283,6 +285,8 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
     if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    // Fork: what a kept answer names comes before what comes with it. Its card's message is the oldest, and the last one is the turn's latest.
+    if (input.keptAnswerId) adoptedCommentIds.unshift(...queuedCommentIdsFromRunContext(contextSnapshot));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
     // receipts in their dispatch slots, including a person's reordered chat queue.

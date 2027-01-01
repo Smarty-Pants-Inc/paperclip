@@ -8,7 +8,7 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
-import { personMessageWakeRequestSql } from "./person-own-wake.js";
+import { personAnswerKeySql, personMessageWakeRequestSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
@@ -213,10 +213,10 @@ const personCommentSql = (waiting: SQL) => and(waiting,
   sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
   sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
   sql`jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object'`,
-  // A person's answer to the agent's own question is kept as a message is. Its wake can name no comment: it stays bound to the message its card took
-  // up without presenting it again (question-response-delivery.ts).
+  // A person's answer to the agent's own card is kept as a message is. Its wake can name no comment: a question's stays bound to the message its card
+  // took up without presenting it again (question-response-delivery.ts), and a yes or no has only its card.
   sql`(coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null
-    or coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%')`,
+    or ${personAnswerKeySql})`,
 )!;
 const personSavedCommentSql = personCommentSql(and(eq(agentWakeupRequests.status, "deferred_issue_execution"), personWaitingWakeSql)!);
 /** The same comment while it is still queued, or already saved. */
@@ -266,14 +266,15 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
     // A Stop-held answer keeps its own hold: the lifted pause never sends it, only its person's Send or Continue.
     notStopHeldAnswer,
     agentsOwnTaskSql);
-  // A person's answer to the agent's own question whose own run, queued and never started, this pause's stop cancelled: nothing of it reached
+  // A person's answer to the agent's own card whose own run, queued and never started, this pause's stop cancelled: nothing of it reached
   // the agent, so its wake waits again, as a person's message still queued at the pause does. Cancelled after this pause began, on a task the
-  // agent is assigned, and its run never started. The Pause route stops the same runs beside this pass, and a run's stop commits before its
-  // wake's: a wake still queued on its cancelled run is saved here too (the late half of that stop then leaves it: answerLeftItsRun, person-own-wake.ts).
+  // agent is assigned, its run never started, and no person stopped it. The Pause route stops the same runs beside this pass, and a run's stop commits before
+  // its wake's: a wake still queued on its cancelled run is saved here too (the late half of that stop then leaves it: answerLeftItsRun, person-own-wake.ts).
   const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), inArray(agentWakeupRequests.status, ["queued", "cancelled"]),
-    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%'`, eq(agentWakeupRequests.requestedByActorType, "user"),
+    personAnswerKeySql, eq(agentWakeupRequests.requestedByActorType, "user"),
     sql`exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${agentWakeupRequests.companyId} and stopped.id = ${agentWakeupRequests.runId}
       and stopped.status = 'cancelled' and stopped.started_at is null
+      and stopped.result_json->>'cancelledByUserId' is null
       and exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.pausedAt} is not null
         and coalesce(${agentWakeupRequests.finishedAt}, stopped.finished_at) >= ${agents.pausedAt}))`,
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}

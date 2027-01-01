@@ -4,6 +4,7 @@ import { messageWaitForPersonDecision, PERSON_BLOCK_WAIT } from "../native-runti
 import { stoppedTurnNeverEnded } from "../native-runtime/ended-turn-unsaved.fork.js";
 import { conversationOwedInputs, handedInputsAtDailyCap, unansweredHandedInputs } from "../conversation-owed-input.js";
 import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
+import { isPersonAnswerKey, isPersonDecisionKey } from "../person-own-wake.js";
 import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { pendingSteeredWakeReleases, steeredReleaseHoldsChat } from "../pending-steered-wake-release.js";
@@ -6117,11 +6118,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // temporary hold is saved as a deferred intent that names the refusal and
     // the hold-release event that promotes it, never written as a terminal
     // skip. Promotion runs normal admission again, once.
-    // A person's answer to the agent's own question is saved as their message is. Its wake can name no message of its own: it stays
-    // bound to the message its card took up without presenting it again (question-response-delivery.ts).
-    const isPersonAnswer = () => (opts.idempotencyKey ?? "").startsWith("question-response:");
+    // A person's answer to the agent's own card is saved as their message is. Its wake can name no message of its own: a question's stays
+    // bound to the message its card took up without presenting it again (question-response-delivery.ts), and a yes or no has only its card.
+    const isQuestionAnswer = () => (opts.idempotencyKey ?? "").startsWith("question-response:");
     const isNewUserMessage = () => !executionWaitRequestId && !durableRequest && !!issueId && isUuidLike(issueId) &&
-      opts.requestedByActorType === "user" && (!!wakeCommentId || isPersonAnswer());
+      opts.requestedByActorType === "user" && (!!wakeCommentId || isPersonAnswerKey(opts.idempotencyKey));
     // The early holds use the release drain behind the task's latest run.
     const canSaveDeferredMessage = async () => {
       if (!isNewUserMessage()) return false;
@@ -6668,7 +6669,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Fork: an answer to a card that waited for the server's own start after a crash. Ordinary admission decides, as for one given now.
             if (pending && !savedPerson && opts.queuedCommentRequestId === pending.id && !wakeCommentId && pending.requestedByActorId === opts.requestedByActorId
               && await answerCameBack(tx as unknown as Db, issueId, pending)) cameBackAnswerId = pending.id;
-            else if (pending && opts.queuedCommentRequestId === pending.id && !wakeCommentId && isPersonAnswer()) {
+            else if (pending && opts.queuedCommentRequestId === pending.id && !wakeCommentId && isQuestionAnswer()) {
               const answer = await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload);
               if (pending.runId || pending.reason !== "issue_commented" || pending.requestedByActorType !== "user" || !pending.requestedByActorId ||
                 pending.requestedByActorId !== opts.requestedByActorId || pending.idempotencyKey !== opts.idempotencyKey ||
@@ -6705,6 +6706,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (selected && (selected !== pending.id || durableRequest?.id !== selected || !durableRequest.resumeDeferred)) {
               return { kind: "deferred" as const };
             }
+            // Fork: a yes or no keeps its own wake too, so that another pause before its run begins finds it.
+            if (!savedPerson && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !wakeCommentId && isPersonDecisionKey(pending.idempotencyKey)) pausedAnswerId = pending.id;
             // Fork: a click on Interrupt is a newer request.
             if (!opts.queuedCommentInterruptId && await laterStatusHoldsReviewRequests(tx as unknown as Db, { companyId: agent.companyId, issueId }))
               return { kind: "deferred" as const };
@@ -9125,7 +9128,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
-            queuedCommentRequestId: opts.queuedCommentRequestId ?? pausedAnswerId,
+            queuedCommentRequestId: opts.queuedCommentRequestId,
+            keptAnswerId: pausedAnswerId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
             heldInputAuthorId,
