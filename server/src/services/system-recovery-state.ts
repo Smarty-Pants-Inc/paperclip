@@ -221,7 +221,7 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
   if (gitStateSaveRest(state)) return `${gitStateSaveRestCauseText(state)} ${CONTINUE_FROM_SAVED_STATE_TEXT}`;
   const lostFiles = unrecoverableSavedFilesFailure(state);
   if (lostFiles)
-    return `Paperclip cannot recover the unsaved files from the previous run: ${unrecoverableSavedFilesReason(lostFiles)}. `
+    return actionMayHaveHappenedText(evidence) ?? `Paperclip cannot recover the unsaved files from the previous run: ${unrecoverableSavedFilesReason(lostFiles)}. `
       + "Retry continues the task in a new workspace from its recorded work, without those files. The agent will not repeat its completed actions.";
   if (isDeterministicRecoveryRefusal(state)) {
     const code = state.failure!.code;
@@ -237,6 +237,17 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
 }
 
 export const UNVERIFIABLE_SOURCE_CODES = ["allocation_ownership_ambiguous", "source_binding_invalid", "source_unavailable", "historical_source_missing"] as const;
+// Fork: where the server did not go on at once because an outside action has no known outcome, and it goes on by itself.
+// Nothing can be pressed then, so the person reads what happened and asks nothing of anyone but to look.
+function actionMayHaveHappenedText(evidence: Record<string, unknown> | null | undefined): string | null {
+  const read = (key: string) => (evidence?.[key] ?? {}) as { reason?: unknown; kind?: unknown };
+  if (evidence?.executionReconciliation !== undefined || read("retainedSourceFallbackCheck").reason !== "external_action_uncertain"
+    || read("freshContinuationCheck").kind !== "exact_recovery_pending") return null;
+  return "Your agent was cut off, and its latest files couldn't be saved. An action it had started, for example sending an email, "
+    + "may or may not have gone through. Please check it yourself. Your message is saved. Paperclip continues by itself, usually "
+    + "within 15 minutes.";
+}
+
 export const PERMANENT_SOURCE_RETRY_CLASSES = ["service_required", "use_alternative_strategy"] as const;
 const UNRECOVERABLE_SOURCE_CODES = ["allocation_ownership_ambiguous", "source_unavailable", "historical_source_missing"] as const;
 
