@@ -82,7 +82,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { OVERTAKEN_BY_PERSON, confirmationOfOlderPlan, confirmationWrittenAfter, hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { OVERTAKEN_BY_PERSON, confirmationOfOlderPlan, confirmationWrittenAfter, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
 import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
 import { heardBlockedQuestion, scopeWaitingAnswer, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
@@ -963,8 +963,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async leaveOvertakenConfirmation({ companyId, issueId, wakeId, agentId, interactionId, now }) {
       if (!await this.cancelDeferredWake({ companyId, wakeId, agentId, reason: OVERTAKEN_BY_PERSON, now })) return;
-      await issuesSvc.addComment(issueId, "Your yes wasn't carried out: you wrote after it, and the task was then completed. Write here if it should still be done.", {},
-        { authorType: "system", clientRequestId: `confirmation-overtaken:${interactionId}` }, tx);
+      await tellConfirmationEnded(tx, { companyId, issueId, interactionId,
+        line: "Your yes wasn't carried out: you wrote after it, and the task was then completed. Write here if it should still be done." });
     },
 
     async reopenIssue({ companyId, issueId, status = "todo", confirmationId }) {

@@ -202,8 +202,12 @@ export const confirmationIsOld = sql<boolean>`(issue_thread_interactions.resolve
 
 const fromPerson = sql`said.author_user_id IS NOT NULL AND coalesce(said.author_type, 'user') = 'user' AND said.author_agent_id IS NULL
   AND said.derived_author_agent_id IS NULL AND said.created_by_run_id IS NULL AND said.deleted_at IS NULL`;
-const lastStopAt = (companyId: string, issueId: string) => sql`(SELECT max(stopped.finished_at) FROM heartbeat_runs stopped WHERE stopped.company_id = ${companyId}
-  AND stopped.context_snapshot->>'issueId' = ${issueId} AND (stopped.result_json->'personStop' IS NOT NULL OR stopped.result_json->>'cancelledByActorType' IN ('user', 'board')))`;
+/** The press counts, not the end of the stopped turn: a yes can come in between. "Send now" ends a turn as well, but it's no Stop. */
+const lastStopAt = (companyId: string, issueId: string) => sql`(SELECT max(coalesce((stopped.result_json#>>'{personStop,lastPressedAt}')::timestamptz,
+    (stopped.result_json#>>'{personStop,requestedAt}')::timestamptz, (stopped.result_json#>>'{cancellation,recordedAt}')::timestamptz, stopped.finished_at))
+  FROM heartbeat_runs stopped WHERE stopped.company_id = ${companyId} AND stopped.context_snapshot->>'issueId' = ${issueId}
+    AND (stopped.result_json->'personStop' IS NOT NULL OR stopped.result_json->>'cancelledByActorType' IN ('user', 'board'))
+    AND stopped.result_json#>>'{cancellation,source}' IS DISTINCT FROM 'queued_message')`;
 /** When a person last wrote on the task, stopped a turn of it or closed it. */
 const lastWordAt = (companyId: string, issueId: string) => sql`greatest(
   (SELECT max(said.created_at) FROM issue_comments said WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND ${fromPerson}),
@@ -242,8 +246,8 @@ export type ConfirmationTurns = {
  * - with a message that its person wrote after it, whether its own start fell or still waits: that message can change or end the work, and has to be
  *   read together with the yes, before any turn of the yes's own;
  * - with the server's own repeat of the start that fell, while nobody has said anything since.
- * Nothing else sets it off: no other person's message, no agent's, and no other automatic turn. `personId` is whom the run works for (null: it
- * carries out none): the one who accepted, or the one the card's own turn works for.
+ * Nothing else sets it off: no other person's message, no agent's, and no other automatic turn. After seven days nothing takes it along. `personId`
+ * is whom the run works for (null: it carries out none).
  */
 export async function confirmationTurns(db: Db, input: { companyId: string; issueId: string; runId: string; personId: string | null;
   mode: string; commentIds?: readonly string[]; repeatsRunId?: string | null; ownIds: readonly string[] }): Promise<ConfirmationTurns> {
@@ -265,20 +269,18 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
         AND run.id::text = coalesce(tried.retry_of_run_id::text, tried.context_snapshot#>>'{nativeStatusRetry,sourceRunId}'))
     SELECT 1 FROM tried WHERE ${namesCard(sql`tried`)}) AND NOT ${confirmationOvertaken(companyId, issueId, runId)}` : sql<boolean>`false`;
   const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, repeated, past: confirmationHadItsTurn(companyId, issueId),
-    gone: sql<boolean>`(${confirmationOfOlderPlan} OR ${confirmationIsOld} AND NOT ${live})`,
+    gone: sql<boolean>`(${confirmationOfOlderPlan} OR ${confirmationIsOld} AND NOT ${live})`, old: confirmationIsOld,
     fell: confirmationStartFell(companyId, issueId, false), heard: confirmationStartFell(companyId, issueId, true), askedIn: confirmationAskedIn, worksFor: confirmationWorksFor,
   }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
     wakeBearingConfirmation)).orderBy(issueThreadInteractions.resolvedAt, issueThreadInteractions.id);
   const carried: Date[] = [];
-  // A newer yes of the same person is that person's word, too: its turn takes an older one along whose start fell.
-  const newer = cards.filter(({ card }) => input.ownIds.includes(card.id));
   for (const { card, ...row } of cards) {
     const take = (list: "own" | "bring") => { turns[list].push(card.id); if (card.resolvedAt) carried.push(card.resolvedAt); };
     if (input.ownIds.includes(card.id)) take("own");
     else if (row.past || row.gone || row.heard && !row.fell) turns.past.push(card.id);
     else if (!row.live && !row.fell) continue;
-    else if (personId && [card.resolvedByUserId, row.worksFor].includes(personId) && (row.word && !row.running
-      || !row.live && (row.repeated || newer.some(({ card: own }) => own.resolvedByUserId === card.resolvedByUserId && own.resolvedAt! > card.resolvedAt!)))
+    else if (!row.old && (row.word && card.resolvedByUserId === personId && !row.running
+      || !row.live && row.repeated && [card.resolvedByUserId, row.worksFor].includes(personId))
       && confirmationIsReadable(card) && modeCarries(input.mode, row.askedIn, card)) take("bring");
     else turns[row.live ? "later" : "held"].push(card.id);
   }
@@ -294,8 +296,8 @@ export function confirmationIsReadable(card: Pick<InteractionRow, "kind" | "resu
   return result.success && result.data.outcome === "accepted";
 }
 
-/** Why the yes's own start may not go any more, if so. Asked at each of its starts, also a repeated one, but not for one that a person orders by
- * Retry. */
+/** Why the yes's own start may not go any more, if so, and what the task tells the person. Asked at each of its starts, also a repeated one, but not
+ * for one that a person orders by Retry. */
 export async function confirmationStartEnded(db: Pick<Db, "select">, run: { id: string; companyId: string }, context: Record<string, unknown>) {
   const { issueId, interactionId } = context;
   if (typeof issueId !== "string" || typeof interactionId !== "string" || context.interactionStatus !== "accepted"
@@ -303,9 +305,21 @@ export async function confirmationStartEnded(db: Pick<Db, "select">, run: { id: 
   const [card] = await db.select({ older: confirmationOfOlderPlan, past: confirmationHadItsTurn(run.companyId, issueId, run.id),
     stopped: sql<boolean>`coalesce(${lastStopAt(run.companyId, issueId)} > issue_thread_interactions.resolved_at, false)` }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, interactionId), wakeBearingConfirmation));
-  return card?.older ? "Cancelled because the Plan has a newer revision than the one that was approved; the new one needs a new approval"
-    : card?.past ? "Cancelled because the approved work has had its turn, or a person has called it off"
-    : card?.stopped ? "Cancelled because a person pressed Stop after this approval; it waits for a new message" : null;
+  return card?.older ? { reason: "Cancelled because the Plan has a newer revision than the one that was approved; the new one needs a new approval",
+      line: "Your yes wasn't carried out: the Plan has changed since. The new version needs a new yes." }
+    : card?.past ? { reason: "Cancelled because the approved work has had its turn, or a person has called it off", line: null }
+    : card?.stopped ? { reason: "Cancelled because a person pressed Stop after this approval; it waits for a new message",
+      line: "Your yes wasn't carried out: somebody pressed Stop after it. Write here if it should still be done." } : null;
+}
+
+/** One line on the task for a yes whose own start ended without a turn, so that it doesn't vanish without a word. */
+export async function tellConfirmationEnded(tx: Db, input: { companyId: string; issueId: string; interactionId: string; line: string }) {
+  const clientRequestId = `confirmation-ended:${input.interactionId}`;
+  const [told] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+    eq(issueComments.issueId, input.issueId), eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+  if (told) return;
+  const { issueService } = await import("./issues.js");
+  await issueService(tx).addComment(input.issueId, input.line, {}, { authorType: "system", clientRequestId }, tx);
 }
 
 // Table-qualified on purpose: Drizzle select-list columns would otherwise

@@ -2,7 +2,7 @@ import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
-import { confirmationStartEnded } from "../../../services/queued-interaction-response.js";
+import { confirmationStartEnded, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
@@ -1473,6 +1473,8 @@ export function createPostgresRunDispatchAdapter(
         || decision.errorCode === "confirmation_start_ended") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }
+      if (decision.errorCode === "confirmation_start_ended" && typeof decision.details.line === "string")
+        await tellConfirmationEnded(tx, { companyId: row.companyId, issueId, interactionId: String(decision.details.interactionId), line: decision.details.line });
 
       await appendHeartbeatRunEvent(tx as unknown as Db, {
         companyId: row.companyId,
@@ -1565,8 +1567,8 @@ export function createPostgresRunDispatchAdapter(
     } };
     const decision = decideQueuedRunStaleness(facts, now);
     const ended = decision.stale ? null : await confirmationStartEnded(tx, run, contextSnapshot);
-    return { issueId, facts, executionBlocker: null, decision: ended ? { stale: true as const, errorCode: "confirmation_start_ended" as const, reason: ended,
-      details: { issueId, interactionId: contextSnapshot.interactionId } } : decision };
+    return { issueId, facts, executionBlocker: null, decision: ended ? { stale: true as const, errorCode: "confirmation_start_ended" as const, reason: ended.reason,
+      details: { issueId, interactionId: contextSnapshot.interactionId, line: ended.line } } : decision };
   }
 
   // Fork: capStart has seen that the stopped run still cleans up. Its answer stands for the read of deferRetryForCleanupInTx.
