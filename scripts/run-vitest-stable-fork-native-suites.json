@@ -232,5 +232,7 @@
   "server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts",
   "server/src/services/native-runtime/run-ended-without-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/only-an-answer-refuses.fork.integration.test.ts",
-  "server/src/services/native-runtime/planned-continuation-cancelled.fork.integration.test.ts"
+  "server/src/services/native-runtime/planned-continuation-cancelled.fork.integration.test.ts",
+  "server/src/__tests__/native-startup-stop-release.fork.integration.test.ts",
+  "server/src/services/native-runtime/refused-turn-lets-go.fork.integration.test.ts"
 ]
