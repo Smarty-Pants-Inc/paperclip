@@ -6225,7 +6225,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await worksOnTheirAccess(tx as unknown as Db, issueId, pending)) {
                 await notifyStrandedAgentStatus(tx, { companyId: agent.companyId, agentId });
                 await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: NOT_ON_THEIR_ACCESS })
-                  .where(and(eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer));
+                  .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer));
                 return { kind: "skipped" as const };
               }
               operatorResponsibleUserId = pending.requestedByActorId;

@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -344,21 +344,29 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await s.page({ assigneeAgentId: s.colleague });
       await settled(s);
       const maras = await s.say("Please check the sum.");
-      await expect.poll(async () => { await s.work(); return (await s.access()).filter(turn => turn.includes(maras)); }, { timeout: 30_000, interval: 200 }).toEqual([[MARA, maras]]);
+      // These programs answer nothing, so the server may have begun or booked a follow-up of its own, and her message goes along with it.
+      const hearsMara = async () => (await s.runs()).filter(run => run.status === "succeeded" && ((run.contextSnapshot?.wakeCommentIds ?? []) as string[]).includes(maras)).map(run => [run.agentId, run.responsibleUserId]);
+      await expect.poll(async () => { await s.beat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000)); await s.work(); return hearsMara(); }, { timeout: 30_000, interval: 200 }).toEqual([[s.colleague, MARA]]);
       await settled(s);
       const given = (await s.runs()).filter(run => run.agentId === s.colleague).map(run => JSON.stringify(run.contextSnapshot?.executionContinuation ?? {}));
       expect([given.some(text => text.includes(maras)), given.some(text => text.includes(hers) || text.includes(card))]).toEqual([true, false]);
     }, 90_000);
 
-    it("a turn on her own access has her earlier words, once she is a member again, and the next holder doesn't hear them again", async () => {
-      const s = await scene(), hers = await s.write("Please add May.", CLEO);
+    it("a turn on her own access is given them, once she is a member again, and a turn for Mara isn't", async () => {
+      const s = await scene(), card = await answers(s, "ask_user_questions", CLEO), hers = await s.say("And June.", CLEO);
+      await expect.poll(async () => JSON.stringify(await s.wakes()).includes(hers), { timeout: 15_000 }).toBe(true);
       await member(s, "removed");
       await s.page({ assigneeAgentId: s.colleague });
       await settled(s);
       await member(s, "active");
-      const more = await s.say("How far are you?", CLEO);
-      await expect.poll(async () => { await s.work(); return (await s.told()).filter(([person]) => person === CLEO); }, { timeout: 30_000, interval: 200 }).toEqual([[CLEO, hers, more]]);
-      await settled(s);
+      const given = async (person: string) => {
+        const [run] = await s.db.insert(heartbeatRuns).values({ companyId: s.company, agentId: s.colleague, issueId: s.task, status: "succeeded", invocationSource: "on_demand",
+          responsibleUserId: person, startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: s.task } }).returning();
+        const history = await buildExecutionContinuation({ db: s.db, companyId: s.company, issueId: s.task, agentId: s.colleague, runId: run!.id,
+          context: { issueId: s.task }, summary: null, exposeLowTrustRaw: false });
+        return [history.messages.some(message => message.id === hers), (history.humanResponses ?? []).some(answer => answer.id === card)];
+      };
+      expect({ cleo: await given(CLEO), mara: await given(MARA) }).toEqual({ cleo: [true, true], mara: [false, false] });
     }, 90_000);
 
     it("a turn for Mara about a card that came from those words is given its history, without them", async () => {
@@ -556,6 +564,30 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await settled(s);
     expect((await s.runs()).filter(run => run.startedAt && run.contextSnapshot?.annotationCommentId === question.annotationCommentId).map(run => [run.agentId, run.responsibleUserId])).toEqual([[s.colleague, CLEO]]);
   }, 90_000);
+
+  it("the start that the hand-over asks for takes in what waits for the new holder anyway, but neither words that came along nor input that only goes with another turn", async () => {
+    const s = await scene(), hers = await s.write("Please add May.", CLEO);
+    await issueService(s.db).update(s.task, { assigneeAgentId: s.second, actorUserId: BEN });
+    const [bens, passive] = await s.db.insert(issueComments).values(["Hurry, please.", "For later."].map(body => ({ companyId: s.company, issueId: s.task, authorType: "user" as const, authorUserId: BEN, body }))).returning();
+    await s.db.insert(agentWakeupRequests).values([[bens!.id, {}], [passive!.id, { preDispatchInputOnly: true }]].map(([id, more]) => ({ companyId: s.company, agentId: s.second,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: BEN,
+      payload: { issueId: s.task, mutation: "comment", commentId: id, ...(more as object), _paperclipWakeContext: { issueId: s.task, wakeReason: "issue_commented", wakeCommentIds: [id] } } })));
+    await s.beat.wakeup(s.second, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: s.task, mutation: "update" },
+      requestedByActorType: "user", requestedByActorId: BEN, contextSnapshot: { issueId: s.task, source: "issue.update" } });
+    expect((await s.runs()).filter(run => run.agentId === s.second).map(run => run.contextSnapshot?.wakeCommentIds)).toEqual([[bens!.id]]);
+    expect((await s.wakes()).filter(wake => wake.agentId === s.second && wake.status === "deferred_issue_execution").map(wake => wake.payload?.commentId).sort()).toEqual([hers, passive!.id].sort());
+  }, 60_000);
+
+  it("a start that ends because the task is handed on says so in its run's own record, once", async () => {
+    const s = await scene();
+    await s.write("Please add May.", CLEO);
+    const [start] = await s.runs();
+    await issueService(s.db).update(s.task, { assigneeAgentId: s.colleague, actorUserId: BEN });
+    expect((await s.runs()).find(run => run.id === start!.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    const events = await s.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, start!.id));
+    expect(events.filter(event => event.eventType === "lifecycle" && event.message?.includes("handed on")))
+      .toMatchObject([{ agentId: s.clerk, payload: { issueId: s.task, previousAssigneeAgentId: s.clerk, currentAssigneeAgentId: s.colleague } }]);
+  }, 60_000);
 
   it("a message that Mara took back isn't handed on", async () => {
     const s = await scene(), hers = await s.write("Please add May.");

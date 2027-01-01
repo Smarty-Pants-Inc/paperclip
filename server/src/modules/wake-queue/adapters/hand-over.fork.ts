@@ -11,6 +11,7 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
+import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { deliveredQueuedCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -39,14 +40,14 @@ export async function wordsWaitBehindTheStart(tx: Db, input: { companyId: string
     eq(wakes.status, "deferred_issue_execution"), notStopHeldAnswer, wakeOfNoUnknownAnswer,
     sql`${wakes.payload}->>'issueId' = ${input.issueId}`, sql`${wakes.payload}->>${HANDED_ON_FOR}::text is not null`))
     .orderBy(asc(wakes.requestedAt), asc(wakes.id));
-  for (const { id } of waiting) await tx.update(wakes).set({ requestedAt: sql`clock_timestamp()` }).where(eq(wakes.id, id));
+  for (const { id } of waiting) await tx.update(wakes).set({ requestedAt: sql`clock_timestamp()` }).where(and(eq(wakes.companyId, input.companyId), eq(wakes.id, id)));
 }
 
 /** Whether this person is still a member and has every key of their own that the agent or the task's project needs. */
 export async function worksOnTheirAccess(tx: Db, issueId: string, wake: Pick<typeof wakes.$inferSelect, "companyId" | "agentId" | "requestedByActorId">) {
   const { companyId, agentId } = wake, responsibleUserId = wake.requestedByActorId ?? "";
   const [task] = await tx.select({ adapterType: agents.adapterType, config: agents.adapterConfig, projectId: projects.id, projectEnv: projects.env }).from(issues)
-    .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, agentId))).leftJoin(projects, eq(projects.id, issues.projectId))
+    .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, agentId))).leftJoin(projects, and(eq(projects.companyId, companyId), eq(projects.id, issues.projectId)))
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, responsibleUserId), eq(companyMemberships.status, "active")))
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
@@ -117,8 +118,12 @@ export async function handOverWaitingStarts(tx: Db, input: Assignment, only?: { 
       const stopped = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: HANDED_OVER, errorCode: "issue_reassigned",
         executionStatusDeliveryId: randomUUID(), // It never started: nothing of it is left to reconcile.
         resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false}}'::jsonb`,
-      }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, run.status), isNull(heartbeatRuns.startedAt))).returning({ id: heartbeatRuns.id });
+      }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, run.status), isNull(heartbeatRuns.startedAt)))
+        .returning({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId });
       if (!stopped.length) continue;
+      // The run's own record says why it never began, as when the queue itself ends such a start.
+      await appendHeartbeatRunEvent(tx, { companyId, runId: run.id, agentId: stopped[0]!.agentId, eventType: "lifecycle", stream: "system", level: "warn", message: HANDED_OVER,
+        payload: { issueId, previousAssigneeAgentId: fromAgentId, currentAssigneeAgentId: toAgentId } });
     }
     ended.add(run.id);
   }

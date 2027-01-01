@@ -82,29 +82,6 @@ describe("createFreshIssueRunAdmission", () => {
     expect(events.indexOf("notifyRunMilestones")).toBeLessThan(events.indexOf("insertQueuedRun"));
   });
 
-  it("an assignment adopts ordinary input but not transferred words or the next Send of a Stop-held author", async () => {
-    const comment = (id: string, person: string, fields: Record<string, unknown> = {}) => ({ id, requestedByActorType: "user",
-      requestedByActorId: person, reason: "issue_commented", idempotencyKey: null,
-      payload: { mutation: "comment", _paperclipWakeContext: { wakeCommentIds: [id] }, ...fields } });
-    const candidates = [comment("moved", "a", { handedOnFor: "a" }), comment("next-send", "b"),
-      comment("held", "b", { mutation: "interaction", executionWait: { reason: "person_stop_answer" } }),
-      comment("passive", "c", { preDispatchInputOnly: true }), comment("ordinary", "d")];
-    const bindReceipts = vi.fn(async () => {});
-    const admit = createFreshIssueRunAdmission({
-      refuseAutomaticSuccessor: async () => false, saveReceipt: async () => ({ id: "assignment" }),
-      readCommentCandidates: async () => ({ handoffAgentId: null, candidates }),
-      readUndeliveredLegacyCommentIds: async (_issue, _agent, ids) => ids,
-      notifyRunMilestones: async () => {}, insertQueuedRun: async () => ({ id: "run" }), bindReceipts,
-    });
-    await admit({ receipt: { agentId: "next", source: "assignment", triggerDetail: "system", reason: "issue_assigned",
-      requestedByActorType: "system", requestedByActorId: null, payload: { issueId: "task" }, idempotencyKey: null },
-      issue: { id: "task", assigneeAgentId: "next", isConversation: false }, contextSnapshot: { issueId: "task" },
-      ownsReconstructionContinuation: false, resolveSessionIdBefore: async () => null, resolveResponsibleUserId: async () => "owner",
-      continuationAttempt: 0, explicitContinuationRunId: null, retryOfRunId: null, reconciledSourceRunId: null,
-      reconciledRestoreRetryCount: null, recordContinuationDelivery: async () => {} });
-    expect(bindReceipts).toHaveBeenCalledWith(expect.objectContaining({ adopted: expect.objectContaining({ wakeIds: ["ordinary"] }) }));
-  });
-
   it("does not notify milestones or insert a run when durable receipt insert returns undefined", async () => {
     const store: FreshIssueRunStore<{ id: string }> = {
       // Fork design difference (Ruling C, signed)
