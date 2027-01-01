@@ -2,6 +2,8 @@ import { notifyGitHubReviewProjection, repairSupersededGitHubReviews } from "./c
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { notifyGitHubReviewChecks, registerGitHubReviewCheckWork } from "./chat-channels/github/review-check-work.js";
 import { githubReviewCheckState } from "./chat-channels/github/review-check-state.js";
+import { githubReviewAfterPause } from "./chat-channels/github/review-sweep.js";
+import { effectiveGitHubReviewPolicy } from "./chat-github-review-policy.js";
 import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
@@ -15,7 +17,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  GITHUB_REVIEW_CATCH_UP_HOURS,
   resolveGitHubReviewCheckName,
   type GitHubReviewEventContext,
 } from "@paperclipai/shared";
@@ -151,9 +152,9 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           );
           // A fork head starts no work, so no mention can bring a review for it.
           const forkHead = state === "manual_required" && fresh.payload.reason === "fork_head";
-          // Refused by the pause, or admitted before it and ended with no verdict since: the review sweep starts both again after it.
+          // Refused by the pause, or admitted before it and held by it since.
           const paused = fresh.payload.reason === "reviews_paused" ? state === "manual_required"
-            : Boolean(source.configuration.reviewsPausedAt) && !refused && (state === "error" || (state === "manual_required" && fresh.payload.admitted === true));
+            : currentState.heldByPause || (Boolean(source.configuration.reviewsPausedAt) && state === "manual_required" && fresh.payload.admitted === true);
           const title = forkHead
             ? "Not reviewed: the head is in another repository"
             : paused
@@ -271,7 +272,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     : {}),
                   output: {
                     title,
-                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : paused ? `Automatic reviews were paused in Paperclip. After the pause, Paperclip starts this review by itself if the commit was pushed in the last ${GITHUB_REVIEW_CATCH_UP_HOURS} hours. An authorized person can mention the bot to request it at any time.` : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : refused ? "The model's provider refused the text of this review, so nothing was said about the pull request. The task in Paperclip names the model and the next step." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : paused ? `Automatic reviews were paused in Paperclip. ${githubReviewAfterPause(effectiveGitHubReviewPolicy(source.configuration, event.repositoryId))} An authorized person can mention the bot to request it at any time.` : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : refused ? "The model's provider refused the text of this review, so nothing was said about the pull request. The task in Paperclip names the model and the next step." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
                   },
                 },
               },

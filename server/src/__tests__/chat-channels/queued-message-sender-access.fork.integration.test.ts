@@ -361,7 +361,7 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
         delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: { action, installation: { id: 2468 },
           sender: { id: 42, login: "octocat" }, pull_request: pull,
           repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
-      expect(response.status).toBeLessThan(300);
+      expect(response.status).toBe(202);
     };
     const wakes = () => h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.assignedAgentId))
       .orderBy(asc(agentWakeupRequests.requestedAt));
@@ -413,18 +413,19 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
   /** Ends the pause and lets the review sweep and the scheduler work until nothing waits. Returns the task's new runs. */
   async function resumeReviews({ f, heartbeat, wakes }: Awaited<ReturnType<typeof reviewBot>>, issueId: string) {
     const before = new Set((await runsOf(issueId)).map(run => run.id)), requests = (await wakes()).length;
-    await f.service.githubReviewPause.set(f.endpoint.id, false, "owner-user");
+    await f.service.githubReviewPause.set({ companyId: f.companyId, endpointId: f.endpoint.id }, false, "owner-user");
     expect(await f.service.processGitHubReviewSweep(Date.now() + 15 * 60_000)).toEqual({ started: 1 });
     await vi.waitFor(async () => expect((await wakes()).slice(requests).map(wake => Boolean(wake.runId))).toEqual([true]), wait);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
     // The next visits find the review started and ask for no second one.
     expect(await f.service.processGitHubReviewSweep(Date.now() + 16 * 60_000)).toEqual({ started: 0 });
-    return (await runsOf(issueId)).filter(run => !before.has(run.id));
+    // The review's own runs. On a task in review the server adds one that asks for the next step, as after any review there.
+    return (await runsOf(issueId)).filter(run => !before.has(run.id) && run.contextSnapshot?.wakeReason !== "issue_review_path_lost");
   }
 
   it.each(["todo", "in review"])("a GitHub review waiting for a server slot when its connection's reviews are paused, task %s: it runs after the pause, once", async task => {
-    const bot = await reviewBot(), { f, turn, heartbeat, deliver, accepted } = bot;
+    const bot = await reviewBot(), { f, turn, heartbeat, deliver, accepted, checkTitle } = bot;
     expect(await f.service.processGitHubReviewSweep()).toEqual({ started: 0 });
     const freeSlot = await fullServer(f.companyId, f.replacementAgentId, heartbeat, turn);
     await deliver("reopened");
@@ -433,18 +434,17 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     const { issueId } = queued!.contextSnapshot as { issueId: string };
     if (task === "in review") await toReview(issueId);
 
-    await f.service.githubReviewPause.set(f.endpoint.id, true, "owner-user");
+    await f.service.githubReviewPause.set({ companyId: f.companyId, endpointId: f.endpoint.id }, true, "owner-user");
     await freeSlot();
-    if (task === "in review") await expectRefusedBySetup(queued!.id, turn);
-    else {
-      const runs = await runsOf(issueId);
-      expect(runs.map(run => [run.id, run.status, run.startedAt, run.errorCode])).toEqual([[queued!.id, "cancelled", null, DENIED]]);
-      // The run's own record names the pause, not the sender.
-      expect(JSON.stringify(runs[0]!.resultJson)).toContain('"code":"github_reviews_paused"');
-    }
+    // The claim refuses it, on a task in review too: a run that failed in its setup would bring a recovery run with the same request.
+    const runs = await runsOf(issueId);
+    expect(runs.map(run => [run.id, run.status, run.startedAt, run.errorCode])).toEqual([[queued!.id, "cancelled", null, DENIED]]);
+    // The run's own record names the pause, not the sender.
+    expect(JSON.stringify(runs[0]!.resultJson)).toContain('"code":"github_reviews_paused"');
     expect(await f.service.processGitHubReviewSweep(Date.now() + 15 * 60_000)).toEqual({ started: 0 });
     expect(turn.executed()).not.toContain(queued!.id);
-    expect(await f.service.githubReviewPause.read(f.endpoint.id)).toMatchObject({ paused: true, startAfterPause: 1 });
+    expect(await f.service.githubReviewPause.read({ companyId: f.companyId, endpointId: f.endpoint.id })).toMatchObject({ paused: true, startAfterPause: 1 });
+    await vi.waitFor(async () => expect(await checkTitle()).toBe("Not reviewed: reviews were paused"), wait);
 
     const [again, ...more] = await resumeReviews(bot, issueId);
     expect(again).toMatchObject({ status: "succeeded" });
@@ -465,7 +465,7 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null });
     await vi.waitFor(async () => expect(await checkTitle()).toBe("Queued for agent"), wait);
 
-    await f.service.githubReviewPause.set(f.endpoint.id, true, "owner-user");
+    await f.service.githubReviewPause.set({ companyId: f.companyId, endpointId: f.endpoint.id }, true, "owner-user");
     if (ending === "ends") {
       await turn.release();
       await vi.waitFor(async () => expect((await runsOf(issueId))[0]!.status).toBe("succeeded"), wait);

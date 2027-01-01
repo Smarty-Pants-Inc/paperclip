@@ -3046,9 +3046,9 @@ const githubBotOperations: Array<{
   },
   {
     method: "get", suffix: "review-pause", summary: "Read the pause of a GitHub bot's automatic reviews",
-    description: "Says whether automatic pull request reviews are paused and since when, and what to tell a person before switching it: `reviews` lists the reviews that stop, by repository; `mergesCanWaitFor` names their checks, and during the pause a merge waits wherever a pull request needs one of them; `startAfterPause` counts the reviews that start by themselves if the pause ends now, for open pull requests pushed in the last `catchUpHours` hours. It is null while the reviews are not paused, or when GitHub could not be read. Requires connection-management access.",
+    description: "Says whether automatic pull request reviews are paused and since when, and what to tell a person before switching it: `reviews` lists the reviews that stop, by repository, and `startsAfterPause` says whether missed ones start by themselves afterwards; `mergesCanWaitFor` names their checks, and during the pause a merge waits wherever a pull request needs one of them; `startAfterPause` counts the reviews that start by themselves if the pause ends now, for open pull requests pushed in the last `catchUpHours` hours. It is null while the reviews are not paused, or when they could not all be counted: GitHub could not be read, or a repository has 1,000 or more recent ones. Requires connection-management access.",
     response: githubReviewPauseStateSchema.extend({
-      reviews: z.array(z.object({ repositoryId: z.string(), repository: z.string(), events: z.array(z.enum(GITHUB_AUTOMATIC_REVIEW_EVENTS)), checkName: z.string() })),
+      reviews: z.array(z.object({ repositoryId: z.string(), repository: z.string(), events: z.array(z.enum(GITHUB_AUTOMATIC_REVIEW_EVENTS)), checkName: z.string(), startsAfterPause: z.boolean() })),
       mergesCanWaitFor: z.array(z.string()), catchUpHours: z.number().int(), startAfterPause: z.number().int().nullable(),
     }),
   },

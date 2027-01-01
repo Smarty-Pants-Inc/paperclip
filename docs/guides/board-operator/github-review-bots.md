@@ -98,9 +98,9 @@ While the reviews are paused:
 - **Merges can be held up.** Wherever a pull request needs the bot's check, in a GitHub ruleset or in a merge queue's own rules, it waits. With a passing score set, its check reads **Not reviewed: reviews were paused**.
 - A person can still `@mention` the bot to request a review. New issues are not affected.
 
-After the pause, Paperclip starts the missing reviews by itself, for open pull requests that your rules admit on **Updated commits** and that were pushed in the last 48 hours: at most 10 per connection in any 5 minutes, and usually within 20 minutes for the first ones. An older pull request needs a new push or a mention.
+After the pause, Paperclip starts the missing reviews by itself, for open pull requests that your rules admit on **Updated commits** and that were pushed in the last 48 hours: at most 10 per connection in any 5 minutes, and usually within 20 minutes for the first ones. An older pull request needs a new push or a mention. Where your rules leave out **Updated commits**, none starts by itself, and the check says so.
 
-`GET` on the same address says what to know first: which reviews stop (`reviews`), which checks a merge can wait for (`mergesCanWaitFor`), and, during a pause, how many reviews start by themselves when it ends (`startAfterPause`).
+`GET` on the same address says what to know first: which reviews stop and whether missed ones start by themselves afterwards (`reviews`), which checks a merge can wait for (`mergesCanWaitFor`), and, during a pause, how many reviews start by themselves when it ends (`startAfterPause`, or `null` when Paperclip cannot count them all).
 
 ### Choice 3: Require `Paperclip Review` in GitHub Rulesets (opt-in)
 

@@ -483,7 +483,8 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
     // A reviewed chat run with no permitted message is left whole: its setup asks the same question, and fails the run.
-    const refusedSenders = isReviewedChatRun(issue?.status, record(current.contextSnapshot).source) && allIds.every(id => refused.has(id))
+    // Not for a paused GitHub review: recovery would wake the agent for that failure, with the same request, during the pause.
+    const refusedSenders = isReviewedChatRun(issue?.status, record(current.contextSnapshot).source) && allIds.every(id => refused.get(id) === "chat_sender_access_ended")
       ? undefined : refused;
     if (issueId && allIds.length) {
       const checkedIds = new Set<string>();

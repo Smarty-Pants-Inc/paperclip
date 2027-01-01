@@ -93,6 +93,8 @@ export interface GitHubReviewPause extends GitHubReviewPauseState {
     repository: string;
     events: Array<(typeof GITHUB_AUTOMATIC_REVIEW_EVENTS)[number]>;
     checkName: string;
+    /** False where the rules start no review for a pushed commit: reviews that the pause held there need a mention or a new event. */
+    startsAfterPause: boolean;
   }>;
   /**
    * The checks those reviews publish. During the pause a merge waits wherever
@@ -102,7 +104,7 @@ export interface GitHubReviewPause extends GitHubReviewPauseState {
   mergesCanWaitFor: string[];
   /** Hours before the end of the pause in which a push must lie for its review to start by itself. */
   catchUpHours: number;
-  /** Reviews that start by themselves if the pause ends now. Null while it is not paused, or when GitHub could not be read. */
+  /** Reviews that start by themselves if the pause ends now. Null while it is not paused, or when they could not all be counted. */
   startAfterPause: number | null;
 }
 

@@ -335,11 +335,13 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   });
   router.get("/chat-endpoints/:endpointId/github/review-pause", managementGuard("connections:read", "GET /chat-endpoints/:endpointId/github/review-pause"), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
-    res.json(await service.githubReviewPause.read(endpointId(req)));
+    const { companyId } = await service.get(endpointId(req));
+    res.json(await service.githubReviewPause.read({ companyId, endpointId: endpointId(req) }));
   });
   router.put("/chat-endpoints/:endpointId/github/review-pause", managementGuard("connections:configure", "PUT /chat-endpoints/:endpointId/github/review-pause"), validate(updateGitHubReviewPauseSchema), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
-    res.json(await service.githubReviewPause.set(endpointId(req), req.body.paused, githubUser(req), connectionRequestContext(req)));
+    const { companyId } = await service.get(endpointId(req));
+    res.json(await service.githubReviewPause.set({ companyId, endpointId: endpointId(req) }, req.body.paused, githubUser(req), connectionRequestContext(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/verify", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/verify"), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;

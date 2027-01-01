@@ -10,8 +10,8 @@ import {
   heartbeatRuns,
   type Db,
 } from "@paperclipai/db";
-import { GITHUB_REVIEW_CATCH_UP_HOURS, isUuidLike, type GitHubChatConfiguration, type GitHubReviewEventContext } from "@paperclipai/shared";
-import { HttpError } from "../../../errors.js";
+import { GITHUB_REVIEW_CATCH_UP_HOURS, isUuidLike, type GitHubChatConfiguration, type GitHubReviewEventContext, type GitHubReviewPolicy } from "@paperclipai/shared";
+import { HttpError, unprocessable } from "../../../errors.js";
 import { githubBotRepositoryClient, type GitHubBotRepositoryRequest } from "../../chat-github-client.js";
 import { githubAutomaticAdmission, githubAutomaticReviewEvent, githubAutomaticStartAdmission, githubPreviousAssessment } from "../../chat-github-events.js";
 import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js";
@@ -90,6 +90,15 @@ type Start = (endpoint: EndpointRow, event: GitHubReviewEventContext) => Promise
 class GitHubReviewSweepWindowFull extends Error {}
 
 export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_DISABLED_ENV] === "true";
+
+/** Whether the sweep starts a missed review under this policy: it takes the path of a pushed commit, so the policy must admit one. */
+export const githubReviewSweepStarts = (policy: GitHubReviewPolicy) =>
+  !githubReviewSweepDisabled() && policy.invocation !== "mentions_only" && policy.events.includes("synchronize");
+
+/** What becomes of a review that a pause held, in one sentence for the people who wait for it. */
+export const githubReviewAfterPause = (policy: GitHubReviewPolicy) => githubReviewSweepStarts(policy)
+  ? `After the pause, Paperclip starts this review by itself if the commit was pushed in the last ${GITHUB_REVIEW_CATCH_UP_HOURS} hours.`
+  : "Paperclip does not start this review by itself after the pause.";
 
 const repositoryPath = (repository: string) => `/repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
 
@@ -513,6 +522,8 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
    * How many reviews the sweep starts by itself once the endpoint's pause ends:
    * the heads it would take, those still inside their grace period too. Reads
    * GitHub's open pull requests, the last updated first, and records nothing.
+   * Throws when a repository has more recent ones than it reads: a count of
+   * only some of them would pass for all.
    */
   async function startsAfterPause(endpoint: EndpointRow, configuration: GitHubChatConfiguration) {
     if (githubReviewSweepDisabled() || !configuration.toolsEnabled) return 0;
@@ -524,7 +535,8 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     for (const { resource, repositoryId } of await automaticGitHubRepositories(db, endpoint, configuration)) {
       const request = await githubBotRepositoryClient(db, endpoint.companyId, endpoint.id, repositoryId, options.fetchImpl);
       const recent = new Map<number, OpenPull>();
-      for (let page = 1; page <= MAX_PAGES; page++) {
+      for (let page = 1; ; page++) {
+        if (page > MAX_PAGES) throw unprocessable("Too many recent pull requests to count", { code: "github_review_count_incomplete" });
         const batch = await request<OpenPull[]>(
           `${repositoryPath(resource.providerResourceId)}/pulls?state=open&sort=updated&direction=desc&per_page=100&page=${page}`);
         const fresh = batch.filter(pull => Date.parse(pull.updated_at ?? "") > cutoff);
