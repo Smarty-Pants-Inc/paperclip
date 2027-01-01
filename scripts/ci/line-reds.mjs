@@ -40,6 +40,7 @@ const STALE_HOURS = 6;
 const FILES_PER_MACHINE = 4;
 const MOST_FILES = 60;
 const MOST_MACHINES = 48;
+const MOST_TOLD = 20;
 const COUNT_JOB = /^Count of own reds/;
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -320,8 +321,7 @@ const shownCase = (red) => `${red.name}\n  - ${quote(red.error)}${red.at ? ` at 
 function comment(state, landing, reds) {
   return [`<!-- line-reds:${state.run.id} -->`,
     `**${reds.length === 1 ? 'A test is' : `${reds.length} tests are`} red on \`${values.line}\` since this change landed.** Please mend ${reds.length === 1 ? 'it' : 'them'} in a new pull request, or take the change out.`, '',
-    // GitHub takes 65,536 characters, and a landing can break hundreds of cases.
-    reds.map((red, index) => (index < 20 ? `- ${shownCase(red)}\n  - ${red.row.join(', ')}` : `- ${red.name}`)).join('\n').slice(0, 60_000), '',
+    ...reds.map((red) => `- ${shownCase(red)}\n  - ${red.row.join(', ')}`), '',
     `Found in the [full run](${runLink(state.run.id)}) on ${short(state.run.sha)}, red each time it ran again on the same commit. The [full run before](${runLink(state.before.id)}) was on ${short(state.before.sha)}. The rows say how each case ended when its file ran alone, from the older commit to this one.`].join('\n');
 }
 
@@ -379,15 +379,18 @@ async function tell() {
       }
       // Each landing has a full run of its own, so several runs find the same fault. Its author hears of a case once.
       const named = (red) => ours.find((text) => text.body.includes(`\n- ${red.name}\n`));
-      const fresh = reds.filter((red) => !named(red));
+      const unsaid = reds.filter((red) => !named(red));
+      // A comment has room for so many cases in full. What isn't in it has not been told.
+      const fresh = unsaid.slice(0, MOST_TOLD);
       const sameRun = ours.find((text) => text.body.startsWith(`<!-- line-reds:${state.run.id} -->`));
       if (!fresh.length) Object.assign(entry, { toldBefore: true, link: named(reds[0]).html_url });
       else if (sameRun) {
         // This run has written there already, and a second comment of the same run wakes nobody. So somebody has to look.
-        fresh.forEach((red) => open(red, `since ${short(landing.sha)}, but found only after this run's comment on #${pull}, which doesn't name it`));
+        unsaid.forEach((red) => open(red, `since ${short(landing.sha)}, but found only after this run's comment on #${pull}, which doesn't name it`));
         Object.assign(entry, { toldBefore: true, link: sameRun.html_url, reds: reds.filter(named) });
       } else {
-        entry.body = comment(state, landing, fresh);
+        unsaid.slice(MOST_TOLD).forEach((red) => open(red, `since ${short(landing.sha)}, one of ${unsaid.length} cases, and the comment on #${pull} names only ${MOST_TOLD}`));
+        Object.assign(entry, { reds: reds.filter((red) => named(red) || fresh.includes(red)), body: comment(state, landing, fresh) });
         entry.link = JSON.parse((await exec('gh', ['api', '-X', 'POST', `${api}/issues/${pull}/comments`, '-f', `body=${entry.body}`])).stdout).html_url;
       }
     }
