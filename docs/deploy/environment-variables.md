@@ -254,7 +254,11 @@ Daytona snapshot for future leases.
   added to their saved pins once; their own order and their other pins stay. The
   app opens with the person's own main agent, or with the Dashboard if they have
   none. Where Responsibilities is on, it still opens first, and the Dashboard row
-  is fixed and leads to it, as in the full sidebar. Every address still opens.
+  is fixed and leads to it, as in the full sidebar.
+  Each agent has one page with an **Edit** sheet and an **Advanced** link at
+  the bottom for administrators to reach the other pages. The agent list keeps
+  search, names, status and the org chart. Every address still opens for whoever
+  may open it, and no API request is refused.
 - `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
   window. Saved webhooks stay, and can still be opened, changed and removed. This
   key only controls UI visibility: the API still adds new webhooks.
