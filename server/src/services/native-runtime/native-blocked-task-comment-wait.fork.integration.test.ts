@@ -252,7 +252,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       expect(await claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here", now: new Date(Date.now() + 11 * 60_000),
         deferIneligible: false, onError: error => { throw error; } })).toEqual([]);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id)))[0]).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
-      expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ status: "blocked", executionRunId: null });
+      expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ status, executionRunId: null });
     });
     await branch(async db => {
       const [later] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "And May." }).returning();
@@ -348,10 +348,19 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await handBackFailedResumePreparation({ db: t.db, companyId: t.companyId, runId: second.id, leaseOwner: held.leaseOwner!, attempt: held.attempt,
       failure: { step: "fixture", errorClass: "Error", errorCode: null } as never, nextAttemptAt: new Date() })).toMatchObject({ outcome: "handed_back" });
     expect((await claim()).failureCode).toBe("resume_preparation_failed");
-    // She takes her comment back after the preparation failed: nobody else would end this run, so it still has to be let in.
+    // She takes her comment back after the preparation failed. The run holds the words as they were, so it must not go on. It ends at the bound of its
+    // wait and gives the task back: what she writes after that isn't held up for longer.
     await branch(async db => {
-      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
-      expect(await due(db), "taken back after a failed preparation").toMatchObject([{ runId: second.id }]);
+      await db.update(issueComments).set({ deletedAt: new Date(), body: "" }).where(eq(issueComments.id, comment.id));
+      const look = async (minutes: number) => {
+        expect(await claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here", now: new Date(Date.now() + minutes * 60_000),
+          deferIneligible: false, onError: error => { throw error; } }), "taken back after a failed preparation").toEqual([]);
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
+        return { status: run!.status, errorCode: run!.errorCode, heldByRun: issue!.executionRunId };
+      };
+      expect(await look(5)).toEqual({ status: "running", errorCode: null, heldByRun: second.id });
+      expect(await look(11)).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null });
     });
     expect(await due(t.db), "the same run is taken once more").toMatchObject([{ runId: second.id }]);
   }, 200_000);

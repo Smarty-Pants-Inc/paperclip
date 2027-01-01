@@ -722,7 +722,6 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
 
   const endings: Record<string, { options?: Parameters<typeof seed>[0]; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
     "a new session asked for": { wake: { forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
-    "the task assigned anew": { wake: { wakeReason: "issue_assigned" }, act: async () => {}, reason: "the task was assigned anew" },
     "the sessions reset by a person": { act: async t => { await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }); }, reason: "no saved conversation was found for this task" },
     "the last run's content deleted": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"contentDeletedAt": "2026-01-01"}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
       reason: "the previous run's content was deleted" },
@@ -750,6 +749,13 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The agent is told the same, and only then.
     const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
     expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
+  }, 120_000);
+
+  it("the task given to the same agent again keeps the conversation", async () => {
+    const t = await seed();
+    const first = await t.run();
+    expectStarted(first, t.first);
+    expectSameConversation(first, await t.run({ wakeReason: "issue_assigned" }), t.first);
   }, 120_000);
 
   it("a chat keeps its conversation across a secret's new version, and /new begins another", async () => {
