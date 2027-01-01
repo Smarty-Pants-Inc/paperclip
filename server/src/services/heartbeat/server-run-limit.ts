@@ -7,5 +7,5 @@ export function serverRunLimit(): number | null {
     throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS must be a positive safe decimal integer or unset.");
   if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false")
     throw new Error("PAPERCLIP_SERVER_MAX_RUNNING_RUNS requires the heartbeat scheduler; enable it or unset the limit.");
-  return limit;
+  return limit + 1;
 }
