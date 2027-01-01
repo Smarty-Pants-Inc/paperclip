@@ -609,7 +609,8 @@ export async function buildExecutionContinuation(input: {
   // such receipt: its conversation gets the long form once more.
   const newestByPerson = new Map<string | null, string>();
   for (const message of messages) if (isPersonMessage(message) && !message.deleted) newestByPerson.set(message.authorId, message.id);
-  const newestOfAPerson = new Set(newestByPerson.values());
+  // One that its sender took back is told once its note was, also when its text was cut: nobody is to act on it.
+  const newestOfAPerson = new Set([...newestByPerson.values()].filter(id => !takenBack.has(id)));
   // Fork: a run that did not succeed and whose turn the provider never completed was cut in that turn. Nothing shows that
   // the conversation a later run resumes holds what the turn carried, so its opening proves nothing; what the run itself
   // counted as told before stays told. A failed turn's event is no proof: a lost Runner's turn gets one too.
@@ -946,8 +947,10 @@ export async function buildExecutionContinuation(input: {
   };
   const answered = await lastAnswer();
   // Without an answer the field only tells another agent's messages from this agent's own.
-  const answeredBy = answered.lastAnswerId || messages.some(message => message.authorType === "agent" && message.authorId !== input.agentId)
-    ? { agentId: input.agentId, ...answered } : undefined;
+  const keptOut = rows.flatMap((row, index) => !isKept(row.id) || (rows[index + 1] && isKept(rows[index + 1]!.id)) ? []
+    : [{ id: row.id, before: rows[index + 1]?.id ?? null }]);
+  const answeredBy = answered.lastAnswerId || keptOut.length || messages.some(message => message.authorType === "agent" && message.authorId !== input.agentId)
+    ? { agentId: input.agentId, ...answered, ...(keptOut.length ? { keptOut } : {}) } : undefined;
   const latestRequest = messages.find((row) => row.id === currentRequest?.id);
   const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
   const objectiveSource = latestRequest
