@@ -77,6 +77,8 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${toolInvocations.riskLevel} is distinct from 'read'`,
       inArray(toolInvocations.status, ["executing", "failed", "timed_out"]),
       sql`${toolInvocations.startedAt} is not null`,
+      // A call with files says for certain when its action did not run (see mcp-file-uploads.ts).
+      sql`${toolInvocations.policyExplanation}->>'mcpFileAction' is distinct from 'not_run'`,
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
     )).limit(1);

@@ -53,6 +53,13 @@ type Behaviour = {
   optionalList?: boolean;
   discoveryFailure?: "http" | "rpc";
   onOffer?: () => Promise<void>;
+  /** The app declares the action a read. A connected app's upload is a write, so that is the ordinary case here. */
+  readOnly?: boolean;
+  /** After the upload the app says "try again" once, without a question. */
+  triesAgain?: boolean;
+  /** What becomes of the call that carries on after the upload's own repeat: the action runs, and then this happens. */
+  later?: "drops" | "hangs" | "forgets its state";
+  onLater?: () => void;
 };
 
 /** An app with one file action, `save_clip`, and one that returns an upload address for the caller to use itself. */
@@ -62,6 +69,7 @@ async function startApp() {
   const calls: Array<{ name: string; arguments: Record<string, unknown>; requestState?: string }> = [];
   const stored = new Map<string, Buffer>();
   const ran: string[] = [];
+  const toldToTryAgain = new Set<string>();
   const listedFor: boolean[] = [];
   let discoveries = 0;
   const pending = new Map<string, { slot: string; key: string; size: number; type: string }>();
@@ -78,13 +86,17 @@ async function startApp() {
       secrets.push(key);
       return { content: [{ type: "text", text: JSON.stringify({ uploadUrl: `https://files.example.test/u/1?token=${key}` }) }] };
     }
-    const clip = (Array.isArray(args.file) ? args.file[0] : args.file) as { id: string; mimeType: string; size: number; digest?: { value: string } };
+    const clips = [args.file].flat() as Array<{ id: string; mimeType: string; size: number; digest?: { value: string } }>, clip = clips[0]!;
     if (clip.mimeType !== "video/mp4") return { isError: true, content: [{ type: "text", text: `This app does not take ${clip.mimeType}.` }] };
     if (state === undefined) {
       const slot = randomBytes(18).toString("hex"), key = randomBytes(24).toString("base64url"), requestState = randomBytes(24).toString("base64url");
       secrets.push(slot, key, requestState);
       if (behaviour.echo) secrets.push("plum7", "word/like", "berry+lime", "berry%2Blime");
       pending.set(requestState, { slot, key, size: clip.size, type: clip.mimeType });
+      if (clips.length > 1) return { resultType: "input_required", requestState, _meta: { [FILES]: { uploads: clips.map((each, index) => {
+        pending.set(`${requestState}-${index}`, { slot: `${slot}-${index}`, key, size: each.size, type: each.mimeType });
+        return { fileId: each.id, path: `/uploads/${slot}-${index}`, headers: { "content-type": each.mimeType, "x-upload-key": key }, credentials: "omit" };
+      }) } } };
       const target = behaviour.target === "elsewhere"
         ? { fileId: clip.id, url: `https://files.example.test/u/${slot}?sig=${key}`, credentials: "omit" }
         : behaviour.target === "form"
@@ -94,6 +106,11 @@ async function startApp() {
       return { resultType: "input_required", requestState, _meta: { [FILES]: { uploads: [target] } } };
     }
     const expected = pending.get(state);
+    if (clips.length > 1) {
+      const all = clips.map((_each, index) => stored.get(`${expected?.slot}-${index}`));
+      ran.push(...all.map((each) => each ? sha256(each) : "missing"));
+      return { resultType: "complete", content: [{ type: "text", text: JSON.stringify({ saved: all.length }) }] };
+    }
     const bytes = expected && stored.get(expected.slot);
     if (!expected || !bytes || bytes.length !== expected.size) return { isError: true, content: [{ type: "text", text: "The file did not arrive." }] };
     if (!behaviour.question && clip.digest?.value !== createHash("sha256").update(bytes).digest("base64url")) return { isError: true, content: [{ type: "text", text: "The file is damaged." }] };
@@ -104,7 +121,7 @@ async function startApp() {
     ran.push(sha256(bytes));
     if (behaviour.echo) return { resultType: "complete", content: [{ type: "text", text:
       JSON.stringify({ url: publicUrl, note: "plum7 word/like", echo: "https://files.example.test/u?a=x&sig=berry%2Blime" }).replaceAll("&", "\\u0026") }] };
-    return { resultType: "complete", content: [{ type: "text", text: JSON.stringify({ assetId: "asset-1", status: "ready", size: bytes.length,
+    return { resultType: "complete", content: [{ type: "text", text: JSON.stringify({ assetId: `asset-${ran.length}`, status: "ready", size: bytes.length,
       ...(behaviour.repeatsTheAddress ? { from: `/uploads/${expected.slot}`, key: expected.key } : {}) }) }] };
   };
   const server: Server = createServer((req, res) => {
@@ -150,7 +167,7 @@ async function startApp() {
         if (behaviour.question) Reflect.deleteProperty(file.properties, "digest");
         send({ resultType: "complete", tools: [
           { name: "get_upload_address", description: "Returns an upload address.", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
-          ...(declared ? [{ name: "save_clip", description: "Saves a clip.", annotations: { readOnlyHint: true },
+          ...(declared ? [{ name: "save_clip", description: "Saves a clip.", annotations: { readOnlyHint: behaviour.readOnly === true, destructiveHint: false },
             inputSchema: { type: "object", properties: { folder: { type: "string" }, file: behaviour.optionalList
               ? { anyOf: [{ type: "array", items: file }, { type: "null" }] } : file }, required: ["folder", "file"] } }] : []),
         ] });
@@ -158,6 +175,19 @@ async function startApp() {
         const { name, arguments: args, requestState } = message.params;
         calls.push({ name, arguments: args, ...(requestState === undefined ? {} : { requestState }) });
         if (name === "save_clip" && !declared) { res.writeHead(400).end(); return; }
+        if (behaviour.triesAgain && requestState && !toldToTryAgain.has(requestState)) {
+          toldToTryAgain.add(requestState);
+          send({ resultType: "input_required", requestState });
+          return;
+        }
+        if (behaviour.later && requestState && (message.params.inputResponses || behaviour.triesAgain)) {
+          ran.push(sha256(stored.get(pending.get(requestState)!.slot)!));
+          behaviour.onLater?.();
+          if (behaviour.later === "drops") req.socket.destroy();
+          if (behaviour.later === "forgets its state") res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Unknown requestState" } }));
+          return;
+        }
         if (behaviour.afterQuestion && message.params.inputResponses) {
           if (pending.has(requestState) && message.params.inputResponses.confirm.content.save) {
             send({ content: [{ type: "text", text: "Saved " + requestState + " " + pending.get(requestState)!.key }] });
@@ -182,7 +212,7 @@ async function startApp() {
           res.end("data: " + JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n\n");
           return;
         }
-        if (requestState !== undefined && behaviour.dropsTheAnswer) { req.socket.destroy(); return; }
+        if (pending.has(requestState) && behaviour.dropsTheAnswer) { req.socket.destroy(); return; }
         send(result);
       } else res.writeHead(202).end();
     })().catch(() => res.destroy());
@@ -215,21 +245,30 @@ const support = await getEmbeddedPostgresTestSupport();
   beforeEach(async () => { app = await startApp(); });
   afterEach(async () => { authority?.close(); authority = undefined; await app.close(); });
 
+  /** A new write waits for a person to allow it. Here somebody has allowed each one, without a question before each call. */
+  async function allowNewWrites(companyId: string, connectionId: string) {
+    await db.update(toolCatalogEntries).set({ status: "active", quarantinedAt: null, quarantineReason: null }).where(eq(toolCatalogEntries.connectionId, connectionId));
+    await db.delete(toolPolicies).where(and(eq(toolPolicies.companyId, companyId), eq(toolPolicies.policyType, "require_approval")));
+  }
+
   /** A run on a remote computer, whose agent may use every action the connection's real catalog refresh found. */
-  async function startRun(executionTargetKind: "local" | "remote" = "remote") {
+  async function startRun(executionTargetKind: "local" | "remote" = "remote", farSide?: { config: Record<string, unknown>; request: (url: string, init?: RequestInit) => Promise<Response> }) {
     const fixture = await createListingFixture(db, 3);
     const companyId = fixture.company.id, connectionId = fixture.connection.id;
-    await db.update(toolConnections).set({ config: { url: app.url }, authKind: "none" }).where(eq(toolConnections.id, connectionId));
+    await db.update(toolConnections).set({ config: farSide?.config ?? { url: app.url }, authKind: "none" }).where(eq(toolConnections.id, connectionId));
     await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: fixture.issue.id }).where(eq(heartbeatRuns.id, fixture.run.id));
     await db.update(issues).set({ executionRunId: fixture.run.id }).where(eq(issues.id, fixture.issue.id));
     await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: fixture.agent.id });
     await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", isDefault: true });
-    await toolAccessService(db).refreshCatalog(connectionId);
+    const remoteHttpRequest = farSide?.request as never;
+    await toolAccessService(db, farSide && { remoteHttpRequest, remoteHttpEndpointLookup: async () => [{ address: "93.184.216.34", family: 4 }] }).refreshCatalog(connectionId);
+    await allowNewWrites(companyId, connectionId);
     const workspaceRoot = join(root, randomUUID());
     await mkdir(join(workspaceRoot, "clips"), { recursive: true });
     const binding = { companyId, agentId: fixture.agent.id, issueId: fixture.issue.id, runId: fixture.run.id };
-    const gateway = createToolGatewayService(db, { toolActionSigningSecret: randomUUID() });
+    const toolActionSigningSecret = randomUUID();
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret, ...(farSide ? { remoteHttpRequest } : {}) });
     const runner = { execute: (input: { args?: string[]; timeoutMs?: number }) => new Promise<never>((resolve) => {
       execFile(process.execPath, input.args ?? [], { encoding: "utf8", timeout: input.timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) =>
         resolve({ pid: null, startedAt: new Date().toISOString(), exitCode: error ? 1 : 0, signal: null, timedOut: Boolean(error?.killed), stdout, stderr } as never));
@@ -249,7 +288,9 @@ const support = await getEmbeddedPostgresTestSupport();
       if (!tool) throw new Error(`The agent has no action ${name}`);
       return run.execute({ tool: "paperclip_call_assigned_tool", callId: randomUUID(), arguments: { name: tool.name, ref: tool.ref, arguments: args } });
     };
-    return { ...binding, connectionId, workspaceRoot, find, use, gateway, projectId: fixture.project.id };
+    /** The same run goes on with a server process that knows nothing but the database. */
+    const restart = (create: typeof createToolGatewayService) => { Object.assign(gateway, create(db, { toolActionSigningSecret })); };
+    return { ...binding, connectionId, workspaceRoot, find, use, gateway, restart, projectId: fixture.project.id };
   }
 
   /** Every row of every table, as text. */
@@ -335,7 +376,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const timers = vi.spyOn(globalThis, "setTimeout");
     try {
       app.behaviour.onRepeat = () => {
-        const expire = timers.mock.calls.find(([, ms]) => ms === 61_000)?.[0];
+        const expire = timers.mock.calls.find(([, ms]) => ms === 120_000)?.[0];
         if (typeof expire !== "function") throw new Error("Missing file deadline");
         expire();
       };
@@ -343,7 +384,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(app.ran).toHaveLength(1);
       const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, run.companyId));
       expect(row?.errorCode).toBe("mcp_file_call_outcome_unknown");
-      expect(timers.mock.calls.some(([, ms]) => ms === 61_000)).toBe(true);
+      expect(timers.mock.calls.some(([, ms]) => ms === 120_000)).toBe(true);
     } finally { timers.mockRestore(); }
   }, 60_000);
 
@@ -401,12 +442,143 @@ const support = await getEmbeddedPostgresTestSupport();
       version: 1, answers: [{ questionId: "save", optionIds: ["choice_1"] }],
     } }).where(eq(issueThreadInteractions.id, card!.id));
     await writeFile(join(run.workspaceRoot, clipArgs.file.path), randomBytes(run.clip.length));
-    await expect(attempt()).rejects.toThrow(/file changed/i);
-    expect(app.calls).toHaveLength(1);
+    // Other bytes are another call: the app asks about them anew, and the first answer stays with the first file.
+    await expect(attempt()).rejects.toThrow(/elicitation_required/);
+    expect(app.calls.map(({ requestState }) => requestState)).toEqual([undefined, undefined]);
     expect(app.stored.size).toBe(0);
     await writeFile(join(run.workspaceRoot, clipArgs.file.path), run.clip);
     await attempt();
     expect(app.ran).toEqual([sha256(run.clip)]);
+  }, 60_000);
+
+  /** A person answers the newest open question of the task with yes. */
+  async function answerQuestion(issueId: string) {
+    const [card] = await db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.status, "pending")));
+    await db.update(issueThreadInteractions).set({ status: "answered", result: {
+      version: 1, answers: [{ questionId: "save", optionIds: ["choice_1"] }],
+    } }).where(eq(issueThreadInteractions.id, card!.id));
+  }
+
+  it("sends a corrected file at the same path, and the same file only once", async () => {
+    const run = await withClip();
+    const first = await run.use("save_clip", clipArgs);
+    const corrected = randomBytes(run.clip.length);
+    await writeFile(join(run.workspaceRoot, clipArgs.file.path), corrected);
+    const second = await run.use("save_clip", clipArgs);
+    const again = await run.use("save_clip", clipArgs);
+    expect(app.ran).toEqual([sha256(run.clip), sha256(corrected)]);
+    expect([first, second, again].map((result) => JSON.stringify(result).match(/asset-\d/)?.[0])).toEqual(["asset-1", "asset-2", "asset-2"]);
+  }, 60_000);
+
+  it("returns the public address of a picture sent to Buffer, whose path is also the upload's, and never the upload's key", async () => {
+    const file = { type: "object", "x-mcp-file": { maxSize: 1024 * 1024 }, properties: { id: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" } }, required: ["id", "mimeType", "size"] };
+    const place = `/uploads/${randomUUID()}.png`, key = randomBytes(24).toString("base64url"), received: Buffer[] = [];
+    // Buffer's own definition (hosts, kind of action). Only the far side of the network is a stand-in.
+    const run = await startRun("remote", { config: { url: "https://mcp.buffer.com/mcp", sourceTemplateKey: "buffer" }, request: async (url, init) => {
+      if (url === `https://uploads.buffer.com${place}?token=${key}`) {
+        received.push(Buffer.from(await new Response(init!.body).arrayBuffer()));
+        return new Response(null, { status: 201 });
+      }
+      const message = JSON.parse(String(init?.body ?? "{}"));
+      const result = message.method === "server/discover" ? { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [FILES]: { upload: {} } } } }
+        : message.method === "tools/list" ? { resultType: "complete", tools: [{ name: "upload_client_file", description: "Uploads a file the client holds.", inputSchema: { type: "object", properties: { file }, required: ["file"] } }] }
+          : !message.params.requestState ? { resultType: "input_required", requestState: "state-of-this-upload", _meta: { [FILES]: { uploads: [
+            { fileId: message.params.arguments.file.id, url: `https://uploads.buffer.com${place}?token=${key}`, credentials: "omit" }] } } }
+            : { content: [{ type: "text", text: JSON.stringify({ id: "picture-1", url: `https://images.example.test${place}`, from: `https://uploads.buffer.com${place}?token=${key}`, place }) }] };
+      return Response.json({ jsonrpc: "2.0", id: message.id, result });
+    } });
+    const picture = randomBytes(900);
+    await writeFile(join(run.workspaceRoot, "post.png"), picture);
+    const result = JSON.stringify(await run.use("upload_client_file", { file: { path: "post.png" } }));
+    expect(received.map(sha256)).toEqual([sha256(picture)]);
+    expect(result).toContain(`https://images.example.test${place}`);
+    expect(result).toContain("picture-1");
+    expect(result.split(place)).toHaveLength(result.split(`https://images.example.test${place}`).length);
+    expect(result + await everythingStored()).not.toContain(key);
+  }, 60_000);
+
+  it.each(["drops", "hangs", "forgets its state", "stop"] as const)("says the action may have run when the call after a question gets no answer, and never repeats it (%s)", async (how) => {
+    app.behaviour.afterQuestion = true;
+    app.behaviour.later = how === "stop" ? "hangs" : how;
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/elicitation_required/);
+    await answerQuestion(run.issueId);
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      if (how === "stop") app.behaviour.onLater = () => void db.update(heartbeatRuns)
+        .set({ resultJson: { personStop: { requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, run.runId)).then(() => undefined);
+      // Fire only this call's own deadline, after the app applied the action.
+      if (how === "hangs") app.behaviour.onLater = () => { (timers.mock.calls.findLast(([, ms]) => ms === 120_000)![0] as () => void)(); };
+      await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/It may have run/);
+    } finally { timers.mockRestore(); }
+    expect(app.ran).toHaveLength(1);
+    const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, run.companyId));
+    expect(row?.errorCode).toBe("mcp_file_call_outcome_unknown");
+    if (how === "stop") return;
+    app.behaviour.later = undefined;
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/NOT sent again.*may have run/);
+    expect(app.ran).toHaveLength(1);
+  }, 60_000);
+
+  it("goes on when the app says try again after the upload, and says the action may have run when that call gets no answer", async () => {
+    app.behaviour.triesAgain = true;
+    app.behaviour.later = "drops";
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/Retry it to continue/);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/It may have run/);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/NOT sent again/);
+    expect(app.ran).toEqual([sha256(run.clip)]);
+    expect(app.stored.size).toBe(1);
+  }, 60_000);
+
+  it("uses a person's answer once when the app asks before the upload and the last answer is lost", async () => {
+    app.behaviour.question = true;
+    app.behaviour.dropsTheAnswer = true;
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/elicitation_required/);
+    await answerQuestion(run.issueId);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/It may have run/);
+    app.behaviour.dropsTheAnswer = false;
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/NOT sent again/);
+    expect(app.ran).toEqual([sha256(run.clip)]);
+    expect(app.stored.size).toBe(1);
+  }, 60_000);
+
+  it("sends the same call again after one that certainly did not run", async () => {
+    const run = await startRun();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/not found/);
+    const clip = randomBytes(2048);
+    await writeFile(join(run.workspaceRoot, clipArgs.file.path), clip);
+    app.behaviour.storeRefuses = true;
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/action did not run/i);
+    app.behaviour.storeRefuses = false;
+    // The earlier try said "did not run". This one is cut off after the file, so that no longer holds.
+    app.behaviour.dropsTheAnswer = true;
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/It may have run/);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/NOT sent again/);
+    expect(app.ran).toEqual([sha256(clip)]);
+  }, 60_000);
+
+  it("starts over after a restart while a question waits that the app asked after the upload", async () => {
+    app.behaviour.afterQuestion = true;
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/elicitation_required/);
+    await answerQuestion(run.issueId);
+    run.restart((await import("../services/tool-gateway.js?restarted" as "../services/tool-gateway.js")).createToolGatewayService);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/did not run\. Call it again to start over/);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/asked a question/);
+    await answerQuestion(run.issueId);
+    expect(JSON.stringify(await run.use("save_clip", clipArgs))).toContain("Saved");
+    expect(app.stored.size).toBe(2);
+  }, 60_000);
+
+  it("sends ten files in one call", async () => {
+    app.behaviour.optionalList = true;
+    const run = await withClip();
+    const clips = Array.from({ length: 10 }, () => randomBytes(300));
+    await Promise.all(clips.map((clip, index) => writeFile(join(run.workspaceRoot, "clips", `${index}.mp4`), clip)));
+    await run.use("save_clip", { folder: "songs", file: clips.map((_clip, index) => ({ path: `clips/${index}.mp4` })) });
+    expect(app.ran).toEqual(clips.map(sha256));
   }, 60_000);
 
   it.each([false, true])("names the approved attachment and sends only reviewed bytes after the run ends (changed: %s)", async (changed) => {

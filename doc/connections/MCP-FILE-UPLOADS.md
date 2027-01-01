@@ -46,7 +46,8 @@ binding cannot authorize a file.
    match the files exactly (`readMcpUploadRequest`).
 4. The gateway sends each file (`PUT`, or a `POST` form), then repeats the call
    once with the `requestState`.
-5. The agent gets the app's final answer.
+5. The agent gets the app's final answer. The file's public address stays whole,
+   also when it has the same path as an upload address whose key is in the query.
 
 A second upload request ends the call. For an ordinary run the gateway checks
 that the run still owns the task and is not stopped before each send and the
@@ -54,12 +55,27 @@ repeat, and monitors it during the transfer. Stop aborts the in-flight request;
 it cannot take back bytes already sent or buffered by the network.
 
 A question binds the answer to the original arguments and file bytes, even if
-the app did not request a digest. The app's opaque continuation state is sealed
-separately from the displayed question. Upload redactions stay in process:
-after eviction or restart a post-upload question cannot resume without a new
-review. File calls don't offer the optional durable MCP Tasks extension or
+the app did not request a digest. With other bytes the app is asked anew. The
+app's opaque continuation state is sealed separately from the displayed
+question. Upload redactions stay in process: after eviction or restart a
+post-upload question cannot resume. The call says so, and the same call then
+starts over. File calls don't offer the optional durable MCP Tasks extension or
 relay side-channel progress and server requests. Stateless form questions
 and final results are screened before projection.
+
+## The same call again
+
+For a write, the bytes of each named file are part of which call it is:
+
+- A corrected file at the same path is a new call, and the app gets it.
+- The same file again, in the same run, returns the first answer.
+- After a failure that certainly left the action undone, the same call goes out
+  again. The call's record says so (`mcpFileAction: "not_run"`).
+- After an unknown outcome it does not. The agent is told to check in the app,
+  and to send the file under a new name if the action did not run.
+
+An answer a person gave, and the app's state, go out at most once after the app
+has used them or may have used them.
 
 ## Where a file may go
 
@@ -73,6 +89,10 @@ for it.
 
 ## Failures
 
+An app cannot run the action before it has the files. From then on, every
+`tools/call` without a usable answer has an unknown outcome, also one that
+follows a question or a "try again".
+
 | What happened | Code | Did the action run? |
 | --- | --- | --- |
 | The run stopped before the repeat | `mcp_file_stopped` | No |
@@ -80,7 +100,10 @@ for it.
 | The store refused the file, or was not reachable | `mcp_file_transfer_failed` | No |
 | The app named a host that is not on the list | `mcp_file_upload_host_refused` | No |
 | The upload request was not valid | `mcp_file_upload_request_invalid` | No |
-| The repeat was dispatched but no answer arrived (including Stop or deadline) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
+| The deadline passed before the repeat | `tool_timeout` | No |
+| The app did not answer before it had the files | `mcp_file_app_unreachable` | No |
+| A question waited after the upload, and the server restarted | `mcp_file_session_expired` | No |
+| The repeat, or a later call of the same upload, got no answer (including Stop or deadline), or the app refused its own state (`-32602`) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
 
 The stored execution evidence of a failed call holds the host, the HTTP
 status, method, and the byte count of each transfer, and nothing else of the target.
@@ -88,5 +111,5 @@ status, method, and the byte count of each transfer, and nothing else of the tar
 ## Limits
 
 One file is at most 256 MB, or less if the app says so. One call sends at most
-10 files. The call gets 60 seconds plus one second per megabyte, at most six
+10 files, which share one place in the upload spool. The call gets 60 seconds plus one second per megabyte, at most six
 minutes. Inline (base64) transfer and download targets are not supported.
