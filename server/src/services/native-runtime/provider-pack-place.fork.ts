@@ -30,13 +30,18 @@ const lookScript = (target: string) => `set -eu; umask 077; t=${quote(target)}; 
 
 /** Puts a link to `pack` in the place, unless another start was there since `seen`. The last pack only gets another name. Asked a
  * second time it changes nothing. Between the two moves the place is empty for a moment: a start that ends there is followed by one
- * that finds no pack and lays one. */
+ * that finds no pack and lays one.
+ *
+ * On a disk that is still coming back the moved folder could still be seen under its old name, and then no link could take the place.
+ * What is left there is deleted: a folder only, never what a link points to. */
 const switchScript = (target: string, pack: string, seen: string | null, id: string) => `set -eu; umask 077; t=${quote(target)}; p=${quote(pack)}; ${SEEN}; `
   + `mkdir -p -- "$(dirname -- "$t")"; cd -- "$(dirname -- "$t")"; test -f "$p/provider-pack.json"; now=$(seen); `
   + `if [ "$now" = "link:$p" ]; then exit 0; fi; `
-  + (seen === null ? "" : `if [ "$now" != nothing ] && [ "$now" != ${quote(seen)} ]; then `
+  + `o="$t.old-${id}"; `
+  + (seen === null ? "" : `if [ "$now" != nothing ] && [ "$now" != ${quote(seen)} ] && { [ -L "$t" ] || [ ! -e "$o" ]; }; then `
     + `cmp -s -- "$t/provider-pack.json" "$p/provider-pack.json" && exit 0; exit ${SUPERSEDED}; fi; `)
-  + `l="$t.link-${id}"; ln -sfn -- "$p" "$l"; if [ -d "$t" ] && [ ! -L "$t" ]; then mv -T -- "$t" "$t.old-${id}"; fi; `
+  + `l="$t.link-${id}"; ln -sfn -- "$p" "$l"; if [ -d "$t" ] && [ ! -L "$t" ]; then `
+  + `[ -e "$o" ] || mv -T -- "$t" "$o"; [ -L "$t" ] || rm -rf -- "$t"; fi; `
   + `mv -fT -- "$l" "$t" || [ "$(seen)" = "link:$p" ]`;
 
 /** Deletes the packs that no longer count, a few seconds at a time. It answers "done", "more" or "later": as long as the sandbox's
