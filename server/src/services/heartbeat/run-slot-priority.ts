@@ -80,12 +80,12 @@ export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper
 /** Since when a run counts as waiting: it goes on with the time that the starts before it had waited which fell before the agent
  * could begin. Only time in the line counts, not the time between two of them, and time that two of them waited side by side
  * counts once. After `CUT_OFF_IN_A_ROW` such falls in a row it waits anew: one that never gets through must not keep the longest
- * wait's place. */
-export const waitsSinceSql = (run: NextRun, issueId: SQLWrapper) => sql<Date>`coalesce((select case when count(*) < ${CUT_OFF_IN_A_ROW}
+ * wait's place. A run that the sweep put in the place of another goes on with that one's time, too, and being replaced is no fall. */
+export const waitsSinceSql = (run: NextRun, issueId: SQLWrapper) => sql<Date>`coalesce((select case when count(*) filter (where not waited.replaced) < ${CUT_OFF_IN_A_ROW}
     then ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0') end
-  from (select fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
+  from (select fallen.replaced, fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
       max(least(fallen.started_at, ${run.createdAt})) over (order by fallen.created_at, fallen.id rows between unbounded preceding and 1 preceding) as counted
-    from ${fallenStartsSql(run, issueId, CUT_OFF_IN_A_ROW)} fallen) waited), ${run.createdAt})`;
+    from ${fallenStartsSql(run, issueId, 2 * CUT_OFF_IN_A_ROW)} fallen) waited), ${run.createdAt})`;
 
 /** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`. */

@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { fellBeforeWorkSql, nobodyWorkedSinceSql, startsBeforeSql } from "./fallen-starts.js";
+import { fellBeforeWorkSql, leftLineSql, nobodyWorkedSinceSql, startsBeforeSql } from "./fallen-starts.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -148,15 +148,17 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
  * task in between, up to the run that is asked about. Her words in a run count only while they are `unread`. With `at`: as it
  * was at that time, for a run that still waited then. */
 export function askedByPersonSql(companyId: SQL, runId: SQL, at?: SQL) {
-  const began = at ? sql`coalesce(r.started_at, ${at})` : sql`r.started_at`;
+  const began = at ? sql`coalesce(${leftLineSql("r")}, ${at})` : leftLineSql("r");
   const byThen = (column: string) => at ? sql`and ${sql.raw(column)} <= ${at}` : sql.empty();
+  // What she took back later counted until then.
+  const takenBack = (comment: string) => at ? sql`coalesce(${sql.raw(comment)}.deleted_at <= ${at}, false)` : sql`${sql.raw(comment)}.deleted_at is not null`;
   const linked = sql`cross join lateral (select coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
       case when own.requested_by_actor_id = 'heartbeat' then own.payload->>'sourceRunId' end)`)}
     from agent_wakeup_requests own where own.id = r.wakeup_request_id and own.company_id = r.company_id and own.requested_by_actor_type = 'system')) as id offset 0) linked`;
   const before = sql`coalesce(linked.id, (select case when last.fell then last.id end
     from ${startsBeforeSql({ companyId: sql`r.company_id`, agentId: sql`r.agent_id`, startedAt: began }, sql`r.issue_id`)} last
     order by last.started_at desc, last.id desc limit 1))`;
-  const quiet = nobodyWorkedSinceSql("r", { companyId, agentId: sql`turn.agent_id`, createdAt: sql`turn.made`, startedAt: sql`turn.began` }, sql`r.issue_id`,
+  const quiet = nobodyWorkedSinceSql("r", leftLineSql("r"), { companyId, agentId: sql`turn.agent_id`, createdAt: sql`turn.made`, startedAt: sql`turn.began` }, sql`r.issue_id`,
     sql`and work.id <> all(turn.path)`);
   return sql<boolean>`exists (with recursive turn(run_id, wake_id, before_id, loose, depth, unread, path, agent_id, made, began) as (
       select r.id, r.wakeup_request_id, ${before}, linked.id is null, 0, true, array[r.id], r.agent_id, r.created_at, ${began}
@@ -170,7 +172,7 @@ export function askedByPersonSql(companyId: SQL, runId: SQL, at?: SQL) {
       union all select * from (${savedBehindRunSql(sql`turn.run_id`)}) behind where turn.depth = 0) asked
     where asked.company_id = ${companyId} and asked.requested_by_actor_type = 'user' ${byThen("asked.requested_at")}
       and not exists (select 1 from companies c where c.id = ${companyId} and asked.requested_by_actor_id = any(c.service_account_user_ids))
-      and not exists (select 1 from issue_comments taken where taken.deleted_at is not null
+      and not exists (select 1 from issue_comments taken where ${takenBack("taken")}
         and taken.id = ${canonicalExecutionUuid(sql`asked.payload->>'commentId'`)})
       and not exists (select 1 from chat_actions event join chat_deliveries delivery on delivery.id = event.delivery_id and delivery.company_id = event.company_id
         where event.id = asked.id and event.company_id = ${companyId} and event.kind = 'inbound_wakeup'
@@ -180,7 +182,7 @@ export function askedByPersonSql(companyId: SQL, runId: SQL, at?: SQL) {
     union all select 1 from turn join heartbeat_runs r on r.id = turn.run_id join agent_wakeup_requests own on own.id = r.wakeup_request_id and own.company_id = r.company_id
       join issue_comments said on said.company_id = r.company_id and said.issue_id = coalesce(r.issue_id, r.native_issue_id)
         and said.created_at >= own.requested_at and r.context_snapshot->'wakeCommentIds' ? said.id::text
-      where turn.unread and r.company_id = ${companyId} and said.author_user_id is not null and said.created_by_run_id is null and said.deleted_at is null ${byThen("said.created_at")}
+      where turn.unread and r.company_id = ${companyId} and said.author_user_id is not null and said.created_by_run_id is null and not ${takenBack("said")} ${byThen("said.created_at")}
         -- What an event of GitHub's wrote by itself [an automatic review] stands in a person's name, but it is nobody's word.
         and not exists (select 1 from chat_message_links link join chat_deliveries delivery on delivery.id = link.delivery_id and delivery.company_id = link.company_id
           where link.company_id = said.company_id and link.comment_id = said.id
