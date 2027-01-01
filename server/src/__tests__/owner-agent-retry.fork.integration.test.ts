@@ -828,8 +828,9 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     }
     throw new Error(`run ${runId} did not end`);
   }
-  /** A task of P's whose builder really works on it until somebody ends that. */
-  async function workingTask(w: World, script = "setTimeout(() => {}, 120000)", title = "Build the page") { // test-budget:allow-sleep: the builder's own process, stopped or ended by the test
+  /** A task of P's whose builder really works on it until somebody ends that. `endOther` ends a run that the server started
+   * meanwhile on an earlier task (its own follow-up): it would keep the builder's only place. */
+  async function workingTask(w: World, script = "setTimeout(() => {}, 120000)", title = "Build the page", endOther?: (runId: string) => Promise<void>) { // test-budget:allow-sleep: the builder's own process, stopped or ended by the test
     const { db } = server;
     await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", script], cwd: process.cwd() } })
       .where(eq(agents.id, w.B));
@@ -840,6 +841,9 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     for (let step = 0; step < 300 && !(run?.status === "running" && run.processPid); step++) {
       [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.agentId, w.B),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+      for (const other of endOther ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId),
+        eq(heartbeatRuns.agentId, w.B), eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.contextSnapshot}->>'issueId' <> ${issueId}`)) : [])
+        await endOther!(other.id);
       await delay(100);
     }
     expect(run?.status, "the builder works on it").toBe("running");
@@ -971,7 +975,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     const cardId = card.body.id as string;
     await finish(asking.runId);
     expect((await untilEnded(asking.runId)).status).toBe("succeeded");
-    const other = await workingTask(w, waits, "Something else");
+    const other = await workingTask(w, waits, "Something else", finish);
     const answered = await call("POST", `/issues/${issueId}/interactions/${cardId}/respond`, board, { answers: [{ questionId: "q", optionIds: ["a"] }] });
     expect(answered.status, JSON.stringify(answered.body)).toBeLessThan(300);
     let line: typeof heartbeatRuns.$inferSelect | undefined;
@@ -1173,7 +1177,8 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
       issueId: pressed[who]!.issueId, status: "queued" as const, invocationSource: "automation" as const, responsibleUserId: w.P, createdAt: new Date(Date.now() - 60_000 + n * 1_000),
       contextSnapshot: { issueId: pressed[who]!.issueId, wakeReason: "issue_continuation_needed", previousRunId: pressed[who]!.runId } }))).returning();
     const [builder] = await db.select().from(agents).where(eq(agents.id, w.B));
-    expect(await agentQueuedRunLine(db, issueService(db), builder!, new Date())).toEqual([byP!.id, bySp!.id]);
+    // The server may have queued a follow-up of its own beside them; what counts is the order of these two.
+    expect((await agentQueuedRunLine(db, issueService(db), builder!, new Date())).filter(id => [byP!.id, bySp!.id].includes(id))).toEqual([byP!.id, bySp!.id]);
   }, 120_000);
 
   it("T23: in one turn SP presses Retry on a task and answers the card that waits on it; P's own click on Retry keeps that card P's", async () => {
