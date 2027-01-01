@@ -57,13 +57,14 @@ function restoreCase({ file, title }) {
 // Older strict readers can match the first assertion but ignore an error
 // after its frame. Only guard a potential success; let newer readers name it.
 function hasTrailingError(log) {
-  if (!log?.includes('FAIL') || !log.includes('Error:')) return false;
+  if (!log?.includes('FAIL') && !log?.includes('✖')) return false;
   let inFailure = false;
   let afterFrame = false;
   for (const raw of log.split('\n')) {
     const line = raw.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /, '').trim();
-    if (/^(?:FAIL\s|⎯{3,}|##\[)/.test(line)) {
-      inFailure = /^FAIL\s/.test(line);
+    const heading = /^(?:FAIL\s|✖ )/.test(line);
+    if (heading || /^(?:⎯{3,}|##\[|test at |\[check:static\] --- )/.test(line)) {
+      inFailure = heading;
       afterFrame = false;
     } else if (inFailure && /^(?:❯ |at |\|\s*\^)/.test(line)) {
       afterFrame = true;
