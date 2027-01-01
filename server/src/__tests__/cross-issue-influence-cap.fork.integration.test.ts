@@ -470,7 +470,7 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
       const asked = await w.addTask({ assigneeAgentId: w.peerB.id });
       await alreadySpent(w, actor, noted.id, cap - 2);
       const [card] = await w.db.insert(issueThreadInteractions).values({ companyId: w.f.companyId, issueId: asked.id,
-        kind: "request_confirmation", status: "pending", resolverPolicy: "anyone", effectiveResolverPolicy: "anyone",
+        kind: "request_confirmation", status: "pending", effectiveResolverPolicy: "anyone",
         createdByAgentId: w.peerB.id, payload: { version: 1, prompt: "Proceed?" } }).returning();
 
       // Nobody can write to the log until all three are waiting, so none of them has finished before another counts.
