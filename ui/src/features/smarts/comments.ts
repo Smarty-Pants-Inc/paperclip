@@ -8,6 +8,28 @@ import { type BaseSelection, type CommentId, computed, type InlineText, signal, 
 export type Reply = { id: string; by: string; name: string; at: number; text: string };
 export type Thread = { id: string; quote: string; by: string; at: number; resolved: boolean; replies: Reply[] };
 
+/** The text of every line on a page, from its first to its last. */
+function textsIn(page: Y.Doc): Y.Text[] {
+  const blocks = page.getMap<Y.Map<unknown>>('blocks');
+  const below = (block: Y.Map<unknown> | undefined): Y.Text[] => {
+    const text = block?.get('prop:text'), children = block?.get('sys:children');
+    return [...(text instanceof Y.Text ? [text] : []), ...(children instanceof Y.Array ? (children.toArray() as string[]).flatMap(id => below(blocks.get(id))) : [])];
+  };
+  return below([...blocks.values()].find(block => block.get('sys:flavour') === 'affine:page'));
+}
+
+/** Every mark on a page: which comment, in which line, and where in it. */
+function marksIn(page: Y.Doc) {
+  return textsIn(page).flatMap(text => {
+    let at = 0;
+    return (text.toDelta() as { insert: unknown; attributes?: object }[]).flatMap(d => {
+      const from = at, length = typeof d.insert === 'string' ? d.insert.length : 1;
+      at += length;
+      return Object.keys(d.attributes ?? {}).filter(k => k.startsWith('comment-')).map(key => ({ id: key.slice(8), key, text, from, length }));
+    });
+  });
+}
+
 export class Comments {
   readonly threads$ = signal<Thread[]>([]);
   /** The thread the person is looking at. */
@@ -52,34 +74,21 @@ export class Comments {
     read();
   }
 
-  /** Every mark on the page: which comment, in which line, and where in it. */
-  private marks() {
-    return this.store.getAllModels().flatMap(model => {
-      let at = 0;
-      return (model.text?.toDelta() ?? []).flatMap(d => {
-        const from = at;
-        at += (d.insert ?? '').length;
-        return Object.keys(d.attributes ?? {}).filter(k => k.startsWith('comment-')).map(key => ({ id: key.slice(8), key, text: model.text!, from, length: (d.insert ?? '').length }));
-      });
-    });
-  }
-
   /**
-   * Around the restoring of an old version, which may be from before a comment
-   * was made: every open comment is put back on its words, and one that was
-   * resolved since marks nothing. A comment whose words are not in that version,
-   * or are there more than once, keeps its place in the list, with its quote.
+   * For the restoring of an older version, which may be from before a comment was made. `now` is the page as it is, `next`
+   * the copy that says the older text already; only the copy is changed, so that text and marks are saved together or not
+   * at all. Every open comment is put back on its words, and one that was resolved since marks nothing. A comment whose
+   * words are not in that version, or are there more than once, keeps its place in the list, with its quote.
    */
-  keptThrough(change: () => void) {
-    const line = new Map(this.marks().map(m => [m.id, m.text.toString()]));
-    change();
+  putBack(now: Y.Doc, next: Y.Doc) {
+    const line = new Map(marksIn(now).map(m => [m.id, m.text.toString()]));
     const open = new Set(this.threads$.peek().filter(t => !t.resolved).map(t => t.id));
-    const marks = this.marks();
+    const marks = marksIn(next), texts = textsIn(next);
     for (const m of marks) if (!open.has(m.id)) m.text.format(m.from, m.length, { [m.key]: null });
     for (const t of this.threads$.peek()) {
       if (t.resolved || !t.quote || marks.some(m => m.id === t.id)) continue;
       for (const words of t.quote.split(' … ')) {
-        const lines = this.store.getAllModels().flatMap(m => (m.text?.toString().includes(words) ? [m.text] : []));
+        const lines = texts.filter(l => l.toString().includes(words));
         const same = lines.filter(l => l.toString() === line.get(t.id));
         const home = same.length === 1 ? same[0] : lines.length === 1 ? lines[0] : null;
         const at = home?.toString().indexOf(words) ?? -1;

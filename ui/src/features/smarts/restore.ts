@@ -71,8 +71,12 @@ function parts(doc: Doc) {
   return { blocks, page, note, ids: new Set(within(note)) };
 }
 
-/** The one edit that makes `now` say what `old` says; null if it says that already. It is worked out on a copy. */
-export function backTo(old: Doc, now: Doc): Uint8Array | null {
+/** All that a part of a page says, with how its words are marked. */
+const said = (v: unknown): unknown =>
+  v instanceof YText ? v.toDelta() : v instanceof YArray ? v.toArray().map(said) : v instanceof YMap ? Object.fromEntries([...v.entries()].map(([k, one]) => [k, said(one)])) : v;
+
+/** The one edit that makes `now` say what `old` says; null if it says that already. It is worked out on a copy, which `also` may change too. */
+export function backTo(old: Doc, now: Doc, also: (next: Doc) => void): Uint8Array | null {
   const next = new Doc();
   applyUpdate(next, encodeStateAsUpdate(now));
   const was = parts(old), is = parts(next);
@@ -87,6 +91,8 @@ export function backTo(old: Doc, now: Doc): Uint8Array | null {
     }
     list(is.note.get('sys:children') as YArray<unknown>, was.note.get('sys:children') as YArray<unknown>);
     text(is.page.get('prop:title') as YText, was.page.get('prop:title') as YText);
+    also(next);
   });
-  return edit;
+  // A mark that was taken off and put back is no change.
+  return same(said(now.getMap("blocks")), said(next.getMap("blocks"))) ? null : edit;
 }

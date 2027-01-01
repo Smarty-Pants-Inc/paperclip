@@ -257,13 +257,13 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       const { write, why } = conn.may$.peek();
       if (!write) throw new Error(why?.say ?? "You can’t change this document just now.");
       const now = store.spaceDoc;
-      const edit = backTo(old.spaceDoc, now);
+      const edit = backTo(old.spaceDoc, now, next => comments.putBack(now, next));
       if (!edit) return true; // the page says that already
       await source.restore(PAGE, edit);
       if (closed) return false;
       store.captureSync();
       // Applied as edits from elsewhere are, which is how the editor follows changes it didn't make; under this page's name, so that Undo takes it back.
-      comments.keptThrough(() => Y.applyUpdate(now, edit, now.clientID));
+      Y.applyUpdate(now, edit, now.clientID);
       store.captureSync();
       return true;
     };

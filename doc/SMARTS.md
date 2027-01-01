@@ -121,7 +121,7 @@ closely are one version there. Whoever may write can bring one back.
   one of the text that was replaced, in the name of whoever wrote it. It reads that
   from the log, so a restart in between loses nothing. If the text ends up as Paperclip
   has it already, no version is made, and an approval that waits for it stays.
-- **Each comment goes back to its words,** if they are there once. If not, it stays in the
+- **Each comment goes back to its words,** in the same edit, if they are there once. If not, it stays in the
   list with its quote, and finds them again when they come back.
 - **It is saved before the page shows it,** and only if the service has just answered. An
   open connection isn't enough: a dead network may not have been noticed yet. Otherwise

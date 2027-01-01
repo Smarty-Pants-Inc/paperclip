@@ -23,6 +23,8 @@ type Tab = Page & {
   got: string[];
   /** Keeps this kind of message back from here on, on its way to the server. The returned function lets them go. */
   hold: (kind: string) => () => void;
+  /** From here on, the page never hears that an edit of this name was saved. */
+  loseAnswerTo: (name: string) => void;
 };
 
 async function startServer() {
@@ -133,7 +135,7 @@ async function makeSmart(world: World): Promise<Smart> {
 /** The live connection goes to the real server; only the wire can be cut. */
 async function openTab(context: BrowserContext): Promise<Tab> {
   const tab = await context.newPage();
-  let cut = false;
+  let cut = false, lost: string | null = null;
   const sent: string[] = [], got: string[] = [], held = new Map<string, (() => void)[]>();
   const wires = new Set<{ close: () => Promise<void> }>();
   await tab.routeWebSocket(/\/api\/smarts\/[^/]+\/live/, async page => {
@@ -150,11 +152,14 @@ async function openTab(context: BrowserContext): Promise<Tab> {
     });
     server.onMessage(message => {
       if (cut) return;
-      got.push(String(JSON.parse(String(message)).t));
-      page.send(message);
+      const heard = JSON.parse(String(message));
+      got.push(String(heard.t));
+      const isLost = (one: { t: string; op?: string }) => lost !== null && one.t === "ack" && one.op?.startsWith(lost);
+      if (isLost(heard)) return;
+      page.send(heard.t === "packet" && heard.m.some(isLost) ? JSON.stringify({ ...heard, m: heard.m.filter((one: { t: string }) => !isLost(one)) }) : message);
     });
   });
-  return Object.assign(tab, { sent, got, hold: (kind: string) => {
+  return Object.assign(tab, { sent, got, loseAnswerTo: (name: string) => { lost = name; }, hold: (kind: string) => {
     held.set(kind, []);
     return () => { const waiting = held.get(kind) ?? []; held.delete(kind); waiting.forEach(send => send()); };
   }, cut: async (on: boolean) => {
@@ -963,6 +968,72 @@ test("a connection that breaks around Restore brings nothing back later: before 
   await ada.keyboard.press("ControlOrMeta+z");
   await expect.poll(() => written(ada), "and can be undone").toEqual(["One. Two."]);
   await saved(ada);
+});
+
+/** How often an older version was brought back. */
+async function restoresOf(world: World, smart: Smart): Promise<number> {
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(world.databaseUrl, { max: 1 });
+  try {
+    return (await sql`select count(*)::int as n from smart_updates where document_id = ${smart.id} and op_id like 'restore:%'`)[0].n;
+  } finally {
+    await sql.end();
+  }
+}
+
+test("an older version is saved and its page never hears of it: the comments are on their words all the same, and it doesn't come back twice", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("One is here. Gone soon.");
+  await saved(ada);
+  await madeAWhileAgo(world, smart);
+  for (let n = 0; n < " Gone soon.".length; n += 1) await ada.keyboard.press("Backspace");
+  await ada.keyboard.type(" Two.");
+  await commentOn(ada, lines(ada).first(), "One", "Which one?");
+  await saved(ada);
+  await openSmart(ben, smart);
+  await expect.poll(() => wordsWithComment(ben)).toEqual(["One"]);
+  const old = ["One is here. Gone soon."], newer = ["One is here. Two."];
+  const restores = async (tab: Tab, version: number) => {
+    await openHistory(tab);
+    await versionsOf(tab).nth(version).click();
+    await expect(tab.locator(".smarts .past")).toBeVisible();
+    tab.loseAnswerTo("restore:");
+    await tab.getByTestId("smart-restore").click();
+  };
+  const everybodySees = async (text: string[], tabs: Tab[]) => {
+    for (const tab of tabs) {
+      await expect.poll(() => written(tab)).toEqual(text);
+      await expect.poll(() => wordsWithComment(tab)).toEqual(["One"]);
+    }
+  };
+
+  // The answer is lost with the line.
+  await restores(ada, 1);
+  await everybodySees(old, [ben]);
+  await ada.cut(true);
+  await expect(ada.locator(".smarts .toast")).toContainText("isn’t certain");
+  ada.loseAnswerTo("nothing");
+  const edits = () => restoresOf(world, smart);
+  expect(await edits()).toBe(1);
+  await ada.cut(false);
+  await expect(ada.getByTestId("smart-save")).not.toHaveAttribute("data-state", "offline");
+  await ada.getByTestId("smart-restore").click(); // at once, perhaps before the page has caught up
+  await expect(ada.locator(".smarts .oldbar")).toHaveCount(0);
+  await saved(ada);
+  await everybodySees(old, [ada, ben]);
+  expect(await edits(), "it was there already").toBe(1);
+
+  // The tab is closed before the answer.
+  await restores(ada, 1);
+  await everybodySees(newer, [ben]);
+  await ada.close();
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type(" Three.");
+  await saved(ben);
+  const fresh = await open(world.ada);
+  await openSmart(fresh, smart);
+  await everybodySees([`${newer[0]} Three.`], [ben, fresh]);
 });
 
 test("a NUL character out of an odd paste, in the text that an older version replaced, keeps nothing from agents and no lock from closing", async ({ world, smart, open }) => {
