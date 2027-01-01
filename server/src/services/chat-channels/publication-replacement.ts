@@ -565,6 +565,7 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
     if (!wakeId) return null;
     const [queued] = await db
       .select({
+        id: chatPublications.id,
         commentId: chatPublications.commentId,
         providerMessageId: chatPublications.providerMessageId,
       })
@@ -588,7 +589,19 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
           ),
         ),
       );
-    if (!queued?.commentId || !queued.providerMessageId) return null;
+    // Fork: the notice of a message that somebody removed from the queue names no message any more. It still stands for the
+    // messages that had joined it.
+    const joinedNotice = notice?.state === "not_started" && queued?.commentId === null;
+    if (!queued?.providerMessageId || (!queued.commentId && !joinedNotice)) return null;
+    // Fork: a notice that no longer stands in the chat is not edited. The person gets a new message instead.
+    if (notice?.state === "not_started") {
+      const [shown] = await db.select({ id: chatMessageLinks.id }).from(chatMessageLinks).where(and(
+        eq(chatMessageLinks.companyId, publication.companyId), eq(chatMessageLinks.endpointId, publication.endpointId),
+        eq(chatMessageLinks.conversationId, publication.conversationId), eq(chatMessageLinks.publicationId, queued.id),
+        eq(chatMessageLinks.providerMessageId, queued.providerMessageId), eq(chatMessageLinks.direction, "outbound"),
+        isNull(chatMessageLinks.commentId))).limit(1);
+      if (!shown) return null;
+    }
     // The run helper may have rejected this same provider ID because its
     // queued/working placeholder is already an answer or terminal failure.
     // Falling back to the older wake row must not erase that newer output.
@@ -597,7 +610,7 @@ export function createChatPublicationReplacement(db: Db, options: ChatPublicatio
     )
       return null;
     if (notice && notice.state !== "queued")
-      return queued.commentId === publication.commentId
+      return joinedNotice || queued.commentId === publication.commentId
         ? queued.providerMessageId
         : null;
     // A deferred owner can be a Board wake into which the exact external

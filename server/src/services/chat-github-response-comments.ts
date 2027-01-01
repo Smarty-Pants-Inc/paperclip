@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   chatActions, chatConversations, chatDeliveries, chatEndpoints,
   chatEndpointResources, chatGitHubConfigurations, chatMessageLinks, heartbeatRuns, issues,
@@ -7,7 +7,7 @@ import {
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
 import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, GITHUB_PAUSED_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice, mayHoldStatusNotice, takesUpSettledRequest } from "./chat-channels/github/response-execution.js";
-import { closedBeforeRun, FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
+import { closedBeforeRun, FINISHED_RUN_STATUSES, finishedRunStatusSql, liveSourceComment, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
 import { reconcileClosedGitHubResponse } from "./chat-channels/github/closed-delivery.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { registerGitHubAcknowledgementWork } from "./chat-channels/github/acknowledgement-work.js";
@@ -50,6 +50,9 @@ export const holdsPublishedResponse = (body: string | undefined) => !!body?.incl
  * reports on: a later run of the same request may replace it, never an answer. */
 const holdsStatusNotice = (body: string | undefined) => !!body?.includes("<!-- paperclip-response-state:final -->") &&
   !holdsPublishedResponse(body);
+/** Fork: any Paperclip status, a pause included. */
+const holdsAnyStatus = (body: string | undefined) => !!body &&
+  (body.includes(statusMarker) || legacyStatusBodies.has(body.split("\n\n<!-- paperclip-")[0]!.trim()));
 /** Failed revisits of one status-settled request before it stops revisiting. */
 const GITHUB_STATUS_REVISIT_MAX_ATTEMPTS = 3;
 
@@ -126,7 +129,9 @@ export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
   input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
-    status?: boolean; closingPause?: boolean },
+    status?: boolean; closingPause?: boolean;
+    /** Fork: a new notice, not an edit of the request's own pause. It replaces another status notice at most. */
+    notStarted?: boolean },
   assertCurrent: ResponseGuard,
 ) {
   await assertCurrent();
@@ -211,6 +216,9 @@ export async function writeGitHubResponseComment(
     if (!isRequestPause(source, previous))
       return settleStatus({ id: String(previous.id), url: previous.html_url }, "status_superseded");
   }
+  // Fork: a review from before the final mark is an answer, too.
+  if (input.notStarted && previous && !holdsAnyStatus(previous.body))
+    return settleStatus({ id: String(previous.id), url: previous.html_url }, "published_response_kept");
   const providerVersion = providerResponseVersion(previous);
   const keepsResponse = holdsPublishedResponse(previous?.body);
   if (shared && input.status && previous && (keepsResponse || (providerVersion && Date.parse(providerVersion) > versionAt.getTime())))
@@ -323,6 +331,24 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       throw forbidden("Invalid GitHub request repository");
     return { ...row, repositoryId, repository: match[1]!, number: Number(match[2]), replyId: match[3] ?? null };
   }
+  /** Fork: a message of the same group already has a status on GitHub, which says it or is edited to say it. Or a later request,
+   * whose message nobody removed, has the pull request's one comment. */
+  async function toldOrOvertaken(source: Source, api: Api, group: { deliveryIds: string[]; live: string[] }) {
+    for (const id of group.live) {
+      if (id === source.delivery.id) continue;
+      const joined = { ...source, delivery: { ...source.delivery, id } };
+      const comment = await findResponseComment(joined, api);
+      if (comment?.body?.includes(requestResponseMarker(joined)) && holdsAnyStatus(comment.body)) return true;
+    }
+    if (!isMainPullResponse(source)) return false;
+    const [newer] = await db.select({ id: chatActions.id }).from(chatActions)
+      .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatActions.deliveryId), eq(chatDeliveries.companyId, chatActions.companyId)))
+      .where(and(eq(chatActions.companyId, source.endpoint.companyId), eq(chatActions.endpointId, source.endpoint.id),
+        eq(chatActions.conversationId, source.conversation.id), sql`${chatActions.kind} = 'inbound_wakeup'`,
+        sql`${chatActions.payload}->>'issueId' = ${source.conversation.issueId}`,
+        notInArray(chatActions.deliveryId, group.deliveryIds), gt(chatDeliveries.createdAt, source.delivery.createdAt), liveSourceComment)).limit(1);
+    return Boolean(newer);
+  }
   async function acknowledge(deliveryId: string, finalBody?: string, assertRun?: () => Promise<void>, canContinue = () => true) {
     if (!canContinue()) return;
     const source = await context(deliveryId);
@@ -344,6 +370,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       await assertCurrent();
       let onlyExisting = false;
       let closingPause = false;
+      let outOfTries: Awaited<ReturnType<typeof githubResponseExecution>>["outOfTries"] = null;
       let finalVersionAt: Date | undefined;
       let requestPaused = false;
       let preserveFinal = false;
@@ -398,6 +425,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         requestPaused = execution.paused;
         preserveFinal = execution.reply === "confirmed" || execution.reviewCheck;
         closingPause = execution.closingPause;
+        outOfTries = execution.outOfTries;
         onlyExisting = (closingPause || preserveFinal) && !existing.result?.id;
         finalBody = execution.body;
         finalVersionAt = execution.versionAt;
@@ -506,6 +534,11 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       }
       const api = await repositoryApi();
       const recovered = onlyExisting ? await findResponseComment(source, api) : null;
+      // Fork: GitHub shows no pause for this request that could say it, so the notice is a comment of its own.
+      if (outOfTries?.speaks && onlyExisting && closingPause && !(recovered && isRequestPause(source, recovered))
+        && (!recovered || isMainPullResponse(source)) && !await toldOrOvertaken(source, api, outOfTries))
+        return writeGitHubResponseComment(db, source, api, lease,
+          { body: finalBody, final: true, status: true, notStarted: true, versionAt: new Date() }, assertCurrent);
       if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
         const existing = await stageResponse(db, source);
         await lease.commit(async tx => {

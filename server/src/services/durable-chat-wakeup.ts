@@ -278,7 +278,14 @@ export const CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS = 60 * 60_000;
 export const SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS = 24 * 60 * 60_000;
 export const DEFERRED_CHAT_WAKE_RETRY_KEY = "chatResume";
 export const SILENT_CHAT_WAKE_SETTLEMENT_KEY = "silentSettlement";
+/** Fork: the message was tried while it was younger than SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS. */
+export const CHAT_WAKE_TRIED_IN_TIME_KEY = "chatTriedInTime";
 export const DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS = [60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000, 24 * 60 * 60_000];
+/** Fork: the message went through all its tries, the first of them in time, so whoever wrote it is told that it was not
+ * started: whatever its age by then, and also when the chat never showed it as queued. */
+export function chatWakeOutOfTries(wake: Pick<typeof agentWakeupRequests.$inferSelect, "status" | "error" | "payload">) {
+  return wake.status === "skipped" && Boolean(wake.error?.startsWith("retry_exhausted:")) && wake.payload?.[CHAT_WAKE_TRIED_IN_TIME_KEY] === true;
+}
 /** Fork: a comment still depends on a newer review's saved request (superseded-review-stop.ts). */
 export const REVIEW_COMMENTS_NOT_SEPARATED = "review_comments_not_separated";
 const SETTLED_AUTHORITY_REASONS = new Set<string>(["source_shape", "delivery_binding", "conversation_binding",
@@ -333,6 +340,7 @@ export async function recordDeferredChatWakeDecline(db: Db,
       if (!await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId })) retry = REVIEW_COMMENTS_NOT_SEPARATED;
     }
     const attempts = attempt(retry);
+    const old = receipt.createdAt.getTime() < now.getTime() - SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS;
     if (retry !== null) {
       const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[Math.min(attempts, DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) - 1]!;
       // A company notification reloads the deadline. A request notification
@@ -340,19 +348,21 @@ export async function recordDeferredChatWakeDecline(db: Db,
       await notifyDeferredExecutionWork(tx, { companyId: scope.companyId });
       await tx.update(agentWakeupRequests).set({ error: retry, updatedAt: now,
         payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ [DEFERRED_CHAT_WAKE_RETRY_KEY]: {
-          attempts, reason: retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() } })}::jsonb`,
+          attempts, reason: retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() },
+          ...(old ? {} : { [CHAT_WAKE_TRIED_IN_TIME_KEY]: true }) })}::jsonb`,
       }).where(eq(agentWakeupRequests.id, scope.requestId));
       return { outcome: "retry" as const, reason: retry, attempts, nextAttemptAt };
     }
     const reason = "settle" in decline ? decline.settle : `retry_exhausted:${decline.retry}`;
-    const silent = receipt.createdAt.getTime() < now.getTime() - SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS;
+    const silent = old && !chatWakeOutOfTries({ status: "skipped", error: reason, payload: receipt.payload });
     await tx.update(agentWakeupRequests).set({ status: "skipped", error: reason, finishedAt: now, updatedAt: now,
       payload: silent
         ? sql`(${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text) || ${JSON.stringify({ [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true })}::jsonb`
         : sql`${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text`,
     }).where(eq(agentWakeupRequests.id, scope.requestId));
     if (silent) return { outcome: "settled" as const, reason, attempts, silent };
-    if (reason === "task_closed") await revisitClosedGitHubDelivery(tx, scope);
+    const outOfTries = reason.startsWith("retry_exhausted:");
+    if (reason === "task_closed" || outOfTries) await revisitClosedGitHubDelivery(tx, scope, outOfTries);
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });
     await tx.update(chatDeliveries).set({ redactedError: DECLINED_CHAT_INPUT_NOTICE, updatedAt: now }).where(and(
       eq(chatDeliveries.companyId, scope.companyId), eq(chatDeliveries.state, "processed"),

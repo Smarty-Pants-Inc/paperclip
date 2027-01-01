@@ -10,7 +10,7 @@ import { isExternalChatWaitAuthorizationContention } from "../../native-runtime/
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import { inboundWakePublicationKey, inboundWakePublicationText, parseInboundWakePublicationKey, resolveInboundWakeReceipt } from "../../chat-inbound-wakeup-publications.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
-import { SILENT_CHAT_WAKE_SETTLEMENT_KEY } from "../../durable-chat-wakeup.js";
+import { CHAT_WAKE_TRIED_IN_TIME_KEY, chatWakeOutOfTries, SILENT_CHAT_WAKE_SETTLEMENT_KEY } from "../../durable-chat-wakeup.js";
 import type { createChatFailedRunRetry } from "../failed-run-retry.js";
 type NoticeOptions = {
   authorizeInboundWakeup: ReturnType<typeof createInboundWakeAuthority>["authorizeInboundWakeup"];
@@ -108,7 +108,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       owner ?? null,
       terminal && comment.deletedAt !== null,
     );
-    return resolved ? { ...resolved, ...authorized } : null;
+    return resolved ? { ...resolved, ...authorized, outOfTries: resolved.state === "not_started" && chatWakeOutOfTries(owner!) } : null;
   }
 
   async function inboundQueueNoticeStillVisible(
@@ -251,8 +251,36 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
                   and retired.idempotency_key = replace(${chatPublications.idempotencyKey}, ':queued:', ':not_started:'))))`,
         ),
       );
+    // Fork: a message that went through all its tries, also when no notice was ever shown for it. The settlement itself
+    // announces its task, so this finds only what a server missed. agent_wakeup_requests_skipped_failed_updated_idx bounds it.
+    const outOfTriesOwner = alias(agentWakeupRequests, "chat_notice_out_of_tries_owner");
+    const ranOutOfTries = and(
+      sql`${outOfTriesOwner.status} = 'skipped'`,
+      sql`${outOfTriesOwner.updatedAt} > now() - interval '2 days'`,
+      sql`${outOfTriesOwner.error} like 'retry_exhausted:%'`,
+      sql`${outOfTriesOwner.payload}->>${CHAT_WAKE_TRIED_IN_TIME_KEY} = 'true'`,
+      scope ? eq(outOfTriesOwner.companyId, scope.companyId) : undefined,
+      eq(chatActions.companyId, outOfTriesOwner.companyId),
+      sql`${chatActions.kind} = 'inbound_wakeup'`,
+      sql`${chatActions.status} in ('processed', 'failed')`,
+      cursorFilter,
+    );
+    const outOfTries = db
+      .select({ id: chatActions.id })
+      .from(outOfTriesOwner)
+      .innerJoin(chatActions, eq(chatActions.id, outOfTriesOwner.id))
+      .where(ranOutOfTries);
+    // A message that joined it is told, too, when the first one was removed.
+    const joinedOutOfTries = db
+      .select({ id: chatActions.id })
+      .from(outOfTriesOwner)
+      .innerJoin(chatActions, and(eq(chatActions.companyId, outOfTriesOwner.companyId),
+        sql`${chatActions.payload}->>'issueId' = ${outOfTriesOwner.payload}->>'issueId'`))
+      .innerJoin(coalescedReceipt, and(eq(coalescedReceipt.id, chatActions.id),
+        sql`${coalescedReceipt.payload}->>'coalescedIntoWakeupRequestId' = ${outOfTriesOwner.id}::text`))
+      .where(ranOutOfTries);
     return db.$with("notice_candidate_ids").as(
-      union(uncoalescedDeferred, coalescedDeferred, visibleQueuedNotices).offset(0),
+      union(uncoalescedDeferred, coalescedDeferred, visibleQueuedNotices, outOfTries, joinedOutOfTries).offset(0),
     );
   }
 
@@ -311,6 +339,9 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       .as("chat_notice_visible_queue");
     const noticeSourceRemoved = sql<boolean>`coalesce(${removedCommentState.ok}, false)`;
     const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
+    // Fork: as chatWakeOutOfTries. GitHub's own response comment and check tell its writers.
+    const outOfTries = sql`(${owner.status} = 'skipped' and ${owner.error} like 'retry_exhausted:%'
+      and ${owner.payload}->>${CHAT_WAKE_TRIED_IN_TIME_KEY} = 'true' and ${chatEndpoints.provider} <> 'github')`;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     const baseSelect = (seedCte && attachWith ? db.with(seedCte) : db).select({
@@ -383,7 +414,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
             : undefined,
           sql`${chatActions.status} in ('processed', 'failed')`,
           eq(issues.assigneeAgentId, payloadAgentId),
-          sql`(${noticeHasVisibleQueue} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
+          sql`(${noticeHasVisibleQueue} or ${outOfTries} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
           eq(chatEndpoints.assignedAgentId, payloadAgentId),
           inArray(chatEndpoints.status, ["verifying", "active"]),
           eq(chatConversations.endpointId, chatActions.endpointId),
@@ -411,7 +442,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           sql`(( ${owner.status} = 'deferred_issue_execution'
           and (${coalescedOwnerId} is null or ${owner.payload}->>'issueId' = ${chatActions.payload}->>'issueId')
           and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped') and not (${noticeSourceRemoved}))
-          or ${noticeHasVisibleQueue})`,
+          or ${noticeHasVisibleQueue} or (${outOfTries} and not (${noticeSourceRemoved})))`,
           cursor
             ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
             : undefined,
@@ -476,10 +507,14 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
                 eq(chatPublications.idempotencyKey, queuedKey),
               ),
             );
+          const [owner] = ownerId === receipt!.id ? [receipt!] : await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownerId));
+          const outOfTries = Boolean(owner && chatWakeOutOfTries(owner));
           // Only the exact original notice may be retired; never post a failure
           // notice for input which never received a provider queue acknowledgement.
+          // Fork: except for input that went through all its tries.
           if (
             prior &&
+            !outOfTries &&
             (prior.state !== "published" ||
               prior.commentId !== action.payload.commentId)
           )
@@ -487,17 +522,17 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           const context = await currentInboundWakeNotice(
             tx,
             action,
-            Boolean(prior),
+            Boolean(prior) || outOfTries,
           );
           if (
             !context ||
             context.ownerId !== ownerId ||
             context.state === "promoted" ||
-            (context.state !== "queued" && !prior) ||
+            (context.state !== "queued" && !prior && !context.outOfTries) ||
             (context.state === "queued" && prior)
           )
             return 0;
-          if (prior && !(await inboundQueueNoticeStillVisible(tx, prior)))
+          if (prior && !context.outOfTries && !(await inboundQueueNoticeStillVisible(tx, prior)))
             return 0;
           await notifyChatPublicationWork(tx);
           const rows = await tx
@@ -609,6 +644,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       )
       .limit(2);
     if (actions.length !== 1) return false;
+    let replacesQueued = true;
     if (key.state !== "queued") {
       const [prior] = await tx
         .select()
@@ -629,8 +665,8 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
             ),
           ),
         );
-      if (!prior || !(await inboundQueueNoticeStillVisible(tx, prior)))
-        return false;
+      replacesQueued = Boolean(prior && (await inboundQueueNoticeStillVisible(tx, prior)));
+      if (!replacesQueued && key.state !== "not_started") return false;
     }
     try {
       const context = await currentInboundWakeNotice(
@@ -638,7 +674,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
         actions[0]!,
         key.state !== "queued",
       );
-      return context?.ownerId === key.wakeId && context.state === key.state;
+      return context?.ownerId === key.wakeId && context.state === key.state && (replacesQueued || context.outOfTries);
     } catch (error) {
       if (isExternalActionAuthorizationChange(error)) return false;
       if (isExternalChatWaitAuthorizationContention(error))

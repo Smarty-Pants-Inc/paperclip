@@ -1,5 +1,6 @@
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, chatActions, chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
+import { agentWakeupRequests, chatActions, chatDeliveries, chatMessageLinks, heartbeatRuns, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
 import { continuesAutomaticallySql } from "../../continuation-cause.js";
@@ -9,20 +10,29 @@ import { pinned, rowsOfLists } from "../../prepared-pins.js";
 
 type WakeKey = string | ReturnType<typeof sql.placeholder>;
 
+/** Fork: the request that a message joined while both waited, or its own. It closes for all of them. */
+const joinedRequestId = sql`case when ${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  then (${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId')::uuid else ${agentWakeupRequests.id} end`;
+
 /** Without a delivery ID this is only a prefilter: absence rules out a closed
  * request, but a match still requires checking the exact inbound delivery. */
 export function closedInboundWakeQuery(db: DbOrTransaction, input: {
   companyId: WakeKey; endpointId: WakeKey; issueId: WakeKey; agentId: WakeKey; deliveryId?: string;
 }) {
-  return db.select({ id: agentWakeupRequests.id }).from(chatActions)
+  const owner = alias(agentWakeupRequests, "closed_wake_owner");
+  return db.select({ id: agentWakeupRequests.id, reason: owner.error }).from(chatActions)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
       eq(agentWakeupRequests.id, chatActions.id)))
+    .innerJoin(owner, and(eq(owner.companyId, chatActions.companyId), sql`${owner.id} = ${joinedRequestId}`))
     .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.endpointId, input.endpointId),
       input.deliveryId === undefined ? undefined : eq(chatActions.deliveryId, input.deliveryId),
       sql`${chatActions.kind} = 'inbound_wakeup'`, eq(chatActions.status, "processed"),
       sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, eq(agentWakeupRequests.agentId, input.agentId),
-      sql`${agentWakeupRequests.payload}->>'silentSettlement' is distinct from 'true'`,
-      eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.error, "task_closed"), isNull(agentWakeupRequests.runId)))
+      sql`${owner.payload}->>'silentSettlement' is distinct from 'true'`,
+      eq(owner.status, "skipped"), eq(owner.agentId, input.agentId),
+      // Fork: or it went through all its tries, and then also for the messages that joined it.
+      sql`(${owner.error} = 'task_closed' and ${owner.id} = ${agentWakeupRequests.id} or ${owner.error} like 'retry_exhausted:%')`,
+      isNull(owner.runId), isNull(agentWakeupRequests.runId)))
     .limit(1);
 }
 
@@ -31,9 +41,42 @@ export function closedInboundWakeQuery(db: DbOrTransaction, input: {
 export async function closedBeforeRun(db: DbOrTransaction, input: {
   companyId: string; endpointId: string; issueId: string; deliveryId: string; agentId: string;
 }) {
-  if (!input.deliveryId) return false;
+  return Boolean(await closedRequestReason(db, input));
+}
+
+/** Fork: `task_closed`, or `retry_exhausted:` and why its last try failed. */
+export async function closedRequestReason(db: DbOrTransaction, input: Parameters<typeof closedBeforeRun>[1]) {
+  if (!input.deliveryId) return null;
   const [wake] = await closedInboundWakeQuery(db, input);
-  return Boolean(wake);
+  return wake?.reason ?? null;
+}
+
+/** Fork: the deliveries of one request and of the messages that joined it, newest first. */
+export async function joinedDeliveries(db: DbOrTransaction, input: { companyId: string; issueId: string; requestId: string }) {
+  return db.select({ deliveryId: chatDeliveries.id, endpointId: chatActions.endpointId,
+    automatic: sql<boolean>`${chatDeliveries.normalizedEvent} ? 'githubAutomatic'`,
+    removed: sql<boolean>`not ${liveSourceComment}` }).from(chatActions)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId), eq(agentWakeupRequests.id, chatActions.id)))
+    .innerJoin(chatDeliveries, and(eq(chatDeliveries.companyId, chatActions.companyId), eq(chatDeliveries.id, chatActions.deliveryId)))
+    .where(and(eq(chatActions.companyId, input.companyId), sql`${chatActions.kind} = 'inbound_wakeup'`, eq(chatActions.status, "processed"),
+      sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, sql`${joinedRequestId} = ${input.requestId}::uuid`))
+    .orderBy(desc(chatActions.createdAt), desc(chatActions.id));
+}
+
+/** Fork: nobody has removed the message of this inbound action. */
+export const liveSourceComment = sql`exists (select 1 from ${issueComments} source_comment where source_comment.company_id = ${chatActions.companyId}
+  and source_comment.id::text = ${chatActions.payload}->>'commentId' and source_comment.deleted_at is null)`;
+
+/** Fork: a request that went through all its tries. Whoever wrote it and the messages that joined it is told once: `speaks` is the
+ * newest of them that nobody removed. An automatic review has its check instead. */
+export async function outOfTriesGroup(db: DbOrTransaction, input: { companyId: string; issueId: string; deliveryId: string }) {
+  const [own] = await db.select({ requestId: sql<string>`${joinedRequestId}` }).from(chatActions)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId), eq(agentWakeupRequests.id, chatActions.id)))
+    .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.deliveryId, input.deliveryId), sql`${chatActions.kind} = 'inbound_wakeup'`));
+  const group = own ? await joinedDeliveries(db, { ...input, requestId: own.requestId }) : [];
+  const live = group.filter(message => !message.removed && !message.automatic).map(message => message.deliveryId);
+  return { deliveryIds: group.map(message => message.deliveryId), live, speaks: live[0] === input.deliveryId,
+    removed: group.find(message => message.deliveryId === input.deliveryId)?.removed ?? true };
 }
 
 /** Run statuses after which a run publishes nothing more for its request. */

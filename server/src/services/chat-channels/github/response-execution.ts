@@ -1,7 +1,8 @@
 import type { Db } from "@paperclipai/db";
 import { githubLatestTaskResponseUrl, githubRunPublishedReviewCheck, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
-import { closedBeforeRun, FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
+import { inboundWakePublicationText } from "../../chat-inbound-wakeup-publications.js";
+import { closedRequestReason, FINISHED_RUN_STATUSES, outOfTriesGroup, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
 export { responseRunColumns as githubResponseRunColumns } from "./response-run-state.js";
 
 export type GitHubResponseExecutionInput = {
@@ -27,6 +28,8 @@ const STATUS_TEXT = {
   publish_failed: "This turn's reply could not be published. See the Paperclip task for details.",
   ended: "This turn ended without publishing a final response. See the Paperclip task for details.",
   stopped: "This turn stopped before completing. See the Paperclip task for details.",
+  /** Fork: the request went through all its tries without a run. */
+  not_started: inboundWakePublicationText("not_started"),
 } as const;
 /** The status of a request whose run published its review check (githubRunPublishedReviewCheck). */
 export const GITHUB_HANDLED_CHECK_STATUS_TEXT = STATUS_TEXT.handled_check;
@@ -82,7 +85,9 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const requestRun = settlesFromRequestRun(state, input.issueStatus) ? finishedRequestRun : null;
   const answersRequest = ownsLatestRequest || !!requestRun;
   // A later block for unrelated work cannot pause an already skipped request again.
-  const closedPause = !answersRequest && (input.pausedNoticeVersionAt || input.checkClosedPause) && await closedBeforeRun(db, input)
+  const closedReason = !answersRequest && (input.pausedNoticeVersionAt || input.checkClosedPause) ? await closedRequestReason(db, input) : null;
+  const outOfTries = closedReason && closedReason !== "task_closed" ? await outOfTriesGroup(db, input) : null;
+  const closedPause = closedReason
     ? (input.pausedNoticeVersionAt ? new Date(input.pausedNoticeVersionAt) : input.deliveryCreatedAt) : null;
   const run = closedPause ? null : requestRun ?? (terminal && (ownsLatestRequest || input.issueStatus === "blocked") ? latestRun : null);
 
@@ -108,7 +113,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     awaitsAutomaticContinuation(latestRun, run.id === latestRun.id || (run.id === requestRun?.id && latestContinuesRequestRun));
   const outcome: keyof typeof STATUS_TEXT | "link" | "waiting" | null =
     presentationPending ? null
-    : closedPause ? "stopped"
+    : closedPause ? !outOfTries || outOfTries.removed ? "stopped" : "not_started"
     : !run ? paused ? "paused" : null
     : reply === "confirmed" ? "handled"
     : reviewCheck ? "handled_check"
@@ -120,7 +125,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
-    body, outcome, paused, closingPause: !!closedPause, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    body, outcome, outOfTries, paused, closingPause: !!closedPause, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
     /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
     runCreatedAt: run?.createdAt,
