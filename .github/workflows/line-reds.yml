@@ -34,8 +34,8 @@ jobs:
       - id: compare
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN: '53077894067'
-          BEFORE: '53048120993'
+          RUN: '53118045246'
+          BEFORE: '53110105190'
           ACTION: ${{ github.event.action }}
         run: |
           args=(--run "$RUN" --line "$LINE" --state state.json)
