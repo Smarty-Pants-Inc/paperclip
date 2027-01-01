@@ -19,6 +19,7 @@ describeEmbeddedPostgres("a conversation with a file in its folder that its user
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
+    t.provider.ordinaryUser = true;
     packages = [];
     const manager = t.pluginWorkerManager as unknown as { call: (...args: any[]) => Promise<any> }, call = manager.call;
     manager.call = async (plugin, method, params, ...rest) => {

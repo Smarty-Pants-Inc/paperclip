@@ -5594,6 +5594,8 @@ describe("runnerd provider runtime wiring", () => {
         if (prop === "select") {
           return () => ({
             from: (table: unknown) => ({
+              // No other save, hold or start of this conversation is on record.
+              innerJoin: () => ({ where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: () => ({ limit: async () => [] }) }) }),
               where: () => {
                 const rows = table === heartbeatRuns
                   ? later ? [{ id: "later-run", issueId: current.binding.issueId, normalizedSessionId: current.session.normalizedSessionId,
