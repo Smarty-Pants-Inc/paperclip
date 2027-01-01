@@ -113,6 +113,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   // The server writes a name only into a page it marked with themes.
   const showProductName = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.productName");
   const productName = nameDraft ?? generalQuery.data?.productName ?? "";
+  const nameTooLong = [...productName.trim()].length > 40; // as the server counts; an input's maxLength would cut names that fit
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
@@ -229,10 +230,10 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             </p>
           </div>
           <div className="flex max-w-md gap-2">
-            <Input aria-label="Product name" maxLength={40} value={productName} onChange={(event) => setNameDraft(event.target.value)} />
-            <Button type="submit" size="sm" disabled={nameDraft === null || updateGeneralMutation.isPending}>Save</Button>
+            <Input aria-label="Product name" value={productName} onChange={(event) => setNameDraft(event.target.value)} />
+            <Button type="submit" size="sm" disabled={nameDraft === null || nameTooLong || updateGeneralMutation.isPending}>Save</Button>
           </div>
-          {nameRefusal && <p role="alert" className="text-sm text-destructive">{nameRefusal}</p>}
+          {(nameTooLong || nameRefusal) && <p role="alert" className="text-sm text-destructive">{nameTooLong ? "Use at most 40 characters." : nameRefusal}</p>}
         </form>
       </section>
       )}
