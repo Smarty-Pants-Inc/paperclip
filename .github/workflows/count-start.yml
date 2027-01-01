@@ -22,9 +22,10 @@ on:
 permissions: {}
 
 concurrency:
-  # A new head or a new request stops the run that is going. Any other label is a group of its own.
+  # A new head or a new request stops the run that is going. Any other label is a group of its own. `Ready for review`
+  # waits for it instead: a head that has had its run needs no other.
   group: count-start-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action != 'ready_for_review' }}
 
 jobs:
   # The proposed signer would read ci-count.mjs and known-reds.json from the tip of the target branch
