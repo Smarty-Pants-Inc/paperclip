@@ -47,6 +47,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
+import { useMainContentFocus } from "../hooks/useMainContentFocus";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
@@ -64,7 +65,6 @@ import {
   shouldResetScrollOnNavigation,
 } from "../lib/navigation-scroll";
 import { queryKeys } from "../lib/queryKeys";
-import { scheduleMainContentFocus } from "../lib/main-content-focus";
 import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
 import { cn } from "../lib/utils";
 import { classifyShellRoute } from "../lib/shell-navigation";
@@ -423,11 +423,7 @@ export function Layout() {
     return pinDocumentScrollToZero();
   }, [isMobile]);
 
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const mainContent = mainContentRef.current;
-    return scheduleMainContentFocus(mainContent);
-  }, [location.pathname]);
+  useMainContentFocus(mainContentRef);
 
   // Continuously record the scroll offset of the active history entry so a
   // later back/forward navigation can restore it (see NavigationScrollMemory).

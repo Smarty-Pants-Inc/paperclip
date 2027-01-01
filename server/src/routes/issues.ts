@@ -3374,6 +3374,7 @@ function toCompactIssue(
     executionLockedAt: issue.executionLockedAt,
     createdByAgentId: issue.createdByAgentId,
     createdByUserId: issue.createdByUserId,
+    responsibleUserId: issue.responsibleUserId,
     issueNumber: issue.issueNumber,
     identifier: issue.identifier,
     originKind: issue.originKind,
@@ -3389,6 +3390,8 @@ function toCompactIssue(
     updatedAt: issue.updatedAt,
     ...(issue.labelIds ? { labelIds: issue.labelIds } : {}),
     ...(issue.labels ? { labels: issue.labels } : {}),
+    // Lists show key=value labels, which `labels` (tags only) does not carry.
+    ...(Object.keys(issue.kvLabels ?? {}).length > 0 ? { kvLabels: issue.kvLabels } : {}),
     ...(issue.blockedBy ? { blockedBy: issue.blockedBy } : {}),
     ...(issue.blockerAttention
       ? { blockerAttention: issue.blockerAttention }

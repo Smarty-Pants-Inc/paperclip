@@ -122,6 +122,7 @@ export function IssueFiltersPopover({
   buttonVariant = "ghost",
   iconOnly = false,
   creators,
+  creatorsPending,
   presentation = "legacy",
   inboxScopeFilters,
 }: {
@@ -139,6 +140,8 @@ export function IssueFiltersPopover({
   buttonVariant?: "ghost" | "outline";
   iconOnly?: boolean;
   creators?: CreatorOption[];
+  /** Set while `creators` does not hold every creator yet: they are being read, or that read failed. */
+  creatorsPending?: { error: unknown; retry: () => void };
   presentation?: "legacy" | "streamlined" | "refreshed";
   inboxScopeFilters?: InboxScopeFilters;
 }) {
@@ -475,10 +478,18 @@ export function IssueFiltersPopover({
                           {selected ? <X className="h-3 w-3" /> : null}
                         </button>
                       );
-                    }) : (
+                    }) : creatorsPending ? null : (
                       <div className="px-2 py-1 text-xs text-muted-foreground">No creators match.</div>
                     )}
                   </div>
+                  {creatorsPending?.error ? (
+                    <div role="alert" className="flex items-center justify-between gap-2 px-2 py-1 text-xs text-muted-foreground">
+                      <span>Couldn’t load every creator.</span>
+                      <Button type="button" variant="outline" size="xs" onClick={creatorsPending.retry}>Retry</Button>
+                    </div>
+                  ) : creatorsPending ? (
+                    <div role="status" className="px-2 py-1 text-xs text-muted-foreground">Loading more creators…</div>
+                  ) : null}
                 </div>
               ) : null}
 

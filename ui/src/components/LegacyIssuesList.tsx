@@ -1,6 +1,9 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { QueryErrorState } from "./QueryView";
+import { IssueRowDetailsNotice } from "./IssueRowDetailsNotice";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
+import type { WholeIssueCollection } from "../lib/issue-collection-need";
+import { useIssueCollectionRows } from "../hooks/useIssueCollectionRows";
 import { restoreTaskCollectionViewState, saveTaskCollectionPreferences } from "../lib/task-collection-preferences";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { topRenderedNavEntryTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
@@ -495,6 +498,8 @@ interface IssuesListProps {
   parentIssueIdForCostSummary?: string;
   enableAgentCreatedVisibilityFilter?: boolean;
   hasMoreIssues?: boolean;
+  /** Set by an owner that pages `issues`: every row, for the views and menus that need them all. */
+  wholeCollection?: WholeIssueCollection;
   isLoadingMoreIssues?: boolean;
   mutedIssueIds?: Set<string>;
   issueBadgeById?: Map<string, string>;
@@ -685,7 +690,7 @@ function SubIssueProgressSummaryStrip({
 const MOBILE_TREE_INDENT = ["", "pl-4 sm:pl-0", "pl-8 sm:pl-0", "pl-12 sm:pl-0", "pl-16 sm:pl-0"];
 
 export function IssuesList({
-  issues,
+  issues: issuePages,
   preloadTaskChats = false,
   isLoading,
   error,
@@ -717,13 +722,14 @@ export function IssuesList({
   showProgressSummary = false,
   parentIssueIdForCostSummary,
   enableAgentCreatedVisibilityFilter = false,
-  hasMoreIssues = false,
-  isLoadingMoreIssues = false,
+  hasMoreIssues: hasMorePages = false,
+  wholeCollection,
+  isLoadingMoreIssues: isLoadingMorePages = false,
   mutedIssueIds,
   issueBadgeById,
   onLoadMoreIssues,
-  loadMoreIssuesError,
-  onRetryLoadMoreIssues,
+  loadMoreIssuesError: loadMorePagesError,
+  onRetryLoadMoreIssues: onRetryLoadMorePages,
   onSearchChange,
   onUpdateIssue,
 }: IssuesListProps) {
@@ -862,6 +868,19 @@ export function IssuesList({
     if (!experimentalSettingsLoaded || externalObjectsEnabled || viewState.externalObjectStatuses.length === 0) return;
     updateView({ externalObjectStatuses: [] });
   }, [experimentalSettingsLoaded, externalObjectsEnabled, updateView, viewState.externalObjectStatuses.length]);
+
+  // Search and the board read their own rows unless the owner pages for them.
+  const readsOwnRows = !pagedIssuesProvided && !searchWithinLoadedIssues
+    && (viewState.viewMode === "board" || normalizedIssueSearch.length > 0);
+  const {
+    issues, tieBreak, lookupIssues, creatorsPending, waitingForOrder, waitingForMatch, detailsFailure,
+    hasMoreIssues, isLoadingMoreIssues, loadMoreIssuesError, onRetryLoadMoreIssues,
+  } = useIssueCollectionRows(viewState, {
+    readsOwnRows, agentCreatedVisibilityFilter: enableAgentCreatedVisibilityFilter,
+  }, {
+    issues: issuePages, hasMore: hasMorePages, isLoadingMore: isLoadingMorePages,
+    error: loadMorePagesError, retry: onRetryLoadMorePages,
+  }, wholeCollection);
 
   // Prune stale IDs from collapsedParents whenever the issue list changes.
   // Deleted or reassigned issues leave orphan IDs in localStorage; this keeps
@@ -1025,7 +1044,7 @@ export function IssuesList({
       });
     }
 
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       if (issue.createdByUserId) {
         const id = `user:${issue.createdByUserId}`;
         if (!options.has(id)) {
@@ -1052,7 +1071,7 @@ export function IssuesList({
       }
     }
 
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       if (issue.createdByAgentId && !knownAgentIds.has(issue.createdByAgentId)) {
         const id = `agent:${issue.createdByAgentId}`;
         if (!options.has(id)) {
@@ -1070,7 +1089,7 @@ export function IssuesList({
       if (a.kind !== b.kind) return a.kind === "user" ? -1 : 1;
       return a.label.localeCompare(b.label);
     });
-  }, [agents, currentUserId, issues]);
+  }, [agents, currentUserId, lookupIssues]);
 
   const visibleIssueColumnSet = useMemo(() => new Set(visibleIssueColumns), [visibleIssueColumns]);
   const availableIssueColumns = useMemo(
@@ -1080,8 +1099,8 @@ export function IssuesList({
   const availableIssueColumnSet = useMemo(() => new Set(availableIssueColumns), [availableIssueColumns]);
   const subtreeLiveCounts = useMemo(
     // The row chip counts only started sub-tasks; waiting ones are not running below.
-    () => collectSubtreeLiveCounts(issues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
-    [issues, liveIssueIds],
+    () => collectSubtreeLiveCounts(lookupIssues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
+    [lookupIssues, liveIssueIds],
   );
   const visibleTrailingIssueColumns = useMemo(
     () => issueTrailingColumns.filter((column) => visibleIssueColumnSet.has(column) && availableIssueColumnSet.has(column)),
@@ -1090,19 +1109,19 @@ export function IssuesList({
 
   const issueById = useMemo(() => {
     const map = new Map<string, Issue>();
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       map.set(issue.id, issue);
     }
     return map;
-  }, [issues]);
+  }, [lookupIssues]);
 
   const issueTitleMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       map.set(issue.id, issue.identifier ? `${issue.identifier}: ${issue.title}` : issue.title);
     }
     return map;
-  }, [issues]);
+  }, [lookupIssues]);
 
   const boardIssues = useMemo(() => {
     if (viewState.viewMode !== "board" || searchWithinLoadedIssues || pagedIssuesProvided) return null;
@@ -1125,10 +1144,12 @@ export function IssuesList({
     [boardIssueQueries, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
   );
 
+  // Hidden rows must not participate in keyboard navigation either.
   const sourceIssues = useMemo(() => {
+    if (waitingForOrder) return [];
     const useRemoteSearch = normalizedIssueSearch.length > 0 && !searchWithinLoadedIssues && !pagedIssuesProvided;
     return boardIssues ?? (useRemoteSearch ? searchedIssues : issues);
-  }, [boardIssues, issues, normalizedIssueSearch, searchedIssues, searchWithinLoadedIssues, pagedIssuesProvided]);
+  }, [boardIssues, issues, normalizedIssueSearch, searchedIssues, searchWithinLoadedIssues, pagedIssuesProvided, waitingForOrder]);
 
   const searchScopedIssues = useMemo(
     () => normalizedIssueSearch.length > 0 && searchWithinLoadedIssues && !pagedIssuesProvided
@@ -1191,9 +1212,10 @@ export function IssuesList({
         parentTask: parent ? `${parent.identifier} ${parent.title}` : null,
         updated: issueUpdatedTime(issue),
       };
-    });
+    }, tieBreak);
   }, [
     searchScopedIssues,
+    tieBreak,
     viewState,
     currentUserId,
     enableAgentCreatedVisibilityFilter,
@@ -1306,6 +1328,8 @@ export function IssuesList({
     executionWorkspaceById: rowExecutionWorkspaceById,
     defaultProjectWorkspaceIdByProjectId,
   }), [defaultProjectWorkspaceIdByProjectId, rowExecutionWorkspaceById]);
+  // A failed page is still incomplete. Offer retry instead of claiming no matches.
+  const waitingForCollection = waitingForOrder || (waitingForMatch && filtered.length === 0);
   useWarmTaskDetailCode(!isLoading && !error && (!hierarchyEnabled || !hierarchy.isLoading) && filtered.length > 0);
   const baseGroupedContent = useMemo(() => {
     if (viewState.groupBy === "none") {
@@ -1368,7 +1392,7 @@ export function IssuesList({
         })
         .map((key) => ({
           key,
-          label: key === "__no_parent" ? "No Parent" : (issueTitleMap.get(key) ?? key.slice(0, 8)),
+          label: key === "__no_parent" ? "No Parent" : (issueTitleMap.get(key) ?? "Parent task"),
           items: groups[key]!,
         }));
     }
@@ -1735,7 +1759,7 @@ export function IssuesList({
       else if (viewState.groupBy === "parent" && groupKey !== "__no_parent") {
         const parentIssue = issueById.get(groupKey);
         if (parentIssue) Object.assign(defaults, buildSubIssueDefaultsForViewer(parentIssue, currentUserId));
-        else defaults.parentId = groupKey;
+        else Object.assign(defaults, { parentId: groupKey, parentIdentifier: "Parent task" });
       }
     }
     return defaults;
@@ -1941,6 +1965,7 @@ export function IssuesList({
             activeFilterCount={activeFilterCount}
             agents={agents}
             creators={creatorOptions}
+            creatorsPending={creatorsPending}
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
             labels={labels}
             currentUserId={currentUserId}
@@ -2036,7 +2061,9 @@ export function IssuesList({
         </div>
       </div>
 
-      {(isLoading || externalObjectFilterLoading) && <PageSkeleton variant="issues-list" />}
+      {detailsFailure && <IssueRowDetailsNotice error={detailsFailure.error} onRetry={detailsFailure.retry} retryLabel="Retry task details" />}
+      {waitingForCollection && loadMoreIssuesError ? pagination :
+        (isLoading || waitingForCollection || externalObjectFilterLoading) && <PageSkeleton variant="issues-list" />}
       {error ? <QueryErrorState error={error} action="load tasks" onRetry={onRetry} retrying={retrying} /> : null}
       {!searchWithinLoadedIssues && normalizedIssueSearch.length > 0 && searchedIssues.length === ISSUE_SEARCH_RESULT_LIMIT && (
         <p className="text-xs text-muted-foreground">
@@ -2049,7 +2076,7 @@ export function IssuesList({
         </p>
       )}
       {hierarchy.error ? <p className="text-sm text-destructive">Failed to load task hierarchy: {describeError(hierarchy.error).body}</p> : null}
-      {!isLoading && !error && !externalObjectFilterLoading && visibleListRowCount === 0 && viewState.viewMode === "list" && (
+      {!isLoading && !waitingForCollection && !error && !externalObjectFilterLoading && visibleListRowCount === 0 && viewState.viewMode === "list" && (
         <EmptyState
           icon={CircleDot}
           message="No tasks match the current filters or search."
@@ -2058,7 +2085,7 @@ export function IssuesList({
         />
       )}
 
-      {!error && (viewState.viewMode === "board" ? (
+      {!waitingForCollection && !error && (viewState.viewMode === "board" ? (
         <KanbanBoard
           issues={filtered}
           agents={agents}
@@ -2505,7 +2532,7 @@ export function IssuesList({
           )}
         </>
       ))}
-      {viewState.viewMode === "board" && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
+      {viewState.viewMode === "board" && !waitingForCollection && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
     </div>
   );
 }

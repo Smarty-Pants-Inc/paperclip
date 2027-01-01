@@ -26,7 +26,12 @@ export type IssueSortContext = {
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 /** Compare the same raw values in every interface. Missing values stay last. */
-export function sortIssues(issues: readonly Issue[], sort: IssueSort, context: (issue: Issue) => IssueSortContext = () => ({})): Issue[] {
+export function sortIssues(
+  issues: readonly Issue[],
+  sort: IssueSort,
+  context: (issue: Issue) => IssueSortContext = () => ({}),
+  tieBreak?: (a: Issue, b: Issue) => number,
+): Issue[] {
   if (sort.sortField === "workflow") {
     const ordered = workflowSort([...issues]);
     return sort.sortDir === "desc" ? ordered.reverse() : ordered;
@@ -62,6 +67,7 @@ export function sortIssues(issues: readonly Issue[], sort: IssueSort, context: (
     const leftMissing = missing(left), rightMissing = missing(right);
     if (leftMissing || rightMissing) return Number(leftMissing) - Number(rightMissing);
     const result = typeof left === "number" && typeof right === "number" ? left - right : collator.compare(String(left), String(right));
+    if (result === 0 && tieBreak) return tieBreak(a.issue, b.issue);
     return sort.sortDir === "asc" ? result : -result;
   }).map(entry => entry.issue);
 }

@@ -22,6 +22,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
+import { getNextIssuesPageOffset, mergeIssuePagesStable } from "../lib/issue-pages";
 import { queryKeys } from "../lib/queryKeys";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { EmptyState } from "../components/EmptyState";
@@ -53,6 +54,7 @@ import { usePageContentReady } from "../hooks/usePageContentReady";
 
 const WORKSPACE_FILTER_ISSUE_LIMIT = 1000;
 const ISSUES_PAGE_SIZE = 100;
+export { getNextIssuesPageOffset, mergeIssuePagesStable };
 export const ISSUES_ROW_PRESENTATION = "task" as const;
 export const ISSUES_TOOLBAR_PRESENTATION = "collection" as const;
 
@@ -60,29 +62,6 @@ export function resolveIssuesPresentation(streamlinedUiEnabled: boolean) {
   return streamlinedUiEnabled
     ? { rowPresentation: ISSUES_ROW_PRESENTATION, toolbarPresentation: ISSUES_TOOLBAR_PRESENTATION }
     : { rowPresentation: "legacy" as const, toolbarPresentation: "legacy" as const };
-}
-
-export function getNextIssuesPageOffset(
-  loadedPageSize: number,
-  currentOffset: number,
-  pageSize: number = ISSUES_PAGE_SIZE,
-): number | undefined {
-  return loadedPageSize >= pageSize ? currentOffset + pageSize : undefined;
-}
-
-export function mergeIssuePagesStable<T extends { id: string }>(pages: T[][]): T[] {
-  const seenIssueIds = new Set<string>();
-  const merged: T[] = [];
-
-  for (const page of pages) {
-    for (const issue of page) {
-      if (seenIssueIds.has(issue.id)) continue;
-      seenIssueIds.add(issue.id);
-      merged.push(issue);
-    }
-  }
-
-  return merged;
 }
 
 export function buildIssuesSearchUrl(currentHref: string, search: string): string | null {

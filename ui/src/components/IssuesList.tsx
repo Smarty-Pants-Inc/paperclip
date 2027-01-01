@@ -2,6 +2,8 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
+import type { WholeIssueCollection } from "../lib/issue-collection-need";
+import { useIssueCollectionRows } from "../hooks/useIssueCollectionRows";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { topRenderedNavEntryTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
@@ -520,6 +522,8 @@ interface IssuesListProps {
   parentIssueIdForCostSummary?: string;
   enableAgentCreatedVisibilityFilter?: boolean;
   hasMoreIssues?: boolean;
+  /** Set by an owner that pages `issues`: every row, for the views and menus that need them all. */
+  wholeCollection?: WholeIssueCollection;
   isLoadingMoreIssues?: boolean;
   mutedIssueIds?: Set<string>;
   issueBadgeById?: Map<string, string>;
@@ -738,7 +742,7 @@ export function IssuesList(props: IssuesListProps) {
 }
 
 function StreamlinedIssuesList({
-  issues,
+  issues: issuePages,
   getArchiveAction,
   preloadTaskChats = false,
   isLoading,
@@ -772,13 +776,14 @@ function StreamlinedIssuesList({
   showProgressSummary = false,
   parentIssueIdForCostSummary,
   enableAgentCreatedVisibilityFilter = false,
-  hasMoreIssues = false,
-  isLoadingMoreIssues = false,
+  hasMoreIssues: hasMorePages = false,
+  wholeCollection,
+  isLoadingMoreIssues: isLoadingMorePages = false,
   mutedIssueIds,
   issueBadgeById,
   onLoadMoreIssues,
-  loadMoreIssuesError,
-  onRetryLoadMoreIssues,
+  loadMoreIssuesError: loadMorePagesError,
+  onRetryLoadMoreIssues: onRetryLoadMorePages,
   onSearchChange,
   rowPresentation = "legacy",
   toolbarContext,
@@ -964,6 +969,19 @@ function StreamlinedIssuesList({
     if (!experimentalSettingsLoaded || externalObjectsEnabled || viewState.externalObjectStatuses.length === 0) return;
     updateView({ externalObjectStatuses: [] });
   }, [experimentalSettingsLoaded, externalObjectsEnabled, updateView, viewState.externalObjectStatuses.length]);
+
+  // Search and the board read their own rows unless the owner pages for them.
+  const readsOwnRows = !pagedIssuesProvided && !searchWithinLoadedIssues
+    && (viewState.viewMode === "board" || normalizedIssueSearch.length > 0);
+  const {
+    issues, tieBreak, lookupIssues, creatorsPending, waitingForOrder, waitingForMatch, detailsFailure,
+    hasMoreIssues, isLoadingMoreIssues, loadMoreIssuesError, onRetryLoadMoreIssues,
+  } = useIssueCollectionRows(viewState, {
+    readsOwnRows, agentCreatedVisibilityFilter: enableAgentCreatedVisibilityFilter,
+  }, {
+    issues: issuePages, hasMore: hasMorePages, isLoadingMore: isLoadingMorePages,
+    error: loadMorePagesError, retry: onRetryLoadMorePages,
+  }, wholeCollection);
 
   // Prune stale IDs from collapsedParents whenever the issue list changes.
   // Deleted or reassigned issues leave orphan IDs in localStorage; this keeps
@@ -1160,7 +1178,7 @@ function StreamlinedIssuesList({
       });
     }
 
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       if (issue.createdByUserId) {
         const id = `user:${issue.createdByUserId}`;
         if (!options.has(id)) {
@@ -1187,7 +1205,7 @@ function StreamlinedIssuesList({
       }
     }
 
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       if (issue.createdByAgentId && !knownAgentIds.has(issue.createdByAgentId)) {
         const id = `agent:${issue.createdByAgentId}`;
         if (!options.has(id)) {
@@ -1205,7 +1223,7 @@ function StreamlinedIssuesList({
       if (a.kind !== b.kind) return a.kind === "user" ? -1 : 1;
       return a.label.localeCompare(b.label);
     });
-  }, [agents, currentUserId, issues]);
+  }, [agents, currentUserId, lookupIssues]);
 
   const visibleIssueColumnSet = useMemo(() => new Set(visibleIssueColumns), [visibleIssueColumns]);
   const availableIssueColumns = useMemo(
@@ -1215,8 +1233,8 @@ function StreamlinedIssuesList({
   const availableIssueColumnSet = useMemo(() => new Set(availableIssueColumns), [availableIssueColumns]);
   const subtreeLiveCounts = useMemo(
     // The row chip counts only started sub-tasks; waiting ones are not running below.
-    () => collectSubtreeLiveCounts(issues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
-    [issues, liveIssueIds],
+    () => collectSubtreeLiveCounts(lookupIssues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
+    [lookupIssues, liveIssueIds],
   );
   const visibleTrailingIssueColumns = useMemo(
     () => issueTrailingColumns.filter((column) =>
@@ -1229,19 +1247,19 @@ function StreamlinedIssuesList({
 
   const issueById = useMemo(() => {
     const map = new Map<string, Issue>();
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       map.set(issue.id, issue);
     }
     return map;
-  }, [issues]);
+  }, [lookupIssues]);
 
   const issueTitleMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       map.set(issue.id, issue.identifier ? `${issue.identifier}: ${issue.title}` : issue.title);
     }
     return map;
-  }, [issues]);
+  }, [lookupIssues]);
 
   const boardColumnLimitReached = useMemo(
     () =>
@@ -1251,10 +1269,12 @@ function StreamlinedIssuesList({
     [boardColumnsSnapshot, searchWithinLoadedIssues, pagedIssuesProvided, viewState.viewMode],
   );
 
+  // Hidden rows must not participate in keyboard navigation either.
   const sourceIssues = useMemo(() => {
+    if (waitingForOrder) return [];
     const useRemoteSearch = normalizedIssueSearch.length > 0 && !searchWithinLoadedIssues && !pagedIssuesProvided;
     return boardIssues ?? (useRemoteSearch ? searchedIssues : issues);
-  }, [boardIssues, issues, normalizedIssueSearch, searchedIssues, searchWithinLoadedIssues, pagedIssuesProvided]);
+  }, [boardIssues, issues, normalizedIssueSearch, searchedIssues, searchWithinLoadedIssues, pagedIssuesProvided, waitingForOrder]);
 
   const searchScopedIssues = useMemo(
     () => normalizedIssueSearch.length > 0 && searchWithinLoadedIssues && !pagedIssuesProvided
@@ -1319,9 +1339,10 @@ function StreamlinedIssuesList({
         parentTask: parent ? `${parent.identifier} ${parent.title}` : null,
         updated: issueUpdatedTime(issue),
       };
-    });
+    }, tieBreak);
   }, [
     searchScopedIssues,
+    tieBreak,
     viewState,
     currentUserId,
     enableAgentCreatedVisibilityFilter,
@@ -1436,7 +1457,9 @@ function StreamlinedIssuesList({
   }), [defaultProjectWorkspaceIdByProjectId, rowExecutionWorkspaceById]);
   // Resolve the initial tree before reveal: inserting ancestors/children later would move rows.
   // Hierarchy queries retain existing context during subsequent reads.
-  const collectionLoading = Boolean(isLoading || externalObjectFilterLoading || (hierarchyEnabled && hierarchy.isLoading));
+  // A failed page is still incomplete. Offer retry instead of claiming no matches.
+  const waitingForCollection = waitingForOrder || (waitingForMatch && filtered.length === 0);
+  const collectionLoading = Boolean(isLoading || waitingForCollection || externalObjectFilterLoading || (hierarchyEnabled && hierarchy.isLoading));
   useWarmTaskDetailCode(!collectionLoading && !error && filtered.length > 0);
   const baseGroupedContent = useMemo(() => {
     if (viewState.groupBy === "none") {
@@ -1499,7 +1522,7 @@ function StreamlinedIssuesList({
         })
         .map((key) => ({
           key,
-          label: key === "__no_parent" ? "No Parent" : (issueTitleMap.get(key) ?? key.slice(0, 8)),
+          label: key === "__no_parent" ? "No Parent" : (issueTitleMap.get(key) ?? "Parent task"),
           items: groups[key]!,
         }));
     }
@@ -1873,7 +1896,7 @@ function StreamlinedIssuesList({
       else if (viewState.groupBy === "parent" && groupKey !== "__no_parent") {
         const parentIssue = issueById.get(groupKey);
         if (parentIssue) Object.assign(defaults, buildSubIssueDefaultsForViewer(parentIssue, currentUserId));
-        else defaults.parentId = groupKey;
+        else Object.assign(defaults, { parentId: groupKey, parentIdentifier: "Parent task" });
       }
     }
     return defaults;
@@ -1931,7 +1954,11 @@ function StreamlinedIssuesList({
 
   return (
     <div ref={rootRef} className="space-y-4">
-      <IssueRowDetailsNotice error={rowDetailsError} onRetry={() => void retryRowDetails()} />
+      {detailsFailure ? (
+        <IssueRowDetailsNotice error={detailsFailure.error} onRetry={detailsFailure.retry} retryLabel="Retry task details" />
+      ) : (
+        <IssueRowDetailsNotice error={rowDetailsError} onRetry={() => void retryRowDetails()} />
+      )}
       {progressSummary ? (
         <SubIssueProgressSummaryStrip
           summary={progressSummary}
@@ -2101,6 +2128,7 @@ function StreamlinedIssuesList({
             activeFilterCount={activeFilterCount}
             agents={agents}
             creators={creatorOptions}
+            creatorsPending={creatorsPending}
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
             labels={labels}
             currentUserId={currentUserId}
@@ -2198,7 +2226,8 @@ function StreamlinedIssuesList({
         )}
       />
 
-      {collectionLoading && !externalObjectFilterError && <PageSkeleton variant="issues-list" collectionHeading={viewState.groupBy !== "none" ? "group"
+      {waitingForCollection && loadMoreIssuesError ? pagination :
+        collectionLoading && !externalObjectFilterError && <PageSkeleton variant="issues-list" collectionHeading={viewState.groupBy !== "none" ? "group"
         : viewState.showDateGroupSeparators && issueDateSeparatorField(viewState) && rowPresentation === "task" ? "date" : null} />}
       {error ? <QueryErrorState error={error} action="load tasks" onRetry={onRetry} retrying={retrying} /> : null}
       {externalObjectFilterError && (
@@ -2735,7 +2764,7 @@ function StreamlinedIssuesList({
           )}
         </div>
       ))}
-      {viewState.viewMode === "board" && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
+      {viewState.viewMode === "board" && !waitingForCollection && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
     </div>
   );
 }

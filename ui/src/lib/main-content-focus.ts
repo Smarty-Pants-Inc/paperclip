@@ -12,8 +12,12 @@ export function shouldFocusMainContentAfterNavigation(
 export function scheduleMainContentFocus(mainElement: HTMLElement | null): () => void {
   if (!(mainElement instanceof HTMLElement)) return () => {};
 
+  const focusedAtNavigation = document.activeElement;
   const frame = window.requestAnimationFrame(() => {
-    if (!shouldFocusMainContentAfterNavigation(mainElement, document.activeElement)) return;
+    const active = document.activeElement;
+    // A menu opened or a field focused since then is the person's; taking its focus would close the menu.
+    if (active !== focusedAtNavigation && active !== document.body) return;
+    if (!shouldFocusMainContentAfterNavigation(mainElement, active)) return;
     mainElement.focus({ preventScroll: true });
   });
 
