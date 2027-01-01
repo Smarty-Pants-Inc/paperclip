@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -542,10 +543,14 @@ export async function enqueueWake(input: {
   }) : null;
   const refusedParentReport = denial && input.reason === "issue_children_completed" && input.originOperation === "comment";
   if (denial && !refusedParentReport) throw forbidden("Agent interaction is not permitted.", denial);
-  if (!denial) await notifyNativeStatusWakeWork(input.tx, { companyId: input.companyId });
+  const wakeId = randomUUID();
+  // Hint this wake by its id. The worker reads a repeated company hint only once per reconstruction interval, so a wake
+  // saved just after a look would wait that long.
+  if (!denial) await notifyNativeStatusWakeWork(input.tx, { companyId: input.companyId, requestId: wakeId });
   const inserted = await input.tx
     .insert(agentWakeupRequests)
     .values({
+      id: wakeId,
       companyId: input.companyId,
       agentId: input.agentId,
       source: "automation",
