@@ -17,10 +17,9 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { logActivity } from "./activity-log.js";
 
 import {
-  keepProviderTraces, PROVIDER_TRACE_RETENTION_MS, providerTraceExpired, retainedTraceDeadline, traceWithinRetention,
+  keepProviderTraces, providerTraceExpired, retainedTraceDeadline, traceWithinRetention,
 } from "./provider-trace-policy.js";
 
-export { PROVIDER_TRACE_RETENTION_MS };
 export const PROVIDER_TRACE_MAX_BYTES = 64 * 1024 * 1024;
 const EXPIRED_PROVIDER_TRACE_REF = "00000000-0000-0000-0000-000000000000.ndjson";
 
@@ -437,7 +436,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const handle = await fs.open(filePath, "wx", 0o600);
     await handle.close();
     await fs.chmod(filePath, 0o600);
-    const expiresAt = new Date(keepProviderTraces ? retainedTraceDeadline : Date.now() + PROVIDER_TRACE_RETENTION_MS);
+    const expiresAt = new Date(retainedTraceDeadline);
     const values = {
       runId: input.runId, companyId: input.companyId, status: "capturing", provider: input.provider,
       traceRef, requestedBy: input.requestedBy, expiresAt,

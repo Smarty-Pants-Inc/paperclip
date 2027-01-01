@@ -1,5 +1,7 @@
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { providerTraceRecords } from "@paperclipai/db";
+import { gt } from "drizzle-orm";
 import {
   assessProviderTraceEntries,
   providerTraceStore,
@@ -7,16 +9,13 @@ import {
   redactProviderTraceFrame,
 } from "../services/provider-trace-store.js";
 
-// Load the expiry-policy rows with an explicit policy, not the default keep policy.
-const originalRetention = vi.hoisted(() => {
-  const original = process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-  process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS = "86400000";
-  return original;
-});
-afterAll(() => {
-  if (originalRetention === undefined) delete process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-  else process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS = originalRetention;
-});
+// Exercise the expiry paths without a server setting.
+vi.mock("../services/provider-trace-policy.js", () => ({
+  keepProviderTraces: false,
+  retainedTraceDeadline: Date.now() + 86_400_000,
+  providerTraceExpired: (expiresAt: Date, now: Date) => expiresAt <= now,
+  traceWithinRetention: (now: Date) => gt(providerTraceRecords.expiresAt, now),
+}));
 const mockUnlink = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("node:fs/promises", () => ({
   default: { unlink: mockUnlink },

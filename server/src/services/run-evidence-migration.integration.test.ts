@@ -2,8 +2,8 @@ import { randomUUID, createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { sql } from "drizzle-orm";
-import { createDb, type Db } from "@paperclipai/db";
+import { gt, sql } from "drizzle-orm";
+import { createDb, providerTraceRecords, type Db } from "@paperclipai/db";
 import {
   S3Client,
   CreateBucketCommand,
@@ -305,13 +305,15 @@ describe.skipIf(!endpoint || !databaseUrl)("run evidence migration (Postgres and
   }, 30_000);
   // Keep reason: trace custody; old expiry stamps must not strand kept local bytes.
   it.each(["0", "86400000"])("migrates an old-stamped local trace only when retention is disabled (%s ms)", async (retention) => {
-    const previousRetention = process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-    vi.stubEnv("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS", retention);
+    if (retention !== "0") vi.doMock("./provider-trace-policy.js", () => ({
+      keepProviderTraces: false,
+      traceWithinRetention: (now: Date) => gt(providerTraceRecords.expiresAt, now),
+    }));
     vi.resetModules();
     try {
       const { migrateRunEvidence: migrate } = await import("./run-evidence-migration.js");
-      const { PROVIDER_TRACE_RETENTION_MS, providerTraceStore } = await import("./provider-trace-store.js");
-      expect(PROVIDER_TRACE_RETENTION_MS).toBe(Number(retention));
+      const { providerTraceStore } = await import("./provider-trace-store.js");
+      expect((await import("./provider-trace-policy.js")).keepProviderTraces).toBe(retention === "0");
       const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), traceId = randomUUID();
       const filename = `${randomUUID()}.ndjson`, file = path.join(directory, "traces", filename);
       const bytes = Buffer.from('{"kind":"frame","frameId":1,"rawBase64":"a2VwdCBleGFjdCBieXRlcw=="}\n');
@@ -343,7 +345,7 @@ describe.skipIf(!endpoint || !databaseUrl)("run evidence migration (Postgres and
         expect(await fs.readFile(file)).toEqual(bytes);
       }
     } finally {
-      vi.stubEnv("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS", previousRetention);
+      vi.doUnmock("./provider-trace-policy.js");
       vi.resetModules();
     }
   });
