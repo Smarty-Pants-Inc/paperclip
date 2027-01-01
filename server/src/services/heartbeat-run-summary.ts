@@ -2,7 +2,9 @@ import type {
   RunPresentationDecision,
   RunPresentationSource,
 } from "@paperclipai/shared";
+import { parseMarkdown, toPlainText, type Content } from "chat";
 import { redactNativeReplyText } from "../redaction.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
@@ -200,6 +202,8 @@ export interface ResolvedHeartbeatRunResponse {
   text: string | null;
   /** The text as chosen, before masking: compare it, never the masked text, with comments already posted. */
   sourceText?: string | null;
+  /** The same words previously answered a different question in this run. */
+  distinctAnswer?: boolean;
   decision: RunPresentationDecision;
 }
 
@@ -527,6 +531,175 @@ function holdsWholeLines(text: string, part: string): boolean {
   return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
 }
 
+const structuredReply = /^(?:[ \t]*(?:\d+[.)]\s|[-+*]\s|>|#{1,6}\s|\x60{3}|~{3})| {4}|\t)/m;
+
+type ReplyPart = { raw: string; prose: string | null };
+
+/** Keep the source of each block intact. A quote or list can end in a real
+ * question, but an example inside a code block must not supply one. */
+function replyStatements(text: string): ReplyPart[] {
+  const prose = (value: string) => proseStatements(value).map(raw => ({ raw, prose: raw }));
+  if (!structuredReply.test(text)) return prose(text);
+  const literal = [{ raw: text, prose: null }];
+  if (text.length > 16_000) return literal;
+  const blocks: ReplyPart[] = [];
+  let start = 0;
+  for (const node of parseMarkdown(text).children) {
+    const end = node.position?.end.offset;
+    if (end == null || end <= start) return literal;
+    const raw = text.slice(start, end);
+    if (node.type === "paragraph") {
+      blocks.push(...prose(raw));
+    } else {
+      let last: Content | undefined = node;
+      while (last?.type === "blockquote" || last?.type === "list" || last?.type === "listItem") {
+        last = last.children.at(-1);
+      }
+      const visible = last?.type === "paragraph" || last?.type === "heading"
+        ? toPlainText({ type: "root", children: [last] }) : "";
+      blocks.push({ raw, prose: proseStatements(visible).at(-1) ?? null });
+    }
+    start = end;
+  }
+  return blocks.length && !text.slice(start).trim() ? blocks : literal;
+}
+
+function proseStatements(text: string) {
+  const statements: string[] = [];
+  let start = 0;
+  for (const match of text.matchAll(/[.!?。！？]["'”’»)\]*_\x60]*(?:[ \t]+\([^()\r\n]*\))?(?=\s|$)|\r?\n(?:[ \t]*\r?\n)+/gu)) {
+    const end = match.index + match[0].length;
+    const statement = text.slice(start, end);
+    if (!statement.trim() || /\b(?:[A-Za-z]|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc)\.$/i.test(statement)) continue;
+    statements.push(statement);
+    start = end;
+  }
+  if (text.slice(start).trim()) statements.push(text.slice(start));
+  return statements;
+}
+
+/** Compare whole messages and their edges, never subtract a bag of common
+ * sentences. In particular, two different questions may both end in "No."
+ * and two different instructions may both end in the same name. */
+function pendingReply(
+  final: string | null,
+  closing: string | null,
+  posted: readonly { id: string; body?: string | null }[],
+  companyPrefix: string | null,
+) {
+  const key = (text: string) => {
+    const stored = mayContainInventedHostLink(text)
+      ? relativizeInventedHostLinks(text, { companyPrefix, ownOrigin: instancePublicOrigin() }) : text;
+    if (structuredReply.test(stored)) return stored.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd().replace(/\r\n/g, "\n");
+    return stored.trim().replace(/\s+/g, " ").replace(/^(\*\*|__)(.+)\1$/, "$2");
+  };
+  type Saved = { id: string; body: string };
+  type Piece = { text: string; answerTo: string | null; question: string | null; followsPost: boolean };
+  const messages: { pieces: Piece[]; row: Saved | null }[] = [];
+  const questions = new Map<string, Saved | null>();
+  const trailingQuestions = new Map<string, Saved | null>();
+
+  // Bind answers before removing overlaps. After reusing "May I share it?"
+  // its "No." is still an answer to that question, not to an earlier one.
+  const describe = (parts: ReplyPart[], previous: string | null, followsPost = false): Piece[] => {
+    const keys = parts.map(({ raw, prose }) => {
+      const text = key(raw);
+      const visible = prose === raw ? text : prose && key(prose);
+      const question = visible && /[?？]["'”’»)\]*_\x60]*(?:\s+\([^()]*\))?$/.test(visible) ? visible : null;
+      return { text, question };
+    });
+    // A repeated answer + question is not itself an answer to that question.
+    if (previous && keys.some(part => part.question === previous)) previous = null;
+    return keys.map(({ text, question }, i) => {
+      const answerTo = question ? null : previous;
+      previous = question;
+      return { text, answerTo, question, followsPost: followsPost && i === 0 };
+    });
+  };
+  const remember = (pieces: Piece[], row: Saved | null) => {
+    messages.push({ pieces, row });
+    for (const piece of pieces) {
+      if (!piece.question) continue;
+      questions.set(piece.question, row);
+      // A qualified question covers its bare form, never the reverse.
+      questions.set(piece.question.replace(/\s+\([^()]*\)$/, ""), row);
+    }
+    const question = pieces.at(-1)?.question ?? null;
+    if (question) trailingQuestions.set(question, row);
+    return question;
+  };
+  // The query returns newest first. An answer may be a separate comment
+  // immediately after its question.
+  let preceding: string | null = null;
+  for (const row of [...posted].reverse()) {
+    if (row.body?.trim()) {
+      preceding = remember(describe(replyStatements(row.body), preceding), { id: row.id, body: row.body });
+    }
+  }
+
+  const matches = (earlier: Piece, part: Piece) =>
+    earlier.text === part.text && (!part.answerTo || earlier.answerTo === part.answerTo ||
+      (part.followsPost && !earlier.answerTo));
+
+  // Find the longest complete overlap, not just a whole prior post. A
+  // summary may repeat the last paragraph (or list) of a longer report
+  // and then add a question. Stop at a mismatch inside either message:
+  // "Ready? No." and "Ready? Yes." must both keep their question.
+  const overlap = (pieces: Piece[], first: number, end: number) => {
+    let count = 0, row: Saved | null = null;
+    for (const post of messages) {
+      const saved = post.pieces;
+      for (let start = 0; start < saved.length - count; start++) {
+        const length = Math.min(saved.length - start, end - first);
+        if (!matches(saved[start]!, pieces[first]!)) continue;
+        let i = 1;
+        while (i < length && matches(saved[start + i]!, pieces[first + i]!)) i++;
+        if (i !== length) continue;
+        count = length;
+        row = post.row;
+        if (count === end - first) return { count, row };
+      }
+    }
+    return { count, row };
+  };
+  const missing: string[] = [];
+  let reuse: Saved | null = null;
+  let followsPost = true;
+  for (const field of [final, closing]) {
+    if (!field) continue;
+    const parts = replyStatements(field);
+    const pieces = describe(parts, preceding, followsPost);
+    followsPost = false;
+    let first = 0, end = parts.length;
+    while (first < end) {
+      const previous = overlap(pieces, first, end);
+      const lead = pieces[first]!.text, tail = pieces[end - 1]!.text;
+      if (previous.count) {
+        reuse ??= previous.row;
+        first += previous.count;
+      } else if (trailingQuestions.has(lead)) {
+        reuse ??= trailingQuestions.get(lead) ?? null;
+        first++;
+      } else if (questions.has(tail)) {
+        reuse ??= questions.get(tail) ?? null;
+        end--;
+      } else break;
+    }
+    if (end > first) {
+      const raw = parts.slice(first, end).map(part => part.raw).join("").trimEnd();
+      missing.push(first ? raw.replace(/^(?:[ \t]*\r?\n)+/, "").replace(/^ {1,3}(?! )/, "") : raw);
+    }
+    preceding = remember(pieces, null);
+  }
+  if (!missing.length && reuse) return { text: reuse.body, commentId: reuse.id };
+  const text = missing.join("\n\n");
+  // The lower-level same-run body check cannot tell two answers apart.
+  // Use one stable completion key in both live presentation and recovery.
+  const identity = key(text);
+  const distinctAnswer = messages.some(message => message.row && key(message.row.body) === identity);
+  return { text, commentId: null, distinctAnswer };
+}
+
 /**
  * Resolve durable user-facing prose independently from the semantic run status.
  * The returned text is never truncated. Callers may persist only the bounded
@@ -553,8 +726,11 @@ function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
-  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  /** Server-verified response to a direct Board comment, independent of who owns a pending card. */
   boardResponseTurnFinished?: boolean;
+  companyPrefix?: string | null;
+  /** Earlier finals in a steered turn have no closing summary of their own. */
+  beforeClosingMessage?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
@@ -565,7 +741,8 @@ function chooseHeartbeatRunResponse(input: {
   nativeFinalAnswer?: boolean;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
-  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
+  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null;
+    createdAt?: Date; authorAgentId?: string | null }> | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -761,6 +938,44 @@ function chooseHeartbeatRunResponse(input: {
   }
 
   const existingText = readCommentText(input.existingComment?.body);
+  const explicitFinal = explicitProviderFinal && finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+  const native = record(resultJson.nativeResult);
+  const wait = record(native.continuation);
+  const responseWait = input.nativeFinalAnswer &&
+    ((input.boardResponseTurnFinished && resultJson.finalizationReasonCode !== "board_response_waiting") ||
+     (input.nativeConversationFinalResponse && input.conversationTurnFinished &&
+      resultJson.finalizationReasonCode === "governed_response_waiting")) &&
+    native.schema === "paperclip.run_result.v1" && native.reportedWorkDisposition === "yielded" &&
+    wait.kind === "response_wake" && Array.isArray(native.attentionRequests) && native.attentionRequests.length === 0;
+  if (responseWait) {
+    const posted = replyComments(input.runComments ?? (input.existingComment ? [input.existingComment] : []),
+      resultJson, { includeProgress: true });
+    // A compatibility item is not an explicit final. When the agent already
+    // posted its answer, keep the accepted closing text without promoting
+    // unphased narration to a reply. Never post a generated parking notice.
+    const closing = input.beforeClosingMessage || String(wait.idempotencyKey).startsWith("interaction-response:")
+      ? null : readCommentText(native.summary)?.trim() || null;
+    const final = explicitFinal ? finalAgentText : null;
+    // An accepted summary may itself contain the unphased answer. Only
+    // publish the summary in that case, never the unqualified event.
+    const confirmed = compatibleTerminalAssistant && (posted.some(row => row.body?.trim()) ||
+      (finalAgentText && closing && replyStatements(closing).some(part => part.raw.trim() === finalAgentText.trim())));
+    if (final || (closing && (!input.finalAgentMessage || confirmed))) {
+      const reply = pendingReply(final, closing, posted, input.companyPrefix ?? null);
+      return {
+        text: reply.text,
+        ...(reply.distinctAnswer && { distinctAnswer: true }),
+        decision: decision(final ? "final_agent_message" : "semantic_result_summary", {
+          sourceEventId: final ? input.finalAgentMessage?.sourceEventId : null,
+          commentAction: reply.commentId ? "reuse" : "create", commentId: reply.commentId,
+          reasonCodes: [final ? "final_agent_message_with_closing_summary" : "accepted_semantic_result_summary"],
+        }),
+      };
+    }
+  }
+  if (input.boardResponseTurnFinished && input.interactionOwnsResponse && !explicitFinal) {
+    return { text: null, decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_response"] }) };
+  }
   if (input.nativeConversationFinalResponse) {
     // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
     // card to present it. Without the flag, and for a task, the upstream rule holds.
@@ -881,11 +1096,17 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     const exact = comments.find(comment => comment.clientRequestId === replyKey || comment.clientRequestId?.startsWith(`${replyKey}:`));
     if (exact) return exact;
   }
+  return replyComments(comments, resultJson, { includeProgress: false })[0] ?? null;
+}
+
+function replyComments<T extends { id: string; presentation?: unknown }>(
+  comments: readonly T[],
+  resultJson: Record<string, unknown> | null | undefined,
+  options: { includeProgress: boolean },
+): T[] {
   const completionComments = comments.filter(comment => record(comment.presentation).kind !== "system_notice");
   const receipts = resultJson?.semanticToolReceipts;
-  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts)) {
-    return completionComments[0] ?? null;
-  }
+  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts)) return completionComments;
 
   const generatedCommentIds = new Set<string>();
   for (const receipt of Object.values(receipts)) {
@@ -896,7 +1117,7 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     if (!result || typeof result !== "object" || Array.isArray(result))
       continue;
     const receiptResult = result as Record<string, unknown>;
-    if (receiptRecord.operationId === "report_progress") {
+    if (!options.includeProgress && receiptRecord.operationId === "report_progress") {
       const commentId = receiptResult.commentId;
       if (typeof commentId === "string" && commentId.length > 0) {
         generatedCommentIds.add(commentId);
@@ -918,7 +1139,5 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     }
   }
 
-  return (
-    completionComments.find((comment) => !generatedCommentIds.has(comment.id)) ?? null
-  );
+  return completionComments.filter(comment => !generatedCommentIds.has(comment.id));
 }
