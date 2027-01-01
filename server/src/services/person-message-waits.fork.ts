@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatMessageLinks, documentAnnotationCommentReactions, emailMessages, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agents, agentWakeupRequests, chatDeliveries, chatMessageLinks, documentAnnotationCommentReactions, emailMessages, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { conflict, HttpError } from "../errors.js";
@@ -102,20 +102,36 @@ const personsEmail = sql`(${issueComments.authorType} = 'system' and exists (sel
   on mail.company_id = link.company_id and mail.endpoint_id = link.endpoint_id and mail.provider_message_id = link.provider_message_id
   where link.company_id = ${issueComments.companyId} and link.comment_id = ${issueComments.id} and mail.direction = 'inbound' and not mail.automatic))`;
 
-/** What a person sent a moment ago and no start names yet: a message or a card. A run that was at work then has taken the message in, or it waits behind that run. */
+/** An event of GitHub's wrote the comment by itself, such as the request for an automatic review. It can stand in a person's name, but it is nobody's word. */
+const wroteItself = sql`exists (select 1 from ${chatMessageLinks} link join ${chatDeliveries} delivery on delivery.id = link.delivery_id and delivery.company_id = link.company_id
+  where link.company_id = ${issueComments.companyId} and link.comment_id = ${issueComments.id}
+    and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual')`;
+/** The comment came from a chat or a mailbox. */
+const cameByChannel = sql`exists (select 1 from ${chatMessageLinks} link where link.company_id = ${issueComments.companyId} and link.comment_id = ${issueComments.id} and link.direction = 'inbound')`;
+/** A person's own words, in whatever way they came. */
+const personsWords = ({ companyId, id }: Task) => and(or(personAuthorSql(companyId, id), personsEmail), sql`not ${wroteItself}`,
+  isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt));
+
+/**
+ * What a person sent a moment ago and no start names yet: a message or a card. A run that was at work then has taken the message in, or it waits behind that
+ * run. On a task without an agent nothing starts for it, unless the task stands in a channel: there an agent still takes it up, by itself or from the
+ * channel's pool, and reads the message then. A message from a chat or a mailbox has an agent of its own.
+ */
 async function justSent(db: Db, task: Task): Promise<"answer" | "message" | null> {
   const { companyId, id: issueId } = task, card = issueThreadInteractions;
+  const [inLine] = task.assigneeAgentId ? [] : await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNotNull(issues.channelId)));
+  const reachesAnAgent = Boolean(task.assigneeAgentId || inLine);
   const unnamed = (id: SQL) => sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
     and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and strpos(${agentWakeupRequests.payload}::text, ${id}::text) > 0)`;
   // The answer to a question is delivered by a record of its own. Another card's answer has none.
   const delivery = (status: SQL) => sql`exists (select 1 from ${issueQuestionResponseDeliveries} sent where sent.interaction_id = ${card.id} and ${status})`;
-  const [answer] = await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
+  const [answer] = !reachesAnAgent ? [] : await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
     or(delivery(sql`sent.status in ('pending', 'delivering')`),
       and(sql`not ${delivery(sql`true`)}`, gt(card.resolvedAt, JUST_NOW), unnamed(sql`${card.id}`),
         or(eq(card.continuationPolicy, "wake_assignee"), and(eq(card.continuationPolicy, "wake_assignee_on_accept"), eq(card.status, "accepted"))))))).limit(1);
   if (answer?.by) return "answer";
   const [message] = await db.select({ by: issueComments.authorType }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    gt(issueComments.createdAt, JUST_NOW), or(personAuthorSql(companyId, issueId), personsEmail), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), unnamed(sql`${issueComments.id}`),
+    gt(issueComments.createdAt, JUST_NOW), personsWords(task), reachesAnAgent ? undefined : cameByChannel, unnamed(sql`${issueComments.id}`),
     sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${runsOfTask(task)} and ${heartbeatRuns.startedAt} <= ${issueComments.createdAt}
       and coalesce(${heartbeatRuns.finishedAt}, now()) >= ${issueComments.createdAt})`)).limit(1);
   return message?.by ? "message" : null;
@@ -138,8 +154,7 @@ async function whatWaits(db: Db, task: Task, asking: string | null): Promise<"an
     if (typeof id === "string" && isUuidLike(id)) byAgent.set(agentId, (byAgent.get(agentId) ?? new Set()).add(id));
   for (const [agentId, ids] of byAgent) {
     const written = (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
-      eq(issueComments.issueId, issueId), inArray(issueComments.id, [...ids]), or(personAuthorSql(companyId, issueId), personsEmail),
-      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)))).map(comment => comment.id);
+      eq(issueComments.issueId, issueId), inArray(issueComments.id, [...ids]), personsWords(task)))).map(comment => comment.id);
     const received = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: written });
     if (written.some(id => !received.has(id))) return "message";
   }
