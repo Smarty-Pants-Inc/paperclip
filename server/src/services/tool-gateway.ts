@@ -30,7 +30,7 @@ import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
-  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, remoteTimeoutMessage, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, remoteTimeoutMessage, refusedByOwnRule, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
@@ -16586,8 +16586,8 @@ export function createToolGatewayService(
           // Fork: a failed call has no result to replay. Say so, never hand back an empty one.
           const slackAnswer = tool.providerType === "paperclip_slack_chat"
             ? await slackWriteNotRepeated(db, session.companyId, recorded.invocation) : null;
-          const notRepeated = slackAnswer ? null : openFiles.of ? mcpFileCallNotRepeatedMessage(recorded.invocation)
-            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision.decision === "require_approval" ? accessDecision.explanation : null);
+          const notRepeated = slackAnswer ? null : openFiles.of && !refusedByOwnRule(recorded.invocation) ? mcpFileCallNotRepeatedMessage(recorded.invocation)
+            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -16604,12 +16604,12 @@ export function createToolGatewayService(
               replayed: true,
             },
           });
-          // The limit that refused it is gone, but the call is forbidden by now: that is what the agent has to know.
-          if (refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "deny") {
+          // Paperclip itself had refused it, and a rule forbids it now: that is what the agent has to know.
+          if (refusedByOwnRule(recorded.invocation) && accessDecision.decision === "deny") {
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           }
           if (notRepeated) {
-            throw new ToolGatewayHttpError(refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+            throw new ToolGatewayHttpError(refusedByOwnRule(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
               invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
             });
           }
