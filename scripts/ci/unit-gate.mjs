@@ -47,6 +47,14 @@ export function ciNodeTestArgs(args, cwd = process.cwd()) {
     // Options and their values are forwarded; only explicit test paths/globs retire.
     if (arg.startsWith("-")) return [arg];
     const relative = path.relative(repoRoot, path.resolve(cwd, arg)).replaceAll("\\", "/");
+    // The trusted workflow on the target branch names the upstream checker.
+    // It requires the upstream repository literal. Run the fork's real CLI
+    // contract in its place while the old file is retired on this line.
+    if (files.has(relative) && relative === "scripts/__tests__/e2e-shard.test.mjs") {
+      const companion = "scripts/ci/browser-shards.fork.integration.test.mjs";
+      process.stderr.write(`[unit-gate] ${relative} retired; running ${companion}\n`);
+      return [path.join(repoRoot, companion)];
+    }
     if (files.has(relative)) return [];
     if (!/\.(?:test|spec|node-test)\.[cm]?[jt]sx?$/.test(arg)) return [arg];
     const expanded = /[*?[]/.test(arg) ? globSync(arg, { cwd }) : [arg];

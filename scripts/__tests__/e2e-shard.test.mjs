@@ -28,14 +28,9 @@ function runShard(args) {
 
 function readTrustedPrWorkflow() {
   const caller = readFileSync(prCallerWorkflow, "utf8");
-  // A fork calls its own protected master, not the upstream workflow.
-  const repository = process.env.GITHUB_REPOSITORY ??
-    spawnSync("git", ["remote", "get-url", "origin"], { cwd: repoRoot, encoding: "utf8" })
-      .stdout?.trim().match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/)?.[1] ??
-    "paperclipai/paperclip";
-  assert.equal(
-    caller.match(/^\s+uses: (\S+\/\.github\/workflows\/pr-trusted\.yml@\S+)\s*$/m)?.[1],
-    `${repository}/${trustedPrWorkflowPath}@master`,
+  assert.match(
+    caller,
+    /^\s+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@master\s*$/m,
     "pr.yml must call the trusted workflow from CODEOWNERS-protected master",
   );
   // Validate proposed workflow changes locally; CI executes the merged master version.
