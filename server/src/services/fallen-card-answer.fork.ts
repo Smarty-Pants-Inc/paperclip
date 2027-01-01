@@ -104,19 +104,26 @@ async function hold(tx: Tx, task: Task, answer: OwedAnswer, since = answer.answe
  * own way back, so the server need not also repeat the run. */
 export async function returnFallenAnswers(tx: Tx, ended: Task & { runId: string }): Promise<boolean> {
   let returned = false;
-  for (const answer of await owedAnswers(tx, ended)) {
+  const answers = await owedAnswers(tx, ended);
+  const [last] = answers.length ? await tx.select({ code: run.errorCode, cardId: sql<string | null>`${run.contextSnapshot}->>'interactionId'` }).from(run)
+    .where(and(eq(run.companyId, ended.companyId), eq(run.id, ended.runId))) : [];
+  for (const answer of answers) {
     if (!answer.fallen) continue;
-    const ownRun = answer.fallen.id === ended.runId;
+    const ownRun = answer.fallen.id === ended.runId, broughtCard = last?.cardId === answer.row.interactionId;
     // The server's own repeat of that run took the answer along, under a request of its own.
-    if (!ownRun && !(await tx.select({ id: run.id }).from(run).where(and(eq(run.companyId, ended.companyId), eq(run.id, ended.runId),
-      sql`${run.contextSnapshot}->>'interactionId' = ${answer.row.interactionId}::text`))).length) continue;
+    if (!ownRun && !broughtCard) continue;
+    // Somebody parked the task, and no start failed. It rests, and the person's next turn on it finds the answer by this run (answersNotBrought).
+    if (broughtCard && last?.code === "issue_not_in_progress") continue;
+    // Nor did one fail when the task goes to somebody else: the answer waits in the line, and goes along from there (handOverWaitingStarts).
+    const handedOver = last?.code === "issue_reassigned";
+    if (handedOver && !ownRun) continue;
     const result = record(answer.fallen.resultJson);
     // A pause puts the work off. Its Resume starts it again.
     if (isRunCutByPause(answer.fallen) || answer.fallen.errorCode === "issue_paused" || result.treeHoldSuppression || result.treeHoldTurnStop || result.pauseTurnStop) continue;
     returned = true;
     const payload = record(answer.wake.payload);
     const stopped = result.personStop || result.personStopHeld || result.cancelledByUserId || ["user", "board"].includes(String(result.cancelledByActorType));
-    if (!ownRun || stopped || payload.answerRetryOfRunId) { await hold(tx, ended, answer); continue; }
+    if (!ownRun || stopped || (payload.answerRetryOfRunId && !handedOver)) { await hold(tx, ended, answer); continue; }
     const own = await answerAlone(tx, ended, answer, true);
     const { interactionId, sourceRunId, sourceCommentId, carriedQuestionCommentIds } = own;
     // Without the card's message nothing else says whose start this is: a colleague's turn may come first, and the line would take their access.

@@ -72,7 +72,11 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
           inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
           // The request that hands the task on may have stopped it already, just before this transaction.
           and(eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"), sql`not exists (select 1 from heartbeat_runs later
-            where later.company_id = ${companyId} and later.context_snapshot->>'issueId' = ${issueId} and later.started_at > ${heartbeatRuns.finishedAt})`))))))))
+            where later.company_id = ${companyId} and later.context_snapshot->>'issueId' = ${issueId} and later.started_at > ${heartbeatRuns.finishedAt})`),
+          // Parked first: an answer rests with the start that the parking called off (returnFallenAnswers), until a turn has brought it.
+          and(eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_not_in_progress"), sql`exists (select 1 from issue_question_response_deliveries answer
+            where answer.company_id = ${companyId} and answer.issue_id = ${issueId} and answer.interaction_id::text = ${heartbeatRuns.contextSnapshot}->>'interactionId'
+              and answer.status = 'fallback_queued' and answer.held_at is null)`))))))))
     .orderBy(asc(wakes.id)).for("update", { of: wakes }); // Locked by id, as promoteDeferredWorkIntents does.
   if (!waiting.length) return [];
   waiting.sort((a, b) => a.wake.requestedAt.getTime() - b.wake.requestedAt.getTime());
