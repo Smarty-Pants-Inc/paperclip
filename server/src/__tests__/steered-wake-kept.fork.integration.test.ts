@@ -444,8 +444,9 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it.each([["a reply only to a later message leaves the opening", false, false],
     ["a note about a prepared file before the next message joins, then a reply only to a later one, leaves the opening", true, false],
-    ["a reply only to a later message leaves the message that had joined", false, true]] as const)(
-    "a question before the steer: %s owed with a wake, and it gets its turn", async (_what, fileNote, aboutOpening) => {
+    ["a reply only to a later message leaves the message that had joined", false, true],
+    ["a second question, which the person puts away, leaves the message that had joined", false, true, true]] as const)(
+    "a question before the steer: %s owed with a wake, and it gets its turn", async (_what, fileNote, aboutOpening, asksAgain = false) => {
     const f = await ended({ status: "succeeded", duringTool: true, noNote: true });
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId } = f;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -522,9 +523,22 @@ const support = await getEmbeddedPostgresTestSupport();
       },
       presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id, sourceEventId },
     } }).where(eq(heartbeatRuns.id, answerRun!.id));
+    // The answer's turn asks about the third message as well. That card holds everything the turn still owes.
+    const second = randomUUID();
+    if (asksAgain) {
+      await db.insert(issueThreadInteractions).values({ id: second, companyId, issueId, sourceRunId: answerRun!.id, createdByAgentId: agentId,
+        sourceCommentId: thirdId, idempotencyKey: "depth", kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "depth", prompt: "How deep?", selectionMode: "single", options: [{ id: "one", label: "One metre" }] }] } });
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ semanticToolReceipts: {
+        depth: { operationId: "request_human_input", callId: "ask-2", result: { interaction: { id: second } } },
+      } })}::jsonb` }).where(eq(heartbeatRuns.id, answerRun!.id));
+      await db.insert(heartbeatRunEvents).values({ companyId, runId: answerRun!.id, agentId, seq: 5, eventType: "item.started",
+        payload: { prpEvent: { turnId, itemId: "ask-2", payload: { kind: "dynamicToolCall" } } } });
+    }
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: when(6_000) }).where(eq(heartbeatRuns.id, answerRun!.id));
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: answerRun!.id, phase: "committed" }).onConflictDoNothing();
     await f.release({ companyId, runId: answerRun!.id, now: when(7_000), suppressImmediateRecovery: true });
+    if (asksAgain) await request(app).post(`/api/issues/${issueId}/interactions/${second}/dismiss`).send({}).expect(200);
     const openingOwed = (await unansweredHandedInputs(db, companyId, issueId, [owedId])).includes(owedId);
     expect(openingOwed, "the message M1 is still owed after the answer run ends").toBe(true);
     // The message that had joined also has the request its acknowledgement cancelled.

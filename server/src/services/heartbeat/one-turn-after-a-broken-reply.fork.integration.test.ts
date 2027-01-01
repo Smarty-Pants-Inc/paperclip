@@ -466,6 +466,23 @@ describe("next chat turn after an interrupted reply", () => {
     expect((await f.drain()).filter(opening => opening[0] !== "AUTO")).toEqual([["ALPHA"], ["ALPHA", "BETA", "LIME"], ["NOVA"]]);
   }, 60_000);
 
+  for (const gone of ["ALPHA", "BETA"]) it("lets the person discard " + gone + " while the three wait together", async () => {
+    const f = await chat();
+    await f.join(0, "BETA");
+    await f.join(0, "LIME");
+    await f.db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    (await f.turn(0)).finish("silent");
+    const queue = async () => (await f.web().get(f.route + "/queued-comments").expect(200)).body as
+      { queueId: string; revision: string; entries: { comment: { id: string; body: string } }[] };
+    await expect.poll(async () => (await queue()).entries?.map(entry => entry.comment.body), deadline).toEqual(["ALPHA", "BETA", "LIME"]);
+    await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+    const { queueId, revision, entries } = await queue();
+    await f.web().delete(f.route + "/queued-comments/" + entries.find(entry => entry.comment.body === gone)!.comment.id).send({ queueId, revision }).expect(200);
+    await f.db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect((await f.drain()).filter(opening => opening[0] !== "AUTO")).toEqual([["ALPHA"], ["ALPHA", "BETA", "LIME"].filter(body => body !== gone)]);
+  }, 60_000);
+
   it("does not put an inbound message on the shared request", async () => {
     const f = await chat();
     await f.join(0, "BETA");

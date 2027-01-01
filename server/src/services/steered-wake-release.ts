@@ -52,7 +52,8 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
       -- Only a card in the run's own chat.
       and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId')
       and (${input.commentId} = own.context_snapshot->>'wakeCommentId'
-        or (card.status = 'pending' and own.context_snapshot->'wakeCommentIds' ? (${input.commentId})::text)
+        or (card.status = 'pending' and (own.context_snapshot->'wakeCommentIds' ? (${input.commentId})::text
+          or own.context_snapshot->'carriedQuestionCommentIds' ? (${input.commentId})::text))
         or ((card.status = 'pending' or card.source_comment_id::text = ${input.commentId}) and exists (select 1 from heartbeat_run_events entered
           where entered.company_id = own.company_id and entered.run_id = own.id and entered.event_type = 'item.started'
             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
@@ -147,7 +148,9 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
   if (!live.some(row => row.id === input.commentId)) return null;
-  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra,
+  // The steer that took the message in is over. Its reservation would refuse the person's edit or discard.
+  const { [input.commentId]: _spent, ...queuedSteeringReservations } = record(record(wake.payload).queuedSteeringReservations);
+  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), queuedSteeringReservations, steeredWakeReleasedFromRun: input.runId, ...input.extra,
     ...(input.executionWait && !wake.idempotencyKey?.startsWith("chat-inbound:") ? { executionWait: input.executionWait } : {}) }, live.map(row => row.id));
   await tx.update(agentWakeupRequests).set({
     status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: input.now, payload,
@@ -282,6 +285,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
     if (changed) {
       await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements, steeredWakeReleases: released }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, scope.companyId)));
+      await markGivenBack(tx, scope.companyId, record(run.contextSnapshot), Object.fromEntries(restored.filter(id => holds[id]).map(id => [id, released[id]])), now);
     }
   }
   // A person's cancel or withdrawal woke the agent with the card's own close, which the native run presents as the typed close (its id, kind and

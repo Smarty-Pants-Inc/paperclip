@@ -31,7 +31,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
   }, 120_000);
   afterAll(async () => { resetControllerInstanceLeaseForTests(); vi.unstubAllEnvs(); for (const pool of [db, other]) await pool?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
-  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean; noWaiter?: boolean; openingUnanswered?: boolean } = {}) {
+  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean | "all"; noWaiter?: boolean; openingUnanswered?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - (options.openingUnanswered ? 760_000 : 300_000), names = new Map<string, string>();
     const at = (seconds: number) => new Date(began + seconds * 1_000);
     await db.insert(companies).values({ id: companyId, name: "Garden", issuePrefix: companyId.slice(0, 8) });
@@ -54,7 +54,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       for (const [index, [name, queueId]] of Object.entries(wakes).entries()) {
         const id = names.get(name)!;
         acks[id] = { status: "acknowledged", queueId, turnId: "turn-1", acknowledgedAt: at(60 + index).toISOString(), afterEventSeq: 10 };
-        if (options.unread && name === "leeks" && run === runId) continue; // ACK cancelled its wake, but it never entered.
+        if (options.unread && (name === "leeks" || options.unread === "all") && run === runId) continue; // ACK cancelled its wake, but it never entered.
         await db.insert(heartbeatRunEvents).values({ companyId, runId: run, agentId, seq: 11 + index, eventType: "item.started", sourceEventId: `${run}:${11 + index}`,
           payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${id}`, payload: { kind: "userMessage" } } } });
       }
@@ -359,10 +359,13 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     ["the person changed the opening since: it is asked again", "edited", ["beans", "roses"]],
     ["no answer at all: everything is asked again", "none", ["beans", "peas", "leeks", "roses"]],
     ["no answer at all, and one he wrote right after the opening still waits", "early waiter", ["beans", "peas", "leeks", "mint", "roses"]],
+    ["an answer only for the opening: the others take their own place, behind one he wrote before them", "opening", ["mint", "peas", "leeks", "roses"]],
+    ["the person discards the opening: the others take their own place, too", "discarded", ["mint", "peas", "leeks", "roses"]],
+    ["no answer at all, and the agent never read what joined: everything is asked again", "unread", ["beans", "peas", "leeks", "roses"]],
   ])("the opening was given back as well, and the answer was saved late: %s", async (_name, kind, expected) => {
-    const turn = await turnEnded("succeeded", { openingUnanswered: true });
+    const turn = await turnEnded("succeeded", { openingUnanswered: true, ...(kind === "unread" ? { unread: "all" } : {}) });
     const { runId, companyId, agentId, issueId, names } = turn;
-    if (kind === "early waiter") await turn.say("mint", 10, "deferred_issue_execution");
+    if (["early waiter", "opening", "discarded"].includes(kind)) await turn.say("mint", 10, "deferred_issue_execution");
     // Pi took the opening, then the two that joined; each of them asked for one answer with the opening.
     await db.insert(heartbeatRunEvents).values([
       { companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } },
@@ -379,6 +382,8 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     expect(released).toEqual(["beans", "leeks", "peas"]);
     expect(await turn.done()).toEqual([]);
     if (kind === "steers" || kind === "joint" || kind === "edited") await turn.saves(["peas", "leeks"]);
+    if (kind === "opening") await turn.saves(["beans"]);
+    if (kind === "discarded") await db.delete(issueComments).where(eq(issueComments.id, names.get("beans")!));
     if (kind === "edited") await db.insert(activityLog).values({ companyId, actorType: "user", actorId: "person", entityType: "issue", entityId: issueId,
       action: "issue.queued_comment_edited", details: { commentId: names.get("beans")! } });
     await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));

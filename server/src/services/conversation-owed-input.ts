@@ -239,10 +239,9 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
-      // A turn that failed reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
+      // A turn that ended reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
       // But the planned retry of such a turn, as after a full provider, begins with that opening again.
-      sql`(((${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')
-          or ${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null) and jsonb_path_exists(${heartbeatRuns.resultJson},
+      sql`((${heartbeatRuns.finishedAt} is not null and jsonb_path_exists(${heartbeatRuns.resultJson},
           '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') and not exists (select 1 from heartbeat_runs planned
             where planned.company_id = ${heartbeatRuns.companyId} and planned.retry_of_run_id = ${heartbeatRuns.id}
               and planned.scheduled_retry_at is not null and planned.status in ('scheduled_retry', 'queued', 'running')))
