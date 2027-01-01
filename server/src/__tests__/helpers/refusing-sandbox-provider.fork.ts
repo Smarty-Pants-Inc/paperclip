@@ -179,10 +179,28 @@ const say = frame => {
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+  if (frame.method === "turn/started" && existsSync(shared + "/finals")) {
+    const finals = JSON.parse(readFileSync(shared + "/finals", "utf8"));
+    renameSync(shared + "/finals", shared + "/finals-said");
+    finals.forEach((text, n) => { for (const [method, now] of [["item/started", ""], ["item/completed", text]])
+      process.stdout.write(JSON.stringify({ method, params: { threadId: thread, turnId: frame.params.turn.id, item: { id: "final-" + n, type: "agentMessage", phase: "final_answer", text: now } } }) + "\\n"); });
+  }
+  if (frame.method === "turn/started" && existsSync(shared + "/think")) {
+    const thought = readFileSync(shared + "/think", "utf8"), item = { id: "thought", type: "reasoning", summary: [], content: [] };
+    renameSync(shared + "/think", shared + "/thought");
+    write({ type: "message", message: { role: "assistant", content: thought } });
+    for (const [method, now] of [["item/started", item], ["item/completed", { ...item, summary: [thought] }]])
+      process.stdout.write(JSON.stringify({ method, params: { threadId: thread, turnId: frame.params.turn.id, item: now } }) + "\\n");
+  }
   if (limited && frame.method === "turn/started") process.stdout.write(JSON.stringify({ method: "warning", params: { threadId: thread, turnId: turn, code: "pi_tool_call_limit_reached",
       message: "Paperclip tool-call limit for one run reached (450)." } }) + "\\n");
 };
 createInterface({ input: process.stdin }).on("line", line => {
+  if (!["thread/start", "thread/resume"].includes(JSON.parse(line).method) || !existsSync(shared + "/pause-next-opening")) return receive(line);
+  renameSync(shared + "/pause-next-opening", shared + "/opening-paused");
+  unless("opening-paused", () => receive(line));
+});
+function receive(line) {
   const { id, method, params, ...answer } = JSON.parse(line);
   if (String(id).startsWith("model-call-")) return log({ event: "answer", thread, text: JSON.stringify(answer) });
   if (!method && report && id === report.id + "-again") line = line.replace(JSON.stringify(id), JSON.stringify(report.id));
@@ -323,7 +341,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       ? { error: { code: -32000, message: readFileSync(shared + "/refuse-steer", "utf8") } } : { result: { turnId: params.expectedTurnId } }) }) + "\\n"));
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
-});
+}
 // The provider ends a turn by itself, before its answer. Nobody asked it to stop.
 let cut = false;
 const cutShort = frame => {
@@ -876,6 +894,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => asks({ wake }),
+      /** This server releases the messages that wait, and runs what that starts to its end. */
+      releaseWaiting: () => asks({ releasesWaiting: companyId }),
       /** A person presses Steer on a page of this server. */
       press: (...press: unknown[]) => asks({ press }),
       /** This server takes over what a dead server has left, and brings it to its end. */
@@ -935,6 +955,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     refusals: async () => (await model()).filter(e => e.event === "refused"),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
+    /** The next opening waits, its Runner already up, until it is let go. */
+    async pauseNextOpening() {
+      await writeFile(join(shared, "pause-next-opening"), "");
+      return { reached: () => existsSync(join(shared, "opening-paused")), letGo: () => rm(join(shared, "opening-paused"), { force: true }) };
+    },
+    /** The model's next turn gives these final answers, one after the other. The server posts the last one on the task, the others nowhere. */
+    answerOnNextTurn: (...finals: string[]) => writeFile(join(shared, "finals"), JSON.stringify(finals)),
+    /** The model's next turn has this thought. It is in the model's own conversation and in the run's events, never on the task. */
+    thinkOnNextTurn: (thought: string) => writeFile(join(shared, "think"), thought),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
     crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },
     /** Pi's own process ends while it opens the saved conversation, once. */

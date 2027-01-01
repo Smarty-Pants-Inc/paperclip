@@ -556,6 +556,13 @@ export function findNativeSessionRunBefore(db: Db, input: NativeSessionResumeSel
   return selectNativeSessionResumeBarrier(db, input, runIds);
 }
 
+/** Fork: whether the server has closed this conversation to the run. When it plans its own next try after a start that fell, only that try
+ * may still open what the start left (rebindNativeSessionCheckpoint). */
+export async function savedSessionClosedTo(db: Db, input: NativeSessionResumeSelection & { currentRunId: string }): Promise<boolean> {
+  const source = await findNativeSessionResumeRun(db, input);
+  return source?.supersededByFreshContinuation === true && (source as { [keptForSuccessor]?: string })[keptForSuccessor] !== input.currentRunId;
+}
+
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
