@@ -1,3 +1,7 @@
+import { hostname } from "node:os";
+import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
+import { currentProcessSpaceHash } from "../controller-process-identity.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { pendingSteeredWakeReleases } from "../pending-steered-wake-release.js";
@@ -106,6 +110,25 @@ export function registerDeferredReceiptWork(
       : kind === "task_chat" ? DELIVERY_QUEUES.taskRetryReceiptSettlement : DELIVERY_QUEUES.nativeStatusWakeIntents;
     return registerScopedDeadlineWork<Entry, DeferredExecutionScope>(coordinator, {
       queue,
+      resetScan: () => cursors.clear(),
+      // Fork: a saved wait can need the source host's process proof. Use the same run keys
+      // as execution-blocker, then let ordinary admission recheck the blocker and identity.
+      localHints: kind !== "deferred" ? undefined : async () => {
+        const rows = await db.execute<{ companyId: string; requestId: string }>(sql`
+          select w.company_id as "companyId", w.id as "requestId" from agent_wakeup_requests w
+          where w.status = 'deferred_issue_execution' and exists (
+            select from (select ${canonicalExecutionUuid(sql`coalesce(a.evidence->>'runId', a.evidence->>'sourceRunId')`)} as id
+              from issue_recovery_actions a where a.company_id = w.company_id
+                and a.source_issue_id = ${canonicalExecutionUuid(sql`w.payload->>'issueId'`)}
+              union all select ${canonicalExecutionUuid(sql`w.payload#>>'{taskRetry,sourceRunId}'`)}) src
+            join heartbeat_runs r on r.id = src.id where r.company_id = w.company_id and r.agent_id = w.agent_id
+              and (r.process_pid is not null or r.process_group_id is not null)
+              and (r.process_host_hash = ${currentProcessSpaceHash()} or (r.process_host_hash is null and exists (
+                select from heartbeat_run_events e where e.run_id = r.id and e.source_event_id is null
+                  and e.event_type = ${PROCESS_IDENTITY_RECORDED} and e.payload->>'targetKind' = 'local'
+                  and e.payload->>'hostname' = ${hostname()}))))`);
+        return rows.map(row => JSON.stringify(row));
+      },
       batchSize: kind === "native" ? 100 : undefined,
       reconstructionIntervalMs: 30_000,
       beforePass: async () => {

@@ -169,7 +169,8 @@ export async function savedAfterStop(db: Db, latest: { id: string; companyId: st
 }) {
   if (wake.payload?.mutation !== MUTATION || wake.requestedByActorType !== "user") return false;
   const [run] = await db.select({ pressedAt: sql<string | null>`case
-    when ${heartbeatRuns.resultJson}->'personStop' is not null then ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}'
+    when ${heartbeatRuns.resultJson}->'personStop' is not null
+      then coalesce(${heartbeatRuns.resultJson}#>>'{personStop,lastPressedAt}', ${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}')
     when ${heartbeatRuns.resultJson}->>'cancelledByActorType' in ('user', 'board') then ${heartbeatRuns.resultJson}#>>'{cancellation,recordedAt}'
   end` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, latest.companyId), eq(heartbeatRuns.id, latest.id)));
   return Boolean(run?.pressedAt) && Date.parse(String(wake.payload.textSavedAt)) > Date.parse(run!.pressedAt!);

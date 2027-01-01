@@ -280,6 +280,8 @@ async function runReleaseDrain(
           issue = resumed;
         }
         await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+          ...(issue.status === "blocked" && candidate.payload.interactionKind === "ask_user_questions"
+            ? { consumedByRunId: run.id } : {}),
           reason: "Interaction response consumed by the successful live run", now: input.now });
         continue;
       }
@@ -417,6 +419,14 @@ async function runReleaseDrain(
       });
       if (!normalized) continue;
       workingCandidate = normalized;
+    }
+
+    // A release drain can race the pause resumer. A message saved by a pause
+    // predates the hold; its author is not asking to work through the hold.
+    const wait = workingCandidate.payload.executionWait as { savedAtPauseStop?: boolean } | undefined;
+    if (pauseHold.activePauseHold && wait?.savedAtPauseStop === true) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
     }
 
     // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps

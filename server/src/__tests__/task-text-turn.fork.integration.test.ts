@@ -220,7 +220,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await reasons()).toEqual(["issue_assigned"]);
     await save({ title: "From the future", textEditStartedAt: new Date(Date.now() + 60_000).toISOString() }, 400);
     open = false;
-    await save({ description: "Typed during the turn", textEditStartedAt: typedDuringTheTurn });
+    // As the page's text editor saves: with a save id and the words it started from.
+    await save({ description: "Typed during the turn", expectedDescription: "First text", textSaveId: randomUUID(),
+      textEditStartedAt: typedDuringTheTurn });
     const endSecond = await nextTurn();
     expect((await task()).status).not.toBe("done");
     expect(given((await turns())[1]!).description).toBe("Typed during the turn");

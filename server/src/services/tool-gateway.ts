@@ -37,6 +37,10 @@ import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
+import {
+  earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
+} from "./tool-failed-replay.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
@@ -671,6 +675,13 @@ class RunToolUnavailable extends ToolGatewayHttpError {
   }
 }
 
+/** Only a live call can receive the current block. Keep the text out of HTTP error messages and audit details. */
+export class RunInstructionsChanged extends ToolGatewayHttpError {
+  constructor(readonly connectionId: string, readonly instructions: string) {
+    super(409, "Connection instructions changed", "connection_instructions_changed");
+  }
+}
+
 /** Repeated discovery rows are one tool; conflicting bindings stay ambiguous. */
 export function deduplicateToolDescriptors(tools: readonly ToolGatewayDescriptor[]): ToolGatewayDescriptor[] {
   const unique = new Map<string, ToolGatewayDescriptor>();
@@ -702,7 +713,8 @@ type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
   | { runTarget: RunToolBinding & {
-      ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void;
+      ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string;
+      refreshedInstructions?: ReadonlyMap<string, string>; onResolved?: (tool: ToolGatewayDescriptor) => void;
       /** A background read cannot initiate an approval on the person's behalf. */
       allowOnly?: true;
     }; tool?: string }
@@ -2038,6 +2050,8 @@ export function createToolGatewayService(
   const INVALID_CONTEXT_DENIAL_CODES = new Set([
     "deny_missing_agent",
     "deny_run_context_mismatch",
+    // A prior invocation from before a task moved cannot override this refusal.
+    "deny_private_thread_memory",
     "deny_company_boundary",
     "deny_missing_tool",
   ]);
@@ -10270,7 +10284,7 @@ export function createToolGatewayService(
     callerHeaders?: ExecuteGatewayToolInput["callerHeaders"],
     useDefaultTimeout = false,
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
-    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null } = {},
+    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; resumesSentCall?: boolean } = {},
   ): Promise<RemoteHttpExecutionResult> {
     const { entry, connection, sourceTemplateKey } = await resolveConnectedRemoteTool(
       session,
@@ -10372,6 +10386,8 @@ export function createToolGatewayService(
     let headers = builtHeaders.headers;
     let headerSummary = builtHeaders.summary;
     const requestId = `paperclip-tool-${randomUUID()}`;
+    // Fork: only a call that surely was not sent may run again when the agent repeats it (tool-failed-replay.fork.ts).
+    let callPhase: RemoteCallPhase = "other";
     const execution: RemoteHttpExecutionAudit = {
       transport: "mcp_remote",
       request: {
@@ -10563,6 +10579,7 @@ export function createToolGatewayService(
         // declares form questions; it is kept apart from sessions that only
         // read (resources, prompts, listing), which declare none. Mutating
         // tool calls also stay on a separate session without MCP Apps UI.
+        callPhase = taskSignals.resumesSentCall ? "other" : "opening_session";
         const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
         const openSession = () => getMcpHttpSession({
           scope,
@@ -10586,6 +10603,7 @@ export function createToolGatewayService(
         if (sessionId) mcpSession = { scope, headers, sessionId };
         const negotiated = mcpProtocolVersionOf(requestHeaders);
         if (isModernMcpProtocolVersion(negotiated)) await persistMcpProtocolVersion(connection, negotiated);
+        callPhase = "other";
       }
       // The server's "try again" state from the previous identical call, if any.
       // Tied to the server that issued the state: a changed URL starts fresh.
@@ -10755,7 +10773,9 @@ export function createToolGatewayService(
         // endpoint changed): report it rather than start the work again.
         throw mcpTaskExpiredError();
       }
+      callPhase = taskSignals.resumesSentCall ? "other" : "sending_call";
       let response = await dispatchRemote(endpoint, toolCallInit());
+      callPhase = "other";
       // A stateless server rejects a request it cannot accept before running
       // anything (wrong version, or legacy request shape), so one retry with a
       // supported version is safe.
@@ -10955,7 +10975,9 @@ export function createToolGatewayService(
         }
         throw new ToolGatewayHttpError(
           502,
-          sessionExpired ? "Remote MCP session expired. Retry the action explicitly to start a new session." : "Remote MCP server returned an HTTP error",
+          sessionExpired
+            ? !taskSignals.resumesSentCall && saysSessionEnded(body) ? REMOTE_SESSION_EXPIRED_MESSAGE : REMOTE_NOT_FOUND_IN_SESSION_MESSAGE
+            : "Remote MCP server returned an HTTP error",
           "mcp_remote_status",
           {
             status: response.status,
@@ -11220,7 +11242,7 @@ export function createToolGatewayService(
       if (mcpSession) forgetMcpHttpSession(mcpSession);
       throw new ToolGatewayHttpError(
         502,
-        "Remote MCP tool call failed",
+        remoteCallNeverSent(callPhase, error) ? REMOTE_CALL_NOT_SENT_MESSAGE : "Remote MCP tool call failed",
         "mcp_remote_fetch_failed",
         {
           connectionId: connection.id,
@@ -13688,13 +13710,12 @@ export function createToolGatewayService(
 
   async function assertReviewedToolAccess(
     session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown,
-    admission: Parameters<typeof policyService.decide>[1],
+    admission: Parameters<typeof policyService.decide>[1] | null,
   ) {
-    const access = await policyService.decide(
-      policyInputForTool({ session, tool, parameters, consumeRateLimit: false }),
-      admission,
-    );
-    if (!access.allowed && access.decision !== "require_approval") {
+    if (admission === null && (!session.issueId || !tool.connectionId)) return;
+    const input = policyInputForTool({ session, tool, parameters, consumeRateLimit: false });
+    const access = admission === null ? await policyService.contextRefusal(input) : await policyService.decide(input, admission);
+    if (access && !access.allowed && access.decision !== "require_approval") {
       throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
     }
   }
@@ -16300,11 +16321,6 @@ export function createToolGatewayService(
         try {
           const { tool: verifiedTool, digest, referencedCatalogEntryId } = await verifyRunTool(session, input.runTarget, input.signal, input);
           runDigest = digest;
-          const required = verifiedTool.requiredInstructions;
-          if (required && !deliveredConnectionInstructions(input.runTarget.deliveredInstructions ?? "", required)) {
-            throw new ToolGatewayHttpError(409, "Continue with updated connection instructions before calling this action.",
-              "connection_instructions_changed", { digest: hashToolValue(required) });
-          }
           if (input.tool !== undefined && verifiedTool.name !== input.tool) {
             throw new RunToolUnavailable(referencedCatalogEntryId, "name_mismatch");
           }
@@ -16312,6 +16328,25 @@ export function createToolGatewayService(
           input.runTarget.onResolved?.(tool);
           if (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId) {
             throw new RunToolUnavailable(referencedCatalogEntryId, "binding_mismatch");
+          }
+          const required = verifiedTool.requiredInstructions;
+          const refreshed = input.runTarget.refreshedInstructions;
+          const latest = tool.connectionId ? refreshed?.get(tool.connectionId) : undefined;
+          if (required && (latest !== undefined
+            ? latest !== required
+            : !deliveredConnectionInstructions(input.runTarget.deliveredInstructions ?? "", required))) {
+            // Invocation candidates already have a grant, but their per-tool policy is checked later.
+            // Check it without spending a call before disclosing any guidance.
+            if (refreshed && tool.connectionId) {
+              const parameters = await governedToolArguments(session, tool, input.parameters ?? {});
+              const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
+              if (!decision.allowed && decision.decision !== "require_approval") {
+                throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+              }
+              throw new RunInstructionsChanged(tool.connectionId, required);
+            }
+            throw new ToolGatewayHttpError(409, "Continue with updated connection instructions before calling this action.",
+              "connection_instructions_changed", { digest: hashToolValue(required) });
           }
         } catch (error) {
           if (error instanceof ToolGatewayHttpError) await writeAudit({
@@ -16477,6 +16512,8 @@ export function createToolGatewayService(
       let recoveredGitHubPublication: { content: string; data: unknown } | undefined;
       /** A keyed retry collecting its provider task (MCP Tasks); it may only attach to that task. */
       let retryingMcpTaskRecordId: string | null = null;
+      /** Fork: this call goes on with one that was already sent, so its own failure never proves that nothing was sent. */
+      let resumesSentCall = false;
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary: ReturnType<typeof summarizeToolValue>;
 
@@ -16524,11 +16561,11 @@ export function createToolGatewayService(
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
-          if (input.runTarget || publication) {
+          if (input.runTarget || publication || (session.issueId && tool.connectionId)) {
             try {
-              await assertReviewedToolAccess(session, tool, effectiveParameters, {
+              await assertReviewedToolAccess(session, tool, effectiveParameters, input.runTarget || publication ? {
                 sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
-              });
+              } : null);
             } catch (error) {
               // This caller may not have the result after all: a held result stays for its run.
               if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held.value, replay.held.expiresAt);
@@ -16893,7 +16930,7 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
-        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, { admittedInvocationId: storedInvocation.id });
+        await assertReviewedToolAccess(session, tool, storedParameters, input.runTarget ? { admittedInvocationId: storedInvocation.id } : null);
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)
@@ -17037,6 +17074,17 @@ export function createToolGatewayService(
           // to reach the app.
           && await elicitationRetryMatches(session.companyId, recorded.invocation.id, tool.name, effectiveParameters);
         const retryingMcpTask = Boolean(retryingMcpTaskRecordId) || retryingElicitation;
+        // Fork: the same write again after a try that surely never ran. The claim lets one of two repeats at the same moment run.
+        const retryingUnsentCall = retryCandidate && accessDecision.allowed && !retryingSlackRateLimit && !gitHubPublicationReplay && !retryingMcpTask
+          && recorded.invocation.agentId === session.agentId && recorded.invocation.runId === session.runId
+          // An explicit key may name a different request: only the same tool and arguments run.
+          && recorded.invocation.toolName === tool.name
+          && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
+          && earlierCallNeverRan(recorded.invocation)
+          && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status)))
+            .returning({ id: toolInvocations.id })).length > 0;
+        resumesSentCall = recorded.replayed && !retryingUnsentCall;
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.
@@ -17061,9 +17109,14 @@ export function createToolGatewayService(
               throw new ToolGatewayHttpError(409, "The saved GitHub publication is not available yet", "github_publication_unavailable");
           }
         }
-        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
+        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask && !retryingUnsentCall) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          // Fork: a failed call has no result to replay. Say so, never hand back an empty one.
+          const slackAnswer = tool.providerType === "paperclip_slack_chat"
+            ? await slackWriteNotRepeated(db, session.companyId, recorded.invocation) : null;
+          const notRepeated = slackAnswer ? null
+            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision.decision === "require_approval" ? accessDecision.explanation : null);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -17074,17 +17127,26 @@ export function createToolGatewayService(
             details: {
               invocationId,
               decision: "allow",
-              reasonCode: "idempotent_replay",
+              reasonCode: slackAnswer || notRepeated ? FAILED_CALL_NOT_REPEATED : "idempotent_replay",
               tool: tool.name,
               ...toolAuditMetadata(tool),
               replayed: true,
             },
           });
+          // The limit that refused it is gone, but the call is forbidden by now: that is what the agent has to know.
+          if (refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "deny") {
+            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          }
+          if (notRepeated) {
+            throw new ToolGatewayHttpError(refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+              invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
+            });
+          }
           return {
             invocationId,
             status: "replayed" as const,
             tool: tool.name,
-            result: recorded.invocation.resultSummary ?? null,
+            result: slackAnswer ?? recorded.invocation.resultSummary ?? null,
           };
         }
         if (accessDecision.decision === "require_approval") {
@@ -17228,6 +17290,7 @@ export function createToolGatewayService(
                     ? adapterExecutionControls.get(session.runId)?.controller.signal : undefined,
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
+                  resumesSentCall,
                 },
               ))
             : tool.providerType === "mcp_local_stdio"

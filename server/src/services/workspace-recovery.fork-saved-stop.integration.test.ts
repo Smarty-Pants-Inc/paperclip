@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
@@ -15,6 +15,7 @@ import { ENVIRONMENT_CLEANUP_RETRY_MS } from "./environment-cleanup-state.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { prepareHistoricalSandboxStopVerification, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
@@ -107,6 +108,77 @@ describe("a saved remote workspace waiting only for its stop", () => {
     expect(await f.saves()).toHaveLength(1);
     expect(f.downloads).toHaveLength(1);
   }, 30_000);
+
+  it("settles the save although the task's next start waits, when the stop answers only later", async () => {
+    const f = await scene();
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: (await run(f.runId)).agentId,
+      status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
+    await f.start();
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", failure: { code: "effect_unresolved" } });
+    // The files are saved, but the turn's result isn't handed back yet: the hold still keeps the start.
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+    vi.setSystemTime(f.now + 17_000);
+    // The confirmed stop looks through the queue. The start stays behind the hold and says why.
+    await f.confirm();
+    expect(await run(waiting!.id)).toMatchObject({ startedAt: null, resultJson: { executionWait: { recoveryActionId: f.actionId } },
+      error: expect.stringContaining("Waiting for confirmation that the computer stopped") });
+    await f.pass();
+    expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    expect(f.downloads).toHaveLength(1);
+  }, 30_000);
+
+  it.each(["is booked", "is never booked, because another pass resolved the hold"])("keeps the task's next start back after the save, until its stop %s", async then => {
+    const f = await scene();
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: (await run(f.runId)).agentId,
+      status: "queued", nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId } }).returning();
+    await db.update(issues).set({ status: "in_progress", executionRunId: waiting!.id, executionLockedAt: new Date() }).where(eq(issues.id, f.issueId));
+    f.runtime.retryPendingSandboxTeardown.mockResolvedValue({ providerLeaseId: f.providerLeaseId, state: "stopped" });
+    // The save is committed and the booking, a transaction of its own, stands still at its first row.
+    await db.execute(sql`create function hold_stop_booking() returns trigger language plpgsql as $$ begin
+      if new.phase = 'workspace_recovery' then perform pg_advisory_xact_lock(42088); end if; return new; end $$`);
+    await db.execute(sql`create trigger hold_stop_booking before insert on workspace_operations for each row execute function hold_stop_booking()`);
+    const holder = createDb(connectionString);
+    let release!: () => void, held!: () => void;
+    const locked = new Promise<void>(resolve => { held = resolve; });
+    const holding = holder.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(42088)`);
+      held();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    try {
+      await locked;
+      const saving = f.start();
+      await waitForReal(async () => expect((await run(f.runId)).runnerProfileJson).toMatchObject({ remoteWorkspace: { state: "saved" } }), { timeout: 15_000 });
+      expect(await f.state()).toMatchObject({ state: "running" });
+      expect((await f.state()).savedStop).toBeUndefined();
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+      await heartbeatService(db, { environmentRuntime: f.makeRuntime(db) }).resumeQueuedRuns();
+      expect(await run(waiting!.id)).toMatchObject({ startedAt: null, resultJson: { executionWait: { recoveryActionId: f.actionId } } });
+      const booked = then === "is booked";
+      if (!booked) expect(await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId, actionId: f.actionId,
+        status: "resolved", outcome: "restored", resolutionNote: "new_source_execution_path" })).not.toBeNull();
+      release();
+      await holding;
+      await saving;
+      if (!booked) {
+        // No rescue takes up a resolved hold any more, so nobody would ever let the start go. The files are saved all the same.
+        expect(await f.saves()).toHaveLength(1);
+        expect(await f.state()).toMatchObject({ state: "running" });
+        expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+        return;
+      }
+    } finally {
+      release();
+      await holding;
+      await holder.$client.end();
+      await db.execute(sql`drop trigger hold_stop_booking on workspace_operations`);
+      await db.execute(sql`drop function hold_stop_booking()`);
+    }
+    expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
+    // No writer was in the way and no card is left. The result itself isn't applied: a newer start overtakes it (newerResultAttempt).
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  }, 40_000);
 
   it("keeps the stop-only obligation but gives the task back to the board after five minutes", async () => {
     const f = await scene();

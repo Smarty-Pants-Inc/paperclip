@@ -4,6 +4,7 @@ import request from "supertest";
 import { describe, expect, it } from "vitest";
 import { agents, authUsers, companyMemberships, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { attentionRoutes } from "../routes/attention.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { issueRoutes } from "../routes/issues.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -20,7 +21,7 @@ describe("an open question in a person's Inbox", () => {
     })));
     await db.insert(companyMemberships).values({ companyId, principalId: colleague, principalType: "user", membershipRole: "owner", status: "active" });
     const [agent] = await db.insert(agents).values({ companyId, name: "Helper", status: "idle", adapterType: "process" }).returning();
-    const api = (userId: string) => request(routeApp(db, { ...actor, userId }, attentionRoutes, issueRoutes));
+    const api = (userId: string) => request(routeApp(db, { ...actor, userId }, attentionRoutes, issueRoutes, headlessQueuesEventsRoutes));
     const inbox = async (userId: string) => {
       const feed = await api(userId).get(`/api/companies/${companyId}/attention?view=mine&all=true`).expect(200);
       const summary = await api(userId).get(`/api/companies/${companyId}/attention/summary`).expect(200);
@@ -120,11 +121,38 @@ describe("an open question in a person's Inbox", () => {
     await f.api(f.named).post(`/api/companies/${f.companyId}/attention/issue_thread_interaction/${id}/transfer`)
       .send({ userId: f.colleague }).expect(200);
     expect(await f.inbox(f.colleague)).toEqual({ cards: [id], badge: 1 });
-    await f.says(task, f.named, "The notes are in the shared folder.");
+    await f.api(f.named).post(`/api/issues/${task}/comments`).send({ body: "The notes are in the shared folder." }).expect(201);
     expect(await f.pending(id)).toBe("pending");
     expect(await f.inbox(f.colleague)).toEqual({ cards: [id], badge: 1 });
-    await f.says(task, f.colleague, "Take Friday.", 6);
+    await f.api(f.colleague).post(`/api/issues/${task}/comments`).send({ body: "Take Friday." }).expect(201);
     expect(await f.inbox(f.colleague)).toEqual({ cards: [], badge: 0 });
+  });
+
+  it("keeps a legacy /ask question when it is handed to a person who commented before the hand-over", async () => {
+    const f = await fixture();
+    const task = await f.task(), id = await f.question(task, f.named);
+    await f.says(task, f.colleague, "I moved the notes to the shared folder.");
+    expect(await f.inbox(f.named)).toEqual({ cards: [id], badge: 1 });
+    await f.api(f.named).post(`/api/companies/${f.companyId}/attention/issue_thread_interaction/${id}/transfer`)
+      .send({ userId: f.colleague }).expect(200);
+    expect(await f.pending(id)).toBe("pending");
+    expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
+    expect(await f.inbox(f.colleague)).toEqual({ cards: [id], badge: 1 });
+    await f.api(f.colleague).post(`/api/issues/${task}/comments`).send({ body: "Take Friday." }).expect(201);
+    expect(await f.inbox(f.colleague)).toEqual({ cards: [], badge: 0 });
+  });
+
+  it("keeps a new /ask question after people comment on the task", async () => {
+    const f = await fixture();
+    const task = await f.task();
+    const asked = await f.api(f.named).post(`/api/issues/${task}/ask`).send({ question: "Which day?", choices: ["Friday", "Monday"] });
+    expect(asked.status, JSON.stringify(asked.body)).toBe(200);
+    const [card] = await pg.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, task));
+    for (const person of [f.named, f.colleague]) {
+      await f.api(person).post(`/api/issues/${task}/comments`).send({ body: "The notes are in the shared folder." }).expect(201);
+      expect(await f.pending(card!.id)).toBe("pending");
+      expect((await f.inbox(f.named)).cards).toContain(card!.id);
+    }
   });
 
   it("keeps a named question in the person's own chat even when supersedeOnUserComment is true", async () => {

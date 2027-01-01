@@ -7,6 +7,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { prepareSupersededWarmSandboxStop, settleStopOnlyCleanup, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart } from "../sandbox-stop-and-retain.js";
+import { heartbeatService } from "../heartbeat.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { stopWarmSandboxesPastWindow, warmSandboxWindowMetadata } from "../warm-sandbox-expiry.js";
@@ -189,6 +190,54 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
     await expect(authorize(seeded)).resolves.toBe(false);
     await settleStopOnlyCleanup(db, failed!, { attemptId, receipt });
     await expect(authorize(seeded)).resolves.toBe(true);
+  });
+
+  /** Fork: the server gives the sandbox up for this reason. The provider refuses to put it away so often, and then only stops it. */
+  async function giveUp(seeded: Awaited<ReturnType<typeof seedWarmRetainedLease>>, failureReason: string, refusals: number) {
+    let asked = 0;
+    const environmentRuntime = { ...environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true,
+      getWorker: () => ({ supportedMethods: ["environmentDestroyLease"] }),
+      call: async (_plugin: string, method: string) => {
+        if (method !== "environmentDestroyLease") throw new Error(`Unexpected plugin method: ${method}`);
+        if (++asked <= refusals) throw new Error("The provider refused");
+        return { providerLeaseId: seeded.sourceProviderLeaseId, state: "stopped" };
+      },
+    } as unknown as PluginWorkerManager }), isPendingCleanupWorkerReady: async () => true };
+    const lease = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId)))[0]!;
+    await environmentRuntime.destroyReusableSandboxLeases({ companyId, issueId, failureReason });
+    expect(await lease()).toMatchObject({ failureReason, status: refusals ? "pending_cleanup" : "expired" });
+    for (let sweep = 0; sweep < refusals; sweep++) {
+      // The time that the cleanup waits after a refusal is over.
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupRetryAfterMs'` }).where(eq(environmentLeases.id, seeded.leaseId));
+      await heartbeatService(db, { environmentRuntime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+    expect(asked, "how often the provider was asked").toBe(refusals + 1);
+    expect(await lease()).toMatchObject({ status: "expired", cleanupStatus: "success", failureReason: refusals ? "pending_cleanup_retry" : failureReason,
+      metadata: { remoteExecutionTermination: { state: "stopped" } } });
+  }
+
+  it.each((["done", "cancelled"] as const).flatMap(status => [1, 2, 3].map(attempt => [status, attempt] as const)))(
+    "restores the saved session after the task was %s and its sandbox was put away at try %i", async (status, attempt) => {
+      const seeded = await seedWarmRetainedLease();
+      await giveUp(seeded, `issue_terminal_${status}`, attempt - 1);
+      await expect(authorize(seeded)).resolves.toBe(true);
+      // Work that came after the save would be lost.
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: seeded.sourceRunId, seq: 1, eventType: "turn.started" });
+      await expect(authorize(seeded)).resolves.toBe(false);
+    });
+
+  it.each([1, 2, 3])("restores nothing from a sandbox given up for another reason, put away at try %i", async attempt => {
+    const seeded = await seedWarmRetainedLease();
+    await giveUp(seeded, "company_emergency_stop", attempt - 1);
+    await expect(authorize(seeded)).resolves.toBe(false);
+  });
+
+  it("restores nothing when an earlier version of the server has overwritten the reason", async () => {
+    const seeded = await seedWarmRetainedLease();
+    await giveUp(seeded, "issue_terminal_done", 1);
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupFirstReason'` }).where(eq(environmentLeases.id, seeded.leaseId));
+    await expect(authorize(seeded)).resolves.toBe(false);
   });
 
   it("authorizes restoring a backup from a warm-window-expired lease in pending_cleanup (idle retry backoff)", async () => {

@@ -235,9 +235,9 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
   afterEach(async () => { await t?.close(); });
 
   const WORDS = "Check April too.";
-  async function fallOnFirstServer() {
+  async function fallOnFirstServer(sameDisk = false) {
     t.provider.reopenRecordedFolder = true;
-    const other = await t.otherServer(), [first] = await t.wake();
+    const other = await t.otherServer({ sameDisk }), [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id))).map(row => row.status),
       { timeout: 30_000 }).toContain("current");
@@ -278,8 +278,9 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
     return (await t.runs()).at(-1)!;
   }
 
-  boxIt.each(["was confirmed", "was not confirmed"])("the other server opens the save. The fallen Runner's last answer %s", async how => {
-    const { first, fallen, other, live, archived, good } = await fallOnFirstServer();
+  boxIt.each([["was confirmed", "its own"], ["was not confirmed", "its own"], ["was confirmed", "the same"], ["was not confirmed", "the same"]])(
+    "the other server opens the save. The fallen Runner's last answer %s. The other server has %s folder", async (how, folder) => {
+    const { first, fallen, other, live, archived, good } = await fallOnFirstServer(folder === "the same");
     let shaped = 0;
     t.provider.beforeArchive = async (source, destination) => {
       if (source !== live || destination !== archived) return;

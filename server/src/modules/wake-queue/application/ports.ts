@@ -133,8 +133,9 @@ export interface WakeQueueTransaction {
     /** Live comment ids a succeeded run of the wake's agent already received in its prompt. */
     deliveredCommentIds?: string[];
   }>;
-  /** Cancels the wake with `status = 'deferred_issue_execution'` as an atomic compare-and-set guard. */
+  /** Retires a deferred wake by compare-and-set. Keep a consumed answer bound to its run for delivery retries. */
   cancelDeferredWake(input: {
+    consumedByRunId?: string;
     companyId: string;
     wakeId: string;
     agentId: string;

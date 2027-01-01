@@ -31,6 +31,7 @@ import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { notUnreadStart } from "./unread-saved-conversation.fork.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { fellOpeningConversation } from "./fallen-start.fork.js";
+import { goesOnForCalledOffStart } from "./called-off-start.fork.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
@@ -510,6 +511,8 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    // Fork: nor is there a successor once the server's own start was called off. The next run of the same person takes its place.
+    if (await goesOnForCalledOffStart(db, { ...input, runId: barrier.id }, input.currentRunId)) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     const pin = await readKeptRestart(db, input, barrier);
     if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     if (pin?.stage) {

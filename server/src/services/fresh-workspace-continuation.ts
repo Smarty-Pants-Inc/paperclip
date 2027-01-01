@@ -4,7 +4,7 @@ import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.
 import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity } from "./activity-log.js";
@@ -710,6 +710,7 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
     const retired = "retiredLeases" in source ? source.retiredLeases : null;
     // Fork: a refused read can precede registration. The stopped lease
     // proves the old box is not a writer; it grants no right to reuse it.
+    let unstopped: string | null = null;
     if (!retired) {
       // Setup that failed before any Runner existed has only its box to prove stopped.
       // That box may be this one again: the folder decides below.
@@ -718,10 +719,28 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
           source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false)) return false;
       const [old, other] = await tx.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, previous))).limit(2);
-      if (!old || other || old.issueId !== issueId || (!setup && old.providerLeaseId === lease.providerLeaseId) || !hasRemoteTerminationReceipt(old)) return false;
+      if (!old || other || old.issueId !== issueId || (!setup && old.providerLeaseId === lease.providerLeaseId)) return false;
+      if (!hasRemoteTerminationReceipt(old)) {
+        if (!setup || !old.providerLeaseId) return false;
+        unstopped = old.providerLeaseId;
+      }
     } else if (retired.length !== 1) return false;
     const writer = await preTurnRetrySession(tx, binding, true);
     if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;
+    // Setup can also fail in a new box, taken because the writer's could not hand out its files. No Runner was ever in that
+    // one, and it may still be up when the person presses Retry. Then it is the writer's own box that has to be proven stopped,
+    // also after every later start in it.
+    if (unstopped) {
+      const boxes = await tx.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, writer.lastRunId)));
+      const ids = boxes.flatMap(box => box.issueId === issueId && box.providerLeaseId ? [box.providerLeaseId] : []);
+      if (!ids.length || ids.length !== boxes.length || ids.includes(unstopped)) return false;
+      const since = new Date(Math.min(...boxes.map(box => box.createdAt.getTime())));
+      const uses = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+        inArray(environmentLeases.providerLeaseId, ids), gte(environmentLeases.createdAt, since),
+        sql`${environmentLeases.heartbeatRunId} is distinct from ${run.id}`));
+      if (uses.some(use => !hasRemoteTerminationReceipt(use))) return false;
+    }
     // Fork: an isolated replacement cannot open the writer's old managed
     // folder. Do not turn that deliberate isolation into an impossible pin.
     const [prior] = await tx.select({ folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,binding,executionWorkspaceId}'`,

@@ -133,7 +133,7 @@ describeEmbeddedPostgres("a message for a waiting try that works for another per
         expect.soft((await actedFor(last)).at(-1), "he is the person of his run").toBe(him);
         const hersRun = runs.filter(run => run.status === "succeeded").at(-2)!;
         expect.soft(hersRun, report).toMatchObject({ responsibleUserId: t.owner });
-        expect.soft(ids(hersRun)).toEqual([hers.at(-1)]);
+        expect.soft(ids(hersRun), "her try brings all that she wrote, also what its fallen start had taken").toEqual(hers);
         expect.soft(new Set(await actedFor(hersRun)), "her run worked for her alone").toEqual(new Set([t.owner]));
         // Each message reached the model once, hers before his.
         expect.soft(turns, report).toHaveLength(3);

@@ -394,19 +394,21 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await drain();
     const all = await runs(f.issueId);
-    const next = all.at(-1)!;
+    const next = all.at(-2)!, own = all.at(-1)!;
     const deliveries = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
       sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
-    expect(all).toHaveLength(3);
-    expect(deliveries).toEqual([{ run: next.id }]);
+    expect(all).toHaveLength(4);
+    // Once, in the run of its author: the interrupted person's new conversation doesn't have it in its history either.
+    expect(deliveries).toEqual([{ run: own.id }]);
+    expect(own).toMatchObject({ status: "succeeded", responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [comment.body.id] } });
     // The recorded system wake still acts for the interrupted person, not
     // the message's author. It cannot take that person's old conversation.
     expect(comment.body.authorUserId).toBe(commenter);
     expect(next).toMatchObject({ status: "succeeded", responsibleUserId: owner,
       contextSnapshot: { forceFreshSession: true, aiConnection: { sessionIdentity: expect.stringContaining(`${expectedGrant}:${owner}:`) } } });
     expect(next.nativeSessionId).not.toBe(f.prior.nativeSessionId);
-    expect((await opens()).slice(1)).toEqual([`thread/start:thread-${next.nativeSessionId}`]);
+    expect((await opens()).slice(1)).toEqual([`thread/start:thread-${next.nativeSessionId}`, `thread/resume:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
   realProcessIt.each(["Retry", "recorded", "upload", "upload Retry", "earlier upload", "lease Retry"])(

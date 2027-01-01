@@ -282,6 +282,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      const release = () => {
+        if (!existsSync(shared + "/release-turn")) return;
+        watcher.close();
+        renameSync(shared + "/release-turn", shared + "/released");
+        child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
+      };
+      const watcher = require("node:fs").watch(shared, release);
+      release();
       return;
     }
   }
@@ -951,6 +959,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The next provider process holds its turn open until the turn is interrupted. */
     holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    releaseTurn: () => writeFile(join(shared, "release-turn"), ""),
     /** The running turn's report waits until the test lets it go on. */
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),
     releaseAnswer: () => rm(join(shared, "hold-answer"), { force: true }),

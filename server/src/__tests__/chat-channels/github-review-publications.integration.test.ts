@@ -169,6 +169,8 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
       await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
+      // The webhook marks its own record as finished just after it has saved the wake. Only then does the review find the wake.
+      await expect.poll(async () => (await db.select().from(chatActions).where(eq(chatActions.id, wake.id)))[0]?.status, { timeout: 10_000 }).toBe("processed");
       for (const stop of [
         vi.fn(async () => { throw conflict("Provider Stop is pending", { code: "native_stop_pending" }); }),
         vi.fn(async () => null),

@@ -1,3 +1,4 @@
+import { stopPress } from "../person-stop-clock.js";
 import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
@@ -56,7 +57,7 @@ export async function savedReceiptCurrent(tx: Db, task: typeof issues.$inferSele
     const boundary = recordedUserStop(run) ? userStopBoundaryAt(run) : null;
     if (boundary && requestedAt <= boundary) return false;
     if (!personStopOutcome(run.resultJson)) continue;
-    const pressed = Date.parse(String(record(record(run.resultJson).personStop).requestedAt ?? ""));
+    const pressed = Date.parse(stopPress(run.resultJson) ?? "");
     if (!Number.isFinite(pressed) || pressed >= requestedAt.getTime()) return false;
   }
   // (b) The current block, when the task is blocked: admitted only if it is the one saved with the receipt and older

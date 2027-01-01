@@ -1,12 +1,12 @@
-import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper, ne } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { latestPress, micros, stopPress } from "./person-stop-clock.js";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db, agents, statusDecisions } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
@@ -15,6 +15,45 @@ import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+
+/** Board cancellation happens while the task still looks open. Restore only
+ * inside the status write, never in that gap, and only this close's own run. */
+export async function restoreTerminalizedPromotion(tx: Db, companyId: string, issueId: string, runId: string, stopId: string) {
+  const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.errorCode, "issue_terminalized"),
+    sql`${heartbeatRuns.resultJson}->>'issueMutationStopId' = ${stopId}`)).for("no key update");
+  if (run && await restoreClosedStopPromotion(tx, run, new Date())) {
+    await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+  }
+}
+
+/** A board Stop promoted this waiting comment, but the person closed the
+ * task before dispatch. Put the same receipt back under its original owner.
+ * This is not permission to reopen: only the ordinary queue may consume it. */
+export async function restoreClosedStopPromotion(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
+  const issueId = run.contextSnapshot?.issueId;
+  // A board close cancels an opening *before* writing its status. Native
+  // selection can charge setup, but only the first-turn fence admits input.
+  const closing = run.errorCode === "issue_terminalized" && run.runtimeMode === "native"
+    && run.resultJson?.terminalizationStopConfirmed === true && typeof run.resultJson.issueMutationStopId === "string";
+  if (typeof issueId !== "string" || run.status !== "cancelled" || !run.wakeupRequestId
+      || run.resultJson?.firstTurnDispatchCommitted || (!closing && (parseObject(run.usageJson?.budgetDispatch).handedOffAt
+        || !["continuation_task_ownership_changed", "issue_terminal_status"].includes(run.errorCode ?? "")))) return null;
+  const [saved] = await tx.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null,
+    claimedAt: null, finishedAt: null, error: null, updatedAt: now,
+  }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    inArray(agentWakeupRequests.status, closing ? ["cancelled"] : ["queued", "claimed"]), eq(agentWakeupRequests.reason, "issue_execution_promoted"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`exists (select 1 from issues i join heartbeat_runs prior on prior.company_id = i.company_id and prior.native_issue_id = i.id
+      where i.company_id = ${run.companyId} and i.id = ${issueId} and i.status in ('done','cancelled')
+        and i.assignee_agent_id = ${run.agentId} and i.assignee_user_id is null and prior.agent_id = i.assignee_agent_id
+        and prior.id::text = ${agentWakeupRequests.payload}->>'promotedAfterPersonStopRunId'
+        and prior.result_json->'personStop' is not null)`)).returning({ id: agentWakeupRequests.id });
+  return saved?.id ?? null;
+}
 
 type Wake = typeof agentWakeupRequests.$inferSelect;
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">;
@@ -58,28 +97,6 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
   return { wakeId: wake.id, sourceRunId: source.id, kind: wake.payload?.interactionId ? "answer" : "comment", wait,
     originalReason: wake.reason, ...await returnedPersonRetry(tx, task.id, wake),
     status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
-}
-
-/**
- * Fork: a person's message that waited while an ended run's files were recovered. Then that run's own result closed the task.
- * Nobody has read the message, and nobody took it back. True only while that very decision is what closed the task: somebody
- * who closed it before or afterwards, or a Stop, has the last word as before. An agent that nobody may wake on demand is not
- * woken here either: the message stays saved, as in the ordinary admission, and goes on once that is allowed again.
- */
-export async function closedByAwaitedResult(tx: Db, task: Task, wake: Wake, decision: SavedDecision): Promise<boolean> {
-  if (task.status !== "done" || decision.kind !== "comment" || !decision.sourceRunId || !task.lastStatusDecisionId ||
-      task.assigneeAgentId !== wake.agentId) return false;
-  const [closed] = await tx.select({ id: statusDecisions.id }).from(statusDecisions)
-    .innerJoin(issues, and(eq(issues.companyId, statusDecisions.companyId), eq(issues.id, statusDecisions.issueId),
-      eq(issues.lastStatusDecisionId, statusDecisions.id),
-      // A board reopen and close keeps the decision ID but advances the version, even if its clock is behind.
-      sql`${statusDecisions.decisionJson}->'projectedStatusVersion' = to_jsonb(${issues.statusVersion})`))
-    .where(and(eq(statusDecisions.companyId, task.companyId), eq(statusDecisions.issueId, task.id),
-      eq(statusDecisions.id, task.lastStatusDecisionId), eq(statusDecisions.runId, decision.sourceRunId),
-      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.toStatus, "done"), ne(statusDecisions.fromStatus, "done")));
-  if (!closed) return false;
-  const [agent] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.companyId, task.companyId), eq(agents.id, wake.agentId)));
-  return !!agent && isHeartbeatWakeOnDemandEnabled(agent) && await savedInputFollowsStops(tx, task, wake.agentId, wake.requestedAt, decision.sourceRunId);
 }
 
 /** A returned wait is only a pointer. Verify the exact unstarted attempt and
@@ -211,7 +228,7 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
         && !await stoppersWordsAmong(tx, { id: run.id, companyId: task.companyId }, task.id, by, commentIds)) continue;
     if (recordedUserStop(run) && (!run.finishedAt || cutoff <= userStopBoundaryAt(run)!)) return false;
     if (!personStopOutcome(run.resultJson)) continue;
-    const pressed = parseObject(run.resultJson.personStop).requestedAt;
+    const pressed = stopPress(run.resultJson);
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
   return true;
@@ -228,7 +245,7 @@ export function personStopPressedAt(run: Pick<typeof heartbeatRuns.$inferSelect,
   if (presses.length) return Math.max(...presses);
   const mark = parseObject(run.resultJson?.personStop);
   if (others(mark as { userId?: string | null })) return null;
-  return personStopOutcome(run.resultJson) && parseObject(mark.interrupt).state !== "no_turn" ? Date.parse(String(mark.requestedAt ?? "")) : null;
+  return personStopOutcome(run.resultJson) && parseObject(mark.interrupt).state !== "no_turn" ? Date.parse(stopPress(run.resultJson) ?? "") : null;
 }
 
 /** Fork: whether words that somebody else said before their own Stop of this run stand among these messages. Input of several people goes as a
@@ -253,13 +270,16 @@ export async function stoppersWordsAmong(db: Db, run: { id: string; companyId: s
  * The run is read here: a caller can hold a shortened row without the presses. */
 export async function ownStopOnMessage(db: Db, run: { id: string; companyId: string }, issueId: string, userId: string, commentId: string, commentIds: string[] = []): Promise<"free" | "held" | null> {
   const marks = sql.join(["personStop", "personStopHeld", "personStopPresses", "personStopAttempts", "cancelledByUserId"].map(key => sql`${key}::text, ${heartbeatRuns.resultJson}->${key}`), sql`, `);
-  const [found] = await db.select({ at: issueComments.createdAt, body: issueComments.body, result: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${marks}))` })
+  const [found] = await db.select({ at: issueComments.createdAt, precise: sql<string>`(extract(epoch from ${issueComments.createdAt}) * 1000000)::bigint::text`, body: issueComments.body, result: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${marks}))` })
     .from(issueComments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).where(and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`,
       eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId)));
   if (!found?.body.trim()) return null;
   const stop = { id: run.id, resultJson: found.result }, own = personStopPressedAt(stop, userId);
-  if (own !== null) return found.at.getTime() > own ? "free" : "held";
+  if (own !== null) {
+    const at = latestPress(...effectivePersonStopPresses(stop).filter(p => !p.userId || p.userId === userId).map(p => p.pressedAt));
+    return Number(found.precise) > (at && Date.parse(at) === own ? micros(at) : own * 1000) ? "free" : "held";
+  }
   const stopper = found.result.cancelledByUserId;
   if (stopper === userId || personStopPressedAt(stop) === null && !stopper) return null;
   return await stoppersWordsAmong(db, run, issueId, userId, commentIds) ? null : "free";
@@ -339,6 +359,8 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
 /** Only the run still bound to this receipt can hand it back. Never restore
  * input from a previous provider attempt on a re-dispatched run. */
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
+  const promoted = await restoreClosedStopPromotion(tx, run, now);
+  if (promoted) return promoted;
   const decision = savedDecision(run);
   if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
   if (decision.kind === "recorded") {

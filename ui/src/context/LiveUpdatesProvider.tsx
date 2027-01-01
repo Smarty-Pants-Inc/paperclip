@@ -5,7 +5,7 @@ import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { leaveChatListToRead } from "../lib/pending-chat-reads";
-import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
+import { invalidateCommentInputFacts, knownRecentIssueRuns, mergeLiveIssueActivity, recentIssueRunWindowQueryKey, type RecentIssueRunWindow } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, isVisibilityReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
@@ -1134,6 +1134,23 @@ function applyRunLiveStatusPatchToCaches(
   }
 
   return changed;
+}
+
+/**
+ * Fork: a reply that waits for the save of the turn before asks again every few seconds, and the startup step of each try
+ * names the wait and takes the name back. The run list knows the whole wait. Read it once for a run it doesn't show as
+ * waiting yet: the page may have met that run while it was still being prepared.
+ */
+function readRunsForSaveWait(queryClient: QueryClient, pathname: string, payload: Record<string, unknown>) {
+  const context = resolveVisibleIssueRouteContext(queryClient, pathname);
+  if (!context || !runEventMatchesVisibleIssue(context, payload)) return;
+  for (const issueRef of context.issueRefs) {
+    const recent = queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueRef));
+    const runs = queryClient.getQueryData<RunForIssue[]>(queryKeys.issues.runs(issueRef)) ?? [];
+    if (![...runs, ...knownRecentIssueRuns(recent)].some(run => run.runId === payload.runId && run.execution?.turnStart?.saving)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueRef) });
+    }
+  }
 }
 
 function shouldSuppressAgentStatusToastForVisibleIssue(
@@ -3249,6 +3266,7 @@ function handleLiveEvent(
         liveStatusPatch,
       )
     : false;
+  if (liveStatusPatch?.startupStage === "saving_last_turn") readRunsForSaveWait(queryClient, pathname, payload);
   // The startup stage only patches cached runs; the next run read carries it too.
   if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.activity"
     || event.type === "heartbeat.run.startup_stage") {
