@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, environmentLeases, heartbeatRuns,
-  issueComments, issues, issueThreadInteractions, nativeRunFinalizations, personStopReceipts, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
+  issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, personStopReceipts, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -417,7 +417,10 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const failed = await w.end(t, run, "failed", undefined, false);
     expect(failed.decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
     expect(failed.retries).toEqual([]);
-    await heartbeatService(w.db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } }).dispatchPendingNativeStatusWakeups({ companyId: w.companyId });
+    // The agent is busy with another task, so that run waits in line.
+    await w.db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, maxConcurrentRuns: 1 } } }).where(eq(agents.id, w.worker.id));
+    await w.start(await w.task());
+    await heartbeatService(w.db).dispatchPendingNativeStatusWakeups({ companyId: w.companyId });
     const waiting = await w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, t.issueId), eq(heartbeatRuns.status, "queued")));
     expect(waiting).toMatchObject([{ contextSnapshot: { executionRetryAccounting: { toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } }]);
     const recovery = await w.start(t, waiting[0]!.id);
@@ -1140,6 +1143,25 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(await w.promote(cap)).toMatchObject({ outcome: "not_promoted" });
     await expectStopped(w, t);
     expect((await w.outcome(t, run.runId)).retries).toMatchObject([{ status: "cancelled", startedAt: null }]);
+  }, 120_000);
+
+  it("a stopped continuation that an older run's hold also keeps back ends, and records what it waited for", async () => {
+    const w = await world(), t = await w.task(), { db, companyId } = w;
+    const { run, retries } = await w.cappedRun(t), cap = retries[0]!, older = randomUUID();
+    expect(await w.promote(cap)).toMatchObject({ outcome: "promoted" });
+    await db.insert(heartbeatRuns).values({ id: older, companyId, agentId: w.worker.id, invocationSource: "assignment", status: "failed",
+      runtimeMode: "native", driverKind: "pi_rpc", nativeIssueId: t.issueId, nativeSessionId: t.sessionId, runnerInstanceId: randomUUID(),
+      completionContractId: t.contractId, completionContractSha256: t.contractSha256, errorCode: "native_session_interrupted",
+      startedAt: new Date(Date.now() - 7_200_000), finishedAt: new Date(Date.now() - 3_600_000), contextSnapshot: { issueId: t.issueId } });
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog",
+      cause: "native_continuation_requires_reconciliation", fingerprint: `native-terminal:${older}`, status: "active", ownerType: "system",
+      returnOwnerAgentId: w.worker.id, nextAction: "Continue the interrupted task.", evidence: { runId: older } }).returning();
+    expect((await pressStop(run.runId)).status).toBe(200);
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: cap.id, expectedStatus: "queued",
+      now: new Date() })).toMatchObject({ outcome: "cancelled" });
+    expect(await readRun(w, cap.id)).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { cancelledByActorType: "user",
+      cancelledByUserId: userId, executionWait: { recoveryActionId: hold!.id } } });
+    expect((await w.outcome(t, run.runId)).retries.filter(retry => retry.status !== "cancelled")).toEqual([]);
   }, 120_000);
 
   it.each(["source", "older run", "system"])("after queueing the cap continuation, check the Stop on: %s", async scenario => {

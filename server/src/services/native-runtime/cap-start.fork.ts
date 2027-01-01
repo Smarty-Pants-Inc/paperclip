@@ -165,7 +165,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (stop) {
     const mark = { cancelledByActorType: "user", cancelledByUserId: stop.userId ?? null };
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(mark)}::jsonb` })
-      .where(eq(heartbeatRuns.id, run.id));
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     run.resultJson = { ...run.resultJson, ...mark }; // The caller writes this row next, from what it holds.
   }
   const ownsTask = !stop && prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
@@ -189,7 +189,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
     const { runCancellationFenceSql } = await import("../heartbeat/run-control.js");
     await tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({
       cancellation: requestedRunCancellation({}, CAP_START_MESSAGE), errorCode: CAP_START_REFUSED, preserveCancellation: true,
-    }) }).where(eq(heartbeatRuns.id, run.id));
+    }) }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
   }
   if (stop) return "stopped";
   if (!ownsTask) return "superseded";
@@ -236,7 +236,7 @@ export async function withdrawCapForRetry(tx: Db, candidate: Run) {
   await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
   await notifyScheduledRetryCancellation(tx, { companyId: run.companyId, runId: run.id });
   const [withdrawn] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now,
-    error: CAP_START_MESSAGE, errorCode: CAP_START_REFUSED }).where(eq(heartbeatRuns.id, run.id)).returning();
+    error: CAP_START_MESSAGE, errorCode: CAP_START_REFUSED }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).returning();
   if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now,
     updatedAt: now, error: CAP_START_MESSAGE }).where(and(eq(agentWakeupRequests.companyId, run.companyId),
       eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id)));
@@ -300,7 +300,7 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     if (result === "stopped" && freshBoxNext && retryReason === INTERRUPTED_PREPARATION_RETRY_REASON &&
         run.resultJson?.[STOPPED_BEFORE_START_KEY]) return false;
     if ((result === "restored" || result === "handed_over") && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
-      .where(eq(heartbeatRuns.id, run.id));
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     return true;
   });
 }
@@ -342,7 +342,7 @@ export async function stopContinuationOf(db: Db, stopped: Pick<Run, "id" | "comp
     }
     if (next.resultJson?.[STOPPED_BEFORE_START_KEY]) return "standing";
     await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-      ${JSON.stringify({ [STOPPED_BEFORE_START_KEY]: { requestedAt: press.pressedAt, userId: press.userId } })}::jsonb` }).where(eq(heartbeatRuns.id, next.id));
+      ${JSON.stringify({ [STOPPED_BEFORE_START_KEY]: { requestedAt: press.pressedAt, userId: press.userId } })}::jsonb` }).where(and(eq(heartbeatRuns.companyId, next.companyId), eq(heartbeatRuns.id, next.id)));
     return "written";
   });
 }
@@ -362,7 +362,7 @@ export async function withdrawContinuationOfStoppedRun(db: Db, source: Pick<Run,
     await notifyScheduledRetryCancellation(tx as unknown as Db, { companyId: next.companyId, runId: next.id });
     await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: message, errorCode: "cancelled",
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ cancelledByActorType: "user", cancelledByUserId: stopped.stop.userId ?? null })}::jsonb` })
-      .where(eq(heartbeatRuns.id, next.id));
+      .where(and(eq(heartbeatRuns.companyId, next.companyId), eq(heartbeatRuns.id, next.id)));
     if (next.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: message })
       .where(and(eq(agentWakeupRequests.companyId, next.companyId), eq(agentWakeupRequests.id, next.wakeupRequestId), eq(agentWakeupRequests.runId, next.id)));
     // The same two lines as for a waiting continuation that the Stop route itself takes back.

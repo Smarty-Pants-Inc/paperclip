@@ -1835,6 +1835,7 @@ export function createPostgresRunDispatchAdapter(
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
+      let stoppedBehindHold = false;
       // A retained lease may enter cleanup after promotion. Do not strand
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
@@ -1843,7 +1844,9 @@ export function createPostgresRunDispatchAdapter(
           const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, capCleanup(run));
           if (deferred) return deferred;
         }
-        if (result === "restored" || result === "handed_over" || result === "stopped" || (!decision.stale && result === "superseded")) {
+        // When an older run's hold also keeps a stopped continuation back, it ends below: that records the wait and settles the hold.
+        stoppedBehindHold = result === "stopped" && Boolean(executionBlocker);
+        if (result === "restored" || result === "handed_over" || (result === "stopped" && !stoppedBehindHold) || (!decision.stale && result === "superseded")) {
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
             errorCode: result === "superseded" ? "issue_execution_lock_changed" : CAP_START_REFUSED }, "queued", input.now);
         }
@@ -1863,7 +1866,7 @@ export function createPostgresRunDispatchAdapter(
         }
         return { outcome: "not_stale" as const };
       }
-      if (input.expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required") {
+      if (input.expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required" && !stoppedBehindHold) {
         const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, executionBlocker);
         if (deferred) return deferred;
       }
