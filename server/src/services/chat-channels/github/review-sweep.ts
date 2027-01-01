@@ -164,11 +164,11 @@ const hasStandingAssessment = (review: Review) => review.state !== "superseded" 
 /**
  * Work that waits on the task goes on with a review whose run has finished: a
  * wake or an asked-for retry that names one of the review's own runs, or the
- * review's own request, waiting for a run again since that run finished.
+ * review's own request, waiting for another run.
  */
-async function reviewWaits(db: Db, review: Review, run: { id: string; finishedAt: Date | null }) {
+async function reviewWaits(db: Db, review: Review, run: { id: string }) {
   const { companyId, issueId } = review;
-  const wakes = await db.select({ payload: agentWakeupRequests.payload, updatedAt: agentWakeupRequests.updatedAt,
+  const wakes = await db.select({ payload: agentWakeupRequests.payload, runId: agentWakeupRequests.runId,
     own: sql<boolean>`exists (select 1 from chat_actions request where request.id = ${agentWakeupRequests.id}
       and request.company_id = ${companyId} and request.kind = 'inbound_wakeup' and request.delivery_id::text = ${review.deliveryId})`,
   }).from(agentWakeupRequests).where(and(
@@ -179,7 +179,9 @@ async function reviewWaits(db: Db, review: Review, run: { id: string; finishedAt
     eq(chatActions.companyId, companyId), eq(chatActions.kind, "failed_run_retry"),
     inArray(chatActions.status, ["issued", "processing"]), sql`${chatActions.payload}->>'issueId' = ${issueId}`,
   ));
-  if (wakes.some(wake => wake.own && run.finishedAt && wake.updatedAt > run.finishedAt)) return true;
+  // Dispatch can end the run and return its request at the same instant. A pending
+  // request with no run or a different run still owns this review.
+  if (wakes.some(wake => wake.own && wake.runId !== run.id)) return true;
   if (!wakes.length && !retries.length) return false;
   const runs = [run.id, ...(await runsOfReview(db, companyId, issueId, run.id)).map(one => one.id)];
   return [...wakes, ...retries].some(({ payload }) => {
