@@ -35,6 +35,8 @@ async function work(prompt) {
     return;
   }
   if (plan.note) await call("report_progress", { idempotencyKey: `note-${turnId}`, body: plan.note });
+  // The Runner parks a turn at its own card, and hears nothing that the turn says later.
+  if (plan.final && plan.card) say(plan.final);
   if (plan.card) await call("request_human_input", { interactionKind: "questions", title: plan.card, prompt: plan.card, continuationPolicy: "wake_assignee",
     idempotencyKey: `card-${turnId}`, payload: { version: 1, questions: [{ id: "q1", prompt: plan.card, selectionMode: "single", required: true,
       options: [{ id: "a", label: "One" }, { id: "b", label: "Two" }] }] } });
@@ -43,7 +45,7 @@ async function work(prompt) {
       criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "satisfied", evidenceRefs: ["fixture:answer"] })) },
     evidence: [{ ref: "fixture:answer" }], verification: [{ commandOrCheck: "Fixture outcome", status: "passed" }], attentionRequests: [], artifacts: [],
     continuation: { kind: "response_wake", summary: "Waiting for your reply.", idempotencyKey: `wait-${turnId}` } });
-  if (plan.final) say(plan.final);
+  if (plan.final && !plan.card) say(plan.final);
   end();
 }
 
