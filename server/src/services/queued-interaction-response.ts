@@ -152,7 +152,7 @@ export function confirmationHadItsTurn(companyId: string, issueId: string) {
         OR settled.status = 'cancelled' AND settled.error IN ('Interaction response consumed by the successful live run', ${NEW_CONVERSATION})))
     OR EXISTS (SELECT 1 FROM heartbeat_runs stopped WHERE stopped.company_id = ${companyId} AND stopped.context_snapshot->>'issueId' = ${issueId}
       AND ${namesCard(sql`stopped`)} AND stopped.result_json->'personStop' IS NOT NULL)
-    OR EXISTS (SELECT 1 FROM issues chat JOIN issue_comments boundary ON boundary.id = chat.conversation_boundary_comment_id
+    OR EXISTS (SELECT 1 FROM issues chat JOIN issue_comments boundary ON boundary.id = chat.conversation_boundary_comment_id AND boundary.company_id = chat.company_id
       WHERE chat.id = ${issueId} AND chat.company_id = ${companyId} AND boundary.created_at > issue_thread_interactions.resolved_at)))`;
 }
 
@@ -186,8 +186,13 @@ export const confirmationWorksFor = sql<string | null>`coalesce((SELECT asked.re
 /** May a turn in this mode carry the card out? Ask mode may not do work that was ordered outside it. Planning takes the decisions that it
  * asked for itself, but an approved Plan, or work ordered before, belongs to the card's own turn. */
 function modeCarries(mode: string, askedIn: string | null, card: Pick<InteractionRow, "payload">) {
+  return mode === "ask" ? askedIn === "ask" : mode !== "planning" || askedIn !== "standard" && !approvesPlan(card);
+}
+
+/** The yes to the task's own Plan. Its turn begins a new conversation with that revision (the accept route), which a turn for a message doesn't. */
+function approvesPlan(card: Pick<InteractionRow, "payload">) {
   const target = record(record(card.payload).target);
-  return mode === "ask" ? askedIn === "ask" : mode !== "planning" || askedIn !== "standard" && !(target.type === "issue_document" && target.key === "plan");
+  return target.type === "issue_document" && target.key === "plan";
 }
 
 /** What an opening run is told about each accepted confirmation of its task. A card in none of the lists is given as any other decision. */
@@ -207,10 +212,12 @@ export type ConfirmationTurns = {
 /**
  * Each run records its answer on its context, and a card it takes along on `interactionIds`. So a card whose start fell comes back until
  * a run has really brought it. A run carries out a card that the person it works for accepted (`personId`; null: it carries out none), or
- * whose own turn would work for that person, too. Any other gets its own start back, once.
+ * whose own turn would work for that person, too. Any other gets its own start back, once, and so does an approved Plan: a run takes that
+ * along only when its start can't come back. A message of that person's (`message`) gives a Plan's start back anew: the server's own
+ * next tries can have used up the one return within the same outage.
  */
 export async function confirmationTurns(db: Db, input: { companyId: string; issueId: string; runId: string; personId: string | null;
-  mode: string; givesBack: boolean; ownIds: readonly string[] }): Promise<ConfirmationTurns> {
+  mode: string; givesBack: boolean; message?: boolean; ownIds: readonly string[] }): Promise<ConfirmationTurns> {
   const { companyId, issueId, runId } = input;
   const live = sql<boolean>`(EXISTS (SELECT 1 FROM agent_wakeup_requests own_start
       WHERE ${ownStart(companyId, issueId)} AND own_start.status IN ('deferred_issue_execution', 'queued') AND own_start.run_id IS NULL
@@ -229,8 +236,12 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
     else if (row.live) turns.later.push(card.id);
     else if (!row.fell) continue;
     else if (!confirmationIsReadable(card) || input.mode === "ask" && !modeCarries("ask", row.askedIn, card)) turns.held.push(card.id);
-    else if (input.personId && [card.resolvedByUserId, row.worksFor].includes(input.personId) && modeCarries(input.mode, row.askedIn, card)) turns.bring.push(card.id);
-    else turns[input.givesBack ? await giveBackConfirmationStart(db, { companyId, issueId, card }) : "held"].push(card.id);
+    else {
+      const carries = !!input.personId && [card.resolvedByUserId, row.worksFor].includes(input.personId) && modeCarries(input.mode, row.askedIn, card);
+      const given = (!carries || approvesPlan(card)) && input.givesBack
+        ? await giveBackConfirmationStart(db, { companyId, issueId, card, anew: carries && input.message }) : "held";
+      turns[carries && given === "held" ? "bring" : given].push(card.id);
+    }
   }
   return turns;
 }
@@ -241,15 +252,17 @@ export function confirmationIsReadable(card: Pick<InteractionRow, "kind" | "resu
   return result.success && result.data.outcome === "accepted";
 }
 
-/** Put a card's fallen start back into the task's line, for the same person: once, so that a start that always falls ends. Says what the
- * card is now. A card that has reopened its task already stays held: should this turn finish the task, the start couldn't come. */
-export async function giveBackConfirmationStart(db: Db, input: { companyId: string; issueId: string; card: InteractionRow }): Promise<"later" | "held" | "past"> {
+/** Put a card's fallen start back into the task's line, for the same person: once, so that a start that always falls ends, and not for a yes
+ * from more than a week ago, unless that person has just written (`anew`). Says what the card is now. A card that has reopened its
+ * task already stays held: should this turn finish the task, the start couldn't come. */
+export async function giveBackConfirmationStart(db: Db, input: { companyId: string; issueId: string; card: InteractionRow; anew?: boolean }): Promise<"later" | "held" | "past"> {
   const { companyId, issueId, card } = input;
   return db.transaction(async tx => {
     const [issue] = await tx.select({ agentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update");
     // Only now, under the lock: the person may have cancelled the task while this waited for it.
-    const [now] = await tx.select({ worksFor: confirmationWorksFor, past: confirmationHadItsTurn(companyId, issueId), fell: confirmationStartFell(companyId, issueId, false) }).from(issueThreadInteractions)
+    const [now] = await tx.select({ worksFor: confirmationWorksFor, past: confirmationHadItsTurn(companyId, issueId), fell: confirmationStartFell(companyId, issueId, false),
+      old: sql<boolean>`${issueThreadInteractions.resolvedAt} < now() - interval '7 days'` }).from(issueThreadInteractions)
       .where(and(eq(issueThreadInteractions.id, card.id), eq(issueThreadInteractions.companyId, companyId), wakeBearingConfirmation));
     if (!now || now.past) return "past";
     const [reopened] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
@@ -259,7 +272,8 @@ export async function giveBackConfirmationStart(db: Db, input: { companyId: stri
       .orderBy(desc(agentWakeupRequests.requestedAt)).for("update");
     const start = starts.find(one => one.requestedByActorType === "user" && one.requestedByActorId === card.resolvedByUserId);
     if (starts.some(one => ["deferred_issue_execution", "queued", "claimed"].includes(one.status))) return "later";
-    if (!issue?.agentId || !start || !now.fell || reopened || !confirmationIsReadable(card) || starts.some(one => one.payload?.confirmationGivenBack)) return "held";
+    if (!issue?.agentId || !start || !now.fell || reopened || !confirmationIsReadable(card)
+      || !input.anew && (now.old || starts.some(one => one.payload?.confirmationGivenBack))) return "held";
     // Under the identity of the first try, or newly under the person's own (heartbeat.ts, confirmationGivenBack). Otherwise it would take
     // over that of the turn in front of it, another person's.
     const [tried] = start.runId ? await tx.select({ id: runIdentityContexts.id }).from(heartbeatRuns).innerJoin(runIdentityContexts, and(
@@ -267,13 +281,14 @@ export async function giveBackConfirmationStart(db: Db, input: { companyId: stri
       eq(runIdentityContexts.responsibleUserId, now.worksFor!))).where(and(eq(heartbeatRuns.id, start.runId), eq(heartbeatRuns.companyId, companyId))) : [];
     const { buildAcceptedConfirmationWakeFields } = await import("./stopped-accepted-confirmation.js");
     const fields = buildAcceptedConfirmationWakeFields(card);
+    const asPlan = approvesPlan(card) ? { forceFreshSession: true, workspaceRefreshReason: "accepted_plan_confirmation" } : {};
     const { wakeCommentId: _one, wakeCommentIds: _all, executionWait: _wait, ...payload } = withQueuedCommentIdsInWakePayload(start.payload, []);
     await notifyDeferredExecutionWork(tx as unknown as Db, { companyId, requestId: start.id, immediate: true });
     await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", agentId: issue.agentId, runId: null, claimedAt: null, finishedAt: null, error: null,
       updatedAt: new Date(), payload: { ...payload, ...fields.payload, issueId, confirmationGivenBack: true,
         _paperclipWakeContext: { ...record(payload._paperclipWakeContext), ...fields.contextSnapshot, issueId, taskId: issueId,
-          confirmationGivenBack: true, responsibleUserId: now.worksFor, ...(tried ? { originIdentityContextId: tried.id } : {}),
-          source: "issue.interaction.accept", wakeReason: "issue_commented" } } }).where(eq(agentWakeupRequests.id, start.id));
+          ...asPlan, confirmationGivenBack: true, responsibleUserId: now.worksFor, ...(tried ? { originIdentityContextId: tried.id } : {}),
+          source: "issue.interaction.accept", wakeReason: "issue_commented" } } }).where(and(eq(agentWakeupRequests.id, start.id), eq(agentWakeupRequests.companyId, companyId)));
     return "later";
   });
 }
