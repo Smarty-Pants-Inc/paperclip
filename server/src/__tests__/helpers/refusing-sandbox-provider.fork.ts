@@ -239,12 +239,14 @@ function freezeAll(pid: number, freeze: boolean) {
   }
 }
 
-/** The Runners alive on the network of this box. A frozen one does nothing. */
+/** The Runners alive on the network of this box. A frozen one does nothing. The save of a folder starts the same program for a moment, as
+ * `reap-lineage`, to end what a Runner left behind. That one is no Runner. */
 function runnersOf(pid: number): number {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd")
+    && (() => { try { const [program, work] = readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0");
+      return program!.endsWith("paperclip-runnerd") && work !== "reap-lineage"
       && !/^State:\tT/m.test(readFileSync(`/proc/${id}/status`, "utf8")); } catch { return false; } })()).length;
 }
 
