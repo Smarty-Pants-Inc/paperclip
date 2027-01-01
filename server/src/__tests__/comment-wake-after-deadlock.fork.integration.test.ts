@@ -8,7 +8,8 @@
 //   for the company's row. The wake holds the company's row and waits for the task's row, so the two are a cycle. The test's
 //   transaction has a long deadlock_timeout, so the wake is the victim;
 // - in case 4c, a lock on the runs table instead, which stops the wake later, when it saves its run. The test then asks for the
-//   company's row in the same way.
+//   company's row in the same way;
+// - in case 5, the transaction that wins the deadlock also closes the task.
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
@@ -388,5 +389,35 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
       .where(and(eq(issueComments.companyId, c.companyId), eq(issueComments.issueId, issueId), eq(issueComments.body, body)));
     console.log(JSON.stringify({ issueId, case: "4c", tries, lostWakeLogged: lostLogged(issueId) }));
     expect({ tries, lost: lostLogged(issueId), wakes: (await c.wakesFor(issueId, comment!.id)).length }).toEqual({ tries: 1, lost: true, wakes: 0 });
+  }, CASE_MS);
+
+  realProcessIt("5: a task that is closed before the second try does not start its agent", async () => {
+    const c = await company(), agentId = await c.agent("Worker");
+    const closed: { status: "done" | "cancelled"; issueId: string; commentId: string }[] = [];
+    for (const status of ["done", "cancelled"] as const) {
+      const issueId = await c.task("in_progress", agentId);
+      // The transaction that wins the deadlock is the one that closes the task, so the second try finds it closed.
+      const comment = await commentWhileHoldingTask(c, issueId, {}, async (tx, holder) => {
+        await waitForCondition("the wake waits for the task's row", async () => (await wakesWaitingOn(holder)).length === 1, STEP_MS);
+        await makeWakeTheVictim(tx, c.companyId);
+        await tx.update(issues).set({ status, ...(status === "done" ? { completedAt: new Date() } : { cancelledAt: new Date() }) })
+          .where(and(eq(issues.companyId, c.companyId), eq(issues.id, issueId)));
+      });
+      closed.push({ status, issueId, commentId: comment.id });
+    }
+    await ownershipCheckRanSince(c, closed[0]!.issueId);
+    // The second try saves a run, as a wake does that waited for the close without a deadlock. The server ends such a run
+    // before it starts the agent's program.
+    const found = await Promise.all(closed.map(async ({ status, issueId, commentId }) => {
+      const [task] = await db.select({ status: issues.status }).from(issues).where(and(eq(issues.companyId, c.companyId), eq(issues.id, issueId)));
+      const ids = new Set((await c.runsFor(issueId, commentId)).map(run => run.id));
+      const runs = (await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, pid: heartbeatRuns.processPid }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, c.companyId), eq(heartbeatRuns.issueId, issueId)))).filter(run => ids.has(run.id));
+      return { closedAs: status, task: task!.status, lost: lostLogged(issueId), agentStarted: runs.some(run => run.pid !== null),
+        runs: runs.map(run => run.status) };
+    }));
+    console.log(JSON.stringify({ case: "5", found }));
+    expect(found).toEqual(["done", "cancelled"].map(status => (
+      { closedAs: status, task: status, lost: false, agentStarted: false, runs: ["cancelled"] })));
   }, CASE_MS);
 });
