@@ -255,8 +255,9 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       // to suspend a Runner whose service manager we have just stopped.
       cleanup.push(() => bundle.detachControllerForRestart(), () => bundle.transport.close());
       // The Runner gets no answer to a tool call that fails here, so the turn would wait for it until the row's own limit.
-      const toolCall = Promise.withResolvers<never>();
-      toolCall.promise.catch(() => undefined);
+      let failToolCall!: (error: unknown) => void;
+      const toolCallFailed = new Promise<never>((_resolve, reject) => { failToolCall = reject; });
+      toolCallFailed.catch(() => undefined);
       bundle.transport.setServerRequestHandler(async () => {
         try {
           tools += 1;
@@ -264,7 +265,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
           await container(box);
           return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
         } catch (error) {
-          toolCall.reject(error);
+          failToolCall(error);
           throw error;
         }
       });
@@ -274,7 +275,7 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       const turnEnd = async () => {
         for await (const notice of bundle.transport.notifications()) if (notice.method === "turn/completed") return notice;
       };
-      expect(await Promise.race([turnEnd(), toolCall.promise])).toMatchObject({ params: { turn: { status: "completed" } } });
+      expect(await Promise.race([turnEnd(), toolCallFailed])).toMatchObject({ params: { turn: { status: "completed" } } });
       // The server's stored journal of the run: no event is missing, and it ends with the turn's own end.
       const { committedEvents: events } = JSON.parse(await readFile(core.store.path, "utf8")) as typeof core.store.state;
       const types = events.map(event => event.eventType);
