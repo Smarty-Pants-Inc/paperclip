@@ -144,23 +144,27 @@ function hint(title, results = [], name) {
 
 // Check names from original green and red jobs as well as all readable
 // repeats. A second round that was never started is not a missing case.
-function caseHints(own, runs, data, problems) {
+function caseHints(own, runs, data, problems, plain) {
   const original = new Map();
-  const lines = own.map(row => {
-    const title = row.file && !row.title.includes(row.file) ? row.file + ' | ' + row.title : row.title;
-    if (!isTest(row)) return hint(title);
-    const name = caseName(row.title);
+  const ambiguous = new Set();
+  for (const row of own.filter(isTest)) {
     if (!original.has(row.file)) original.set(row.file, new Set());
-    original.get(row.file).add(name);
-    return hint(title, runs.get(row.file), name);
-  });
+    original.get(row.file).add(caseName(row.title));
+  }
   const others = [];
   for (const [file, legs] of runs) {
     const reported = legs.filter(Boolean);
     if (!reported.length) continue;
     const info = data.get(file);
     const names = new Set([...info.names, ...original.get(file), ...reported.flatMap(leg => [...leg.keys()])]);
+    // The reader normalizes headings; the worker retains exact Vitest titles.
+    // A second spelling can make an exact match refer to the wrong neighbour.
     for (const name of names) {
+      const key = plain(name);
+      if (key !== name && original.get(file).has(key)) ambiguous.add(file + ' > ' + key);
+    }
+    for (const name of names) {
+      if (ambiguous.has(file + ' > ' + plain(name))) continue;
       if (reported.every(leg => leg.get(name) === 'passed')) continue;
       const title = file + ' > ' + name;
       if (reported.some(leg => !leg.has(name) || leg.get(name) === 'skipped')) {
@@ -170,12 +174,22 @@ function caseHints(own, runs, data, problems) {
     }
     if (info.total > names.size) problems.add('Unidentified original cases: ' + file + ' (' + (info.total - names.size) + ')');
   }
+  const lines = own.map(row => {
+    const title = row.file && !row.title.includes(row.file) ? row.file + ' | ' + row.title : row.title;
+    if (!isTest(row)) return hint(title);
+    const name = caseName(row.title);
+    if (ambiguous.has(row.file + ' > ' + name)) {
+      problems.add('Ambiguous repeat title: ' + title);
+      return hint(title);
+    }
+    return hint(title, runs.get(row.file), name);
+  });
   if (others.length) lines.push('', 'Other cases observed (not added to OWN):', ...others);
   return lines;
 }
 
 // Never receive or update a verdict. Original failures stay in the count.
-export function repeatHints(own, repeats, jobs, dirs, estimates) {
+export function repeatHints(own, repeats, jobs, dirs, estimates, plain) {
   const problems = new Set();
   const runs = new Map();
   const plan = schedule(own, jobs, dirs, estimates);
@@ -191,6 +205,6 @@ export function repeatHints(own, repeats, jobs, dirs, estimates) {
   const notes = own.length ? ['### Repeat hints only — decide each original failure by hand.',
     'Colors apply to one case, not a whole file or the cause.',
     ...plan.manual.map(file => 'Read by hand (over 480 seconds): ' + file),
-    ...caseHints(own, runs, plan.data, problems), ''] : [];
+    ...caseHints(own, runs, plan.data, problems, plain), ''] : [];
   return { notes, problems: [...problems] };
 }

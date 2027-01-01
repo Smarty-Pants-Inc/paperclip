@@ -155,7 +155,7 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   }
   // No repeat can reduce OWN, supply a missing original job, or grant success.
   const fresh = verdict.own.length;
-  const { notes, problems } = repeatHints(verdict.own, repeats, suite, dirs, estimates);
+  const { notes, problems } = repeatHints(verdict.own, repeats, suite, dirs, estimates, counter.plain);
   for (const problem of problems) verdict.unread.push('Check repeats: ' + problem);
   const missing = verdict.unread.length + verdict.notRun.length;
   const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
@@ -164,7 +164,27 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   const description = state === 'success' ? `${counts}. All required results are present.`
     : `${counts}, ${missing} missing or unverified. ${fresh + missing} to read by hand.` +
       (restoreFailures.size ? ' Check session restores.' : '');
-  return { state, description, verdict, report: [...notes, counter.report(verdict, description)].join('\n') };
+  const original = counter.report(verdict, description);
+  return { state, description, verdict, report: [original, ...notes].join('\n'), originalLength: original.length };
+}
+
+const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+// Cut only whole hint lines. The original report gets the full step budget
+// if necessary (1 MiB after escaping, with room for the heading and notice).
+function summary({ report, description, originalLength, verdict }) {
+  const limit = 120_000;
+  if (!report || report.length <= limit) return escape(report ?? description);
+  const end = Math.max(originalLength, report.lastIndexOf('\n', limit));
+  const text = escape(report.slice(0, end));
+  if (Buffer.byteLength(text) < 1_000_000) {
+    return end === report.length ? text : text + '\nSome repeat hints omitted for length. Read the worker logs.';
+  }
+  // The original alone exceeds the step budget. Keep all names, not assertion
+  // values, in the judge log where workflow commands are disabled.
+  for (const gap of [...verdict.unread, ...verdict.notRun]) console.log('COUNT missing ' + JSON.stringify(gap));
+  for (const { job, title } of verdict.own) console.log('COUNT own ' + JSON.stringify([job, title]));
+  return escape(description) + '\nReport too long. See COUNT missing and COUNT own in the judge log for all names.';
 }
 
 // Job names alone cannot authenticate a repeat. Require the local reusable
@@ -226,7 +246,7 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const result = await main();
   // No free-form text from logs goes into workflow commands, outputs or statuses.
-  const text = (result.report ?? result.description).slice(0, 120000).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const text = summary(result);
   appendFileSync(process.env.GITHUB_STEP_SUMMARY,
     `Count ${RUN}, attempt ${ATTEMPT}, tested base ${TIP}. Reader: ${LINE} at ${SOURCE}.\n\n<pre>${text}</pre>\n`);
   appendFileSync(process.env.GITHUB_OUTPUT, `state=${result.state}\ndescription=${result.description}\n`);
