@@ -1,6 +1,6 @@
 # Check a chat or task open in this browser
 
-Open the chat or task directly, or reload it. Leave it in front until the page is quiet. In the browser console on the same site, run:
+Open the chat or task directly, or reload it. Leave it in front until the page is quiet. Settings → Profile then lists the latest 20 opens under "Open times on this browser", with a median for each kind of open and a Clear button. To see every kept open, run this in the browser console on the same site:
 
 ```js
 console.table(await window.chatOpen.read())
