@@ -21,7 +21,7 @@ export const PRP_BLOCK_TOOL_DESCRIPTION =
   "Report a concrete blocker: if nothing else covers the task, a person gets an Inbox card. " +
   "An open dependency can resolve it first. If you own a task_wide block as agent, Paperclip can continue once. " +
   "With current_track, external and system blocks go to the board after any automatic recovery. If no person is on the ownership chain, the company's decision owner gets the card. " +
-  "Blocking pauses automatic monitors until the task resumes. For your own later check, confirm the schedule with set_task_monitor, then use paperclip_finish with yielded and continuation.kind monitor. " +
+  "Blocking keeps an existing ordinary check scheduled; a pause, stop or recovery hold delays it. For your own later check, confirm the schedule with set_task_monitor, then use paperclip_finish with yielded and continuation.kind monitor. " +
   "Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation. " +
   "Identify the blocker, its owner, and the action needed to unblock it. Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and required action in the final response, and end the turn without further tool calls.";
 const PRP_STOP_REPORTING_INSTRUCTION =

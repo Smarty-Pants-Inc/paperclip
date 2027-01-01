@@ -15,6 +15,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { blockedMonitorHoldSql } from "../blocked-monitor.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
@@ -2311,6 +2312,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           : null,
       });
       const monitorWakeVerified = unresolvedBlockerCount > 0 && await verifyIssueMonitorWake(db, {
+        runId: run.id,
         companyId: run.companyId,
         issueId,
         agentId: run.agentId,
@@ -6438,6 +6440,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             } : undefined,
           });
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
+          // A booked check must not turn a blocked task's recovery hold into
+          // a fresh continuation. Leave its original deadline with the monitor
+          // worker, which parks on this recovery action until it changes.
+          if (issue.status === "blocked" && issueStateGuard?.monitorNextCheckAt !== undefined) {
+            if (executionBlocker) {
+              issueStateGuard.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
+              return skippedWake("execution_reconciliation_required");
+            }
+            const [current] = await tx.select({ hold: blockedMonitorHoldSql() }).from(issues)
+              .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+            if (current?.hold) return skippedWake("monitor_held");
+          }
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: (continuationWait ?? unnamedExecutionWait(null)).message,
           };
@@ -6933,6 +6947,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // is the other exception: the assignee must be able to re-delegate,
           // escalate or block with a reason while that dependency is stuck.
           const monitorWakeVerified = Boolean(
+            // The locked guard above matched this booking and its claim.
+            // A caller-supplied wake reason or timestamp is not that proof.
+            issueStateGuard?.monitorNextCheckAt !== undefined &&
             dependencyReadiness &&
             !dependencyReadiness.isDependencyReady &&
             await verifyIssueMonitorWake(tx as unknown as Db, {
@@ -7328,6 +7345,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          // A queued answer owns its checkout decision. Merging a timer into
+          // it would overwrite the wake source and turn the answer into a
+          // check. Leave the timer with its scheduler, as for a live Retry.
+          if (issueStateGuard?.monitorNextCheckAt !== undefined && activeExecutionRun &&
+              (issue.status === "blocked" || activeExecutionRun.contextSnapshot?.wakeReason === "task_retry" ||
+                activeExecutionRun.contextSnapshot?.wakeReason === "issue_recovery_action_restored")) {
+            return skippedWake("monitor_waits_for_active_turn");
+          }
           // The opening cap is fenced, not a consumer. Queue the input as
           // fresh work; claim still waits for the writer's actual release.
           if (activeExecutionRun && activeExecutionRun.id !== openingCapToStop) {

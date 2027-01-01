@@ -21,6 +21,7 @@ import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dep
 import { closedByAwaitedResult, explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalConversationSettlement } from "../../../services/external-conversation-settlement-notifications.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
@@ -2262,6 +2263,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               .orderBy(asc(issues.id));
 
         for (const issue of candidateIssues) {
+          if (issue.executionRunId === run.id && issue.monitorNextCheckAt) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+          }
           if (issue.executionRunId === run.id || issue.checkoutRunId === run.id) {
             await notifyExternalConversationSettlement(tx, { companyId: input.companyId, issueId: issue.id });
             await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: issue.id });

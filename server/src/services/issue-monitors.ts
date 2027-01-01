@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
-import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
+import { isUuidLike, issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
+import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
@@ -147,6 +147,7 @@ export function prepareIssueMonitorUpdate(
   monitor: z.infer<typeof setTaskMonitorSchema>["monitor"],
   actor: AuthorizationActor,
   now = new Date(),
+  options: { blockedCheck?: boolean } = {},
 ) {
   if (monitor && Date.parse(monitor.nextCheckAt) <= now.getTime()) {
     throw unprocessable("Monitor nextCheckAt must be in the future");
@@ -155,6 +156,11 @@ export function prepareIssueMonitorUpdate(
     throw unprocessable("Monitor timeoutAt must be later than nextCheckAt");
   }
   const previousPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy);
+  // A blocked check cannot take over (or clear) a board booking or a
+  // provider recovery that was scheduled in the meantime.
+  if (options.blockedCheck && (!isSelfWakeMonitor(monitor) || !isSelfWakeMonitor(previousPolicy?.monitor ?? null))) {
+    throw forbidden("A blocked check can only manage its own ordinary follow-up");
+  }
   const policy = applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy({
     ...previousPolicy, monitor,
   }), actor.type === "board" ? "user" : "agent");
@@ -162,6 +168,7 @@ export function prepareIssueMonitorUpdate(
     issue, policy, previousPolicy, requestedAssigneePatch: {},
     actor: { agentId: actor.agentId ?? null, userId: actor.userId ?? null },
     monitorExplicitlyUpdated: true,
+    blockedMonitorFollowup: options.blockedCheck,
   });
   // Normalization supplies monitor defaults, but must not rewrite unrelated
   // review/authorization settings (including forward-compatible policy fields).
@@ -178,7 +185,7 @@ export function scheduledIssueMonitorWait(
   agentId: string,
 ): string | null {
   if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
-      !["in_progress", "in_review"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
+      !["in_progress", "in_review", "blocked"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
   const monitor = normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor;
   if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
       Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
@@ -207,6 +214,7 @@ export async function verifyIssueMonitorWake(
     agentId: string;
     contextSnapshot: Record<string, unknown> | null | undefined;
     wakeupRequestId?: string | null;
+    runId?: string;
     issue?: Pick<
       typeof issues.$inferSelect,
       "assigneeAgentId" | "assigneeUserId" | "status" | "monitorNextCheckAt" | "monitorWakeRequestedAt"
@@ -214,12 +222,34 @@ export async function verifyIssueMonitorWake(
   },
 ): Promise<boolean> {
   const context = input.contextSnapshot;
-  if (!context || context.source !== "issue.monitor") return false;
+  if (!context) return false;
+  // An expired check uses a separate status-only owner wake. Verify it
+  // against its own claim/receipt, never against an ordinary check's key.
+  const recovery = context.source === "issue.monitor.recovery" &&
+    context.wakeReason === "issue_monitor_recovery" && context.recoveryIntent === "status_only" &&
+    context.allowDeliverableWork === false && context.allowDocumentUpdates === false;
   const nextCheckAt = typeof context.nextCheckAt === "string" && context.nextCheckAt.length > 0 ? context.nextCheckAt : null;
   if (!nextCheckAt) return false;
   const serverRetry = typeof context.retryOfRunId === "string" && context.retryOfRunId.length > 0;
-  if (context.wakeReason !== "issue_monitor_due" && !serverRetry) return false;
+  if (context.source === "issue.comment") {
+    // A comment may have joined the queued check before its failed start.
+    // Only a persisted server retry of that turn may cross the dependency
+    // gate. A new comment still goes through normal comment admission.
+    if (input.issue || !input.runId || context.dependencyBlockedInteraction !== true ||
+        typeof context.retryOfRunId !== "string" || !isUuidLike(context.retryOfRunId) ||
+        typeof context.monitorWakeupRequestId !== "string" || !isUuidLike(context.monitorWakeupRequestId) ||
+        context.allowDeliverableWork === false || context.recoveryIntent === "status_only") return false;
+    const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.issueId, input.issueId),
+      eq(heartbeatRuns.retryOfRunId, context.retryOfRunId),
+      sql`${heartbeatRuns.contextSnapshot}->>'monitorWakeupRequestId' = ${context.monitorWakeupRequestId}`,
+    )).limit(1);
+    return Boolean(retry) && hasMonitorReceipt(db, input, nextCheckAt, false, context.monitorWakeupRequestId);
+  }
+  if (!recovery && (context.source !== "issue.monitor" || (context.wakeReason !== "issue_monitor_due" && !serverRetry))) return false;
   if (input.issue) {
+    if (recovery && input.issue.status !== "blocked") return false;
     if (!input.issue.monitorWakeRequestedAt || !input.issue.monitorNextCheckAt) return false;
     const executionPolicy =
       input.issue.executionPolicy !== undefined
@@ -231,6 +261,16 @@ export async function verifyIssueMonitorWake(
             .limit(1))[0]?.executionPolicy ?? null;
     return scheduledIssueMonitorWait({ ...input.issue, executionPolicy }, input.agentId) === nextCheckAt;
   }
+  return hasMonitorReceipt(db, input, nextCheckAt, recovery, serverRetry ? null : input.wakeupRequestId);
+}
+
+async function hasMonitorReceipt(
+  db: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; agentId: string },
+  nextCheckAt: string,
+  recovery: boolean,
+  wakeupRequestId?: string | null,
+) {
   const [wake] = await db
     .select({ id: agentWakeupRequests.id })
     .from(agentWakeupRequests)
@@ -239,18 +279,39 @@ export async function verifyIssueMonitorWake(
       eq(issues.companyId, input.companyId),
       eq(issues.assigneeAgentId, input.agentId),
       isNull(issues.assigneeUserId),
-      inArray(issues.status, ["in_progress", "in_review"]),
+      recovery ? eq(issues.status, "blocked") : inArray(issues.status, ["in_progress", "in_review", "blocked"]),
     ))
     .where(and(
       eq(agentWakeupRequests.companyId, input.companyId),
       eq(agentWakeupRequests.agentId, input.agentId),
-      eq(agentWakeupRequests.reason, "issue_monitor_due"),
+      eq(agentWakeupRequests.reason, recovery ? "issue_monitor_recovery" : "issue_monitor_due"),
       notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
-      eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${input.issueId}:${nextCheckAt}`),
+      eq(agentWakeupRequests.idempotencyKey, `${recovery ? "issue-monitor-recovery" : "issue-monitor"}:${input.issueId}:${nextCheckAt}`),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`${agentWakeupRequests.payload}->>'nextCheckAt' = ${nextCheckAt}`,
-      !serverRetry && input.wakeupRequestId ? eq(agentWakeupRequests.id, input.wakeupRequestId) : undefined,
+      wakeupRequestId ? eq(agentWakeupRequests.id, wakeupRequestId) : undefined,
     ))
     .limit(1);
   return Boolean(wake);
+}
+
+/** Called under the native task/run lock. Keep the comment's source intact:
+ * this authorizes a follow-up booking, never checkout or dependency bypass. */
+export async function isBlockedMonitorTurn(
+  db: Pick<Db, "select">,
+  issue: Pick<typeof issues.$inferSelect, "id" | "status" | "executionRunId" | "monitorLastTriggeredAt" | "monitorAttemptCount">,
+  run: { id: string; nativeIssueId: string | null; companyId: string; agentId: string;
+    retryOfRunId: string | null; contextSnapshot: Record<string, unknown> | null },
+): Promise<boolean> {
+  const wake = run.contextSnapshot;
+  if (issue.status !== "blocked" || issue.id !== run.nativeIssueId || issue.executionRunId !== run.id ||
+      !issue.monitorLastTriggeredAt || !wake || wake.allowDeliverableWork === false || wake.recoveryIntent === "status_only") return false;
+  if (wake.source === "issue.monitor" && wake.wakeReason === "issue_monitor_due") return true;
+  const retry = run.retryOfRunId !== null && run.retryOfRunId === wake.retryOfRunId;
+  const joinedComment = wake.source === "issue.comment" && (wake.wakeReason === "issue_commented" || retry);
+  if (!(wake.source === "issue.monitor" && retry) && !joinedComment) return false;
+  if (wake.monitorAttemptCount !== issue.monitorAttemptCount || typeof wake.nextCheckAt !== "string" ||
+      typeof wake.monitorWakeupRequestId !== "string" || !isUuidLike(wake.monitorWakeupRequestId)) return false;
+  return hasMonitorReceipt(db, { companyId: run.companyId, issueId: issue.id, agentId: run.agentId },
+    wake.nextCheckAt, false, wake.monitorWakeupRequestId);
 }

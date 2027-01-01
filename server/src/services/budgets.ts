@@ -616,6 +616,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     if (policy.scopeType === "project") {
       await notifyRunDispatch(db, { companyId: policy.companyId, everyTask: true });
       await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
+      // The monitor worker has no deadline while the project is paused.
+      await notifyDeliveryWork(db, DELIVERY_QUEUES.issueMonitors);
       await db
         .update(projects)
         .set({
