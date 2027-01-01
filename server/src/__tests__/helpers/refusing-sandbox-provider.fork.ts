@@ -12,7 +12,7 @@ import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { createServer, getCACertificates, setDefaultCACertificates } from "node:tls";
 import { and, asc, desc, eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, vi } from "vitest";
+import { afterAll, beforeAll, expect, onTestFinished, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
@@ -502,7 +502,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const tls = { key: await readFile(join(root, "k")), cert: await readFile(join(root, "c")) };
   const authorities = getCACertificates("default"), agent = https.globalAgent;
   setDefaultCACertificates([...authorities, tls.cert.toString("utf8")]);
-  https.globalAgent = new https.Agent({ ca: [...authorities, tls.cert.toString("utf8")] });
+  const boxAgent = new https.Agent({ ca: [...authorities, tls.cert.toString("utf8")] });
+  https.globalAgent = boxAgent;
+  // A failed case can outlive its afterEach timeout. Restore process-wide
+  // trust at the case boundary, not in a late close of an earlier sandbox.
+  // Multiple tasks in one case unwind in reverse registration order.
+  onTestFinished(() => {
+    boxAgent.destroy();
+    https.globalAgent = agent;
+    setDefaultCACertificates(authorities);
+  });
   await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
   const pack = await sealPack(join(root, "pack"), shared);
   // A finished warm turn is saved while its box stays up, so the run before always has a current save.
@@ -970,7 +979,6 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
       await endServer();
       for (const box of boxes.values()) await box.stop();
-      https.globalAgent.destroy(); https.globalAgent = agent; setDefaultCACertificates(authorities);
       for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700).catch(() => undefined);
       }
