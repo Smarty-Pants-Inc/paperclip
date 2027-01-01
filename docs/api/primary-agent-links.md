@@ -270,6 +270,9 @@ confirmed ones, and the receiver checks them again.
   stop. A server that missed the notice can still show Open indefinitely. It
   sends no periodic hello. A later exchange, such as a hello after a switch
   cycle there, can reveal the stop. Restart here sends a hello if usable.
+- When a person makes a link with a code of the other server and an earlier stop
+  carries over, the same notice is sent once after the make. It tells the other
+  server that this half exists and is stopped.
 - Turning a switch back on says `hello` to every half that is usable again and not
   confirmed now, in batches of ten: one batch inside the call that changed the
   switch, and the rest in later passes, one batch each second. A half the person

@@ -1469,6 +1469,9 @@ export function primaryAgentLinkService(db: Db) {
       });
       publishAll([finalize.publication]);
       await announcePrimaryAgentLinkState(db, companyId, near.id);
+      // A half that carries an earlier stop says no hello. Without its stop the other server couldn't tell it from a half
+      // that was never made, because the answer to the code was lost on the way here.
+      await sendStopNotice(db, near);
       const link = await view(companyId, near.id);
       if (!link) throw notFound("Link not found");
       return { link, created, remade: finalize.remade, links: [] };

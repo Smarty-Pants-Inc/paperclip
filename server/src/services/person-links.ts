@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS } from "@paperclipai/shared";
 import {
@@ -504,19 +504,25 @@ export async function notices(db: Db, person: Person) {
   const changed = await db.select({ peer: personLinkPins.peer }).from(personLinkPins)
     .where(sql`${personLinkPins.changedAt} is not null`);
   // Only the browser takes the codes for the companies from one server to the other. So a linked account says for each
-  // company whether that link stands too: the half is here, hasn't ended, and the other server has answered on it. The ID
+  // company whether that link stands too: the half is here, hasn't ended, and the other server has its half as well. The ID
   // kept with the selection doesn't show that, because a half whose answer never came is taken away again.
   const chosen = rows.flatMap(row => row.selection.map(c => c.local));
   const halves = !chosen.length ? [] : await db.select({
     local: primaryAgentLinks.companyId, peer: primaryAgentLinks.peerServer, remote: primaryAgentLinks.peerCompanyId, other: primaryAgentLinks.peerUserId,
+    claim: primaryAgentLinks.accountLinkId,
+    // The other half has spoken since this one was made. What it said before an Unlink is about the earlier link.
+    heard: sql<boolean>`${primaryAgentLinks.peerGeneration} is not null or coalesce(${primaryAgentLinks.lastConfirmedAt} > ${primaryAgentLinks.madeAt}, false)`,
   }).from(primaryAgentLinks).where(and(inArray(primaryAgentLinks.companyId, chosen), eq(primaryAgentLinks.userId, person.account.id),
-    isNull(primaryAgentLinks.endedReason), or(isNotNull(primaryAgentLinks.peerGeneration), gt(primaryAgentLinks.confirmCount, 0))));
+    isNull(primaryAgentLinks.endedReason)));
   const shown = (row: Row) => ({
     ...view(row),
     // The sign-in that took part can still bring them together while the round lasts (companyPress checks it again).
     canFinish: row.state === "linked" && !expired(row) && row.sessionId === person.id,
-    companies: row.selection.map(({ local, remote }) => ({ local, remote,
-      linked: halves.some(h => h.local === local && h.remote === remote && h.peer === row.peer && h.other === row.otherId) })),
+    // A half that stands on the other server's code was made after that server had accepted it. One that stands on a code
+    // from here doesn't show that the answer arrived over there, so the other half has to have spoken.
+    companies: row.selection.map(({ local, remote, claimId }) => ({ local, remote,
+      linked: halves.some(h => h.local === local && h.remote === remote && h.peer === row.peer && h.other === row.otherId
+        && (h.heard || (h.claim !== null && h.claim !== claimId))) })),
   });
   return rows.map(row => !approved(db, row.peer) ? { id: row.id, state: "unavailable" }
     : changed.some(p => p.peer === row.peer) ? { ...shown(row), state: "key_changed" } : shown(row));

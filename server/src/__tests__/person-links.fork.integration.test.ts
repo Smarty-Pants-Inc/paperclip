@@ -2577,6 +2577,76 @@ it("P45: a company link whose answer never came, or that ended, doesn't count; a
   expect(await standing(a)).toEqual(["linked",true,[true]]);
 },120_000);
 
+/** The other server takes a call of this kind, but the line breaks before its answer is through. */
+function loseAnswers(site: Site, kind: string) {
+  let lost = 0;
+  const cut = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+    const statement = req.headers["paperclip-primary-agent-link-assertion"];
+    if (typeof statement !== "string" || JSON.parse(Buffer.from(statement.split(".")[1]!,"base64url").toString()).kind !== kind) return;
+    res.end = () => { lost++; req.socket.destroy(); return res; };
+  };
+  site.http.prependListener("request",cut);
+  return { lost:() => lost, off:() => { site.http.off("request",cut); } };
+}
+
+it("P48: after Unlink and a new round, both servers name a company whose code was taken but whose answer was lost, and either one can finish it", async () => {
+  for (const codeFromTheLater of [true,false]) for (const finishedWhereTheCodeCameFrom of [true,false]) {
+    const {a,b,left,right,id} = await linkedAccounts();
+    await unlink(a,b,id);
+    const round = await selected(a,b,[left],[{ local:right,remote:left }]);
+    const mine = { local:left,remote:right }, theirs = { local:right,remote:left };
+    const sides = { a:{ person:a,choice:mine }, b:{ person:b,choice:theirs } };
+    const [gives,uses] = codeFromTheLater ? [sides.b,sides.a] : [sides.a,sides.b];
+    const bring = async (from: typeof gives, to: typeof gives, status: number) => {
+      const { claimToken } = await from.person.call("person-links/claim",{ id:round,...from.choice },201);
+      await to.person.call("person-links/redeem",{ id:round,...to.choice,claimToken },status);
+    };
+    const cut = loseAnswers(gives.person.site,"account_link");
+    try { await bring(gives,uses,502); } finally { cut.off(); }
+    expect(cut.lost()).toBe(1);
+    // The one that gave the code has made its half again, the other one hasn't. Neither may call that linked.
+    expect([(await halves(gives.person)).map(h => h.endedReason),(await halves(uses.person)).map(h => h.endedReason)]).toEqual([[null],["account_unlinked"]]);
+    expect([await standing(a),await standing(b)]).toEqual([["linked",true,[false]],["linked",true,[false]]]);
+    for (const site of [first,second]) await expire(site,round);
+    expect([await standing(a),await standing(b)]).toEqual([["linked",false,[false]],["linked",false,[false]]]);
+    for (const site of [first,second]) await site.db.update(personLinks).set({ deadline:new Date(Date.now()+600_000) }).where(eq(personLinks.id,round));
+    await bring(...(finishedWhereTheCodeCameFrom ? [gives,uses] as const : [uses,gives] as const),200);
+    expect([await standing(a),await standing(b)]).toEqual([["linked",true,[true]],["linked",true,[true]]]);
+    expect((await (await sender(a))("After a lost code")).state).toBe("delivered");
+    expect(await thread(b,"After a lost code")).toBe(1);
+  }
+},180_000);
+
+it("P48: a company link that carries an earlier Stop counts as linked on both servers, with the same or another account, from either side", async () => {
+  for (const stoppedOnTheFirst of [true,false]) for (const another of [false,true]) for (const codeFromTheLater of [true,false]) {
+    const {a,b,left,right,id} = await linkedAccounts();
+    const [who,own] = stoppedOnTheFirst ? [a,left] : [b,right];
+    const route = "companies/" + own + "/primary-agent-links/me";
+    await who.call(route + "/" + (await halves(who))[0]!.id + "/stop",{});
+    await unlink(a,b,id);
+    // The other person is new on the server where nothing was stopped.
+    const c = !another ? a : stoppedOnTheFirst ? a : await login(first), d = !another ? b : stoppedOnTheFirst ? await login(second) : b;
+    if (another) await (stoppedOnTheFirst ? company(d,right) : company(c,left));
+    const round = await selected(c,d,[left],[{ local:right,remote:left }]);
+    const mine = { local:left,remote:right }, theirs = { local:right,remote:left };
+    const { claimToken } = codeFromTheLater ? await d.call("person-links/claim",{ id:round,...theirs },201) : await c.call("person-links/claim",{ id:round,...mine },201);
+    const made = codeFromTheLater ? await c.call("person-links/redeem",{ id:round,...mine,claimToken },0) : await d.call("person-links/redeem",{ id:round,...theirs,claimToken },0);
+    const which = JSON.stringify({ stoppedOnTheFirst,another,codeFromTheLater });
+    expect([200,201],which).toContain(made.status);
+    expect([await standing(c),await standing(d)],which).toEqual([["linked",true,[true]],["linked",true,[true]]]);
+    // It is linked, but nothing goes over it until the one who stopped it lifts that.
+    const live = async (person: Browser) => (await halves(person)).find(h => !h.endedReason)!;
+    const state = async (person: Browser, companyId: string) => {
+      const { id:half } = await live(person);
+      return (await person.call("companies/" + companyId + "/primary-agent-links/me")).links.find((l: { id: string }) => l.id === half).state;
+    };
+    expect([await state(c,left),await state(d,right)],which).toEqual(["stopped","stopped"]);
+    await who.call(route + "/" + (await live(who)).id + "/restart",{});
+    expect([await state(c,left),await state(d,right)],which).toEqual(["open","open"]);
+    expect([await standing(c),await standing(d)],which).toEqual([["linked",true,[true]],["linked",true,[true]]]);
+  }
+},240_000);
+
 // By hand, with PERSON_LINK_BROWSER=<video directory> and a built UI, like the paths before the first case.
 for (const device of ["computer","phone"] as const) for (const journey of ["a late confirmation","companies with the same name"] as const) {
   it.runIf(process.env.PERSON_LINK_BROWSER)("P46: in Chrome on a " + device + ": " + journey, async () => {
