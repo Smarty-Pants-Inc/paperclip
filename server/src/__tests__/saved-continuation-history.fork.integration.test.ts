@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import request from "supertest";
+import { agentRoutes } from "../routes/agents.js";
 import { beforeEach, expect, it } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -11,15 +13,19 @@ import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-
 import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
 import { preparedContextSnapshot, storedContinuationProjection, storedRevisionSha256 } from "../services/withheld-answers.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a long task's saved continuation", () => {
   const ctx = useEmbeddedPostgres("saved-continuation-history-");
   beforeEach(() => {
     const home = createIsolatedTestHome();
     const previous = process.env.PAPERCLIP_HOME;
+    const sharing = process.env.PAPERCLIP_SHARE_SAVED_HISTORY;
     process.env.PAPERCLIP_HOME = home.home;
+    process.env.PAPERCLIP_SHARE_SAVED_HISTORY = "true";
     return () => {
+      if (sharing === undefined) delete process.env.PAPERCLIP_SHARE_SAVED_HISTORY;
+      else process.env.PAPERCLIP_SHARE_SAVED_HISTORY = sharing;
       if (previous === undefined) delete process.env.PAPERCLIP_HOME;
       else process.env.PAPERCLIP_HOME = previous;
       home.cleanup();
@@ -28,7 +34,7 @@ describeEmbeddedPostgres("a long task's saved continuation", () => {
 
   async function task() {
     const { db } = ctx;
-    const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Saved history");
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(db, "Saved history");
     const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), first = randomUUID(), prior = randomUUID();
     const scope = { companyId, issueId, agentId, runId };
     const nativeSessionId = randomUUID(), nativeProviderSessionId = randomUUID();
@@ -77,9 +83,36 @@ describeEmbeddedPostgres("a long task's saved continuation", () => {
       expect(JSON.stringify(selected).length).toBeLessThan(10_000);
       await save(runId, { issueId, executionContinuation: selected });
     };
-    return { db, scope, issue: issue!, legacy, first, prior, runId, full, snapshot, compact, save, build, late,
+    return { db, scope, actor, issue: issue!, legacy, first, prior, runId, full, snapshot, compact, save, build, late,
       request: request!, report: report!, nativeSessionId };
   }
+
+  it("keeps both writes complete for older readers unless sharing is explicitly enabled", async () => {
+    delete process.env.PAPERCLIP_SHARE_SAVED_HISTORY;
+    const t = await task();
+    const selected = await storedContinuationProjection(t.db, t.full, t.scope);
+    for (const copy of [(t.snapshot as Record<string, unknown>).executionContinuation, selected]) {
+      expect(JSON.stringify(copy).includes("historyRef")).toBe(false);
+      expect(copy).toEqual(t.legacy.executionContinuation);
+    }
+  });
+
+  it("serves complete history over HTTP and re-saves it whole after writes are disabled", async () => {
+    const t = await task();
+    await t.compact();
+    process.env.PAPERCLIP_SHARE_SAVED_HISTORY = "false";
+    const app = routeApp(t.db, t.actor, agentRoutes);
+    const response = await request(app).get(`/api/heartbeat-runs/${t.runId}`).expect(200);
+    const served = response.body.contextSnapshot.executionContinuation;
+    expect(served.messages.find((m: { id: string }) => m.id === t.report.id).body === t.report.body).toBe(true);
+    expect(served.completedActions).toEqual(t.full.completedActions);
+    const [run] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, t.runId));
+    const copy = await preparedContextSnapshot(t.db, run!.contextSnapshot!, t.scope);
+    expect(JSON.stringify(copy).includes("historyRef")).toBe(false);
+    expect((copy as Record<string, unknown>).executionContinuation).toEqual(t.legacy.executionContinuation);
+    const selected = await storedContinuationProjection(t.db, run!.contextSnapshot!.executionContinuation, t.scope);
+    expect(selected).toEqual(t.legacy.executionContinuation);
+  });
 
   it("stores the original only once across whole-context and selection writes", async () => {
     const t = await task();
@@ -137,6 +170,8 @@ describeEmbeddedPostgres("a long task's saved continuation", () => {
   it("reads the exact original history through every full-context page, with late secrets masked", async () => {
     const t = await task();
     await t.compact();
+    // Disabling writes must never disable the reader for runs already in progress.
+    delete process.env.PAPERCLIP_SHARE_SAVED_HISTORY;
     await t.db.update(issueComments).set({ body: "An edit after admission" }).where(eq(issueComments.id, t.report.id));
     await createRunOutputSecretStore(t.db).registerAll(t.scope.companyId, t.first, [t.late]);
     const authority = new PaperclipRunnerToolAuthority(t.db, t.scope);
@@ -175,6 +210,40 @@ describeEmbeddedPostgres("a long task's saved continuation", () => {
     const authority = new PaperclipRunnerToolAuthority(t.db, t.scope);
     await expect(authority.execute({ tool: "get_task_context", callId: randomUUID(), arguments: { view: "full" } }))
       .rejects.toThrow(/saved_(message|action)_unavailable/);
+  });
+
+  it.each(["changed", "out of scope", "missing"])("saves inline instead of propagating a bad source: %s", async fault => {
+    const t = await task();
+    expect(JSON.stringify(t.snapshot)).toContain("historyRef");
+    const changed = { ...t.full, messages: t.full.messages.map(m => ({ ...m, body: "Changed" })),
+      completedActions: t.full.completedActions!.map(a => ({ ...a, result: "Changed" })) };
+    await t.save(t.first, { ...t.legacy, executionContinuation: fault === "missing" ? null
+      : fault === "out of scope" ? { ...t.full, issueId: randomUUID() } : changed });
+    const copy = await storedContinuationProjection(t.db, t.full, t.scope);
+    expect(JSON.stringify(copy).includes("historyRef")).toBe(false);
+    expect(copy).toEqual(t.legacy.executionContinuation);
+  });
+
+  it("keeps the original when a later run already points to the run being saved", async () => {
+    const t = await task();
+    expect(JSON.stringify(t.snapshot)).toContain("historyRef");
+    const copy = await preparedContextSnapshot(t.db, { issueId: t.scope.issueId, executionContinuation: t.full },
+      { ...t.scope, runId: t.first });
+    expect(JSON.stringify(copy).includes("historyRef")).toBe(false);
+    await t.save(t.first, copy);
+    await t.compact();
+    const authority = new PaperclipRunnerToolAuthority(t.db, t.scope);
+    const page = await authority.execute({ tool: "get_task_context", callId: randomUUID(), arguments: { view: "full" } });
+    expect(page).toHaveProperty("jsonText");
+  });
+
+  it("delivers an edit equal to the storage placeholder even at the same timestamp", async () => {
+    const t = await task();
+    const body = "[See saved run]";
+    expect(JSON.stringify(t.snapshot)).toContain("historyRef");
+    await t.db.update(issueComments).set({ body, updatedAt: t.report.updatedAt }).where(eq(issueComments.id, t.report.id));
+    const resumed = await t.build({ issueId: t.scope.issueId }, t.prior);
+    expect(resumed.resumeDelta?.messages.map(m => m.body)).toEqual([body]);
   });
 
   it("retains the v1 revision evidence used by the old reader and still reads old runs", async () => {
