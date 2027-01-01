@@ -34,6 +34,7 @@ import { LoadingState, RelativeTime, ToolsPageHeader } from "../shared";
 import { ProfileActionDialog, type ProfileActionDialogKind } from "./ProfileActionDialog";
 import { allowsLabel, STATUS_LABEL } from "./profile-summary";
 import { useProfilesData } from "./useProfilesData";
+import { ProfileAppAccess } from "./ProfileAppAccess";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 type DialogKind = "edit" | "duplicate" | "archive" | "delete" | "restore" | null;
@@ -227,6 +228,17 @@ export function ProfileDetail({
         <span className="text-muted-foreground">Updated <RelativeTime value={profile.updatedAt} /></span>
         <span className="text-muted-foreground">{allowsLabel(profile.summary)}</span>
       </div>
+
+      {!archived && profile.bindings.filter((binding) => binding.targetType === "agent").map(({ targetId }) => (
+        <ProfileAppAccess
+          key={targetId}
+          companyId={companyId}
+          profileId={profile.id}
+          agentId={targetId}
+          agentName={data.maps.agentsById.get(targetId) ?? "This agent"}
+          connections={data.maps.connectionsById}
+        />
+      ))}
 
       {created ? (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-primary/30 bg-primary/5 px-4 py-3">

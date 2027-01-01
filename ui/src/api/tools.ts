@@ -603,6 +603,11 @@ export const toolsApi = {
     api.post<ToolProfileBinding>(`/companies/${companyId}/tools/profiles/${profileId}/bind`, input),
   unbindProfile: (companyId: string, profileId: string, input: UnbindToolProfileInput) =>
     api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
+  getMissingProfileInstalls: (companyId: string, agentId: string, profileId: string, options?: RequestOptions) =>
+    api.get<{ missingInstalls: Array<{ connectionId: string; canInstall: boolean }> }>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary&profileId=${encodeURIComponent(profileId)}`,
+      options,
+    ),
   getEffectiveProfilesForAgent: (companyId: string, agentId: string, options?: RequestOptions) =>
     options
       ? api.get<ToolProfileEffectiveSummaryView>(
