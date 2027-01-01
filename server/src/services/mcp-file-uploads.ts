@@ -13,6 +13,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { MCP_FILES_EXTENSION_ID, mcpResultType } from "./mcp-http.js";
+import { ToolContentValidationError } from "./tool-content-guards.js";
 
 /** Paperclip's own ceiling for one file; an app's `x-mcp-file.maxSize` can only lower it. */
 export const MCP_FILE_MAX_BYTES = 256 * 1024 * 1024;
@@ -176,11 +177,12 @@ function mapFileArguments(schemaValue: unknown, value: unknown, fill: (slot: Fil
   const properties = record(schema.properties);
   const object = record(value);
   if (!properties || !object) return value;
-  return Object.fromEntries(Object.entries(object).map(([key, item]) =>
-    [key, Object.hasOwn(properties, key) ? mapFileArguments(properties[key], item, fill, depth + 1) : item]));
+  // By name, not in the order the caller wrote them: the same arguments always name the same files in the same order.
+  return Object.fromEntries(Object.keys(object).sort().map((key) =>
+    [key, Object.hasOwn(properties, key) ? mapFileArguments(properties[key], object[key], fill, depth + 1) : object[key]]));
 }
 
-/** The files this call names, in argument order. Empty for a tool without file arguments. */
+/** The files this call names, by the names of their arguments. Empty for a tool without file arguments. */
 export function mcpFileHandles(inputSchema: unknown, parameters: unknown): McpFileHandle[] {
   const handles: McpFileHandle[] = [];
   mapFileArguments(inputSchema, parameters, (slot) => { handles.push(slot.handle); return null; });
@@ -556,6 +558,12 @@ export const unopenedMcpFiles = () => `unopened:${randomUUID()}`;
 export function mcpFileCallNeverRan(call: EarlierFileCall): boolean {
   return ["failed", "timed_out", "rate_limited"].includes(call.status) && call.approvalState === "not_required"
     && call.policyExplanation?.mcpFileAction === "not_run";
+}
+
+/** An answer that may not reach the agent still followed the action, so the agent hears that. */
+export function unreadableMcpFileAnswer(error: unknown): unknown {
+  return error instanceof ToolContentValidationError ? new ToolContentValidationError(
+    `${error.message}. The action may have run. Check in the app before you call it again.`, error.reasonCode, error.findings, error.detectorMetadata) : error;
 }
 
 /** What the same call with the same file reads when the earlier one may have run. Null when that one has an answer. */
