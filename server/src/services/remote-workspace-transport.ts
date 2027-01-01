@@ -28,6 +28,7 @@ import {
   COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES,
   inspectWorkspaceArchiveFile,
   REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
+  untilAborted,
   workspaceArchiveFormat,
 } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
@@ -1155,7 +1156,9 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   }
 }
 
-async function captureSandboxWorkspaceArchive(input: SaveCapture) {
+async function captureSandboxWorkspaceArchive(given: SaveCapture) {
+  // Nothing in the sandbox begins on a delta that has no time left. What is captured then is what a server without the setting captures.
+  const late = given.delta !== undefined && given.delta.limitMs <= 0, input = late ? { ...given, delta: undefined } : given;
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
   // A tree whose metadata still matches the last full capture's record reuses that capture's receipt
@@ -1197,7 +1200,7 @@ async function captureSandboxWorkspaceArchive(input: SaveCapture) {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(${input.delta ? 6 : 5})],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''${input.delta ? ",PAPERCLIP_WORKSPACE_GIT_COUNTS:path.join(attempt,'git.json'),PAPERCLIP_WORKSPACE_GIT_COUNTS_MS:String(JSON.parse(delta).limitMs)" : ""}}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(${input.delta ? 6 : 5})],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''${input.delta?.base ? ",PAPERCLIP_WORKSPACE_GIT_COUNTS:path.join(attempt,'git.json'),PAPERCLIP_WORKSPACE_GIT_COUNTS_MS:String(JSON.parse(delta).limitMs)" : ""}}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1282,24 +1285,27 @@ ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays a
   if (delta?.failed !== undefined) logger.warn({ operationId: input.operationId, cause: /^[\w= ]{1,300}$/.test(String(delta.failed)) ? delta.failed : "unknown" },
     "The sandbox made no delta of a workspace save, so there is only the whole one");
   const work: DeltaWork = { ...(Number.isSafeInteger(delta?.ms) && delta!.ms! >= 0 ? { deltaMs: delta!.ms } : {}),
-    ...(delta?.failed === undefined ? {} : { noDelta: delta.failed === "too_slow" ? "too_slow" : "sandbox" }) };
+    ...(late ? { noDelta: "too_slow" } : delta?.failed === undefined ? {} : { noDelta: delta.failed === "too_slow" ? "too_slow" : "sandbox" }) };
   if (!input.delta?.base || !delta?.name || !/^delta-[a-f0-9-]{36}\.pcws$/.test(delta.name) || !delta.sha256 || !/^[a-f0-9]{64}$/.test(delta.sha256)
     || !Number.isSafeInteger(delta.byteSize) || delta.byteSize! <= 0) return { ...await whole(), ...work };
   const { name, sha256, byteSize } = delta as { name: string; sha256: string; byteSize: number };
-  const small = () => fetchCapturedArchive({ ...input, timing: input.delta!.beside ? {} : timing }, path.posix.join(staged.directory, name),
-    { ...receipt, sha256, byteSize }, gitCheck, sandboxAvailableBytes);
+  const small = (signal?: AbortSignal) => fetchCapturedArchive({ ...input, timing: input.delta!.beside ? {} : timing }, path.posix.join(staged.directory, name),
+    { ...receipt, sha256, byteSize }, gitCheck, sandboxAvailableBytes, signal);
   return input.delta.beside ? { ...await whole(), ...work, beside: small } : { ...await small(), ...work, whole };
 }
 
 async function fetchCapturedArchive(input: SaveCapture, sandboxArchive: string, receipt: CapturedWorkspaceReceipt, gitCheck: WorkspaceGitCheck | null,
-  sandboxAvailableBytes: number | undefined) {
+  sandboxAvailableBytes: number | undefined, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
   const archivePath = path.join(root, "workspace.pcws");
+  let transfer: Promise<unknown> | undefined;
   try {
     const transferStarted = performance.now();
-    await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
+    transfer = transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
       files: [{ kind: "file", sourcePath: sandboxArchive, targetPath: archivePath }],
     }], receipt.byteSize);
+    await untilAborted(transfer, signal);
     if (input.timing) Object.assign(input.timing, { transferMs: (input.timing.transferMs ?? 0) + elapsedSince(transferStarted), byteSize: receipt.byteSize });
     const transferred = await lstat(archivePath);
     if (!transferred.isFile() || transferred.size !== receipt.byteSize) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
@@ -1313,7 +1319,9 @@ async function fetchCapturedArchive(input: SaveCapture, sandboxArchive: string, 
     };
   } catch (error) {
     await rm(root, { recursive: true, force: true });
-    if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);
+    // A provider can't be told to stop a transfer. Nobody waits for it any more, and what it still brings is removed once it's through.
+    if (signal?.aborted) void transfer?.catch(() => undefined).then(() => rm(root, { recursive: true, force: true })).catch(() => undefined);
+    else if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);
     throw error;
   }
 }

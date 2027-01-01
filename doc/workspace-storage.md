@@ -753,15 +753,25 @@ stops it and doesn't remove it. No start uses it by itself.
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the
 save, and it holds the end of a turn for **ten seconds at most, in all**: the question about
-the base, the sandbox's work on the delta, and its way to the store. Then it is given up. It
+the base, the sandbox's work on the delta, its way to the store, and the wait for the save's
+row if somebody else holds that. Then it is given up, and no later answer can lay it. It
 has no row. `metadata.beside` on the whole save's row says where it is, on which base, both
-sums, and how long it held the turn (`heldMs`). Its objects lie under
-`<company>/workspace-snapshots-beside/`, which no code that opens a save accepts, and no
-cleanup looks at. Let the bucket expire that prefix. Nothing keeps the base of such a delta.
+sums, and how long it held the turn (`heldMs`). Nothing keeps the base of such a delta.
+
+**The bucket has to expire `<company>/workspace-snapshots-beside/` by itself.** Set that before
+you turn `beside` on. No code that opens a save accepts these objects, and no cleanup looks at
+them. One can also stay there without a pair: when the store took it but didn't say so in time,
+or when the server ended just then. In the first case `metadata.besideResult.objectKey` names it.
+
+**What is given up** stops as far as it can be stopped. A question to the store, an upload and
+the server's own work end at once. A sandbox provider can't be told to stop a transfer: the
+server removes its part of the file at once, and once more when the provider is through.
 
 **A trial that leaves no delta says so on the whole save's row,** in `metadata.besideResult`:
-the result, its reason, the base and `heldMs`. The row has it from the moment the save
-counts, so a server that ends in the middle can't lose one. Where the rules above ask for a
+the result, its reason, the base and `heldMs`. The row has an entry from the moment the save
+counts, so a server that ends in the middle can't lose one. The turn doesn't wait for the last
+word beyond the ten seconds: if somebody else holds the row, or the database is away, the server
+tries again for an hour. Where the rules above ask for a
 whole save, or the sandbox has no list of the base, there is no trial and no entry.
 
 | `result` | meaning | `reason` |
@@ -777,18 +787,24 @@ start: each repository has the Git objects that the sandbox counted. It changes 
 
 - One pair at a time on each server. No save, no end of a turn and no cleanup waits for it.
 - **It writes about four times the folder to the server's disk:** the base and the whole save,
-  each encrypted and decrypted. A folder of 304 MB wrote 1,220 MB. So after each pair the next
-  one waits until `_COMPARE_MB_PER_SECOND` covers that. With the default, a folder of 1.3 GB is
-  compared about every nine minutes, and a small one at once.
+  each encrypted and decrypted, and the folder's Git objects once more. A folder of 304 MB wrote
+  1,220 MB without them. So after each pair the next one waits until `_COMPARE_MB_PER_SECOND`
+  covers all that the process wrote (`written`, in bytes), and as much as it could have written
+  if it broke off. With the default, a folder of 1.3 GB is compared every nine to eleven minutes,
+  and a small one at once.
 - At most five pairs wait. Of one more, any of the six is left out, by lot.
 - It needs room in the server's temporary folder for the three objects and the larger one
   of the whole save and the base once more, and leaves 5% of the disk free, 256 MiB at least.
   When those are read, the Git objects of the folder take the place of the larger one.
 - It ends with its server, and after an hour at the latest. A pair that was waiting or being
   compared when the server ended has no result, and nobody takes it up again.
+- A result that can't be written to the row is tried again for an hour. The next pair doesn't
+  wait for that. A `different` also stands in the server log at once.
+- **What was found stays.** If the two don't fit together, it's `different`, even if the store
+  loses a part right afterwards. Only a part that is gone before it was read is `not_compared`.
 
 The result is `metadata.beside.compared` on the whole save's row, with the time, the
-seconds, the number of entries in the list and the three sizes:
+seconds, the bytes written, the number of entries in the list and the three sizes:
 
 | `result` | meaning | `reason` |
 |---|---|---|
@@ -813,6 +829,18 @@ group by 1, 2 order by 1, 2;
 **The way back:** turn the setting off. The next save of each folder is whole, also when
 nothing has changed. The deltas from before still open. Before you go back to a build that
 can't read them, every folder needs a whole save.
+
+**Before you go back to a build that doesn't know `metadata.keptBeforeShrink`,** also after
+`beside` alone: where that build's own cleanup is on, it gives the saves with this mark an end
+date and deletes them. Leave the cleanup off there, or leave the company out of it
+(`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES`), or run this once after the
+last server of this build has stopped, and before the cleanup is on. An older cleanup goes by the
+date alone:
+
+```sql
+update execution_workspace_snapshots set delete_after = '9999-12-31'
+where metadata ? 'keptBeforeShrink' and status = 'superseded';
+```
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
