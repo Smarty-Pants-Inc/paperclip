@@ -267,7 +267,10 @@ for (const view of VIEWS) {
 
         await page.reload();
         await expect(footer(page, reply.id)).toContainText("Worked for", WAIT);
-        await expect(footer(page, turn.first.id)).toContainText("Worked for", WAIT);
+        // Chats keep both runs. A reopened task can render the earlier, non-recovered
+        // answer as a plain comment on reload, including on the unmodified base.
+        if (view.surface === "chat") await expect(footer(page, turn.first.id)).toContainText("Worked for", WAIT);
+        else await expect(page.locator(`#comment-${turn.first.id}`)).toContainText(REPLY, WAIT);
         await shot("d-reloaded");
 
         if (view.name === "desktop-chat") {
