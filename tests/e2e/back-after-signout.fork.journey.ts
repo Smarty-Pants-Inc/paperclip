@@ -9,8 +9,12 @@ import { expect, test, type APIRequestContext, type Page } from "@playwright/tes
 
 // Ours. The browser keeps a page a person left in its memory, and Back shows it again as it was drawn. After a sign-out on
 // another page nobody may see it; the person who is still signed in sees it at once, also while the server is away.
-// Playwright turns that memory off; people have it on.
-test.use({ launchOptions: { ignoreDefaultArgs: ["--disable-back-forward-cache"] }, screenshot: "off", video: "off", trace: "off" });
+// The headless shell does not keep pages. Use full Chromium locally and honor the CI browser.
+test.use({
+  channel: process.env.PAPERCLIP_PLAYWRIGHT_CHANNEL || "chromium",
+  launchOptions: { ignoreDefaultArgs: ["--disable-back-forward-cache"] },
+  screenshot: "off", video: "off", trace: "off",
+});
 test.setTimeout(300_000);
 
 /** The shared test server has no sign-in. Same built pages and launcher, own database, real browser sessions. */
@@ -67,64 +71,201 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     const task = await post(page.request, `companies/${first.id}/issues`, { title: "Example task", status: "backlog" });
     await post(page.request, `issues/${task.id}/comments`, { body: text });
 
-    // What the page shows when the browser brings it back, in the order it happens, told by the page itself.
-    const seen: string[] = [];
-    context.on("console", message => { if (message.text().startsWith("kept-page ")) seen.push(message.text().slice(10)); });
-    await context.addInitScript(body => {
-      const visible = () => [...document.querySelectorAll("p, span, div")].some(node =>
-        node.textContent === body && (node as HTMLElement).checkVisibility({ visibilityProperty: true }));
+    // A separate, same-origin document receives the verdict even when the task immediately reloads.
+    // It runs no app code and keeps no reports in the storage cleared by sign-out.
+    const observer = await context.newPage();
+    await observer.goto(`${origin}/api/health`);
+    await page.bringToFront();
+    const taskPage = `${origin}/${first.issuePrefix}/issues/${task.identifier}`, otherPage = `${origin}/${second.issuePrefix}/issues`;
+    type Observation = { stayedHidden: boolean; textAfterMs: number | null };
+    type TaskWindow = Window & { taskProbe?: { channel: string; visible: () => boolean } };
+    // Install before the app's pageshow handler. Only the original task document can report on its channel.
+    await page.addInitScript(({ body, taskPage }) => {
+      const target = window as TaskWindow;
+      if (location.href !== taskPage || target.taskProbe) return;
+      const channel = crypto.randomUUID();
+      // A highlight can split the comment across text nodes. Map each occurrence
+      // back to its text runs, skipping display:contents wrappers that own no box.
+      const overlaps = (a: DOMRectReadOnly, b: DOMRectReadOnly) =>
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const textRun = (node: Node, from: number, to: number) => {
+        let box = node.parentElement;
+        // Visibility belongs to the run. A boxless span can override a hidden ancestor.
+        if (!box || getComputedStyle(box).visibility !== "visible") return null;
+        while (box && getComputedStyle(box).display === "contents") box = box.parentElement;
+        if (!box?.checkVisibility({ opacityProperty: true })) return null;
+        const range = document.createRange();
+        range.setStart(node, from);
+        range.setEnd(node, to);
+        const rects = [...range.getClientRects()].filter(rect => rect.width && rect.height);
+        if (!rects.length) return null;
+        // The browser can consider the box unobscured even when its own child
+        // paints over the text. Hit testing alone misses pointer-events:none covers.
+        const covered = [...box.querySelectorAll("*")].some(child =>
+          !child.contains(node) && child.checkVisibility({ visibilityProperty: true, opacityProperty: true }) &&
+          [...child.getClientRects()].some(area => rects.some(rect => overlaps(area, rect))));
+        return { box, rects, covered };
+      };
+      type Run = ReturnType<typeof textRun>;
+      const markers = () => {
+        const text = document.body.textContent ?? "";
+        const matches: Run[][] = [];
+        for (let at = text.indexOf(body); at !== -1; at = text.indexOf(body, at + body.length)) {
+          const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          const parts: Run[] = [];
+          let offset = 0;
+          for (let node = nodes.nextNode(); node && offset < at + body.length; node = nodes.nextNode()) {
+            const start = offset;
+            offset += node.textContent?.length ?? 0;
+            if (offset <= at || !node.textContent) continue;
+            parts.push(textRun(node, Math.max(at - start, 0), Math.min(at + body.length, offset) - start));
+          }
+          if (parts.length) matches.push(parts);
+        }
+        return matches;
+      };
+      const visible = () => markers().some(parts => parts.some(Boolean));
+      target.taskProbe = { channel, visible };
+      const returns: Observation[] = [];
       window.addEventListener("pageshow", event => {
         if (!event.persisted) return;
         const start = performance.now();
-        // The very first moment: what the browser may draw before any other code of the page has run.
-        console.log(`kept-page returned ${visible() ? "shown" : "hidden"}`);
-        const sample = () => {
-          if (visible()) console.log(`kept-page text after ${Math.round(performance.now() - start)} ms`);
-          else if (performance.now() - start < 5_000) requestAnimationFrame(sample);
+        const result: Observation = { stayedHidden: !visible(), textAfterMs: null };
+        returns.push(result);
+        // If the browser keeps the document again, carry every observation into its next return.
+        // A hidden result is final only when the document leaves for good, never at pageshow.
+        const report = () => {
+          const sender = new BroadcastChannel(channel);
+          sender.postMessage(returns);
+          sender.close();
         };
-        requestAnimationFrame(sample);
+        // Animation and resize callbacks can still change the DOM before paint.
+        // Read the browser's intersection records instead of the DOM in either callback.
+        let frame: number;
+        let pending: IntersectionObserver | undefined;
+        let observed: ReturnType<typeof markers> = [];
+        const record = (entries: IntersectionObserverEntry[], matches: ReturnType<typeof markers>) => {
+          const boxes = new Map(entries.map(entry => [entry.target, entry]));
+          const clear = (run: Run) => {
+            if (!run) return false;
+            const entry = boxes.get(run.box);
+            if (!entry) return false;
+            const area = entry.intersectionRect;
+            if (!area.width || !area.height || !run.rects.some(rect => overlaps(area, rect))) return false;
+            // Any rendered fragment counts against hiding. Only the complete
+            // unobscured comment in the viewport proves the signed-in frame.
+            result.stayedHidden = false;
+            return !run.covered && "isVisible" in entry && entry.isVisible &&
+              run.rects.every(rect => Math.floor(area.left) <= rect.left && Math.ceil(area.right) >= rect.right &&
+                Math.floor(area.top) <= rect.top && Math.ceil(area.bottom) >= rect.bottom);
+          };
+          for (const parts of matches) {
+            const readable = parts.map(clear);
+            if (result.textAfterMs === null && readable.every(Boolean)) {
+              result.textAfterMs = Math.round(entries[0]!.time - start);
+            }
+          }
+        };
+        const drain = () => {
+          if (!pending) return;
+          record(pending.takeRecords(), observed);
+          pending.disconnect();
+        };
+        const stop = () => {
+          cancelAnimationFrame(frame);
+          changes.disconnect();
+          drain();
+        };
+        const onHide = (exit: PageTransitionEvent) => {
+          stop();
+          if (visible()) result.stayedHidden = false;
+          if (!exit.persisted || !result.stayedHidden) report();
+        };
+        const observe = () => {
+          drain();
+          // The API requires delay >= 100 for repeat notifications. Use just the initial
+          // snapshot of a fresh observer for each frame, without waiting for repeats.
+          observed = markers();
+          pending = new IntersectionObserver(entries => record(entries, observed),
+            { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
+          for (const parts of observed) {
+            for (const run of parts) if (run) pending.observe(run.box);
+          }
+        };
+        // Re-arm on edits, including an ancestor hiding the marker before paint.
+        // Only a browser record, never a mutation by itself, counts as a frame.
+        const changes = new MutationObserver(observe);
+        const sample = () => {
+          observe();
+          if (result.textAfterMs !== null) {
+            stop();
+            window.removeEventListener("pagehide", onHide, true);
+            report();
+            return;
+          }
+          frame = requestAnimationFrame(sample);
+        };
+        window.addEventListener("pagehide", onHide, { capture: true, once: true });
+        changes.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
+        sample();
       }, { capture: true });
-    }, text);
-    const taskPage = `${origin}/${first.issuePrefix}/issues/${task.identifier}`, otherPage = `${origin}/${second.issuePrefix}/issues`;
+    }, { body: text, taskPage });
+
     const openTask = async (tab: Page) => {
       await tab.goto(taskPage);
       await expect(tab.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 45_000 });
+      const channel = await tab.evaluate(() => {
+        const probe = (window as TaskWindow).taskProbe;
+        if (!probe?.visible()) throw new Error("The visibility probe cannot see the task before leaving");
+        return probe.channel;
+      });
+      const reports = await observer.evaluateHandle(name => {
+        const received: Observation[] = [];
+        const receiver = new BroadcastChannel(name);
+        receiver.onmessage = event => received.push(...event.data);
+        return received;
+      }, channel);
+      return async (scenario: string, timeout = 15_000) => {
+        // A restore can immediately navigate again. Wait for the document's report, not a navigation commit.
+        await tab.evaluate(() => history.back());
+        await expect.poll(() => reports.jsonValue(), {
+          timeout, message: `${scenario}: no visibility report from the restored task`,
+        }).not.toHaveLength(0);
+        const seen = await reports.jsonValue();
+        console.log("back-after-signout", JSON.stringify({ utc: new Date().toISOString(), scenario, seen }));
+        return seen;
+      };
     };
     const signOut = async (tab: Page) => {
       await tab.getByRole("button", { name: "Open account menu" }).click();
       await tab.getByRole("button", { name: "Sign out" }).or(tab.getByRole("menuitem", { name: "Sign out" })).first().click();
     };
-    const nothingShown = async (scenario: string) => {
-      await expect.poll(() => seen.length, { timeout: 15_000 }).toBeGreaterThan(0);
-      await page.waitForTimeout(3_000); // The page reports the text in the frame it shows it.
-      result(scenario);
-      expect.soft(seen, `${scenario}: nothing of the kept page is shown`).toEqual(["returned hidden"]);
+    const nothingShown = async (back: Awaited<ReturnType<typeof openTask>>, scenario: string) => {
+      for (const result of await back(scenario)) {
+        expect(result, `${scenario}: nothing of the kept page is shown`).toEqual({ stayedHidden: true, textAfterMs: null });
+      }
     };
     const leave = async (tab: Page) => {
-      await openTask(tab);
+      const back = await openTask(tab);
       await tab.goto(otherPage); // A page of another company: the first one stays in the browser's memory.
       await expect(tab.getByRole("button", { name: "Open account menu" })).toBeVisible({ timeout: 45_000 });
-      seen.length = 0;
+      return back;
     };
-    const result = (scenario: string) => console.log("back-after-signout", JSON.stringify({ utc: new Date().toISOString(), scenario, seen }));
 
     // Signed in, and the server gives no answer at all: the page is there at once.
-    await leave(page);
+    const signedIn = await leave(page);
     await context.route(`${origin}/api/**`, () => {});
-    await page.goBack({ waitUntil: "commit" });
-    await expect.poll(() => seen.some(line => line.startsWith("text after")), { timeout: 10_000 }).toBe(true);
-    result("signed in, no answer from the server");
-    expect(seen[0], "the browser kept the page").toMatch(/^returned/);
-    expect(Number(/text after (\d+) ms/.exec(seen.find(line => line.startsWith("text after"))!)![1])).toBeLessThan(1_000);
+    const [{ textAfterMs }] = await signedIn("signed in, no answer from the server", 10_000);
+    expect(textAfterMs, "the signed-in task appeared in a frame").not.toBeNull();
+    expect(textAfterMs).toBeLessThan(1_000);
     await context.unroute(`${origin}/api/**`);
     const owner = await page.evaluate(() => localStorage.getItem("paperclip:browser-data-owner"));
 
     // Signed out on the other page: Back shows nothing of the task, only the sign-in.
-    await leave(page);
+    const signedOut = await leave(page);
     await signOut(page);
     await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
-    await page.goBack({ waitUntil: "commit" });
-    await nothingShown("signed out on another page");
+    await nothingShown(signedOut, "signed out on another page");
     await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
     await expect(page.getByLabel("Password")).toBeVisible({ timeout: 30_000 });
 
@@ -135,26 +276,28 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       await route.fulfill({ response, json: { ...await response.json(), cloud: { managed: true, stackSlug: "example", managedBy: "paperclip-cloud", cloudBaseUrl: origin } } });
     });
     await context.route(`${origin}/cloud/logout`, route => route.fulfill({ contentType: "text/html", body: "<h1>Signed out</h1>" }));
-    await openTask(page);
-    seen.length = 0;
+    await context.route(`${origin}/v1/stacks/example/entry-redirect?**`, route =>
+      route.fulfill({ contentType: "text/html", body: "<h1>Cloud sign-in</h1>" }));
+    const managed = await openTask(page);
     await signOut(page);
     await expect(page.getByRole("heading", { name: "Signed out" })).toBeVisible({ timeout: 30_000 });
     await context.clearCookies();
-    await page.goBack({ waitUntil: "commit" });
-    await nothingShown("signed out on the page itself, then left");
+    await nothingShown(managed, "signed out on the page itself, then left");
+    // The report precedes the reload's sign-in redirect. Let it finish before reusing this tab.
+    await expect(page.getByRole("heading", { name: "Cloud sign-in" })).toBeVisible();
     await context.unroute(`${origin}/api/health*`);
 
-    // Another person has signed in on a second tab while this one still showed the task.
+    // Keep the original task before changing accounts, so the live app cannot navigate it away.
     await post(page.request, "auth/sign-in/email", person);
-    await openTask(page);
+    const switched = await openTask(page);
+    await page.goto(`${origin}/favicon.svg`);
     await context.clearCookies();
     const otherTab = await context.newPage();
-    await post(otherTab.request, "auth/sign-up/email", { name: "Another person", ...other });
+    const { user } = await post(otherTab.request, "auth/sign-up/email", { name: "Another person", ...other });
+    expect(user.id).not.toBe(owner);
     await otherTab.goto(`${origin}/`);
-    await expect.poll(() => otherTab.evaluate(() => localStorage.getItem("paperclip:browser-data-owner")), { timeout: 30_000 }).not.toBe(owner);
-    await page.goto(`${origin}/favicon.svg`);
-    seen.length = 0;
-    await page.goBack({ waitUntil: "commit" });
-    await nothingShown("another person signed in on a second tab");
+    await expect.poll(() => otherTab.evaluate(() => localStorage.getItem("paperclip:browser-data-owner")), { timeout: 30_000 }).toBe(user.id);
+    await page.bringToFront();
+    await nothingShown(switched, "another person signed in on a second tab");
   } finally { await stop(); }
 });
