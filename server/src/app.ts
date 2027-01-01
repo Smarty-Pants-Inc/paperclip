@@ -613,6 +613,7 @@ export async function createApp(
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
   const canReconcileControllerWork = mayOwnRuns ? () => !isWarmStandby() : () => false;
   const canRunControllerWork = mayOwnRuns ? () => !isWarmStandby() && !isIdleTaskDrainActive() : () => false;
+  let runtimePluginLoader: Pick<PluginLoader, "loadSingle" | "pluginKeysNotRunning"> | null = null;
   const health = healthRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
@@ -620,6 +621,7 @@ export async function createApp(
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby: isHttpWarmStandby,
+    pluginKeysNotRunning: async () => await runtimePluginLoader?.pluginKeysNotRunning() ?? [],
   });
   const captureRawBody = (
     req: express.Request,
@@ -875,7 +877,6 @@ export async function createApp(
     managedAutoInstallKeys !== null
       ? bundledPluginInstalls.map((install) => install.pluginKey)
       : [];
-  let runtimePluginLoader: Pick<PluginLoader, "loadSingle"> | null = null;
   // A sibling process can install a managed bundled plugin while this process
   // skips the mid-install row, then finish the row after this process's
   // loadAll() pass. The capabilities route may recover only those managed

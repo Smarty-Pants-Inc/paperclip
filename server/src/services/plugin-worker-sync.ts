@@ -15,7 +15,7 @@ import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 
 const PLUGIN_WORKER_PRE_LEASE_WAIT_MS = 2_000;
 const MAX_PENDING_PLUGIN_HINTS = 128;
-const runtimes = new WeakMap<PluginWorkerManager, Pick<PluginLoader, "isRuntimeCurrent" | "reconcileRuntime">>();
+const runtimes = new WeakMap<PluginWorkerManager, Pick<PluginLoader, "isRuntimeCurrent" | "isRuntimeStartLate" | "reconcileRuntime">>();
 
 export function startPluginWorkerSync(db: Db, manager: PluginWorkerManager, loader: PluginLoader): () => void {
   if (!crossProcessWorkEnabled()) return () => {};
@@ -92,7 +92,7 @@ export function startPluginWorkerSync(db: Db, manager: PluginWorkerManager, load
 }
 
 /** Fork: a run that this server takes up from another one keeps its claim and can't go back to the queue, so it waits here
- * while the add-on starts: as an ordinary start does, for two starts at most. A worker that is up is never asked to start
+ * for at most two starts of the add-on. A worker that is up is never asked to start
  * anew: a turn may be at work through it. */
 export async function awaitEnvironmentPluginWorker(...[db, environment, manager, signal]: Parameters<typeof prepareEnvironmentPluginWorker>) {
   for (let start = 0; start < 2; start++) {
@@ -111,7 +111,7 @@ export async function prepareEnvironmentPluginWorker(
   manager: PluginWorkerManager | undefined,
   signal: AbortSignal,
   onlyWhenDown = false,
-): Promise<{ pending: Promise<boolean> } | null> {
+): Promise<{ pending: Promise<boolean>; stillTrying: () => boolean } | null> {
   const runtime = manager && runtimes.get(manager);
   if (!runtime || (environment?.driver !== "sandbox" && environment?.driver !== "plugin")) return null;
   const config = parseEnvironmentDriverConfig(environment);
@@ -148,7 +148,7 @@ export async function prepareEnvironmentPluginWorker(
     }
     signal.throwIfAborted();
     const latest = await readPlugin();
-    if (latest?.status === "ready") return { pending };
+    if (latest?.status === "ready") return { pending, stillTrying: () => runtime.isRuntimeStartLate(plugin.id) };
     if (latest && latest.status !== "disabled" && latest.status !== "uninstalled") return null;
   } else if (plugin && plugin.status !== "disabled" && plugin.status !== "uninstalled") {
     return null;

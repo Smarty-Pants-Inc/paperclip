@@ -2648,7 +2648,7 @@ export function heartbeatService(
             "keep_running" | "stop_and_reuse" | "destroy_after_turn";
         }
       | undefined;
-    let pluginWorkerWait: { pending: Promise<boolean> } | null = null;
+    let pluginWorkerWait: Awaited<ReturnType<typeof prepareEnvironmentPluginWorker>> = null;
     let managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     let cloudTrialRuntimeCleanup: (() => Promise<void>) | undefined;
     let earlyWarmFingerprintPrefetch: WarmTurnEarlyFingerprintPrefetch | null = null;
@@ -3854,7 +3854,8 @@ export function heartbeatService(
           pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
             pluginWorkerManager, executionControl.controller.signal);
           // Only release once; a repeat start failure takes the ordinary bounded retry.
-          if (pluginWorkerWait && releasedAfterLocalFailure) pluginWorkerWait = null;
+          // Fork: a worker that was only late gets the loader's series of tries first; no run fails meanwhile.
+          if (pluginWorkerWait && releasedAfterLocalFailure && !pluginWorkerWait.stillTrying()) pluginWorkerWait = null;
           if (pluginWorkerWait) return;
         } else if (crossProcessWorkEnabled() && runOptions.nativeRestartRecovery) {
           await awaitEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig, pluginWorkerManager, executionControl.controller.signal);

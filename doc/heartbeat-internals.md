@@ -559,7 +559,19 @@ worker reconciles. If reconciliation fails, a short local backoff applies before
 redispatch. A peer with a ready worker can claim the run in the meantime. Each
 process releases a run at most once after its own worker failed to start; when
 it claims that run again it continues, so the run fails as it does without
-cross-process work and the person can retry it.
+cross-process work and the person can retry it. A worker that only missed its
+initialize deadline is the exception: the process releases the run again until
+that worker was late five times in a row. Any other startup error ends this
+sequence, cancels the scheduled timeout retry and restores the usual failure
+handling for the run.
+
+A process also starts such a late worker again by itself, with no run and no
+restart: after 5, 15, 45 and 120 seconds, and then every 120 seconds for as long
+as the plugin is enabled. The plugin row stays `ready`, because peers may run the
+plugin. Until the worker runs, `/api/health` of that process carries the warning
+`plugin_not_running`. Its `status` stays `ok`, because the server itself answers;
+signed-in callers also get the plugin keys.
+
 The plugin receives `agent.run.started` after the worker preflight, not on a
 provisional claim that can be released while the worker starts. A run that ends
 before the preflight, such as a `/new` reset, publishes its start event just
