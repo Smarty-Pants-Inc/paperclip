@@ -1195,7 +1195,9 @@ export function TaskChatComposer({
   // previous send and the last upload may finish in either order.
   useEffect(() => {
     if (!heldSend || heldSendRef.current !== heldSend) return;
-    if (disabled || pause || queuedEdit || uncertainSubmission || creation?.submitDisabled ||
+    // The first upload creates the chat. Its initial pause check makes the
+    // composer inert, but is not itself a refusal to send.
+    if ((disabled && !resendHeld) || pause || queuedEdit || uncertainSubmission || creation?.submitDisabled ||
         heldSend.draftKey !== draftKey || heldSend.owner !== draftOwner ||
         heldSend.creationKey !== uploads?.key || heldSend.context !== creation?.draftContext ||
         heldSend.assignee !== assigneeValue || heldSend.body !== bodyRef.current ||
@@ -1214,7 +1216,7 @@ export function TaskChatComposer({
       setHeldSend(failed);
       return;
     }
-    if (submittingRef.current || uploadPending || (uploads && !uploads.ready)) return;
+    if (resendHeld || submittingRef.current || uploadPending || (uploads && !uploads.ready)) return;
     cancelHeldSend();
     void submit(heldSend.mode, heldSend.reopenTask);
   });
