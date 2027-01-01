@@ -215,7 +215,9 @@ createInterface({ input: process.stdin }).on("line", line => {
       renameSync(shared + "/hold-next-resume", shared + "/held");
       return;
     }
-    if (params.threadId !== thread) {
+    const refused = existsSync(shared + "/refuse-next-resume");
+    if (refused) renameSync(shared + "/refuse-next-resume", shared + "/resume-refused");
+    if (refused || params.threadId !== thread) {
       const message = "pi_startup_refused: Pi requires a settled, complete owned session identity";
       process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure: { schema: "paperclip.provider-failure.v1",
         provider: "pi_rpc", phase: "startup", category: "unknown", retryability: "unknown", message } } } }) + "\\n");
@@ -598,6 +600,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     handsBack?: boolean;
     /** Commands run as an ordinary user: a file that its owner closed can't be read. */
     ordinaryUser?: boolean;
+    /** Commands run without the right to listen on a port that is closed to ordinary users. */
+    noClosedPorts?: boolean;
     /** A stop is over when this is. */
     stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -667,9 +671,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (late) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
       return { ...JSON.parse(text) as { exitCode: number | null; signal: string | null; stdout: string; stderr: string }, timedOut: false };
     }
+    const without = [...(provider.ordinaryUser ? ["-dac_override", "-dac_read_search"] : []), ...(provider.noClosedPorts ? ["-net_bind_service"] : [])];
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? HOME}`, "--",
-      ...(provider.ordinaryUser ? ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      ...(without.length ? ["setpriv", `--bounding-set=${without}`, "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
@@ -943,6 +948,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** What the model was told when its report was handed back. */
     refusals: async () => (await model()).filter(e => e.event === "refused"),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The provider refuses to go on with the saved conversation, once. */
+    refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
     crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },
