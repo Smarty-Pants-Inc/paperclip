@@ -19,7 +19,7 @@ import {
 } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
-import { AiConnectionCredentialStep, AiProviderSetup, ConnectionSetupFlow, SetupLoading } from "./DeferredConnectionSetup";
+import { AiConnectionCredentialStep, AiProviderSetup, ConnectionSetupFlow, SetupLoading, startLoadingConnectionSetup } from "./DeferredConnectionSetup";
 import { SETUP_DIALOG_LAYOUT, SetupDialogFrame } from "./SetupDialogFrame";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -625,7 +625,7 @@ export function ConnectionIntentInteractionBody({
             </Button>}
             {isAi ? <Button type="button" disabled={completeMutation.isPending || adoptMutation.isPending || selectAiAccountMutation.isPending} onClick={() => open ? closeSetup() : setOpen(true)}>
               <Plug className="h-4 w-4" />{open ? "Close setup" : readyForAdoption ? "Continue setup" : needsOwnAiConnection ? `Connect ${aiProviderName}` : "Fix connection"}
-            </Button> : <Dialog open={open} onOpenChange={setOpen}>
+            </Button> : <Dialog open={open} onOpenChange={(next) => { if (next) startLoadingConnectionSetup(); setOpen(next); }}>
               <DialogTrigger asChild>
                 <Button type="button">
                   {authorizing ? (

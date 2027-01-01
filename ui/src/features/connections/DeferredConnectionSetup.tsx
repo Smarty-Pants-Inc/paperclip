@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentProps, type ComponentType } from "react";
+import { useEffect, useState, type ComponentProps, type ComponentType, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
 import { DeferredOverlay, type DeferredNoticeProps } from "@/components/DeferredOverlay";
 import type { AiConnectionCredentialStep as AiConnectionCredentialStepComponent } from "@/components/ai-connections/AiConnectionCredentialStep";
@@ -37,7 +37,11 @@ function SetupNotice({ title, onClose, failed = false }: DeferredNoticeProps) {
  * keeps a Suspense fallback on screen for 300 ms, also when the code is there
  * after 30.
  */
-function deferredSetup<Props extends { onCancel: () => void }>(load: () => Promise<ComponentType<Props> | undefined>) {
+function deferredSetup<Props extends { onCancel: () => void }>(
+  load: () => Promise<ComponentType<Props> | undefined>,
+  /** What of the part itself can be there before its code. */
+  intro?: (props: Props) => ReactNode,
+) {
   let loaded: ComponentType<Props> | null = null;
   function LoadedSetup(props: Props) {
     const [Setup, setSetup] = useState(() => loaded);
@@ -55,7 +59,7 @@ function deferredSetup<Props extends { onCancel: () => void }>(load: () => Promi
     }, [Setup]);
     // The overlay below reloads the page, or says that setup can't be loaded.
     if (failure) throw failure.error;
-    return Setup ? <Setup {...props} /> : <SetupLoading label={`Loading ${TITLE}…`} />;
+    return Setup ? <Setup {...props} /> : <>{intro?.(props)}<SetupLoading label={`Loading ${TITLE}…`} /></>;
   }
   return function DeferredSetup(props: Props) {
     return (
@@ -70,9 +74,15 @@ function deferredSetup<Props extends { onCancel: () => void }>(load: () => Promi
  * Connection setup brings the whole app catalog and many screens with it. What
  * can be on screen before a person opens setup imports it from here.
  */
-export const ConnectionSetupFlow = deferredSetup<ConnectionSetupFlowProps & { onCancel: () => void }>(() =>
-  import("./ConnectionSetupFlow").then((module) => module.ConnectionSetupFlow));
+const loadConnectionSetupFlow = () => import("./ConnectionSetupFlow").then((module) => module.ConnectionSetupFlow);
+export const ConnectionSetupFlow = deferredSetup<ConnectionSetupFlowProps & { onCancel: () => void }>(loadConnectionSetupFlow);
+/**
+ * Call it when a person opens setup, so that its code comes beside the setup
+ * options and not after them. A failure shows when setup itself asks for the code.
+ */
+export function startLoadingConnectionSetup() { void loadConnectionSetupFlow().catch(() => {}); }
 export const AiConnectionCredentialStep = deferredSetup<ComponentProps<typeof AiConnectionCredentialStepComponent>>(() =>
-  import("@/components/ai-connections/AiConnectionCredentialStep").then((module) => module.AiConnectionCredentialStep));
+  import("@/components/ai-connections/AiConnectionCredentialStep").then((module) => module.AiConnectionCredentialStep),
+  (props) => props.renderPageIntro?.(true));
 export const AiProviderSetup = deferredSetup<ComponentProps<typeof AiProviderSetupComponent>>(() =>
   import("@/components/ai-connections/AiProviderSetup").then((module) => module.AiProviderSetup));

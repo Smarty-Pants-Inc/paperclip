@@ -28,7 +28,8 @@ import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup"
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
-import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
+// Only an AI account needs this step, and it brings the whole agent form with it.
+import { AiConnectionCredentialStep } from "./DeferredConnectionSetup";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
 import { ManualOAuthCodePanel, type ManualOAuthCodeCompletionProps } from "./ManualOAuthCodePanel";

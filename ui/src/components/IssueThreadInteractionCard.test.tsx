@@ -397,8 +397,7 @@ describe("IssueThreadInteractionCard", () => {
       expect(setupDialog).toBeTruthy();
       expect(setupDialog?.textContent).not.toContain("Loading connection options");
       expect(routerMocks.readSearchParams).toHaveBeenCalled();
-      // The first open fetches the setup code; the limit only stops a hang.
-    }, { timeout: 30_000 });
+    });
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).toBeTruthy();
     expect(dialog?.textContent).toContain("Connect Notion");
