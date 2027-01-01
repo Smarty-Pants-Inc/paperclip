@@ -109,6 +109,22 @@ the definition is missing, or the responsible user has no active value.
 Optional refs may omit the env var. They must not inject blank credentials or
 fall back to another user's value.
 
+A person's own sign-in to a connection is also stored as a user-specific secret.
+Only that connection uses it. Its definition key tells what it is:
+
+- `tool_oauth.<connection>.…`: an OAuth sign-in
+- `tool_app.<credential>.…`: an app key that the person pasted
+- `ai_<account>`: an AI account
+- `arcade_discovery.<connection>`: an Arcade account-sync key
+- `slack_manager.<authorization>.…`: a Slack workspace authorization
+
+The part in angle brackets is the id that Paperclip gives. A secret that a person
+names `slack_manager.notes`, for example, is their own and works like any other.
+
+A `user_secret_ref` to such a key is refused with 403 `secret_connection_oauth`
+in the settings of a project, routine, agent, hire, environment or task. A reference that
+was saved earlier gives no value: the run fails until someone removes the reference.
+
 ### Vault Placement
 
 User-scoped values can use the same provider families as company secrets:

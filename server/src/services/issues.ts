@@ -59,6 +59,7 @@ import {
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { assertNoConnectionSignInInTaskSettings } from "./connection-sign-in-keys.fork.js";
 import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
@@ -12612,6 +12613,7 @@ export function issueService(db: Db) {
         expectedParentId,
         ...issueData
       } = data;
+      assertNoConnectionSignInInTaskSettings(issueData.assigneeAdapterOverrides);
       // The parent the caller asked for. It still drives provenance, privacy and
       // workspace inheritance when the depth policy places the task elsewhere.
       const requestedParentId = issueData.parentId ?? null;
@@ -13820,6 +13822,7 @@ export function issueService(db: Db) {
       postCommitActions?: IssuePostCommitAction[],
       options: { bindRuntimeSharedWorkspace?: boolean } = {},
     ) => {
+      assertNoConnectionSignInInTaskSettings(data.assigneeAdapterOverrides);
       const omitLabelsAndWatchdog = baseIssueUpdateOptions.has(options);
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =

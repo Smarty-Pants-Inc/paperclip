@@ -110,6 +110,7 @@ import { logActivity } from "./activity-log.js";
 import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { requestHeldNativeConfigurationEndForTargets, type HeldNativeConfigurationTarget } from "./native-runtime/held-native-turn.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
+import { assertNoConnectionSignInRefs, connectionSignInRefusal, isConnectionSignInKey } from "./connection-sign-in-keys.fork.js";
 import { runtimeSecretBindingConfiguration } from "./runtime-secret-binding-configuration.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
 // `local_encrypted` secret can ever name a Codex account-home directory. A
@@ -162,6 +163,13 @@ function connectionCredentialRefsMatch(
 }
 
 type ResolutionConsumer = { consumerType: string; consumerId: string } | undefined;
+
+/** Whether the reader is what the sign-in was given to. A Slack workspace authorization is read by its own setup. */
+function isConnectionSignInConsumer(key: string, consumer: { consumerType: string; consumerId: string }): boolean {
+  const slackGrantId = /^slack_manager\.([^.]+)\./.exec(key)?.[1];
+  return isConnectionConsumer(consumer) ||
+    (slackGrantId !== undefined && consumer.consumerType === "system" && consumer.consumerId === `slack-manager:${slackGrantId}`);
+}
 
 function isConnectionConsumer(consumer: { consumerType: string; consumerId: string }): boolean {
   return consumer.consumerType === "tool_connection" ||
@@ -1040,12 +1048,9 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
   return "provider_error";
 }
 
-const RESERVED_INTERNAL_USER_SECRET_KEY_RE = /^(?:tool_app\.|tool_oauth\.|ai_[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}$)/i;
-
 export function assertBindableUserSecretKey(key: string) {
-  if (RESERVED_INTERNAL_USER_SECRET_KEY_RE.test(key.trim())) {
-    throw unprocessable(`Reserved internal user secret key cannot be bound: ${key}`);
-  }
+  // Fork: the whole key counts, with the id the server gives it, so a person's own `tool_oauth.notes` stays theirs.
+  if (isConnectionSignInKey(key.trim())) throw connectionSignInRefusal();
 }
 
 function assertSafeEnvName(key: string) {
@@ -2980,6 +2985,7 @@ function createSecretService(db: Db | DbTransaction) {
       if (!key.startsWith(AGENT_ACCESS_CONFIG_PATH_PREFIX) || rawValue === undefined) continue;
       assertSafeAccessAlias(key.slice(AGENT_ACCESS_CONFIG_PATH_PREFIX.length));
     }
+    assertNoConnectionSignInRefs(adapterConfig);
     if (Object.prototype.hasOwnProperty.call(adapterConfig, "env")) {
       normalized.env = await normalizeEnvConfig(companyId, adapterConfig.env, opts);
     }
@@ -3012,6 +3018,7 @@ function createSecretService(db: Db | DbTransaction) {
       if (!key.startsWith(AGENT_ACCESS_CONFIG_PATH_PREFIX) || rawValue === undefined) continue;
       assertSafeAccessAlias(key.slice(AGENT_ACCESS_CONFIG_PATH_PREFIX.length));
     }
+    assertNoConnectionSignInRefs(adapterConfig);
     if (Object.prototype.hasOwnProperty.call(adapterConfig, "env")) {
       const record = asRecord(adapterConfig.env);
       if (!record) throw unprocessable("env must be an object");
@@ -3020,6 +3027,7 @@ function createSecretService(db: Db | DbTransaction) {
         const parsed = envBindingSchema.safeParse(rawBinding);
         if (!parsed.success) throw unprocessable(`Invalid environment binding for key: ${key}`);
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
+        if (binding.type === "user_secret_ref" && isConnectionSignInKey(binding.key)) throw connectionSignInRefusal();
         if (binding.type !== "plain") continue;
         if (opts?.strictMode && isSensitiveEnvKey(key) && binding.value.trim().length > 0) {
           throw unprocessable(`Strict secret mode requires secret references for sensitive key: ${key}`);
@@ -5102,6 +5110,8 @@ function createSecretService(db: Db | DbTransaction) {
         responsibleUserId,
       });
     }
+    // Also a reference that was saved before saving one was refused.
+    if (isConnectionSignInKey(definition.key) && !(context && isConnectionSignInConsumer(definition.key, context))) throw connectionSignInRefusal();
     const resolution = await resolveSecretValueInternal(
       companyId,
       secret.id,
@@ -6152,6 +6162,7 @@ function createSecretService(db: Db | DbTransaction) {
         label: string | null;
       }> = [];
       for (const ref of refs) {
+        if (target.targetType !== "tool_connection" && isConnectionSignInKey(ref.definitionKey)) throw connectionSignInRefusal();
         const definition = await resolveUserSecretDefinition(
           companyId,
           { definitionKey: ref.definitionKey },
