@@ -10,7 +10,6 @@
   "packages/adapter-utils": [
     "src/execution-phase.test.ts",
     "src/paperclip-runner-lifecycle-default.test.ts",
-    "src/running-processes-registry.test.ts",
     "src/workspace-snapshot-thread-imports.test.ts"
   ],
   "packages/adapters/claude-local": [
@@ -24,7 +23,6 @@
   ],
   "packages/paperclip-runner": [
     "src/catalog/operation-groups-doc.test.ts",
-    "src/contracts/provider-tool-schema-shape.test.ts",
     "src/contracts/semantic-input-bounds.test.ts",
     "src/drivers/opencode/provider-traffic.test.ts",
     "src/live/adopted-runner-poll-interval.test.ts",
@@ -51,8 +49,6 @@
     "src/__tests__/agent-skill-contract.test.ts",
     "src/__tests__/app-vite-dev-routing.test.ts",
     "src/__tests__/attention-source-lanes-overlap.test.ts",
-    "src/__tests__/body-limits.test.ts",
-    "src/__tests__/build-commit.test.ts",
     "src/__tests__/build-version.test.ts",
     "src/__tests__/crash-point-call-sites.test.ts",
     "src/__tests__/db-errors.test.ts",
@@ -75,7 +71,6 @@
     "src/__tests__/storage-request-stats.test.ts",
     "src/__tests__/task-search-query.test.ts",
     "src/event-loop-stall-monitor.test.ts",
-    "src/modules/active-run-watchdog/domain/policy.fork.test.ts",
     "src/services/adapter-models-env.test.ts",
     "src/services/agent-lifecycle-driver.test.ts",
     "src/services/connectors/slack-endpoint-preparation.test.ts",
@@ -85,7 +80,6 @@
     "src/services/native-runtime/opencode-startup-spans.test.ts",
     "src/services/native-runtime/plugin-runner-probe-runner-mismatch.test.ts",
     "src/services/native-runtime/remote-runner-poll-interval.test.ts",
-    "src/services/routines-formatter-cache.test.ts",
     "src/services/user-display-name.test.ts"
   ],
   "tests/runner-e2e": [
