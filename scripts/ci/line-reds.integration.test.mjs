@@ -54,11 +54,12 @@ if (args.includes('POST')) {
   console.log(JSON.stringify({ html_url: 'https://example.test/' + path }));
 } else {
   const answer = JSON.parse(fs.readFileSync(${JSON.stringify(join(bin, 'answers.json'))}))[path.replace(/[?&]per_page=.*/, '')];
-  if (answer === undefined) { console.error('not found: ' + path); process.exit(1); }
+  if (answer === undefined) { console.error('gh: Not Found (HTTP 404) ' + path); process.exit(1); }
   process.stdout.write(typeof answer === 'string' ? answer : JSON.stringify(answer));
 }
 `, { mode: 0o755 });
-  return { bin, posted: () => { try { return readFileSync(join(bin, 'posted'), 'utf8').trim().split('\n').map((row) => JSON.parse(row)); } catch { return []; } } };
+  const answer = (path, value) => writeFileSync(join(bin, 'answers.json'), JSON.stringify(Object.assign(answers, { [path]: value })));
+  return { bin, answer, posted: () => { try { return readFileSync(join(bin, 'posted'), 'utf8').trim().split('\n').map((row) => JSON.parse(row)); } catch { return []; } } };
 }
 
 const runs = 'actions/workflows/fix-line-ci.yml/runs?branch=future-line&event=push&status=completed';
@@ -123,6 +124,23 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
   const report = told.read('report.json');
   assert.deepEqual(report.chance.map(({ file, runs: seen, count }) => [file, seen, count]), [['pkg/src/chance.test.ts', [2], 1]]);
   assert.match(told.stdout, /Last full run that finished: \[2\]/);
+
+  // Another full run has told two of the three already. A stranger's comment of the same form counts for nothing.
+  const said = (login, body) => ({ user: { login }, body, html_url: 'https://example.test/before' });
+  hub.answer('issues/11/comments', [said('stranger', posted['issues/11/comments'])]);
+  hub.answer('issues/12/comments', [said('github-actions[bot]', posted['issues/12/comments'].replace(/:2 -->/, ':7 -->').replace(/- pkg\/src\/late[\s\S]*?(?=\n\n)/, ''))]);
+  assert.equal(step(root, hub, 'tell', '--watch', '9').status, 0);
+  const more = hub.posted().slice(2);
+  assert.deepEqual(more.map(({ path }) => path).sort(), ['issues/11/comments', 'issues/12/comments']);
+  const second = more.find(({ path }) => path.includes('/12/')).body;
+  assert.match(second, /late\.test\.ts > works/);
+  assert.doesNotMatch(second, /broken\.test/);
+  hub.answer('issues/11/comments', [said('github-actions[bot]', posted['issues/11/comments'].replace(/:2 -->/, ':7 -->'))]);
+  hub.answer('issues/12/comments', [said('github-actions[bot]', posted['issues/12/comments'].replace(/:2 -->/, ':7 -->'))]);
+  const third = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(hub.posted().length, 4, 'nothing is said twice');
+  assert.match(third.stdout, /told there before/);
   assert.doesNotMatch(told.stdout, /::error/);
 });
 

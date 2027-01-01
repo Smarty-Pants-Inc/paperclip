@@ -54,10 +54,20 @@ const git = (...args) => execFileSync('git', ['-C', values.root, ...args], { enc
 const short = (sha) => sha.slice(0, 10);
 const runLink = (id) => `https://github.com/${values.repo}/actions/runs/${id}`;
 
+/** GitHub sometimes doesn't answer, and a red that is lost here is old news for the next run. What isn't there stays so. */
+async function ask(path, options) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await ghApi(path, options); } catch (error) {
+      if (attempt >= 4 || /HTTP 4(?!29|03)\d\d/.test(error.message)) throw error;
+      await new Promise((done) => setTimeout(done, attempt * 5_000));
+    }
+  }
+}
+
 async function pages(path, field) {
   const rows = [];
   for (let page = 1; ; page += 1) {
-    const found = (await ghApi(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`))[field];
+    const found = (await ask(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`))[field];
     rows.push(...found);
     if (found.length < 100) return rows;
   }
@@ -106,7 +116,7 @@ async function readRun(id, known, dirs) {
   await eachOf(jobs.filter((job) => job.conclusion !== 'skipped'), async (job) => {
     if (!['success', 'failure'].includes(job.conclusion)) run.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`);
     let log;
-    try { log = await ghApi(`${api}/actions/jobs/${job.id}/logs`, { json: false }); } catch (error) { run.unread.push(`${job.name}: no log (${error.message.slice(0, 120)})`); return; }
+    try { log = await ask(`${api}/actions/jobs/${job.id}/logs`, { json: false }); } catch (error) { run.unread.push(`${job.name}: no log (${error.message.slice(0, 120)})`); return; }
     for (const file of filesRun(log, dirs)) run.ran.add(file);
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
     for (const failure of readFailures(log, dirs)) {
@@ -131,7 +141,7 @@ const landings = (from, to) => git('log', '--first-parent', '--reverse', '--form
 
 /** The last full run that finished before `limit`. A run that a newer landing cut off is none. */
 async function finishedRuns() {
-  const { workflow_runs: runs } = await ghApi(`${api}/actions/workflows/${WORKFLOW}/runs?branch=${values.line}&event=push&status=completed&per_page=100`);
+  const { workflow_runs: runs } = await ask(`${api}/actions/workflows/${WORKFLOW}/runs?branch=${values.line}&event=push&status=completed&per_page=100`);
   return runs.filter((run) => ['success', 'failure'].includes(run.conclusion))
     .map(({ id, head_sha: sha, created_at: started, updated_at: ended }) => ({ id, sha, started, ended })).sort((one, two) => (one.started < two.started ? 1 : -1));
 }
@@ -165,13 +175,13 @@ function output(state, name, list) {
 async function compare() {
   const finished = await finishedRuns();
   const state = { age: ageOf(finished[0]), reds: [], again: [], alone: [] };
-  const run = values['age-only'] ? null : await ghApi(`${api}/actions/runs/${values.run}`);
+  const run = values['age-only'] ? null : await ask(`${api}/actions/runs/${values.run}`);
   if (!run || !['success', 'failure'].includes(run.conclusion)) {
     output(state, 'again', []);
     console.log(`${run ? `Run ${values.run} was ${run.conclusion ?? 'not finished'}: nothing to compare. ` : ''}${state.age.text}`);
     return;
   }
-  const before = values.before ? await ghApi(`${api}/actions/runs/${values.before}`).then(({ id, head_sha: sha }) => ({ id, sha })) : finished.find((old) => old.id !== run.id && old.started < run.created_at);
+  const before = values.before ? await ask(`${api}/actions/runs/${values.before}`).then(({ id, head_sha: sha }) => ({ id, sha })) : finished.find((old) => old.id !== run.id && old.started < run.created_at);
   if (!before) throw new Error('No earlier full run to compare with');
   const known = JSON.parse(readFileSync(values.known, 'utf8'));
   const dirs = packageDirs();
@@ -247,7 +257,7 @@ async function results(state, kind) {
   await eachOf(jobs, async ({ id, sha }) => {
     if (!found.has(sha)) found.set(sha, []);
     // A machine that was lost leaves no log. Its cases stay without a result, and the report says so.
-    const log = await ghApi(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
+    const log = await ask(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
     found.get(sha).push(...readAlone(log, dirs));
   });
   return found;
@@ -295,7 +305,7 @@ function findLanding(red, commits, seen, landed) {
 }
 
 async function pullOf(landing) {
-  const pulls = await ghApi(`${api}/commits/${landing.sha}/pulls`);
+  const pulls = await ask(`${api}/commits/${landing.sha}/pulls`);
   return (pulls.find((pull) => pull.merge_commit_sha === landing.sha) ?? pulls.find((pull) => pull.merged_at))?.number
     ?? Number(/^Merge pull request #(\d+) |\(#(\d+)\)$/.exec(landing.subject)?.slice(1).find(Boolean)) ?? null;
 }
@@ -306,19 +316,21 @@ const shownCase = (red) => `${red.name}\n  - ${quote(red.error)}${red.at ? ` at 
 function comment(state, landing, reds) {
   return [`<!-- line-reds:${state.run.id} -->`,
     `**${reds.length === 1 ? 'A test is' : `${reds.length} tests are`} red on \`${values.line}\` since this change landed.** Please mend ${reds.length === 1 ? 'it' : 'them'} in a new pull request, or take the change out.`, '',
-    ...reds.map((red) => `- ${shownCase(red)}\n  - ${red.row.join(', ')}`), '',
+    // GitHub takes 65,536 characters, and a landing can break hundreds of cases.
+    reds.map((red, index) => (index < 20 ? `- ${shownCase(red)}\n  - ${red.row.join(', ')}` : `- ${red.name}`)).join('\n').slice(0, 60_000), '',
     `Found in the [full run](${runLink(state.run.id)}) on ${short(state.run.sha)}, red each time it ran again on the same commit. The [full run before](${runLink(state.before.id)}) was on ${short(state.before.sha)}${reds.some((red) => red.wasRed) ? '; where a case was red there already, it had another error' : ''}. The rows say how each case ended when its file ran alone, from the older commit to this one.`].join('\n');
 }
 
 /** Chance reds of earlier reports, so that the count goes on from run to run. */
 async function chanceSoFar() {
   if (!values.watch) return [];
-  const { artifacts } = await ghApi(`${api}/actions/artifacts?name=${ARTIFACT}&per_page=50`);
+  const { artifacts } = await ask(`${api}/actions/artifacts?name=${ARTIFACT}&per_page=50`);
   const rows = [];
   const dir = mkdtempSync(join(tmpdir(), 'line-reds-'));
   await eachOf(artifacts.filter((artifact) => !artifact.expired), async ({ workflow_run: run }) => {
     const into = join(dir, String(run.id));
-    await exec('gh', ['run', 'download', String(run.id), '-R', values.repo, '-n', ARTIFACT, '-D', into]);
+    // Only the count is missing then, and nobody waits for it.
+    await exec('gh', ['run', 'download', String(run.id), '-R', values.repo, '-n', ARTIFACT, '-D', into]).catch((error) => console.log(`No report of run ${run.id}: ${error.message.slice(0, 200)}`));
     const file = join(into, 'report.json');
     if (existsSync(file)) rows.push(...(JSON.parse(readFileSync(file, 'utf8')).chance ?? []));
   });
@@ -354,22 +366,27 @@ async function tell() {
     });
     for (const { landing, reds } of owners.values()) {
       const pull = await pullOf(landing);
-      const body = comment(state, landing, reds);
-      const entry = { pull, landing, reds, body };
       if (!pull) { reds.forEach((red) => open(red, `since ${short(landing.sha)}, which has no pull request`)); continue; }
+      const entry = { pull, landing, reds, body: comment(state, landing, reds) };
       report.told.push(entry);
       if (values['dry-run']) continue;
-      const old = [];
-      for (let page = 1, found; page === 1 || found.length === 100; page += 1) old.push(...(found = await ghApi(`${api}/issues/${pull}/comments?per_page=100&page=${page}`)));
-      const mark = `<!-- line-reds:${state.run.id} -->`;
-      entry.link = old.find((text) => text.body?.startsWith(mark))?.html_url
-        ?? JSON.parse((await exec('gh', ['api', '-X', 'POST', `${api}/issues/${pull}/comments`, '-f', `body=${body}`])).stdout).html_url;
+      const ours = [];
+      for (let page = 1, found; page === 1 || found.length === 100; page += 1) {
+        found = await ask(`${api}/issues/${pull}/comments?per_page=100&page=${page}`);
+        ours.push(...found.filter((text) => text.user?.login === 'github-actions[bot]' && text.body?.startsWith('<!-- line-reds:')));
+      }
+      // Each landing has a full run of its own, so several runs find the same fault. Its author hears of a case once.
+      const fresh = reds.filter((red) => !ours.some((text) => text.body.includes(`\n- ${red.name}\n`)));
+      const before = ours.find((text) => text.body.startsWith(`<!-- line-reds:${state.run.id} -->`)) ?? (fresh.length ? null : ours.at(-1));
+      entry.toldBefore = Boolean(before);
+      if (!before) entry.body = comment(state, landing, fresh);
+      entry.link = before?.html_url ?? JSON.parse((await exec('gh', ['api', '-X', 'POST', `${api}/issues/${pull}/comments`, '-f', `body=${entry.body}`])).stdout).html_url;
     }
   }
   const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows, ''] : []);
   const text = [`## Reds on \`${values.line}\``, '', `${state.age.stale ? '**Too old.** ' : ''}${state.age.text}`, '',
     ...(state.run ? [`[Run ${state.run.id}](${runLink(state.run.id)}) on ${short(state.run.sha)}: ${state.run.reds} red cases, ${state.run.files} test files seen. Before it, [run ${state.before.id}](${runLink(state.before.id)}) on ${short(state.before.sha)}: ${state.before.reds} red cases, ${state.before.files} files. ${state.reds.length} reds are new, ${state.gone} are gone, ${state.landings.length} landings lie between.`, ''] : []),
-    ...list('Since a landing', report.told.flatMap(({ pull, landing, link, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? ', told there' : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
+    ...list('Since a landing', report.told.flatMap(({ pull, landing, link, toldBefore, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? `, told there${toldBefore ? ' before' : ''}` : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
     ...list('New, and no landing found', report.open.map((red) => `- ${shownCase(red)}\n  - ${red.why}${red.row ? `: ${red.row.join(', ')}` : ''}${red.ranBefore ? '' : '; the file didn\'t run in the older run'}`)),
     ...list('Red by chance: green at least once when run again', report.chance.map((red) => `- ${shownCase(red)}${red.row ? `\n  - ${red.row.join(', ')}` : ''}\n  - red by chance in ${red.count} full run${red.count === 1 ? '' : 's'}: ${red.runs.join(', ')}`)),
     ...list('The same failure as before, with other values under it', report.varies.map((red) => `- ${red.name}\n  - ${red.why}`)),
@@ -377,11 +394,11 @@ async function tell() {
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   if (values.report) writeFileSync(values.report, JSON.stringify(report, null, 1));
-  // Red while somebody still has to look: nobody was told of these, or no full run gets to its end.
+  // Red while somebody still has to look: nobody was told of these, a part of the run can't be read, or no full run gets to its end.
   // Two fixed lines, numbers only, for whoever reads this job's annotations: these reds belong to no pull request.
   if (report.open.length) console.log(`::error title=line-reds open::run=${state.run.id} new reds without a landing=${report.open.length}`);
   if (state.age.stale) console.log(`::error title=line-reds stale::last=${state.age.id ?? 'none'} hours=${state.age.hours ?? 'none'} landings since=${state.age.since ?? 'none'}`);
-  if (report.open.length || state.age.stale) process.exitCode = 1;
+  if (report.open.length || state.run?.unread.length || state.age.stale) process.exitCode = 1;
 }
 
 await { compare, narrow, tell }[positionals[0]]();
