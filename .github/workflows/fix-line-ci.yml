@@ -13,7 +13,7 @@ name: Fix-line CI
 # 120 minutes.
 on:
   push:
-    branches: [fix-line, future-line]
+    branches: [fix-line, future-line, channels, 'build-*']
   workflow_dispatch:
   # count-start.yml runs this suite on a pull request.
   workflow_call:
@@ -34,7 +34,8 @@ env:
 concurrency:
   group: fix-line-ci-${{ github.ref }}
   # future-line moves on every fix-line landing, so only its newest tip runs; fix-line never cancels.
-  cancel-in-progress: ${{ github.ref == 'refs/heads/future-line' }}
+  # channels does as future-line does. On a build's own branch (build-*) a run that has started goes to its end.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/future-line' || github.ref == 'refs/heads/channels' }}
 
 jobs:
   gate:

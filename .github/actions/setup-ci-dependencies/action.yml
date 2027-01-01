@@ -24,7 +24,8 @@ runs:
       if: >-
         github.repository == 'Smarty-Pants-Inc/paperclip' &&
         github.event_name == 'pull_request' &&
-        (github.base_ref == 'fix-line' || github.base_ref == 'future-line') &&
+        (github.base_ref == 'fix-line' || github.base_ref == 'future-line' ||
+        github.base_ref == 'channels' || startsWith(github.base_ref, 'build-')) &&
         env.PAPERCLIP_CI_PROFILE_JOB == 'Build'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
