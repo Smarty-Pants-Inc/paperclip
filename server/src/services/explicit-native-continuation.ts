@@ -8,6 +8,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { canSelectFreshWorkspace, freshReadinessSchema, retainedIssueWorkspaceForRetry, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAllowed } from "./task-retry.js";
+import { delegatedRetryStillHolds } from "./owner-agent-retry.js";
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
@@ -733,7 +734,10 @@ export async function admitExplicitNativeContinuation(input: {
         issueId,
         actorId,
         actorSource: taskRetry.actorSource,
+        pressedBy: taskRetry.pressedBy,
       }))
+      && (taskRetry.pressedBy?.kind !== "agent" || await delegatedRetryStillHolds(db, { companyId, issueId,
+        presser: taskRetry.pressedBy, sourceRunId: taskRetry.sourceRunId, receiptId: taskRetry.generationId }))
       && (await readStrandedAcceptedConfirmation(db, {
         companyId,
         issueId,
@@ -1181,7 +1185,10 @@ async function readTaskRetryRetryAuthority(db: Db, input: {
       intent.chatActionId || intent.queuedChatRequestId || intent.canonicalIntentId) return null;
   if (input.nativeRetirementTask && (explicit.queuedCommentRequestId ||
       !canActorRetryConversation(input.nativeRetirementTask, intent.actorId) ||
-      !await taskRetryMutationAllowed(db, { companyId, issueId, actorId: intent.actorId, actorSource: intent.actorSource }) ||
+      !await taskRetryMutationAllowed(db, { companyId, issueId, actorId: intent.actorId, actorSource: intent.actorSource,
+        pressedBy: intent.pressedBy }) ||
+      (intent.pressedBy?.kind === "agent" && !await delegatedRetryStillHolds(db, { companyId, issueId,
+        presser: intent.pressedBy, sourceRunId: intent.sourceRunId, receiptId: intent.generationId })) ||
       await hasPendingContinuationDecision(db, { companyId, issueId, actorId: intent.actorId,
         taskRetrySourceRunId: intent.sourceRunId }))) return null;
   // The admitted run's authority may be its action ledger, an earlier

@@ -2150,5 +2150,5 @@ export async function listFreshContinuations(db: Db, input: { companyId: string;
 function personOwnWake() {
   return isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
     requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
-    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` });
+    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}`, requestedByActorId: sql`${agentWakeupRequests.requestedByActorId}` });
 }

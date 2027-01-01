@@ -14,6 +14,7 @@ import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { isPersonPressedRetryReceipt } from "./task-retry-presser.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { answerCustody } from "./question-response-delivery.js";
 
@@ -174,8 +175,19 @@ export async function recordRetirementRetryStop(tx: Tx, task: Pick<typeof issues
       intent.sourceRunId !== explicit.previousRunId || intent.actorId !== wake.requestedByActorId || intent.generationId !== wake.id ||
       intent.initiatedBy || intent.boardMessageOrigin || intent.chatActionId || intent.queuedChatRequestId || intent.canonicalIntentId) return null;
   if (run.resultJson?.retirementRetryStop) return run;
+  // The record names who pressed the Retry this Stop ends (a person, an agent for a person, or unknown for a receipt
+  // from before the presser was recorded); it never calls the turn the stopper's own Retry.
+  // Read only from the receipt that this run's own initiating dispatch wake names.
+  const [own] = run.wakeupRequestId ? await tx.select({ key: agentWakeupRequests.idempotencyKey,
+    requestedByActorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId),
+      eq(agentWakeupRequests.runId, run.id))) : [];
+  // The dispatch that started this run names this receipt, for the same requester.
+  const ownDispatch = own?.key === `task-retry-dispatch:${wake.id}` && own.requestedByActorId === wake.requestedByActorId;
+  const pressedBy = !ownDispatch ? "unknown" : intent.automaticOrigin ? "automatic"
+    : intent.pressedBy && (isPersonPressedRetryReceipt(wake) || intent.pressedBy.kind === "agent") ? intent.pressedBy : "unknown";
   const [stopped] = await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-    || ${JSON.stringify({ retirementRetryStop: { requestedAt: stop.pressedAt, userId: stop.userId } })}::jsonb` })
+    || ${JSON.stringify({ retirementRetryStop: { requestedAt: stop.pressedAt, userId: stop.userId, pressedBy } })}::jsonb` })
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).returning();
   return stopped ?? null;
 }

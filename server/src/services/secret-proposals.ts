@@ -71,6 +71,15 @@ async function ancestorIds(db: Db, companyId: string, agentId: string, lockForUp
   return result;
 }
 
+/** The task that the proposal is about: its own, or else the one that its run worked on without holding it. */
+async function proposalIssueId(db: Db, proposal: Proposal): Promise<string | null> {
+  if (proposal.originIssueId || !proposal.originRunId) return proposal.originIssueId;
+  const [run] = await db.select({ native: heartbeatRuns.nativeIssueId, task: heartbeatRuns.issueId, context: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, proposal.companyId), eq(heartbeatRuns.id, proposal.originRunId)));
+  const named = run?.context?.issueId ?? run?.context?.taskId;
+  return run?.native ?? run?.task ?? (typeof named === "string" ? named : null);
+}
+
 function bindingTargetAllowed(proposerAgentId: string, targetAgentId: string, targetAncestorIds: string[]) {
   return proposerAgentId === targetAgentId || targetAncestorIds.includes(proposerAgentId);
 }
@@ -859,7 +868,7 @@ export function createSecretProposalsService(db: Db) {
         entityId: proposal.id,
         agentId: proposal.proposedByAgentId,
         runId: proposal.originRunId,
-        details: { ciphertextScrubbed: true, issueId: proposal.originIssueId, reason: input.reason ?? null },
+        details: { ciphertextScrubbed: true, issueId: await proposalIssueId(txDb, proposal), reason: input.reason ?? null },
       });
       for (const dependent of dependents) {
         await logActivity(txDb, {
@@ -873,7 +882,7 @@ export function createSecretProposalsService(db: Db) {
           runId: dependent.originRunId,
           details: {
             ciphertextScrubbed: true,
-            issueId: dependent.originIssueId,
+            issueId: await proposalIssueId(txDb, dependent),
             reason: dependent.resolutionReason,
             cascadeFromProposalId: proposal.id,
           },

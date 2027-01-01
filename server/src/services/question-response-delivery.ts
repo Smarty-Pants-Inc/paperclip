@@ -623,6 +623,24 @@ async function savedAnswer(tx: Pick<Store, "select">, scope: Scope, userId?: str
     interactionKind: "ask_user_questions", issueId: scope.issueId, executionWait: savedAnswerWait } };
 }
 
+/** This person's answers that a Stop gave back and that no run was granted: only their own next message or Retry sends them.
+ * For the agent that presses Retry for them: a number and what to do, never an answer's text. It never says "none": an
+ * answer that waits behind a recovery hold isn't counted here. A failed count is left out too, so that it never turns an
+ * accepted press into an error. */
+export async function answersWaitingFor(db: Pick<Store, "select">, scope: Scope, userId: string) {
+  try {
+    const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(delivery).where(and(scoped(scope), owed,
+      eq(delivery.status, "held"), isNull(delivery.authorizingReceiptId), eq(delivery.answeringUserId, userId), inCurrentConversationGeneration));
+    const count = row?.count ?? 0;
+    const [answers, them] = count === 1 ? ["One answer", "it"] : [`${count} answers`, "them"];
+    return count ? { answersWaiting: { count, message: `${answers} that this person gave on this task before a Stop did not go along with this ` +
+      `Retry. The person's own next message on the task, or their own Retry, sends ${them}.` } } : {};
+  } catch (err) {
+    logger.warn({ err, issueId: scope.issueId }, "answers that wait for their person could not be counted");
+    return {};
+  }
+}
+
 export const CONVERSATION_RESET_ANSWER_NOTICE = "Not sent: the conversation was restarted with /new.";
 
 /** A /new conversation session cuts off prior session history and held answers: retire every owed answer
@@ -2041,6 +2059,8 @@ export function questionResponseDeliveryService(
                         wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
+                  // An answer by a person's own primary agent: the wake names the agent, for that person.
+                  ...(interaction.resolvedForUserId ? { answeredForUserId: interaction.resolvedForUserId } : {}),
                   mutation: "interaction",
                 },
                 idempotencyKey: wakeIdempotencyKey,

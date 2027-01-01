@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   documentAnnotationComments,
@@ -113,6 +113,23 @@ function diffIssueSummaries(
   };
 }
 
+/** One mention for each other task that a text names, by its first match. */
+function mentionTargets(
+  matches: ReturnType<typeof extractIssueReferenceMatches>,
+  targetByIdentifier: Map<string, string>,
+  sourceIssueId: string,
+) {
+  const seenTargetIds = new Set<string>();
+  return matches.flatMap((match) => {
+    const targetIssueId = targetByIdentifier.get(match.identifier);
+    if (!targetIssueId || targetIssueId === sourceIssueId || seenTargetIds.has(targetIssueId)) {
+      return [];
+    }
+    seenTargetIds.add(targetIssueId);
+    return [{ targetIssueId, matchedText: match.matchedText }];
+  });
+}
+
 export function issueReferenceService(db: Db) {
   const plainNewComments = new Set<string>();
 
@@ -161,23 +178,14 @@ export function issueReferenceService(db: Db) {
 
     if (matches.length === 0) return;
 
-    const seenTargetIds = new Set<string>();
-    const values = matches.flatMap((match) => {
-      const targetIssueId = targetByIdentifier.get(match.identifier);
-      if (!targetIssueId || targetIssueId === input.sourceIssueId || seenTargetIds.has(targetIssueId)) {
-        return [];
-      }
-      seenTargetIds.add(targetIssueId);
-      return [{
-        companyId: input.companyId,
-        sourceIssueId: input.sourceIssueId,
-        targetIssueId,
-        sourceKind: input.sourceKind,
-        sourceRecordId: input.sourceRecordId,
-        documentKey: input.documentKey,
-        matchedText: match.matchedText,
-      }];
-    });
+    const values = mentionTargets(matches, targetByIdentifier, input.sourceIssueId).map((mention) => ({
+      ...mention,
+      companyId: input.companyId,
+      sourceIssueId: input.sourceIssueId,
+      sourceKind: input.sourceKind,
+      sourceRecordId: input.sourceRecordId,
+      documentKey: input.documentKey,
+    }));
 
     if (values.length > 0) {
       await dbOrTx.insert(issueReferenceMentions).values(values);
@@ -354,14 +362,57 @@ export function issueReferenceService(db: Db) {
     }
   }
 
+  /** The outbound rows that syncIssue will save for a title and text, read without saving them. */
+  async function readTextMentions(
+    issue: { id: string; companyId: string },
+    text: { title: string; description: string | null },
+    dbOrTx: any,
+  ) {
+    const sources = (["title", "description"] as const).map((sourceKind) => ({
+      sourceKind,
+      matches: extractIssueReferenceMatches(text[sourceKind] ?? ""),
+    }));
+    const identifiers = sources.flatMap(({ matches }) => matches.map((match) => match.identifier));
+    if (identifiers.length === 0) return [];
+    const targets: Array<Omit<Parameters<typeof toIssueSummary>[0], "relatedIssueIdentifier"> & { relatedIssueIdentifier: string }> =
+      await dbOrTx
+        .select({
+          relatedIssueId: issues.id,
+          relatedIssueIdentifier: issues.identifier,
+          relatedIssueTitle: issues.title,
+          relatedIssueStatus: issues.status,
+          relatedIssuePriority: issues.priority,
+          relatedIssueAssigneeAgentId: issues.assigneeAgentId,
+          relatedIssueAssigneeUserId: issues.assigneeUserId,
+        })
+        .from(issues)
+        .where(and(eq(issues.companyId, issue.companyId), inArray(issues.identifier, identifiers)));
+    const targetById = new Map(targets.map((row) => [row.relatedIssueId, row]));
+    const targetByIdentifier = new Map(targets.map((row) => [row.relatedIssueIdentifier, row.relatedIssueId]));
+    return sources.flatMap(({ sourceKind, matches }) =>
+      mentionTargets(matches, targetByIdentifier, issue.id).map(({ targetIssueId, matchedText }) => ({
+        ...targetById.get(targetIssueId)!,
+        sourceKind,
+        sourceRecordId: null,
+        documentKey: null,
+        matchedText,
+      })));
+  }
+
+  /**
+   * With `text`, the summary as it will be once syncIssue has saved that title and description. For a transaction that
+   * holds the task's row: saving the mentions there would also lock every task they name, so two people who edit
+   * tasks that name each other would wait for one another.
+   */
   async function listIssueReferenceSummary(
     issueId: string,
     dbOrTx: any = db,
-    known?: { companyId: string },
+    known?: { companyId: string; text?: { title: string; description: string | null } },
   ): Promise<IssueRelatedWorkSummary> {
       const issue = known ? { id: issueId, companyId: known.companyId } : await issueById(issueId, dbOrTx);
       if (!issue) throw notFound("Issue not found");
 
+      const textMentions = known?.text ? await readTextMentions(issue, known.text, dbOrTx) : [];
       const [outboundRows, inboundRows] = await Promise.all([
         dbOrTx
           .select({
@@ -378,10 +429,11 @@ export function issueReferenceService(db: Db) {
             matchedText: issueReferenceMentions.matchedText,
           })
           .from(issueReferenceMentions)
-          .innerJoin(issues, eq(issueReferenceMentions.targetIssueId, issues.id))
+          .innerJoin(issues, and(eq(issueReferenceMentions.targetIssueId, issues.id), eq(issues.companyId, issueReferenceMentions.companyId)))
           .where(and(
             eq(issueReferenceMentions.companyId, issue.companyId),
             eq(issueReferenceMentions.sourceIssueId, issueId),
+            known?.text ? notInArray(issueReferenceMentions.sourceKind, ["title", "description"]) : undefined,
           )),
         dbOrTx
           .select({
@@ -398,7 +450,7 @@ export function issueReferenceService(db: Db) {
             matchedText: issueReferenceMentions.matchedText,
           })
           .from(issueReferenceMentions)
-          .innerJoin(issues, eq(issueReferenceMentions.sourceIssueId, issues.id))
+          .innerJoin(issues, and(eq(issueReferenceMentions.sourceIssueId, issues.id), eq(issues.companyId, issueReferenceMentions.companyId)))
           .where(and(
             eq(issueReferenceMentions.companyId, issue.companyId),
             eq(issueReferenceMentions.targetIssueId, issueId),
@@ -441,7 +493,7 @@ export function issueReferenceService(db: Db) {
       };
 
       return {
-        outbound: mapRows(outboundRows),
+        outbound: mapRows([...textMentions, ...outboundRows]),
         inbound: mapRows(inboundRows),
       };
   }

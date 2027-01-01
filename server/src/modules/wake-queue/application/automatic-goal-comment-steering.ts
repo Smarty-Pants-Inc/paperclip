@@ -25,13 +25,19 @@ type AutomaticGoalCommentSteeringPorts = {
 /** True only when the live runner acknowledges delivery of this saved comment. */
 export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSteeringPorts) {
   return async function steerAutomaticGoalComment(
-    issue: Pick<Issue, "id" | "companyId" | "assigneeAgentId" | "externalConversationState">,
+    issue: Pick<Issue, "id" | "companyId" | "assigneeAgentId" | "externalConversationState" | "conversationAgentId"
+      | "conversationUserId">,
     actor: { actorType: "agent" | "user"; actorId: string },
     comment: { id: string; body: string },
   ): Promise<boolean> {
     const agentId = issue.assigneeAgentId;
     // External conversation messages need the attributed boundary wake and return-thread receipt.
     if (!agentId || issue.externalConversationState || (actor.actorType === "agent" && actor.actorId === agentId)) {
+      return false;
+    }
+    // Ours: only the person's own words go straight into a turn of their chat. Anyone else's comment takes its own wake.
+    if (issue.conversationAgentId && issue.conversationUserId
+      && !(actor.actorType === "user" && actor.actorId === issue.conversationUserId)) {
       return false;
     }
 

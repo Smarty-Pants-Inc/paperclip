@@ -11,6 +11,7 @@ import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrim
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { PrimaryAgentLinks } from "@/components/primary-agent/PrimaryAgentLinks";
 import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
+import { OWNER_AGENT_ANSWERS_LABEL, OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -38,6 +39,7 @@ import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tansta
 import {
   agentsApi,
   type ClaudeLoginResult,
+  type AgentPermissionGrantUpdate,
   type AgentPermissionUpdate,
 } from "../api/agents";
 import { KeysTab } from "./agent-detail/KeysTab";
@@ -208,6 +210,7 @@ import {
   resolvePromptsTabPageContentReady,
 } from "./agent-detail/agent-detail-readiness";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { usePrimaryAgent } from "../hooks/usePrimaryAgent";
 import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
@@ -867,6 +870,22 @@ export function AgentDetail() {
     },
   });
 
+  const updatePermissionGrant = useMutation({
+    mutationFn: (grant: AgentPermissionGrantUpdate) =>
+      agentsApi.updatePermissionGrant(agentLookupRef, grant, resolvedCompanyId ?? undefined),
+    onSuccess: () => {
+      setActionError(null);
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
+      if (resolvedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+      }
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "Failed to update permissions");
+    },
+  });
+
   useEffect(() => {
     const crumbs: { label: string; href?: string }[] = [
       { label: "Agents", href: "/agents" },
@@ -1370,7 +1389,7 @@ export function AgentDetail() {
       {activeView === "overview" && <PrimaryAgentLinks agent={agent} />}
 
       {activeView === "instructions" && (
-        <div><SmartiesListingControl agent={agent} />
+        <div><SmartiesListingControl agent={agent} /><OwnerAgentAnswersControl agent={agent} />
         <AgentLook agent={agent} onSave={(appearance) => agentsApi.update(agent.id, { appearance }, agent.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
           queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
           return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });
@@ -1400,6 +1419,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             canConfigureProviderTrace={canUseProviderTrace}
             content="runtime"
             hidePromptTemplate
@@ -1419,6 +1439,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             content="secrets"
           />
         </div>
@@ -1450,6 +1471,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             content="permissions"
           />
         </div>
@@ -1915,6 +1937,7 @@ export function ConfigurationTab({
   onSavingChange,
   onSaved,
   updatePermissions,
+  updatePermissionGrant,
   hidePromptTemplate,
   hideInstructionsFile,
   content = "runtime",
@@ -1928,6 +1951,7 @@ export function ConfigurationTab({
   onSavingChange: (saving: boolean) => void;
   onSaved?: () => void;
   updatePermissions: { mutate: (permissions: AgentPermissionUpdate) => void; isPending: boolean };
+  updatePermissionGrant: { mutate: (grant: AgentPermissionGrantUpdate) => void; isPending: boolean };
   hidePromptTemplate?: boolean;
   hideInstructionsFile?: boolean;
   content?: "runtime" | "permissions" | "secrets";
@@ -2017,6 +2041,15 @@ export function ConfigurationTab({
   const canCreateAgents = Boolean(agent.permissions?.canCreateAgents);
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
+  // On when a person saved the grant and it has no scope. Whether that person may still act, only the server checks.
+  // On the viewer's own main agent only their own grant counts, and none once they have set the switch "My Smarty acts
+  // with my authority here", on or off.
+  const { data: mine } = usePrimaryAgent(agent.companyId);
+  const isMyMainAgent = mine?.primaryAgentId === agent.id;
+  const retryBySwitchOnly = isMyMainAgent && mine?.answersEverSet === true;
+  const canRetryTasks = !retryBySwitchOnly && Boolean(agent.access?.grants?.some((grant) =>
+    grant.permissionKey === "tasks:retry" && grant.grantedByUserId && Object.keys(grant.scope ?? {}).length === 0
+    && (!isMyMainAgent || grant.grantedByUserId === mine?.userId)));
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
   const taskAssignHint =
@@ -2140,6 +2173,28 @@ export function ConfigurationTab({
                 })
               }
               disabled={updatePermissions.isPending || taskAssignLocked}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div id="agent-retry-tasks-label">Can retry tasks</div>
+              <p id="agent-retry-tasks-hint" className="text-xs text-muted-foreground">
+                This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.
+                {" "}On your main agent, this counts only if you turned it on yourself, and only until you first set
+                {" "}"{OWNER_AGENT_ANSWERS_LABEL}".
+              </p>
+            </div>
+            <ToggleSwitch
+              aria-labelledby="agent-retry-tasks-label"
+              aria-describedby="agent-retry-tasks-hint"
+              checked={canRetryTasks}
+              onCheckedChange={(next) =>
+                updatePermissionGrant.mutate({
+                  permissionKey: "tasks:retry",
+                  enabled: next,
+                })
+              }
+              disabled={updatePermissionGrant.isPending || updatePermissions.isPending || retryBySwitchOnly}
             />
           </div>
         </div>

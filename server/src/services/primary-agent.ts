@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, ne, type SQL } from "drizzle-orm";
-import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { activityLog, agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -10,6 +10,15 @@ import { endPrimaryAgentLinksFor } from "./primary-agent-links.js";
 const preferenceWhere = (companyId: string, userId: string) => and(
   eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
 );
+
+/** Whether this person ever set their own switch in this company, on or off. A confirmation of its meaning needs the switch
+ * on, so it is one too. Until then a Retry grant that they saved for their own main agent goes on counting. */
+export async function personEverSetSwitch(db: Db, companyId: string, userId: string) {
+  const [set] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
+    eq(activityLog.entityType, "user_preference"), eq(activityLog.entityId, userId),
+    inArray(activityLog.action, ["primary_agent.answers_updated", "primary_agent.authority_confirmed"]))).limit(1);
+  return Boolean(set);
+}
 
 /** Call inside the transaction that creates the human's agent. The unique key
  * arbitrates concurrent first creations; an explicit or cleared choice wins. */
@@ -119,6 +128,9 @@ export function primaryAgentService(db: Db) {
     return {
       companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false,
       listed: row?.primaryAgentListed ?? true,
+      // Present when the person's own switch is on; the switch route always states it.
+      ...(row?.primaryAgentAnswersEnabled ? { answersEnabled: true } : {}),
+      ...(row?.primaryAgentAuthorityConfirmedAt ? { authorityConfirmedAt: row.primaryAgentAuthorityConfirmedAt.toISOString() } : {}),
     };
   }
   return {
@@ -146,6 +158,49 @@ export function primaryAgentService(db: Db) {
         return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
       });
       if (result.publication) publishActivity(result.publication);
+      return result.preference;
+    },
+    /**
+     * The person's own switch: their current primary agent may answer the cards and approvals that are theirs, and read
+     * their Inbox, in a run their own chat message started (off by default). The route lets only the signed-in person
+     * reach this, for their own row. It writes no grant and touches none: the read right is decided at each read.
+     * One activity record names the person and the new choice. The person's first choice is recorded also when it is
+     * "off" and the switch was off already: from then on only the switch decides, and no Retry grant (personEverSetSwitch).
+     *
+     * `confirm` (the page that shows the wider label sent the meaning): with the switch on after this call, the person's
+     * one confirmation of that meaning is recorded, once, with its own activity record; a turn-on made on that page
+     * confirms too, and so does a confirmation with the switch already on. Without it nothing is confirmed.
+     */
+    async setAnswersEnabled(companyId: string, userId: string, enabled: boolean, confirm = false) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        let confirmation: Awaited<ReturnType<typeof persistActivity>> | null = null;
+        if (confirm && enabled && !locked?.primaryAgentAuthorityConfirmedAt) {
+          await tx.update(userCompanyPreferences).set({ primaryAgentAuthorityConfirmedAt: new Date(), updatedAt: new Date() })
+            .where(preferenceWhere(companyId, userId));
+          confirmation = await persistActivity(txDb, {
+            companyId, actorType: "user", actorId: userId, action: "primary_agent.authority_confirmed",
+            entityType: "user_preference", entityId: userId, details: { meaning: "acts_with_my_authority" },
+          });
+        }
+        const first = !enabled && !await personEverSetSwitch(txDb, companyId, userId);
+        if ((locked?.primaryAgentAnswersEnabled ?? false) === enabled && !first) {
+          return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled, answersEverSet: true },
+            publication: confirmation?.publication ?? null };
+        }
+        await tx.update(userCompanyPreferences).set({ primaryAgentAnswersEnabled: enabled, updatedAt: new Date() })
+          .where(preferenceWhere(companyId, userId));
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: userId, action: "primary_agent.answers_updated",
+          entityType: "user_preference", entityId: userId, details: { enabled },
+        });
+        return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled, answersEverSet: true }, publication,
+          confirmed: confirmation?.publication ?? null };
+      });
+      if (result.publication) publishActivity(result.publication);
+      if ("confirmed" in result && result.confirmed) publishActivity(result.confirmed);
       return result.preference;
     },
     /**

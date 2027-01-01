@@ -1,4 +1,5 @@
 import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { personPressedRetryReceiptSql } from "./task-retry-presser.js";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
@@ -138,7 +139,9 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
       runId ? and(eq(agentWakeupRequests.runId, runId), inArray(agentWakeupRequests.status, ["queued", "claimed"]))
         : and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"))));
   if (!wake) return false;
-  const cutoff = decision.explicitRetryAt ? new Date(decision.explicitRetryAt) : wake.requestedAt;
+  // A stored Retry time counts only while its proof still holds: the person's own recorded press started that run.
+  const cutoff = decision.explicitRetryAt && await storedExplicitRetryHolds(tx, task, agentId, decision)
+    ? new Date(decision.explicitRetryAt) : wake.requestedAt;
   if (decision.kind === "dependency" || task.status === "blocked") {
     const [veto] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
@@ -286,8 +289,18 @@ export async function savedReplyStillWanted(tx: Db, task: Pick<Task, "companyId"
   return !["done", "cancelled", "backlog"].includes(task.status) && savedInputFollowsStops(tx, task, agentId, cutoff, sourceRunId);
 }
 
-/** Only the successful run of an actual person Retry can resume older input.
+/** Only the successful run of an actual person Retry can resume older input: the run's own initiating wake is the
+ * dispatch of a canonical receipt that records the person's own press (an agent's press for them, an automatic Retry,
+ * a joined press, a copied id, or a receipt from before the presser was recorded, is not it).
  * Never use the release time: another Stop since the click still wins. */
+async function storedExplicitRetryHolds(tx: Db, task: Task, agentId: string, decision: SavedDecision) {
+  if (!decision.explicitRetryRunId || !decision.explicitRetryAt) return false;
+  const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId),
+    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${decision.explicitRetryRunId}::text`))));
+  return Boolean(run) && await explicitRetryAt(tx, run! as Omit<Run, "wakeupRequestId">, task.id) === decision.explicitRetryAt;
+}
+
 export async function explicitRetryAt(tx: Db, run: Omit<Run, "wakeupRequestId">, issueId: string) {
   const requestId = run.contextSnapshot?.taskRetryRequestId;
   if (typeof requestId !== "string" || run.contextSnapshot?.wakeReason !== "task_retry") return undefined;
@@ -295,10 +308,18 @@ export async function explicitRetryAt(tx: Db, run: Omit<Run, "wakeupRequestId">,
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.reason, "task_retry"),
     eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "coalesced"),
-    sql`${agentWakeupRequests.id}::text = ${requestId} and ${agentWakeupRequests.payload}->>'issueId' = ${issueId}
+    sql`${agentWakeupRequests.id} = ${canonicalExecutionUuid(sql`${requestId}::text`)} and ${agentWakeupRequests.payload}->>'issueId' = ${issueId}
       and ${agentWakeupRequests.payload}#>>'{taskRetry,generationId}' = ${requestId}
       and ${agentWakeupRequests.payload}#>>'{taskRetry,actorId}' = ${agentWakeupRequests.requestedByActorId}
-      and ${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null`,
+      and ${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null
+      and ${personPressedRetryReceiptSql({ payload: sql`${agentWakeupRequests.payload}`, id: sql`${agentWakeupRequests.id}`,
+        requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, requestedByActorId: sql`${agentWakeupRequests.requestedByActorId}` })}
+      and exists (select 1 from ${heartbeatRuns} own_run join ${agentWakeupRequests} own_dispatch
+        on own_dispatch.id = own_run.wakeup_request_id and own_dispatch.company_id = own_run.company_id
+        where own_run.company_id = ${run.companyId} and own_run.id = ${run.id}
+          and own_dispatch.run_id = own_run.id
+          and own_dispatch.idempotency_key = 'task-retry-dispatch:' || ${agentWakeupRequests.id}::text
+          and own_dispatch.requested_by_actor_id = ${agentWakeupRequests.requestedByActorId})`,
   ));
   return receipt?.at.toISOString();
 }

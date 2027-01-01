@@ -762,6 +762,7 @@ describe("Stop-held question answers", () => {
     const retry = await db.transaction(async tx => {
       const sourceRunId = id();
       const taskRetry = { schema: "paperclip.task-retry.v1", generationId: requestId, actorId: f.userId, sourceRunId, strategy: "continue",
+        pressedBy: { kind: "person", forUserId: f.userId },
         modelCorrection: { model: "model", effort: "high", resolvedModel: "provider/model", sessionGeneration: issue.conversationSessionGeneration } };
       await tx.insert(wakes).values({ companyId: f.companyId, agentId: f.agentId, id: requestId, status: "deferred_issue_execution",
         requestedByActorType: "user", requestedByActorId: f.userId, source: "on_demand", triggerDetail: "manual", reason: "task_retry",

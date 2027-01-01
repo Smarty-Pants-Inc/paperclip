@@ -16,6 +16,7 @@ import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { personStopsHeldHere } from "../services/native-runtime/native-person-stop-delivery.js";
+import { conversationInteractionResponderAllowed } from "../services/issue-thread-interaction-resolution.js";
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
@@ -23,6 +24,7 @@ import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } fro
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
+import { beforeTurnStops } from "../services/message-credential.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { claimedAdapterType } from "../services/conversation-continuation.js";
@@ -5145,7 +5147,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Fork: another person's inbox view needs the same inbox:read grant as GET /agents/me/inboxes/:userId, and is logged the same
     // way. The agent's responsible user (the person its run acts for) keeps reading their own view with no grant and no row.
     const grantRead = !isAgentsResponsibleUser(req, query.userId);
-    if (grantRead) await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId);
+    const inboxReadReason = grantRead ? await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId) : undefined;
     const issuesSvc = issueService(db);
     const rows = await issuesSvc.list(req.actor.companyId, {
       readCondition: await issueReadSqlCondition(db, req.actor),
@@ -5167,7 +5169,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const visibleRows = rows.filter((_, index) => decisions[index]?.allowed);
     const body = await issueAttentionVisibilityService(db).redactRows(req.actor, req.actor.companyId, visibleRows);
-    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length);
+    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length, inboxReadReason);
     res.json(body);
   });
 
@@ -8754,6 +8756,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertRunReadAllowed(req, res, existing))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+    await beforeTurnStops(db, existing.companyId, [runId]);
+    let pressSaid = false;
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
     // The mark keeps the first press. Keep each effective local press beside it, in the same form as a routed Stop.
@@ -8761,6 +8765,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       coalesce(${heartbeatRuns.resultJson}->'personStopPresses', '[]'::jsonb) || ${JSON.stringify([{ pressId: randomUUID(),
         userId: req.actor.userId ?? null, requestId: requestId ?? null, pressedAt, target, attemptId: null }])}::jsonb)`;
     if (personStopHolds.has(runId)) {
+      await sayPress();
       await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${recordPress("hold")}` })
         .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
           sql`${heartbeatRuns.resultJson}->'personStopHeld' is not null`));
@@ -8784,7 +8789,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
         const withdrawn = await withdrawRetry(existing);
         // The same Stop pressed again: the first one is written and told already.
-        if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
+        if (taken === "standing" && !withdrawn) { await sayPress(); res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
         // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
         if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
       }
@@ -8792,10 +8797,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
         if (existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
+        await sayPress();
         res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId)); return;
       }
     }
-    if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
+    const piTurn = (existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc");
+    // Said before the Stop reaches the run, so nobody answers for the person in between. A press with a request id that is not on a
+    // live Pi turn can still be refused: it is said once it is taken.
+    if (piTurn || (!requestId && ["running", "queued"].includes(existing.status))) await sayPress();
+    if (piTurn) {
       // Record before interrupt/dispatch can race Stop: only on a live run, this press adds its own named claim to the
       // mark (one guarded write). While any
       // claim is pending, recovery defers (seam 0260).
@@ -8943,7 +8953,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     async function returnWakeComments(target: Db, run: typeof heartbeatRuns.$inferSelect) {
       return returnPersonWakeComments(target, run, { pressedAt, userId: req.actor.userId ?? null });
     }
+    /**
+     * Fork: every press that is taken has an entry under the name of whoever pressed (person-acted-on-item.ts), whatever becomes of
+     * it: often only the turn ends, or it was over already. A cancellation that is logged first says it too; one that follows is the
+     * one line that the company's activity shows (activity.ts). Every member can see that activity, so the entry does not name the
+     * task: it can be a private one.
+     */
+    async function sayPress() {
+      if (pressSaid) return;
+      pressSaid = true;
+      const task = existing!.nativeIssueId ?? existing!.issueId ?? asRecord(existing!.contextSnapshot)?.issueId ?? asRecord(existing!.contextSnapshot)?.taskId;
+      await logActivity(db, { companyId: existing!.companyId, actorType: "user", actorId: req.actor.userId ?? "board", action: "heartbeat.stop_requested",
+        entityType: "heartbeat_run", entityId: runId, issueId: typeof task === "string" ? task : null, details: { agentId: existing!.agentId } });
+    }
     async function logStopActivity(run: { companyId: string; id: string; agentId: string }) {
+      if (run.id === runId) pressSaid = true;
       await logActivity(db, {
         companyId: run.companyId,
         actorType: "user",
@@ -8974,6 +8998,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
         cancelledByActorType: "user",
         cancelledByUserId: req.actor.userId ?? null,
       },
+    }).catch(async (error: unknown) => {
+      // The Stop is saved; only the worker that runs it has not answered yet.
+      if (error instanceof HttpError && asRecord(error.details)?.code === "native_stop_pending") await sayPress();
+      throw error;
     });
     if (run?.status === "cancelled" && existing.status === "scheduled_retry") {
       run = await confirmNeverStartedStop(db, run);
@@ -8991,6 +9019,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
     }
 
+    if (run) await sayPress();
     if (!res.headersSent) res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(run)),
       getActorInfo(req).actorId) : null);
     }
@@ -9050,6 +9079,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       // Answering or approving what another person's primary agent asks directs it: theirs to do.
       await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+      // A question in a person's own chat is that person's alone to answer or dismiss, on the run as on its card.
+      const questionIssueId = existing.issueId ?? readRunIssueId(existing.contextSnapshot);
+      if (pendingRequest.resolverPolicy === "human_only" && req.actor.source !== "local_implicit" && questionIssueId) {
+        const [chat] = await db
+          .select({ conversationAgentId: issuesTable.conversationAgentId, conversationUserId: issuesTable.conversationUserId })
+          .from(issuesTable)
+          .where(and(eq(issuesTable.id, questionIssueId), eq(issuesTable.companyId, existing.companyId)))
+          .limit(1);
+        if (chat && !conversationInteractionResponderAllowed(chat, req.actor.userId)) {
+          throw forbidden("Only the conversation owner can respond to chat interactions");
+        }
+      }
       // Kind and turn are read only from the server-persisted PRP event. Body
       // values are deliberately ignored so a caller cannot downgrade an
       // approval into a human-only question or move a response across turns.

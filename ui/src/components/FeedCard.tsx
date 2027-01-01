@@ -101,6 +101,8 @@ function formatVerb(
 
     case "heartbeat.invoked":
       return "started a run on";
+    case "heartbeat.stop_requested":
+      return "pressed Stop on a run of";
     case "heartbeat.cancelled":
       return "cancelled a run on";
 

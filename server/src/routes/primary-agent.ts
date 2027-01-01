@@ -31,7 +31,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
 import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
+import { LOCAL_BOARD_USER_ID, listPrimaryAgents, personEverSetSwitch, primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
@@ -98,6 +98,8 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
         resource: { type: "agent", companyId: preference.companyId, agentId: preference.primaryAgentId } });
       if (!decision.allowed) preference.primaryAgentId = null;
     }
+    // The agent's page shows with it whether a Retry grant can still count (retryGrantCounts).
+    if (preference.answersEnabled || await personEverSetSwitch(db, preference.companyId, preference.userId)) preference.answersEverSet = true;
     res.json(preference);
   });
   // Other people's main agents, for the sidebar's read-only list: the agent and its owner's display name only.

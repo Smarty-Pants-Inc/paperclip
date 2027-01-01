@@ -31,6 +31,7 @@ import type {
 } from "@paperclipai/shared";
 import { DECISION_TRAINING_RETENTION_POLICY } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
+import { withoutSenderCredential } from "./message-credential.js";
 import { RUN_ACTIVITY_TOUCH_INTERVAL_SQL } from "./run-activity-clock.js";
 import { interactionCarriesGoogleWorkspaceAction, interactionsCarryingGoogleWorkspaceAction, runsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 
@@ -327,7 +328,7 @@ export async function captureDecisionSnapshot(
         commentCount: comments.length,
       },
       issue: jsonCopy(issue),
-      comments: comments.map(jsonCopy),
+      comments: comments.map((comment) => jsonCopy(withoutSenderCredential(comment))),
       runs: runs.map((run) => googleRuns.has(run.id) ? googleRunStub(run) : withoutHandoff(jsonCopy(run))),
       decision: {
         kind: input.sourceKind,

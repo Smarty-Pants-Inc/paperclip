@@ -211,6 +211,14 @@ export function userParticipationActivityCondition(companyId: string, userId: st
     )})
     AND NOT ${automaticReadRecoveryCleanupCondition()}
     AND COALESCE(${activityLog.details}->>'source', '') <> 'needs_you_responsibility_repair'
+    -- A Retry's scheduled advance counts as the person's only when it records that they pressed it themselves; a row
+    -- from before the presser was recorded is unknown (an agent's press by a grant wrote the same row).
+    AND NOT (
+      ${activityLog.action} = 'issue.scheduled_retry_retry_now'
+      AND COALESCE(${activityLog.details}->>'source', '') = 'task_retry'
+      AND NOT (COALESCE(${activityLog.details}#>>'{pressedBy,kind}', '') = 'person'
+        AND COALESCE(${activityLog.details}#>>'{pressedBy,forUserId}', '') = ${activityLog.actorId})
+    )
     AND NOT (
       ${activityLog.action} = 'issue.inbox_touched'
       AND COALESCE(${activityLog.details}->>'source', '') = 'manual_routine_run'

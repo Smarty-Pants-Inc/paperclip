@@ -3301,10 +3301,16 @@ function handleLiveEvent(
           void api.get<HeartbeatRun>(`/heartbeat-runs/${readString(payload.runId)!}`, {
             fresh: true, timeoutMs: 5_000,
           }).then((run) => {
-            const personStarted = payload.invocationSource === "on_demand" || payload.triggerDetail === "manual" ||
-              run.invocationSource === "on_demand" || run.triggerDetail === "manual" ||
-              (!run.retryOfRunId && (run.contextSnapshot?.triggeredBy === "board" ||
-                ["issue.comment", "issue.comment.reopen"].includes(readString(run.contextSnapshot?.source) ?? "")));
+            // A Task Retry's run is person-started only with the person's own recorded press (the dispatch's copy);
+            // an agent's press, an automatic Retry and an old record are not, though all are on-demand and manual.
+            const retryPress = run.contextSnapshot?.taskRetryRequestId !== undefined;
+            const pressedBy = run.contextSnapshot?.taskRetryPressedBy as { kind?: unknown } | undefined;
+            const personStarted = retryPress
+              ? pressedBy?.kind === "person" && run.contextSnapshot?.taskRetryInitiatedBy === undefined
+              : payload.invocationSource === "on_demand" || payload.triggerDetail === "manual" ||
+                run.invocationSource === "on_demand" || run.triggerDetail === "manual" ||
+                (!run.retryOfRunId && (run.contextSnapshot?.triggeredBy === "board" ||
+                  ["issue.comment", "issue.comment.reopen"].includes(readString(run.contextSnapshot?.source) ?? "")));
             if (!personStarted && !run.retryExhaustedReason && run.execution?.successorRunId) return;
             notify();
           }, notify);

@@ -1,4 +1,5 @@
 import { eq, sql } from "drizzle-orm";
+import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "../task-retry-presser.js";
 import { automaticRunBrakes, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
@@ -41,7 +42,11 @@ export type AutomaticRunFacts = {
 export function isAutomaticRun(run: AutomaticRunFacts): boolean {
   const context = run.contextSnapshot ?? {};
   const reason = typeof context.wakeReason === "string" ? context.wakeReason : null;
-  if (context.taskRetryRequestId || (reason && PERSON_WAKE_REASONS.has(reason))) return false;
+  // Only a run a press or a person's message started itself is exempt. The server's own retry (a scheduled retry, or
+  // a retry link with its own retry reason) stays automatic whatever press its context copied.
+  // An automatic Retry hook is dispatched as a task Retry; its run carries the hook's marker (taskRetryInitiatedBy).
+  const serverRetry = Boolean(run.scheduledRetryReason || (run.retryOfRunId && context.retryReason) || context.taskRetryInitiatedBy);
+  if (!serverRetry && ((reason && PERSON_WAKE_REASONS.has(reason)) || (context.taskRetryRequestId && !run.retryOfRunId))) return false;
   return isRecoveryRun({ retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: context });
 }
@@ -62,7 +67,7 @@ export type AutomaticRunOutcomeFacts = {
 export type AutomaticRunOutcomeRules = {
   isTransientSetupCode: (code: string | null) => boolean;
   hasNativePreDispatchFailureRecord: (resultJson: unknown) => boolean;
-  listPersonOriginSourceRunIds: (db: Db, companyId: string, runIds: string[]) => Promise<string[]>;
+  listPersonOriginSourceRunIds: (db: Db, companyId: string, runIds: string[], options?: { requirePersonProof?: boolean }) => Promise<string[]>;
 };
 
 let outcomeRules: Promise<AutomaticRunOutcomeRules> | null = null;
@@ -269,7 +274,7 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
       ) runs on true
       cross join lateral jsonb_to_record(jsonb_path_query_first(runs.context_snapshot, 'strict $ ? (@.type() == "object")'))
         as ctx("wakeReason" jsonb, "previousRunId" jsonb, "retryReason" jsonb, "freshContinuationIsolation" jsonb,
-          "explicitUserContinuation" jsonb, "taskRetryRequestId" jsonb)
+          "explicitUserContinuation" jsonb, "taskRetryRequestId" jsonb, "taskRetryInitiatedBy" jsonb)
       cross join lateral jsonb_to_record(jsonb_path_query_first(runs.result_json, 'strict $ ? (@.type() == "object")'))
         as outcome("executionRecovery" jsonb, "nativePreDispatchFailure" jsonb)`)];
     return { rows: rows.filter(row => row.id), now: toDate(rows[0]!.db_now)!, lower: toDate(rows[0]!.lower_at)!.getTime() };
@@ -401,15 +406,34 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
       select exists (select 1 from agent_wakeup_requests w, source
           where w.company_id = ${companyId} and w.requested_by_actor_type = 'user' and w.payload->>'issueId' = ${work.issueId}
             and ((w.run_id is null and w.status in ('queued', 'deferred_issue_execution', 'claimed'))
-              or w.requested_at > coalesce(source.finished_at, '-infinity'::timestamptz)))
+              or w.requested_at > coalesce(source.finished_at, '-infinity'::timestamptz))
+            -- A Retry (its receipt or its dispatch) is person work only as the person's own recorded press.
+            and (w.payload->'taskRetry' is null or ${personPressedRetryReceiptSql({ payload: sql`w.payload`, id: sql`w.id`,
+              requestedByActorType: sql`w.requested_by_actor_type`, requestedByActorId: sql`w.requested_by_actor_id` })})
+            and (coalesce(w.idempotency_key, '') not like 'task-retry-dispatch:%' or exists (select 1 from agent_wakeup_requests brake_receipt
+              where brake_receipt.company_id = w.company_id and brake_receipt.id = ${dispatchedRetryReceiptId(sql`w.idempotency_key`)}
+                and ${personPressedRetryReceiptSql({ payload: sql`brake_receipt.payload`, id: sql`brake_receipt.id`,
+                  requestedByActorType: sql`brake_receipt.requested_by_actor_type`, requestedByActorId: sql`brake_receipt.requested_by_actor_id` })})))
         or exists (select 1 from heartbeat_runs h, source
           where h.company_id = ${companyId} and h.context_snapshot->>'issueId' = ${work.issueId}
             and h.created_at > coalesce(source.finished_at, '-infinity'::timestamptz)
+            and h.retry_of_run_id is null and h.scheduled_retry_reason is null
             and (h.context_snapshot->>'wakeReason' in (${personReasons}) or h.context_snapshot ? 'taskRetryRequestId'
-              or jsonb_typeof(h.context_snapshot->'explicitUserContinuation') = 'object')) as asked`)];
+              or jsonb_typeof(h.context_snapshot->'explicitUserContinuation') = 'object')
+            -- A run a Retry started counts only when its own dispatch names the person's own recorded press.
+            and (not (h.context_snapshot ? 'taskRetryRequestId') or exists (select 1 from agent_wakeup_requests h_dispatch,
+                agent_wakeup_requests h_receipt
+              where h_dispatch.company_id = h.company_id and h_dispatch.id = h.wakeup_request_id and h_dispatch.run_id = h.id
+                and h_receipt.id = ${dispatchedRetryReceiptId(sql`h_dispatch.idempotency_key`)} and h_receipt.company_id = h.company_id
+                and h_dispatch.requested_by_actor_id = h_receipt.requested_by_actor_id
+                and ${personPressedRetryReceiptSql({ payload: sql`h_receipt.payload`, id: sql`h_receipt.id`,
+                  requestedByActorType: sql`h_receipt.requested_by_actor_type`, requestedByActorId: sql`h_receipt.requested_by_actor_id` })}))) as asked`)];
     if (asked?.asked) return true;
     const rules = await rulesOrNull();
-    return !rules || (await rules.listPersonOriginSourceRunIds(db, companyId, [work.sourceRunId])).includes(work.sourceRunId);
+    // The brake's exemption needs a person's own act along the chain too: a Retry counts there only as the person's own
+    // recorded press (an order alone, an agent's press, an automatic hook or an old receipt is no exemption).
+    return !rules || (await rules.listPersonOriginSourceRunIds(db, companyId, [work.sourceRunId], { requirePersonProof: true }))
+      .includes(work.sourceRunId);
   }
 
   async function creationHeldUntil(db: Db, companyId: string, work: AutomaticWork): Promise<Date | null> {

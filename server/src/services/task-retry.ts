@@ -25,7 +25,7 @@ import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeu
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
-import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { liveExecutionOwnerCondition, newestAttemptFirst, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { answerCustody } from "./question-response-delivery.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -39,6 +39,7 @@ import { NativeChatReviewPresentationContentionError } from "./native-runtime/na
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
 import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
+import { personPressedRetryReceiptSql, readTaskRetryPresser, type TaskRetryPresser } from "./task-retry-presser.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
 import {
   ACCEPTED_CONFIRMATION_KINDS,
@@ -46,14 +47,20 @@ import {
   readStrandedAcceptedConfirmationForRun,
 } from "./stopped-accepted-confirmation.js";
 
+/** The requester may change the task now. For a press by the person's own main agent (the switch), this is the person's
+ * right as a member of the company: a stored instance admin role gives that agent nothing. A person's own press, a grant
+ * and an automatic Retry are decided as before. */
 export async function taskRetryMutationAllowed(db: Db, input: {
   companyId: string; issueId: string; actorId: string; actorSource: TaskRetryIntent["actorSource"];
+  pressedBy?: TaskRetryPresser;
 }) {
   const [issue] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
   if (!issue) return false;
   const permission = await authorizationService(db).decide({
-    actor: { type: "board", userId: input.actorId, source: input.actorSource }, action: "issue:mutate",
+    actor: { type: "board", userId: input.actorId, source: input.actorSource,
+      ...(input.pressedBy?.kind === "agent" && input.pressedBy.basis === "switch" ? { ignoreInstanceAdmin: true } : {}) },
+    action: "issue:mutate",
     resource: { type: "issue", companyId: input.companyId, issueId: input.issueId, ...issue },
   });
   return permission.allowed;
@@ -76,6 +83,12 @@ const taskRetryIntentSchema = z.object({
   restartWithoutSavedInput: z.literal(true).optional(),
   /** Fork: the person goes on without the saved files that the source run didn't find. */
   withoutSavedFiles: z.literal(true).optional(),
+  /** Who pressed it, set by the route. Absent on an automatic Retry and on a receipt from before it was recorded. */
+  // An unrecognized or malformed value reads as absent (unknown): it never invalidates the intent or becomes a person.
+  pressedBy: z.unknown().transform(value => readTaskRetryPresser(value) ?? undefined).optional(),
+  /** A converted automatic Retry keeps its automatic attribution here (the dispatch mechanics drop initiatedBy). */
+  automaticOrigin: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  retryAction: z.literal("move_forward").optional(),
   wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
@@ -91,7 +104,10 @@ export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
  * not the task's shared state, prevents it from starting; a click by a user
  * with access replaces it. An edited saved board message
  * (`retry_source_changed`) is terminal: only new input continues. */
-export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_review_requester_mismatch"] as const;
+export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_review_requester_mismatch", "retry_delegation_ended"] as const;
+/** The recheck before an agent's accepted Retry is dispatched found its original basis gone (owner-agent-retry.ts). */
+export const RETRY_DELEGATION_ENDED_MESSAGE =
+  "The agent that pressed this Retry no longer presses it for the person (its switch or grant changed, or the task no longer answers to them). The person can press Retry.";
 export function isDeclinedTaskRetry(payload: Record<string, unknown> | null | undefined) {
   const wait = payload?.executionWait;
   const reason = wait && typeof wait === "object" && !Array.isArray(wait) ? (wait as Record<string, unknown>).reason : null;
@@ -231,7 +247,7 @@ export async function retireSupersededTaskRetry(db: Db, input: {
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  )).orderBy(...newestAttemptFirst()).limit(1);
   if (latest?.id === input.sourceRunId) return false;
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
@@ -278,6 +294,9 @@ type TaskRetryRequest = {
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
   /** Validated input from a lost runner, before its first provider turn. */
   restartCommentIds?: string[];
+  /** Who pressed it (the route sets it; absent on an automatic Retry). An agent's press is decided again here, under
+   * the task's lock, by its own basis (owner-agent-retry.ts). */
+  pressedBy?: TaskRetryPresser;
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
   /** Checks a model Retry's effective Pi selection (the chosen model, and the chosen or inherited reasoning level)
@@ -285,12 +304,21 @@ type TaskRetryRequest = {
   validateModelCorrection?: (tx: Db, agent: typeof agents.$inferSelect, overrides: unknown) => Promise<void>;
 };
 
-/** Activity actor for a Retry: the user, or the Paperclip hook acting for them. */
-function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "actorId">) {
-  if (!input.initiatedBy) return { actorType: "user" as const, actorId: input.actorId };
-  return { actorType: "system" as const,
+/** Activity actor for a Retry: the user, the agent that pressed for them, or the Paperclip hook acting for them. */
+function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "actorId" | "pressedBy">, sourceRunId: string) {
+  if (!input.initiatedBy && input.pressedBy?.kind === "agent") return { actorType: "agent" as const,
+    actorId: input.pressedBy.agentId, agentId: input.pressedBy.agentId, runId: input.pressedBy.runId, sourceRunId };
+  if (!input.initiatedBy) return { actorType: "user" as const, actorId: input.actorId, runId: sourceRunId };
+  return { actorType: "system" as const, runId: sourceRunId,
     actorId: input.initiatedBy === "restart_recovery" ? "restart-recovery"
       : input.initiatedBy === "person_comment" ? "person-comment-retry" : "provider-limit-reset" };
+}
+
+/** What the activity row of a Retry says of its presser: the agent for the person, or the person. */
+function presserDetails(input: Pick<TaskRetryRequest, "initiatedBy" | "actorId" | "pressedBy">) {
+  if (input.initiatedBy || !input.pressedBy) return {};
+  return input.pressedBy.kind === "agent"
+    ? { pressedBy: input.pressedBy, onBehalfOfUserId: input.actorId } : { pressedBy: input.pressedBy };
 }
 
 /** Waits a person's message clears by the same Retry a click sends: a save the
@@ -340,6 +368,9 @@ export async function assertTaskNotHeld(db: Db, issue: { id: string; companyId: 
 /** Persist a deliberate click under dispatch's issue-first lock order. This
  * transaction never contacts a provider. The normal wake queue owns execution. */
 export async function requestTaskRetry(input: TaskRetryRequest) {
+  // A Retry with no automatic hook and no agent presser is the requester's own press: every such caller is a person's
+  // click (the route, a person's Try again). An agent's press always names itself (the route).
+  if (!input.initiatedBy && !input.pressedBy) input = { ...input, pressedBy: { kind: "person", forUserId: input.actorId } };
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await admitTaskRetry(input);
@@ -384,11 +415,25 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [sameRequest] = await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
     if (sameRequest) {
-      if (sameRequest.payload?.issueId !== issue.id || sameRequest.requestedByActorId !== input.actorId)
-        throw conflict("This retry request belongs to a different task or user.");
       const intent = readTaskRetryIntent(sameRequest.payload);
-      if ((input.modelCorrection || intent?.modelCorrection) && (intent?.sourceRunId !== input.observedRunId ||
-          input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort))
+      // A replay answers only the same attribution and the same request. An agent's key returns its own recorded
+      // answer for the same person; a person's, the person's own recorded press; an automatic hook's, the same hook.
+      // A receipt from before the presser was recorded answers nobody, its requester included.
+      const saved = intent?.pressedBy ?? null;
+      const samePresser = !intent ? false : input.initiatedBy
+        ? (intent.initiatedBy ?? intent.automaticOrigin) === input.initiatedBy
+        : !intent.initiatedBy && !intent.automaticOrigin && (input.pressedBy?.kind === "agent"
+          ? saved?.kind === "agent" && saved.agentId === input.pressedBy.agentId && saved.forUserId === input.pressedBy.forUserId
+          : saved?.kind === "person" && saved.forUserId === input.actorId);
+      // The same person's press of the same request, from before the presser was recorded: say so, and don't call it another's.
+      if (intent && !saved && !intent.initiatedBy && !intent.automaticOrigin && input.pressedBy?.kind !== "agent" && !input.initiatedBy
+          && sameRequest.payload?.issueId === issue.id && sameRequest.requestedByActorId === input.actorId)
+        throw conflict("This Retry was recorded before an update. Look at the task, and press Retry again if it hasn't started.");
+      if (sameRequest.payload?.issueId !== issue.id || sameRequest.requestedByActorId !== input.actorId || !samePresser)
+        throw conflict("This retry request belongs to a different task or user.");
+      if (intent?.sourceRunId !== input.observedRunId || (intent?.retryAction ?? null) !== (input.retryAction ?? null) ||
+          ((input.modelCorrection || intent?.modelCorrection) && (input.modelCorrection?.model !== intent?.modelCorrection?.model
+            || input.modelCorrection?.effort !== intent?.modelCorrection?.effort)))
         throw conflict("This Retry request already names a different model choice or run.");
       if (intent && intent.withoutSavedFiles !== input.withoutSavedFiles)
         throw conflict("This Retry request already says whether the task goes on without its saved files.");
@@ -396,7 +441,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sameRequest.runId)))
         : [];
-      return { requestId: intent?.canonicalIntentId ?? sameRequest.id, accepted: true, stale: false,
+      return { requestId: intent?.canonicalIntentId ?? sameRequest.id, accepted: true, stale: false, replayed: true,
         observedRunId: intent?.sourceRunId ?? null, chatActionId: intent?.chatActionId,
         ...(coalescedRun?.status === "scheduled_retry" ? { scheduledRetryRunId: coalescedRun.id } : {}) };
     }
@@ -405,7 +450,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`), taskAttemptCondition()))
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
-        desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+        ...newestAttemptFirst()).limit(1);
     // A click on the scheduled run itself coalesces into it. Once Stop's startupCancellation fence commits,
     // promotion refuses the run (run-dispatch postgres adapter), so the click is stale. Same predicate as that guard.
     const startupFence = latest?.resultJson?.startupCancellation;
@@ -414,6 +459,13 @@ function admitTaskRetry(input: TaskRetryRequest) {
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
+    }
+    // An agent's press is decided again here, under the task's lock, by its own basis: the binding, the switch, whose
+    // task it is, the attempt and its agent (switch), or that the agent is still nobody's main agent (grant); and no
+    // agent's press brings a scheduled retry forward. A refusal here leaves the count row and no receipt.
+    if (input.pressedBy?.kind === "agent") {
+      const { delegatedRetryAdmissionCheck } = await import("./owner-agent-retry.js");
+      await delegatedRetryAdmissionCheck(db, { issue, presser: input.pressedBy, latest });
     }
     // A Retry is not a new message from the owner. A hand-back keeps the
     // original deferred input until its owner actually responds to the notice.
@@ -492,7 +544,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       // A later click joins the saved-result Retry already under way (or applied).
       const canonicalId = (savedResult.kind === "joined" ? savedResult.generationId : null) ?? active?.id ?? null;
       const finalizeIntent: TaskRetryIntent = { schema: "paperclip.task-retry.v1", generationId: canonicalId ?? finalizeId,
-        sourceRunId: latest.id, actorId: input.actorId,
+        sourceRunId: latest.id, actorId: input.actorId, ...(input.pressedBy && !input.initiatedBy ? { pressedBy: input.pressedBy } : {}),
         actorSource: taskRetryIntentSchema.shape.actorSource.parse(input.actorSource ?? "session"), strategy: "finalize_result",
         ...(canonicalId ? { canonicalIntentId: canonicalId } : {}) };
       const settled = { status: "coalesced", runId: latest.id, finishedAt: new Date(), updatedAt: new Date() } as const;
@@ -504,14 +556,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
         source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
         requestedByActorType: "user", requestedByActorId: input.actorId, ...settled,
         payload: { issueId: issue.id, taskRetry: finalizeIntent } });
-      await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
-        action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
+      const { sourceRunId: _finalizeSource, ...finalizeActor } = automaticRetryActor(input, latest.id);
+      await persistActivity(db, { companyId: issue.companyId, ...finalizeActor,
+        action: "issue.retry_requested", entityType: "issue", entityId: issue.id,
         details: { requestId: canonicalId ?? finalizeId, sourceRunId: latest.id, attachedToExistingWork: Boolean(canonicalId),
-          strategy: "finalize_result",
+          strategy: "finalize_result", ...presserDetails(input),
           ...(input.initiatedBy ? { initiatedBy: input.initiatedBy, onBehalfOfUserId: input.actorId } : {}) } });
       const finalizing = savedResult.kind === "rearmed" || savedResult.finalizing;
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
-        chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
+        chatActionId: undefined, savedResult: true, receiptId: finalizeId, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
     // An unreserved cap can still stand down without doing any work. It
     // cannot stand in for an accepted Retry, even if it has been claimed.
@@ -570,12 +623,17 @@ function admitTaskRetry(input: TaskRetryRequest) {
     // (cleanup, recovery, an active run) keep coalescing: that intent starts by
     // itself once the gate clears. An automatic hook never replaces a user's click.
     let replacedRequestId: string | undefined;
+    // An agent's press replaces only its own declined press for the same person; it joins any other declined request,
+    // which then starts nothing of the agent's.
+    const replaceableByPresser = input.pressedBy?.kind !== "agent" || (activeIntent?.pressedBy?.kind === "agent"
+      && activeIntent.pressedBy.agentId === input.pressedBy.agentId && activeIntent.pressedBy.forUserId === input.pressedBy.forUserId);
     if (active && !busy && !active.runId && active.status === "deferred_issue_execution" &&
-        !input.initiatedBy && activeIntent && !activeIntent.chatActionId &&
+        !input.initiatedBy && activeIntent && !activeIntent.chatActionId && replaceableByPresser &&
         !activeIntent.queuedChatRequestId && isDeclinedTaskRetry(active.payload)) {
       await tx.update(agentWakeupRequests).set({ status: "skipped", error: "task_retry_replaced",
-        finishedAt: new Date(), updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, active.id),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.runId} is null`));
+        finishedAt: new Date(), updatedAt: new Date() }).where(and(eq(agentWakeupRequests.companyId, issue.companyId),
+        eq(agentWakeupRequests.id, active.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        sql`${agentWakeupRequests.runId} is null`));
       replacedRequestId = active.id;
       active = undefined;
     }
@@ -593,7 +651,9 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(input.withoutSavedFiles ? { withoutSavedFiles: true } : {}),
       ...(input.initiatedBy === "restart_recovery" && !input.restartCommentIds?.length && !await restartHasSavedInput(db, issue.companyId, issue.id, key)
         ? { restartWithoutSavedInput: true } : {}),
-      ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
+      ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}),
+      ...(input.pressedBy && !input.initiatedBy ? { pressedBy: input.pressedBy } : {}),
+      ...(input.retryAction ? { retryAction: input.retryAction } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
       intent.wakeCommentIds = input.restartCommentIds;
     }
@@ -652,7 +712,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
       payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
-    if (busy && !input.initiatedBy && (!active?.runId || active.runId === latest.id) && latest.agentId === issue.assigneeAgentId &&
+    if (busy && !input.initiatedBy && input.pressedBy?.kind !== "agent" && (!active?.runId || active.runId === latest.id) && latest.agentId === issue.assigneeAgentId &&
         latest.retryOfRunId && key !== `task-retry:budget-resume:${latest.id}`) {
       const [open] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
@@ -726,14 +786,16 @@ function admitTaskRetry(input: TaskRetryRequest) {
           actionId: action.id }, previous, next);
       }
     }
-    await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
-      action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
+    const { sourceRunId: _source, ...retryActor } = automaticRetryActor(input, latest.id);
+    await persistActivity(db, { companyId: issue.companyId, ...retryActor,
+      action: "issue.retry_requested", entityType: "issue", entityId: issue.id,
       details: { requestId: active?.id ?? id, sourceRunId: latest.id, attachedToExistingWork: Boolean(active || busy),
+        ...presserDetails(input),
         ...(replacedRequestId ? { replacedRequestId } : {}),
         ...(modelCorrection ? { modelCorrection: { model: modelCorrection.resolvedModel, effort: modelCorrection.effort } } : {}),
         ...(input.initiatedBy ? { initiatedBy: input.initiatedBy, onBehalfOfUserId: input.actorId } : {}) } });
     return { requestId: active?.id ?? id, accepted: true, stale: false, observedRunId: latest.id,
-      chatActionId: intent.chatActionId,
+      chatActionId: intent.chatActionId, joined: Boolean(active || busy), receiptId: id,
       ...(!active && latest.status === "scheduled_retry" ? { scheduledRetryRunId: latest.id } : {}) };
   }, { companyId: input.companyId });
 }
@@ -759,7 +821,7 @@ async function continueRefusedTaskChatRetry(db: Db, wake: typeof agentWakeupRequ
       startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, wake.companyId), or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`), taskAttemptCondition()))
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      .orderBy(...newestAttemptFirst()).limit(1);
     if (latest?.id !== intent.sourceRunId || !latest.finishedAt) return false;
     if (intent.initiatedBy) {
       const [joined] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -768,7 +830,12 @@ async function continueRefusedTaskChatRetry(db: Db, wake: typeof agentWakeupRequ
         isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.requestedByActorType, "user"),
         eq(agentWakeupRequests.requestedByActorId, intent.actorId),
         sql`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' = ${wake.id}`,
-        sql`${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is null`)).limit(1);
+        sql`${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is null`,
+        // Only a person's own recorded press for the same person opens it; an agent's or an unknown join does not,
+        // and no join lends the original its authority (the original's own is checked below).
+        personPressedRetryReceiptSql({ payload: sql`${agentWakeupRequests.payload}`,
+          requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
+          requestedByActorId: sql`${agentWakeupRequests.requestedByActorId}` }))).limit(1);
       if (!joined) return false;
     }
     const heldBy = latest.status === "cancelled" && !latest.startedAt && latest.errorCode === "execution_reconciliation_required"
@@ -803,7 +870,9 @@ async function continueRefusedTaskChatRetry(db: Db, wake: typeof agentWakeupRequ
       .where(and(eq(chatActions.companyId, wake.companyId), inArray(chatActions.id, savedInputIds))) : [];
     if (!stopBoundary || savedInputs.length !== savedInputIds.length ||
         savedInputs.some(input => input.authorizedAt > stopBoundary)) return false;
-    const { chatActionId: _replaced, initiatedBy: _automatic, ...continuation } = intent;
+    // The dispatch mechanics drop initiatedBy; the attribution stays automatic (automaticOrigin), never person or unknown.
+    const { chatActionId: _replaced, initiatedBy: automatic, ...rest } = intent;
+    const continuation = automatic ? { ...rest, automaticOrigin: automatic } : rest;
     await notifyDeferredExecutionWork(tx, { companyId: wake.companyId, requestId: wake.id });
     const [converted] = await tx.update(agentWakeupRequests).set({ updatedAt: new Date(),
       payload: { ...wake.payload, taskRetry: continuation, refusedChatRetry: { chatActionId: chat.id,

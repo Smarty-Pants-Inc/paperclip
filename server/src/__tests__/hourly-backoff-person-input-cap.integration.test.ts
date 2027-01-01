@@ -75,6 +75,8 @@ suite("hourly back-off and a person's own input", () => {
     }
   }
 
+  /** What the receipt of a person's own press says of who pressed it. */
+  const theirPress = () => ({ actorId: userId, pressedBy: { kind: "person", forUserId: userId } });
   const retryWake = (issueId: string, taskRetry: Record<string, unknown>, extra: Partial<typeof agentWakeupRequests.$inferInsert> = {}) =>
     db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "task_retry",
       status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
@@ -90,7 +92,7 @@ suite("hourly back-off and a person's own input", () => {
 
     const person = await failedRun();
     await automaticContinuations(person.issueId, FRESH_CONTINUATIONS_PER_HOUR);
-    await retryWake(person.issueId, { observedRunId: person.runId });
+    await retryWake(person.issueId, { observedRunId: person.runId, ...theirPress() });
     expect(await ensureFreshContinuation(db, { companyId, runId: person.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued" });
   }, 60_000);
@@ -98,7 +100,7 @@ suite("hourly back-off and a person's own input", () => {
   it("counts a proven saved turn before the next failure needs an isolated continuation", async () => {
     const first = await failedRun();
     await automaticContinuations(first.issueId, FRESH_CONTINUATIONS_PER_HOUR - 1);
-    await retryWake(first.issueId, { observedRunId: first.runId });
+    await retryWake(first.issueId, { observedRunId: first.runId, ...theirPress() });
     expect(await ensureFreshContinuation(db, { companyId, runId: first.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued" });
     // The user can bypass the cap, but the system cannot borrow that exemption later.
@@ -114,11 +116,13 @@ suite("hourly back-off and a person's own input", () => {
   it("paces an isolated continuation after dispatch refusal and keeps the person's Retry attribution at rollover", async () => {
     const f = await failedRun();
     await automaticContinuations(f.issueId, FRESH_CONTINUATIONS_PER_HOUR);
-    const [wake] = await retryWake(f.issueId, { observedRunId: f.runId }, { status: "completed" });
+    const receiptId = randomUUID();
+    const [wake] = await retryWake(f.issueId, { observedRunId: f.runId, generationId: receiptId, ...theirPress() }, { id: receiptId, status: "completed" });
+    const [dispatch] = await retryWake(f.issueId, {}, { status: "completed", idempotencyKey: `task-retry-dispatch:${receiptId}` });
     const refusedAt = new Date(Date.now() - 10_000);
     await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "on_demand", issueId: f.issueId,
       runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", finishedAt: refusedAt,
-      createdAt: refusedAt, contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry", taskRetryRequestId: wake!.id } });
+      createdAt: refusedAt, wakeupRequestId: dispatch!.id, contextSnapshot: { issueId: f.issueId, wakeReason: "task_retry", taskRetryRequestId: wake!.id } });
     const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
     expect(held.kind).toBe("backoff");
     if (held.kind !== "backoff") throw new Error("Expected the hourly retry time");

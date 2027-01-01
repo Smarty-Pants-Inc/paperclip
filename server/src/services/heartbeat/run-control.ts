@@ -1773,6 +1773,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       payload: { issueId, ...(acceptedWake?.payload ?? {}) },
       contextSnapshot: { issueId, triggeredBy: "board", actorId: intent.actorId,
         responsibleUserId: intent.actorId, ...(acceptedWake?.contextSnapshot ?? {}) },
+      // Who pressed rides on the dispatch from the receipt (enqueueWakeup copies it from there, never from a caller).
       issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
       idempotencyKey: `task-retry-dispatch:${wake.id}` }, wake.id);
     // Admission held this Retry because its source run's files are saved and

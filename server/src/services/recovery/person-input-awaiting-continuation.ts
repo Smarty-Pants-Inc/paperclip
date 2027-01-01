@@ -29,9 +29,10 @@ export async function personInputAwaitsContinuation(db: Db, input: {
   const commentIds = new Set<string>();
   for (const row of rows) {
     const afterSource = !source.finishedAt || row.requestedAt > new Date(source.finishedAt);
-    const retry = row.payload?.taskRetry as { initiatedBy?: string } | undefined;
+    const retry = row.payload?.taskRetry as { initiatedBy?: string; pressedBy?: { kind?: unknown } } | undefined;
     if (retry || row.reason === "task_retry") {
-      if (retry && !retry.initiatedBy && row.actor === "user" && afterSource) return true;
+      // Pacing only: an agent's press is paced as automatic work; a person's press and an unrecorded one keep today's order.
+      if (retry && !retry.initiatedBy && retry.pressedBy?.kind !== "agent" && row.actor === "user" && afterSource) return true;
       continue;
     }
     const ids = [...queuedCommentIdsFromWakePayload(row.payload), ...queuedCommentIdsFromRunContext(row.refusedContext),

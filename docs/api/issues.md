@@ -334,7 +334,7 @@ When the file storage doesn't have the task's saved files and a person has to de
 
 Every answer includes `presentation`, the task's current interruption state.
 
-An agent can call this endpoint only when a board user granted it `tasks:retry` without a scope. A grant that an agent saved, or a grant with a scope, does not count. The agent's call must:
+An agent can call this endpoint only when a board user granted it `tasks:retry` without a scope. A grant that an agent saved, or a grant with a scope, does not count. On a person's main agent a grant counts only if that person saved it, and only until they set their own switch for that agent for the first time. The agent's call must:
 
 - come from one of the agent's own runs in the company (`X-Paperclip-Run-Id` for an agent API key). Another run gives `403`.
 - use an unscoped key. A skill-test or task-bridge key gives `403`.

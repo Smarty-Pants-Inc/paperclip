@@ -143,6 +143,8 @@ export async function resolveConfirmationFromComment(db: Db, args: {
     }
     await tx.update(issueThreadInteractions).set({
       result: { ...interaction.result, commentId: comment.id },
+      // The card's own mark of the verified relay of the bound person's reply (the consent gate reads it).
+      ...(relayedHumanUserId ? { resolutionSource: "relayed_human_decision" } : {}),
     }).where(and(eq(issueThreadInteractions.id, card.id), eq(issueThreadInteractions.companyId, args.companyId)));
     publication = (await persistActivity(tx, {
       companyId: args.companyId, actorType: "agent", actorId: args.actor.agentId,

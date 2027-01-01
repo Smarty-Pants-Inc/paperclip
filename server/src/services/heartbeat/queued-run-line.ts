@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
-import { inUuidArray } from "../../database-id-filter.js";
+import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "../task-retry-presser.js";
+import { inUuidArray, textAsUuid } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -71,42 +72,75 @@ export function issueRunPriorityRank(priority: string | null | undefined) {
   }
 }
 
+/**
+ * The Retry that a run's context names, asked once for each run of the chain: `named_retry.receipt_id`, null when it names
+ * none, and `not_a_person.found`, set when that Retry is an agent's press or one of the server's own. The receipt is looked up
+ * by its id, so a run without a Retry reads no request and a run with one reads one.
+ */
+function namedRetrySql(run: SQL) {
+  return sql`cross join lateral (select ${run}.context_snapshot->>'taskRetryRequestId' as receipt_id offset 0) named_retry
+      left join lateral (select true as found from agent_wakeup_requests named_receipt
+        where named_retry.receipt_id is not null and named_receipt.company_id = ${run}.company_id
+          and named_receipt.id = ${textAsUuid(sql`named_retry.receipt_id`)}
+          and (named_receipt.payload#>>'{taskRetry,pressedBy,kind}' = 'agent'
+            or named_receipt.payload#>'{taskRetry,initiatedBy}' is not null
+            or named_receipt.payload#>'{taskRetry,automaticOrigin}' is not null)
+        limit 1) not_a_person on true`;
+}
+
+/**
+ * A Retry's receipt and its dispatch carry the person as their requester, whoever pressed it. So on a run that somebody else's
+ * Retry started they don't make it the person's work; a message of the person's that joined that run still does.
+ */
+function ownRequestSql(chain: SQL, wake: SQL) {
+  return sql`(not ${chain}.others_retry or (${wake}.payload->'taskRetry' is null
+          and coalesce(${wake}.idempotency_key, '') not like 'task-retry-dispatch:%'))`;
+}
+
 export function personOriginRunSql(companyId: SQL, runId: SQL) {
   const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
   const personWakeReasonsSql = sql.join([...PERSON_WAKE_REASONS].map((reason) => sql`${reason}`), sql`, `);
   return sql`exists (
-    with recursive origin_chain(run_id, next_run_id, wakeup_request_id, direct_hit, depth) as (
+    with recursive origin_chain(run_id, next_run_id, wakeup_request_id, direct_hit, others_retry, depth) as (
       select
         origin_root.id,
-        coalesce(
+        case when not_a_person.found
+          then null else coalesce(
           case when origin_root.context_snapshot->>'previousRunId' ~* ${uuidPattern}
             then (origin_root.context_snapshot->>'previousRunId')::uuid end,
-          origin_root.retry_of_run_id),
+          origin_root.retry_of_run_id) end,
         origin_root.wakeup_request_id,
         coalesce(
-          origin_root.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-            or origin_root.context_snapshot->>'taskRetryRequestId' is not null,
+          (origin_root.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or named_retry.receipt_id is not null)
+            and not_a_person.found is null,
           false),
+        coalesce(not_a_person.found, false),
         0
       from heartbeat_runs origin_root
-      where origin_root.id = ${runId}
+      ${namedRetrySql(sql`origin_root`)}
+      where origin_root.company_id = ${companyId} and origin_root.id = ${runId}
       union all
       select
         parent.id,
-        coalesce(
+        case when not_a_person.found
+          then null else coalesce(
           case when parent.context_snapshot->>'previousRunId' ~* ${uuidPattern}
             then (parent.context_snapshot->>'previousRunId')::uuid end,
-          parent.retry_of_run_id),
+          parent.retry_of_run_id) end,
         parent.wakeup_request_id,
         coalesce(
-          parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-            or parent.context_snapshot->>'taskRetryRequestId' is not null,
+          (parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or named_retry.receipt_id is not null)
+            and not_a_person.found is null,
           false),
+        coalesce(not_a_person.found, false),
         origin_chain.depth + 1
       from origin_chain
       join heartbeat_runs parent
         on parent.company_id = ${companyId}
         and parent.id = origin_chain.next_run_id
+      ${namedRetrySql(sql`parent`)}
       where origin_chain.depth < ${PERSON_ORIGIN_CHAIN_DEPTH}
         and origin_chain.next_run_id is not null
         and not origin_chain.direct_hit
@@ -119,6 +153,7 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
       where origin_wake.company_id = ${companyId}
         and origin_wake.id = origin_chain.wakeup_request_id
         and origin_wake.requested_by_actor_type = 'user'
+        and ${ownRequestSql(sql`origin_chain`, sql`origin_wake`)}
       limit 1
     ) w1 on true
     where not origin_chain.direct_hit and origin_chain.wakeup_request_id is not null
@@ -130,51 +165,79 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
         and origin_wake.run_id is not null
         and origin_wake.run_id = origin_chain.run_id
         and origin_wake.requested_by_actor_type = 'user'
+        and ${ownRequestSql(sql`origin_chain`, sql`origin_wake`)}
       limit 1
     ) w2 on true
     where not origin_chain.direct_hit)`;
 }
 
-export async function listPersonOriginSourceRunIds(db: Db, companyId: string, sourceRunIds: string[]) {
+export async function listPersonOriginSourceRunIds(db: Db, companyId: string, sourceRunIds: string[],
+  options: { requirePersonProof?: boolean } = {}) {
   const ids = [...new Set(sourceRunIds.filter((id) => RUN_ID_PATTERN.test(id)))];
   if (!ids.length) return [];
   const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
   const personWakeReasonsSql = sql.join([...PERSON_WAKE_REASONS].map((reason) => sql`${reason}`), sql`, `);
+  // With proof asked for, any Retry that isn't proven to be the person's own press is somebody else's here.
+  const othersRetry = options.requirePersonProof ? sql`named_retry.receipt_id is not null` : sql`coalesce(not_a_person.found, false)`;
   const result = await db.execute<{ root_id: string }>(sql`
-    with recursive chain(root_id, run_id, next_run_id, wakeup_request_id, direct_hit, depth) as (
+    with recursive chain(root_id, run_id, next_run_id, wakeup_request_id, direct_hit, others_retry, depth) as (
       select
         source.id,
         source.id,
-        coalesce(
+        case when not_a_person.found
+          then null else coalesce(
           case when source.context_snapshot->>'previousRunId' ~* ${uuidPattern}
             then (source.context_snapshot->>'previousRunId')::uuid end,
-          source.retry_of_run_id),
+          source.retry_of_run_id) end,
         source.wakeup_request_id,
         coalesce(
-          source.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-            or source.context_snapshot->>'taskRetryRequestId' is not null,
+          (source.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or named_retry.receipt_id is not null)
+            and (${options.requirePersonProof ? sql`(named_retry.receipt_id is null or exists (
+              select 1 from agent_wakeup_requests proof_dispatch, agent_wakeup_requests proof_receipt
+              where proof_dispatch.company_id = source.company_id and proof_dispatch.id = source.wakeup_request_id
+                and proof_dispatch.run_id = source.id and proof_receipt.company_id = source.company_id
+                and proof_receipt.id = ${dispatchedRetryReceiptId(sql`proof_dispatch.idempotency_key`)}
+                and proof_dispatch.requested_by_actor_id = proof_receipt.requested_by_actor_id
+                and ${personPressedRetryReceiptSql({ payload: sql`proof_receipt.payload`, id: sql`proof_receipt.id`,
+                  requestedByActorType: sql`proof_receipt.requested_by_actor_type`, requestedByActorId: sql`proof_receipt.requested_by_actor_id` })}))` : sql`true`})
+            and not_a_person.found is null,
           false),
+        ${othersRetry},
         0
       from ${heartbeatRuns} source
+      ${namedRetrySql(sql`source`)}
       where source.company_id = ${companyId} and ${inUuidArray(sql`source.id`, ids)}
       union all
       select
         chain.root_id,
         parent.id,
-        coalesce(
+        case when not_a_person.found
+          then null else coalesce(
           case when parent.context_snapshot->>'previousRunId' ~* ${uuidPattern}
             then (parent.context_snapshot->>'previousRunId')::uuid end,
-          parent.retry_of_run_id),
+          parent.retry_of_run_id) end,
         parent.wakeup_request_id,
         coalesce(
-          parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
-            or parent.context_snapshot->>'taskRetryRequestId' is not null,
+          (parent.context_snapshot->>'wakeReason' in (${personWakeReasonsSql})
+            or named_retry.receipt_id is not null)
+            and (${options.requirePersonProof ? sql`(named_retry.receipt_id is null or exists (
+              select 1 from agent_wakeup_requests proof_dispatch, agent_wakeup_requests proof_receipt
+              where proof_dispatch.company_id = parent.company_id and proof_dispatch.id = parent.wakeup_request_id
+                and proof_dispatch.run_id = parent.id and proof_receipt.company_id = parent.company_id
+                and proof_receipt.id = ${dispatchedRetryReceiptId(sql`proof_dispatch.idempotency_key`)}
+                and proof_dispatch.requested_by_actor_id = proof_receipt.requested_by_actor_id
+                and ${personPressedRetryReceiptSql({ payload: sql`proof_receipt.payload`, id: sql`proof_receipt.id`,
+                  requestedByActorType: sql`proof_receipt.requested_by_actor_type`, requestedByActorId: sql`proof_receipt.requested_by_actor_id` })}))` : sql`true`})
+            and not_a_person.found is null,
           false),
+        ${othersRetry},
         chain.depth + 1
       from chain
       join ${heartbeatRuns} parent
         on parent.company_id = ${companyId}
         and parent.id = chain.next_run_id
+      ${namedRetrySql(sql`parent`)}
       where chain.depth < ${PERSON_ORIGIN_CHAIN_DEPTH}
         and chain.next_run_id is not null
         and not chain.direct_hit
@@ -187,6 +250,7 @@ export async function listPersonOriginSourceRunIds(db: Db, companyId: string, so
       where wake.company_id = ${companyId}
         and wake.id = chain.wakeup_request_id
         and wake.requested_by_actor_type = 'user'
+        and ${ownRequestSql(sql`chain`, sql`wake`)}
       limit 1
     ) w1 on true
     where not chain.direct_hit and chain.wakeup_request_id is not null
@@ -198,6 +262,7 @@ export async function listPersonOriginSourceRunIds(db: Db, companyId: string, so
         and wake.run_id is not null
         and wake.run_id = chain.run_id
         and wake.requested_by_actor_type = 'user'
+        and ${ownRequestSql(sql`chain`, sql`wake`)}
       limit 1
     ) w2 on true
     where not chain.direct_hit`);

@@ -1,6 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
+import { withoutSenderCredential, type MessageCredential } from "./message-credential.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -379,6 +380,7 @@ import {
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
+import type { IssueChanges } from "@paperclipai/shared";
 import { buildIssueChanges } from "./issue-change-receipt.js";
 import { assertMoveAllowed, assertNewPrivateRootAllowed, assertPlacesOpen, newPrivateRootsDisabled } from "./new-private-root.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
@@ -13818,7 +13820,18 @@ export function issueService(db: Db) {
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean } = {},
+      options: {
+        bindRuntimeSharedWorkspace?: boolean;
+        /**
+         * Fork: the last step of the transaction, so what it saves becomes visible with the update. It runs again
+         * when a deadlock victim is repeated. What it queues is published after the commit.
+         */
+        afterLockedUpdate?: (
+          tx: any,
+          updated: typeof issues.$inferSelect & { changes: IssueChanges },
+          publications: ActivityPublication[],
+        ) => Promise<void>;
+      } = {},
     ) => {
       const omitLabelsAndWatchdog = baseIssueUpdateOptions.has(options);
       const ownedActivityPublications: ActivityPublication[] = [];
@@ -15140,6 +15153,7 @@ export function issueService(db: Db) {
           });
           activityPublications.push(publication);
         }
+        await options.afterLockedUpdate?.(tx, { ...enriched, changes }, activityPublications);
         const responseBase = omitLabelsAndWatchdog
           ? (({ labels: _labels, labelIds: _labelIds, watchdog: _watchdog, ...rest }) => rest)(enriched)
           : enriched;
@@ -16566,6 +16580,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Server-only: the kind of sign-in that sends this chat message (message-credential.ts). */
+        senderCredential?: MessageCredential | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
@@ -16669,7 +16685,7 @@ export function issueService(db: Db) {
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
         if (existing) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
-          return existing;
+          return withoutSenderCredential(existing);
         }
       }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
@@ -16984,6 +17000,7 @@ export function issueService(db: Db) {
             noSync: options.headlessPeerComment.noSync,
           } : {}),
           clientRequestId: options?.clientRequestId ?? null,
+          senderCredential: options?.senderCredential ?? null,
           presentation,
           metadata,
           chatDeliveryIntent: options?.chatDeliveryIntent ?? null,

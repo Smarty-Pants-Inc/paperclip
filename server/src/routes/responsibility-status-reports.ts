@@ -161,7 +161,7 @@ export function responsibilityStatusReportRoutes(db: Db, opts: { heartbeat?: Iss
           action: "issue.created",
           entityType: "issue",
           entityId: issue.id,
-          details: { title: issue.title, identifier: issue.identifier, responsibilityId: row.id },
+          details: { title: issue.title, identifier: issue.identifier, status: issue.status, responsibilityId: row.id },
         });
         await log(req, {
           companyId: row.companyId,

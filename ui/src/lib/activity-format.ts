@@ -74,6 +74,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "agent.budget_updated": "updated budget for",
   "agent.runtime_session_reset": "reset session for",
   "heartbeat.invoked": "invoked heartbeat for",
+  "heartbeat.stop_requested": "pressed Stop for",
   "heartbeat.cancelled": "cancelled heartbeat for",
   "heartbeat.output_stale_source_resolved": "system-folded stale run on",
   "heartbeat.output_stale_recovery_recursion_refused": "refused recovery-on-recovery for",
@@ -190,6 +191,7 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "agent.error_cleared": "cleared the agent error",
   "agent.terminated": "terminated the agent",
   "heartbeat.invoked": "invoked a heartbeat",
+  "heartbeat.stop_requested": "pressed Stop on a run",
   "heartbeat.cancelled": "cancelled a heartbeat",
   "heartbeat.output_stale_source_resolved": "System folded a stale run",
   "heartbeat.output_stale_recovery_recursion_refused": "Refused recovery-on-recovery escalation",
@@ -265,6 +267,23 @@ const STALLED_REVIEW_DECISION_LABELS: Record<string, string> = {
   request_changes: "requested changes on the review",
   send_back: "sent the review back to work",
 };
+
+/** What somebody did with the goal of the agent's session on a task. */
+const SESSION_GOAL_ACTION_LABELS: Record<string, string> = {
+  create: "set the agent's goal",
+  edit: "changed the agent's goal",
+  replace: "replaced the agent's goal",
+  pause: "paused the agent's goal",
+  resume: "resumed the agent's goal",
+  clear: "cleared the agent's goal",
+};
+
+/** Actions whose details say which one of a few things was done. */
+function formatNamedDecision(action: string, details: ActivityDetails): string | null {
+  const labels = action === "issue.stalled_review_decided" ? STALLED_REVIEW_DECISION_LABELS
+    : action === "issue.session_goal_changed" ? SESSION_GOAL_ACTION_LABELS : null;
+  return (labels && typeof details?.action === "string" && labels[details.action]) || null;
+}
 
 /**
  * `issue.thread_interaction_accepted` / `_rejected` fire for *every* interaction
@@ -517,6 +536,33 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+/**
+ * A Retry's request row says who pressed it: an agent for a named person, the person, or, on a row from before the
+ * presser was recorded, that the record does not show who pressed it (an agent's press by a grant then wrote the same
+ * row as the person's own). An automatic Retry keeps its own wording.
+ */
+/**
+ * A Retry row from before the presser was recorded: a user-actor request (or a task Retry's scheduled advance) with no
+ * presser and no automatic marker. Its actor is the person it was for, not necessarily who pressed, so the actor is not
+ * shown as the clicker.
+ */
+export function isUnknownRetryPresser(action: string, actorType: string, details?: Record<string, unknown> | null): boolean {
+  if (actorType !== "user" || details?.initiatedBy || details?.pressedBy) return false;
+  return action === "issue.retry_requested" || (action === "issue.scheduled_retry_retry_now" && details?.source === "task_retry");
+}
+
+function formatRetryPressLabel(action: string, details: ActivityDetails | null | undefined, options: ActivityFormatOptions): string | null {
+  if (action === "issue.retry_press_outcome") {
+    const outcome = readText(details?.outcome);
+    return outcome ? `pressed Retry for ${formatUserLabel(readText(details?.onBehalfOfUserId), options)} (${humanizeValue(outcome)})` : null;
+  }
+  if (action !== "issue.retry_requested" || details?.initiatedBy) return null;
+  const pressedBy = asRecord(details?.pressedBy);
+  if (pressedBy?.kind === "agent") return `pressed Retry for ${formatUserLabel(readText(details?.onBehalfOfUserId), options)}`;
+  if (pressedBy?.kind === "person") return "pressed Retry";
+  return "pressed Retry (the record does not show who pressed it)";
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
@@ -541,11 +587,11 @@ export function formatActivityVerb(
     if (issueUpdatedVerb) return issueUpdatedVerb;
   }
 
-  if (action === "issue.stalled_review_decided") {
-    const decision = typeof details?.action === "string" ? details.action : null;
-    const label = decision ? STALLED_REVIEW_DECISION_LABELS[decision] : null;
-    if (label) return `${label} on`;
-  }
+  const namedDecision = formatNamedDecision(action, details);
+  if (namedDecision) return `${namedDecision} on`;
+
+  const retryLabel = formatRetryPressLabel(action, details, options);
+  if (retryLabel) return `${retryLabel} on`;
 
   const outcomeLabel = formatInteractionOutcomeLabel(action, details);
   if (outcomeLabel) return `${outcomeLabel} on`;
@@ -584,11 +630,11 @@ export function formatIssueActivityAction(
     if (detail) return detail;
   }
 
-  if (action === "issue.stalled_review_decided") {
-    const decision = typeof details?.action === "string" ? details.action : null;
-    const label = decision ? STALLED_REVIEW_DECISION_LABELS[decision] : null;
-    if (label) return label;
-  }
+  const namedDecision = formatNamedDecision(action, details);
+  if (namedDecision) return namedDecision;
+
+  const retryLabel = formatRetryPressLabel(action, details, options);
+  if (retryLabel) return retryLabel;
 
   const outcomeLabel = formatInteractionOutcomeLabel(action, details);
   if (outcomeLabel) return outcomeLabel;

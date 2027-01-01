@@ -42,8 +42,13 @@ function isPluginRpcFailedRun(run: {
   );
 }
 
-function isExplicitUserRetryRun(contextSnapshot: Record<string, unknown> | null | undefined): boolean {
-  if (!contextSnapshot || typeof contextSnapshot !== "object") return false;
+/** An explicit attempt ends the count; the server's own retry (a retry link or a scheduled retry) does not, whatever
+ * its context copied. Mechanism only: no person authority is read here. */
+function isExplicitUserRetryRun(run: { contextSnapshot?: Record<string, unknown> | null; retryOfRunId?: string | null;
+  scheduledRetryReason?: string | null }): boolean {
+  const contextSnapshot = run.contextSnapshot;
+  if (!contextSnapshot || typeof contextSnapshot !== "object" || run.retryOfRunId || run.scheduledRetryReason
+    || contextSnapshot.taskRetryInitiatedBy) return false;
   return contextSnapshot.explicitUserContinuation === true || contextSnapshot.wakeReason === "task_retry";
 }
 
@@ -90,6 +95,8 @@ export async function evaluatePluginRpcRecoveryBackoff(
       errorCode: heartbeatRuns.errorCode,
       resultJson: heartbeatRuns.resultJson,
       contextSnapshot: heartbeatRuns.contextSnapshot,
+      retryOfRunId: heartbeatRuns.retryOfRunId,
+      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
     })
     .from(heartbeatRuns)
     .where(
@@ -110,7 +117,7 @@ export async function evaluatePluginRpcRecoveryBackoff(
   for (const run of recentRuns) {
     if (run.status === "succeeded" || !isPluginRpcFailedRun(run)) break;
     consecutiveFailures += 1;
-    if (isExplicitUserRetryRun(run.contextSnapshot)) break;
+    if (isExplicitUserRetryRun(run)) break;
   }
   consecutiveFailures = Math.max(1, consecutiveFailures);
 

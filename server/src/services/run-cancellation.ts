@@ -33,6 +33,10 @@ function stopTime(result: Run["resultJson"]): Date {
   return stopped < now ? stopped : now;
 }
 
+/** The reason that a person's hold on a task and what is below it writes on the runs it cancels. A pause means "not now": such a
+ * run is no Stop of the work, although the same person cancelled it. */
+export const subtreeHoldCancellationReason = (mode: string) => `Cancelled by a user's subtree ${mode}`;
+
 export function requestedRunCancellation(result: Run["resultJson"], reason: string): RunCancellation {
   const queued = typeof result?.queuedCommentInterruptQueueId === "string";
   const actorType = result?.cancelledByActorType ?? result?.interruptedByActorType;

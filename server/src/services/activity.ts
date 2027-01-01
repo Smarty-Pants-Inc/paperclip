@@ -39,6 +39,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { readTaskRetryPresser, type TaskRetryPresser } from "./task-retry-presser.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -96,20 +97,35 @@ export function activityActorFallbackName(actorType: string, actorId: string) {
 /** Wake reasons recorded when a person presses Retry on a failed run or task. */
 const PERSON_RETRY_WAKE_REASONS = new Set(["retry_failed_run", "task_retry"]);
 
-export type RunRetriedBy = { kind: "person"; personName: string; summary: string } | { kind: "automatic"; summary: string };
+export type RunRetriedBy =
+  | { kind: "person"; personName: string; summary: string }
+  | { kind: "agent"; agentName: string; personName: string; summary: string }
+  | { kind: "unknown"; personName: string; summary: string }
+  | { kind: "earlier_in_chain"; summary: string }
+  | { kind: "automatic"; summary: string };
+
+/** The Retry receipt a run's own dispatch wake names, with who pressed it. */
+export type RunRetryReceipt = {
+  presser: TaskRetryPresser | null; automatic: boolean; requestedByActorId: string | null; consistent: boolean;
+};
 
 /**
  * Who started a retry run, in plain words. A run's own invocation fields do
  * not say this: a person's Retry is an on-demand run whose responsible user
- * may also own automatic retries. The run's wake request records whether a
- * person pressed Retry; automatic recovery creates an automation run. Returns
- * null for a run that is not a retry or whose starter is not recorded, rather
- * than guessing.
+ * may also own automatic retries. Only the run's own initiating wake says it:
+ * a Task Retry's run starts from its dispatch wake (`task-retry-dispatch:<receipt
+ * id>`), and that receipt records who pressed it (a person, or an agent for a
+ * person). A receipt from before the presser was recorded says only for whom
+ * Retry was pressed. A run that a Retry did not start itself, though its
+ * context names an earlier Retry, is not that Retry's run. Automatic recovery
+ * creates an automation run. Returns null for a run that is not a retry or
+ * whose starter is not recorded, rather than guessing.
  */
 export function describeRunRetry(
   run: { retryOfRunId: string | null; taskRetryRequestId?: string | null; invocationSource: string | null },
-  wake: { reason: string | null; requestedByActorType: string | null } | null,
+  wake: { reason: string | null; requestedByActorType: string | null; idempotencyKey?: string | null; boundToRun?: boolean } | null,
   personName: string | null,
+  retry?: { receipt: RunRetryReceipt | null; agentName: string | null },
 ): RunRetriedBy | null {
   if (!run.retryOfRunId && !run.taskRetryRequestId) return null;
   // The run's own start decides first: automatic recovery after a person's
@@ -117,11 +133,43 @@ export function describeRunRetry(
   if (run.invocationSource === "automation") {
     return { kind: "automatic", summary: "Paperclip retried the failed run automatically; no person pressed Retry." };
   }
+  const name = personName?.trim() || "A board member";
+  const dispatch = Boolean(wake?.idempotencyKey?.startsWith("task-retry-dispatch:") && wake.boundToRun !== false);
+  if (retry !== undefined && run.taskRetryRequestId && !dispatch && wake?.reason !== "retry_failed_run") {
+    return { kind: "earlier_in_chain", summary: "A Retry pressed earlier in this chain led to this run; this run was not started by a Retry press." };
+  }
+  if (dispatch && retry !== undefined) {
+    const receipt = retry.receipt;
+    if (receipt?.automatic) {
+      return { kind: "automatic", summary: "Paperclip retried the failed run automatically; no person pressed Retry." };
+    }
+    const presser = receipt?.consistent ? receipt.presser : null;
+    if (presser?.kind === "agent") {
+      const agentName = retry.agentName?.trim() || "An agent";
+      return { kind: "agent", agentName, personName: name,
+        summary: `${agentName} pressed Retry on the failed run, for ${name}. Paperclip did not retry it automatically.` };
+    }
+    if (presser?.kind !== "person") {
+      return { kind: "unknown", personName: name,
+        summary: `Retry was pressed for ${name}. The record does not show who pressed it.` };
+    }
+  }
   if (wake?.requestedByActorType === "user" && wake.reason && PERSON_RETRY_WAKE_REASONS.has(wake.reason)) {
-    const name = personName?.trim() || "A board member";
     return { kind: "person", personName: name, summary: `${name} pressed Retry on the failed run. Paperclip did not retry it automatically.` };
   }
   return null;
+}
+
+/** A Retry pressed on this run that is accepted and has not started a run yet. */
+export type RunPendingRetry = { kind: "accepted_not_started"; summary: string };
+
+export function describePendingRetry(presser: TaskRetryPresser | null, names: { personName: string | null; agentName: string | null },
+  consistent: boolean): RunPendingRetry {
+  const person = names.personName?.trim() || "a board member";
+  const who = !consistent || !presser ? `Retry was pressed for ${person} (the record does not show who pressed it)`
+    : presser.kind === "agent" ? `${names.agentName?.trim() || "An agent"} pressed Retry for ${person}`
+      : `${person} pressed Retry`;
+  return { kind: "accepted_not_started", summary: `${who}. It is accepted, not started yet.` };
 }
 
 export function activityService(db: Db) {
@@ -406,13 +454,13 @@ export function activityService(db: Db) {
           .where(and(eq(issueDocuments.companyId, companyId), inUuidArray(issueDocuments.issueId, restoreFailureIssueIds), eq(issueDocuments.key, "plan")))
       : Promise.resolve([]);
 
+    // Who pressed a Retry is read from the run's own initiating wake only: a Task
+    // Retry's run starts from its dispatch wake, which names the receipt.
     const retryWakeId = (run: ProjectedRunRow) => {
       const taskRetryRequestId = run._ctxBundle?.taskRetryRequestId ?? null;
-      return taskRetryRequestId && UUID_PATTERN.test(taskRetryRequestId)
-        ? taskRetryRequestId
-        : run.retryOfRunId
-          ? run.wakeupRequestId
-          : null;
+      return (taskRetryRequestId && UUID_PATTERN.test(taskRetryRequestId)) || run.retryOfRunId
+        ? run.wakeupRequestId ?? null
+        : null;
     };
     const retryWakeIds = [...new Set(allRuns.flatMap((run) => { const id = retryWakeId(run); return id ? [id] : []; }))];
     const retryWakesQuery = retryWakeIds.length
@@ -422,6 +470,8 @@ export function activityService(db: Db) {
           requestedByActorType: agentWakeupRequests.requestedByActorType,
           requestedByActorId: agentWakeupRequests.requestedByActorId,
           requestedByUserName: authUsers.name,
+          idempotencyKey: agentWakeupRequests.idempotencyKey,
+          runId: agentWakeupRequests.runId,
         }).from(agentWakeupRequests)
           .leftJoin(
             authUsers,
@@ -466,21 +516,85 @@ export function activityService(db: Db) {
     ]);
     const savedPlanByIssueId = new Map(savedPlans.map((plan) => [plan.issueId, plan]));
     const retryWakeById = new Map(retryWakes.map((wake) => [wake.id, wake]));
+    const dispatchReceiptId = (wake: (typeof retryWakes)[number] | undefined | null) => {
+      const id = wake?.idempotencyKey?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/i)?.[1];
+      return id && UUID_PATTERN.test(id) ? id : null;
+    };
+    // Receipts named by the runs' own dispatch wakes, and those a run's context copied (history, verified to exist).
+    const copiedIds = allRuns.flatMap((run) => {
+      const id = run._ctxBundle?.taskRetryRequestId ?? null;
+      return id && UUID_PATTERN.test(id) ? [id] : [];
+    });
+    const receiptIds = [...new Set([...retryWakes.flatMap((wake) => { const id = dispatchReceiptId(wake); return id ? [id] : []; }),
+      ...copiedIds])];
+    // Receipts of the dispatched Retries, and Retries pressed on these runs that are accepted and not started.
+    const retryReceiptColumns = {
+      id: agentWakeupRequests.id,
+      requestedByActorType: agentWakeupRequests.requestedByActorType,
+      requestedByActorId: agentWakeupRequests.requestedByActorId,
+      payload: agentWakeupRequests.payload,
+      requestedByUserName: authUsers.name,
+      presserAgentName: agents.name,
+    };
+    // A legacy run that ended well is offered no Retry; a native one can wait for its saved result to be applied again.
+    const retryableRunIds = allRuns.flatMap((run) => run.status === "succeeded" && run.runtimeMode === "legacy" ? [] : [run.runId]);
+    const retryReceiptRows = (where: SQL) => db.select(retryReceiptColumns).from(agentWakeupRequests)
+      .leftJoin(authUsers, and(eq(agentWakeupRequests.requestedByActorType, "user"),
+        sql`${agentWakeupRequests.requestedByActorId} <> 'local-board'`, eq(authUsers.id, agentWakeupRequests.requestedByActorId)))
+      .leftJoin(agents, and(eq(agents.companyId, companyId),
+        sql`${agents.id} = ${textAsUuid(sql`(${agentWakeupRequests.payload}#>>'{taskRetry,pressedBy,agentId}')`)}`))
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "task_retry"), where));
+    const [retryReceipts, pendingRetries] = await Promise.all([
+      receiptIds.length ? retryReceiptRows(inUuidArray(agentWakeupRequests.id, receiptIds)) : Promise.resolve([]),
+      retryableRunIds.length ? retryReceiptRows(and(isNull(agentWakeupRequests.runId),
+        inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
+        sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = any(${sql.param(retryableRunIds)}::text[])`,
+        sql`${agentWakeupRequests.payload}#>'{taskRetry,canonicalIntentId}' is null`)!) : Promise.resolve([]),
+    ]);
+    const receiptView = (row: (typeof retryReceipts)[number]) => {
+      const intent = (row.payload?.taskRetry ?? null) as Record<string, unknown> | null;
+      const presser = readTaskRetryPresser(intent?.pressedBy);
+      const personName = row.requestedByActorType === "user" && row.requestedByActorId
+        ? (row.requestedByUserName?.trim() || activityActorFallbackName("user", row.requestedByActorId)) : null;
+      // The canonical receipt of its request (not a joiner's row), with a presser consistent with its requester.
+      const consistent = Boolean(presser && row.requestedByActorType === "user" && intent?.actorId === row.requestedByActorId
+        && presser.forUserId === intent?.actorId && intent?.generationId === row.id && !intent?.canonicalIntentId);
+      return { receipt: { presser, automatic: Boolean(intent?.initiatedBy || intent?.automaticOrigin),
+        requestedByActorId: row.requestedByActorId, consistent },
+        personName, agentName: row.presserAgentName ?? null };
+    };
+    const retryReceiptById = new Map(retryReceipts.map((row) => [row.id, receiptView(row)]));
+    const pendingRetryByRunId = new Map<string, RunPendingRetry>();
+    for (const row of pendingRetries) {
+      const sourceRunId = (row.payload?.taskRetry as Record<string, unknown> | undefined)?.sourceRunId;
+      const view = receiptView(row);
+      if (typeof sourceRunId !== "string" || view.receipt.automatic || pendingRetryByRunId.has(sourceRunId)) continue;
+      pendingRetryByRunId.set(sourceRunId, describePendingRetry(view.receipt.presser,
+        { personName: view.personName, agentName: view.agentName }, view.receipt.consistent));
+    }
     const retriedBy = (run: ProjectedRunRow) => {
       const wakeId = retryWakeId(run);
       const wake = wakeId ? retryWakeById.get(wakeId) ?? null : null;
+      const receiptId = dispatchReceiptId(wake);
+      const found = receiptId && wake?.runId === run.runId ? retryReceiptById.get(receiptId) ?? null : null;
+      // The dispatch that started the run names this receipt for the same requester.
+      const receipt = found && found.receipt.requestedByActorId === wake?.requestedByActorId ? found : null;
       const actorId = wake?.requestedByActorId ?? null;
-      const personName = wake?.requestedByActorType === "user" && actorId
+      const personName = receipt?.personName ?? (wake?.requestedByActorType === "user" && actorId
         ? (wake.requestedByUserName?.trim() || activityActorFallbackName("user", actorId))
-        : null;
+        : null);
+      // An earlier Retry is named only when the receipt the context copied exists (verified history).
+      const copied = run._ctxBundle?.taskRetryRequestId ?? null;
+      const history = Boolean(copied && retryReceiptById.has(copied));
       return describeRunRetry(
         {
           retryOfRunId: run.retryOfRunId,
-          taskRetryRequestId: run._ctxBundle?.taskRetryRequestId ?? null,
+          taskRetryRequestId: receiptId || history ? copied : null,
           invocationSource: run.invocationSource,
         },
-        wake,
+        wake ? { ...wake, boundToRun: wake.runId === run.runId } : null,
         personName,
+        { receipt: receipt?.receipt ?? null, agentName: receipt?.agentName ?? null },
       );
     };
     const retryExhaustedReasonByRunId = new Map<string, string>();
@@ -540,6 +654,7 @@ export function activityService(db: Db) {
         } : null,
         retryExhaustedReason: retryExhaustedReasonByRunId.get(run.runId) ?? null,
         retriedBy: retriedBy(run),
+        pendingRetry: pendingRetryByRunId.get(run.runId) ?? null,
       };
     }
     return new Map([...runsByIssue.entries()].map(([issueId, issueRuns]) => [issueId, issueRuns.map((run) => formatRun(issueId, run))]));
@@ -563,6 +678,15 @@ export function activityService(db: Db) {
       // task; like case rows, they are not company activity.
       ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`] : []),
     ];
+    // Fork: one press of Stop is one line. What became of the press says more than the press.
+    if (!filters.entityType || ["heartbeat_run", "chat_action"].includes(filters.entityType)) {
+      conditions.push(sql<boolean>`case when ${activityLog.action} in ('heartbeat.stop_requested', 'chat.stop_requested') then not exists (
+        select 1 from activity_log outcome where outcome.company_id = ${activityLog.companyId}
+          and outcome.entity_type = ${activityLog.entityType} and outcome.entity_id = ${activityLog.entityId}
+          and outcome.action in ('heartbeat.cancelled', 'chat.slack_session_stopped', 'chat.slack_session_stop_filtered')
+          and outcome.actor_type = ${activityLog.actorType} and outcome.actor_id = ${activityLog.actorId}
+          and outcome.created_at >= ${activityLog.createdAt}) else true end`);
+    }
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));

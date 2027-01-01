@@ -350,7 +350,7 @@ Returns recent runs, newest first. Omit `agentId` for company-wide results. When
 POST /api/heartbeat-runs/{runId}/cancel
 ```
 
-Board only. Stops a run that is running or still waiting in line (`queued`). The caller must be able to read the run, or the response is 404. The run and its wake are cancelled, the task's execution lock is released, and a `heartbeat.cancelled` activity entry is logged. Paperclip does not start another run for that task by itself. The agent's next waiting task starts as usual.
+Board only. Stops a run that is running or still waiting in line (`queued`). The caller must be able to read the run, or the response is 404. The run and its wake are cancelled, the task's execution lock is released, and a `heartbeat.cancelled` activity entry is logged. A Stop that ends only the turn, or comes when the turn is just over, logs `heartbeat.stop_requested` instead, under the name of whoever pressed. A Stop that is refused because of its request id logs nothing. Paperclip does not start another run for that task by itself. The agent's next waiting task starts as usual.
 
 When the stopped run was still waiting in line, the task also returns from `in_progress` to `todo`, and an `issue.updated` activity entry is logged with the reason `stopped_while_waiting`. The task is left unchanged when any of these is true:
 
