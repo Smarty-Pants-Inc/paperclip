@@ -47,7 +47,7 @@ export function databaseUrlForService(url: string): string {
   return /[?&]sslmode=/.test(url) && !/[?&]uselibpqcompat=/.test(url) ? `${url}&uselibpqcompat=true` : url;
 }
 
-export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUrl: () => string; isOn: () => Promise<boolean>; log: Log }) {
+export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: string; paperclipUrl: () => string; isOn: () => Promise<boolean>; log: Log }) {
   const { log } = input;
   let child: ChildProcess | null = null;
   let address: SmartsAddress | null = null;
@@ -126,7 +126,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       log.error({ err }, "the documents' process did not start");
       if (started.pid === undefined) end(null, null);
     });
-    const msg: ToService = { t: "start", databaseUrl: databaseUrlForService(input.databaseUrl), paperclipUrl, secret };
+    const msg: ToService = { t: "start", databaseUrl: databaseUrlForService(input.databaseUrl), listenUrl: databaseUrlForService(input.listenUrl), paperclipUrl, secret };
     started.send(msg, () => undefined);
   }
 

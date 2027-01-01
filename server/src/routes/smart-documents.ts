@@ -2,7 +2,7 @@
 // connection itself is in smarts/passthrough.ts.
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
-import { documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
+import { authSessions, documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
 import { newSmartOnTaskSchema, putSmartFileSchema, type OpenSmart, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
 import { z } from "zod";
 import { HttpError } from "../errors.js";
@@ -52,7 +52,8 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     if (req.actor.type === "none") return refuse(res, signInWasUnread() ? "failed" : "signed-out"), false;
     if (req.actor.type !== "board" || !req.actor.userId) return refuse(res, "people-only"), false;
     assertNotSupportSession(req.actor);
-    const on = people && (await settings.getExperimental()).enableSmarts;
+    // Not from memory, which may be 2 seconds old: whoever is asked about because this has changed isn't asked about again.
+    const on = people && (await settings.getExperimentalReadOnly()).enableSmarts;
     // The switch may have been turned in another server, and this one not have heard of it.
     if (on === (smarts.state() === "off")) void smarts.look();
     if (!on) refuse(res, "smarts-off");
@@ -118,10 +119,17 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     if (found) res.json(await describe(req, found));
   });
 
-  // Asked by the documents' process too, with the person's own sign-in, while they have the document open and for each of their edits.
+  // Asked by the documents' process too, with the person's own sign-in: when they open the document, for each of their edits,
+  // and when something has changed that this answer is read from. Whatever is read here, also in the checks it calls, needs a
+  // trigger that says so (migration "smart_rights"), and may not come from memory; smart-rights.integration.test.ts looks for both.
   router.get("/smarts/:id/may", async (req, res) => {
     const found = await readable(req, res);
-    if (found) res.json({ ...(await rightsOf(req, found)), you: you(req) });
+    if (!found) return;
+    const rights = await rightsOf(req, found);
+    // Nothing changes when a sign-in runs out, so the answer says when that will be.
+    const [signIn] = req.actor.sessionId ? await db.select({ until: authSessions.expiresAt }).from(authSessions).where(eq(authSessions.id, req.actor.sessionId)) : [];
+    if (req.actor.source === "session" && !signIn) return refuse(res, "signed-out");
+    res.json({ ...rights, until: signIn?.until, you: you(req) });
   });
 
   router.get(["/smarts/:id/history", "/smarts/:id/at/:seq"], async (req, res) => {
