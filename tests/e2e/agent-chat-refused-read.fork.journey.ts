@@ -1,11 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test as base, type APIRequestContext, type Page, type Request, type Response } from "@playwright/test";
+import { removeTestHome } from "../helpers/remove-test-home.js";
 
 // The shared server is local_trusted. Run the same build with sign-in and a private
 // database. The fixture owns shutdown independently of page/context teardown.
@@ -53,7 +54,7 @@ const test = base.extend<{ site: { origin: string; config: string } }>({
         }
       }
     } finally {
-      await rm(home, { recursive: true, force: true });
+      removeTestHome(home);
     }
   }, { timeout: 270_000 }],
 });
