@@ -178,8 +178,9 @@ export async function begin(db: Db, person: Person, peer: string, cookie: string
     const tx = raw as unknown as Db;
     const user = person.account.id;
     await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, user)).for("no key update");
+    // An Unlink that the other server has not answered counts too. It is tried without an end, so its number needs one.
     const [full] = await tx.select({ id: links.step }).from(links).where(and(eq(links.userId, user),
-      inArray(links.state, [...open, "waiting", "decided", "confirmed"]))).offset(19).limit(1);
+      or(inArray(links.state, [...open, "waiting", "decided", "confirmed"]), eq(links.pending, "unlink")))).offset(19).limit(1);
     const hour = new Date(Date.now() - 3_600_000);
     const [starts] = await tx.select({ n: count() }).from(links).where(and(eq(links.userId, user), gt(links.createdAt, hour)));
     const [refusals] = await tx.select({ n: count() }).from(personLinkAudit).where(and(eq(personLinkAudit.userId, user),

@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import pino from "pino";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { makeRequest, offline } from "./helpers/person-link-requests.js";
+import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { agentLinksOf, makeRequest, offline } from "./helpers/person-link-requests.js";
 import { and, eq, sql } from "drizzle-orm";
 import { agentApiKeys, agents, authSessions, authUsers, boardApiKeys, heartbeatRuns, companyWorkloadIdentityKeys, issueComments, issues, primaryAgentLinkAuditEvents, primaryAgentLinkMessages, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles, personLinkAudit, personLinks, personLinkPins, personLinkSigningKeys, primaryAgentAccountLinks, primaryAgentLinks, primaryAgentLinkSigningKeys, startEmbeddedPostgresTestDatabase, userCompanyPreferences } from "@paperclipai/db";
 import { createApp } from "../app.js";
@@ -44,7 +46,7 @@ async function start(host = "127.0.0.1") {
   const app = await createApp(db, {
     uiMode: process.env.PERSON_LINK_BROWSER ? "static" : "none", serverPort: port, bindHost: host, allowedHostnames: [host],
     deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
-    decisionServiceOptions: { wakeOriginAgent: async () => undefined }, managedPluginAutoInstall: [], authPublicBaseUrl: origin, localPluginDir: join(root, "plugins"),
+    decisionServiceOptions: { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeatService(db).wakeup) }, managedPluginAutoInstall: [], authPublicBaseUrl: origin, localPluginDir: join(root, "plugins"),
     storageService: createStorageService(createLocalDiskStorageProvider(join(root, "storage"))),
     betterAuthHandler: createBetterAuthHandler(auth), resolveSession: req => resolveBetterAuthSession(auth, req),
   });
@@ -88,7 +90,7 @@ beforeAll(async () => {
     const { provePersonLinks } = await import("./helpers/person-links-browser.js");
     await provePersonLinks([first, second], process.env.PERSON_LINK_BROWSER);
   }
-}, process.env.PERSON_LINK_BROWSER ? 900_000 : 360_000);
+}, 360_000);
 afterAll(async () => {
   await second?.close();
   await first?.close();
@@ -147,7 +149,7 @@ async function company(browser: Browser, existing?: string) {
   return { server: browser.site.origin, companyId, userId };
 }
 const ownRoute = (id: string) => "companies/" + id + "/primary-agent-account-links";
-const halves = (browser: Browser) => browser.site.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, browser.user.id));
+const halves = (browser: Browser) => agentLinksOf(browser.site.db,browser.user.id);
 
 it("P1: a direct cross-server claim is refused before it stores anything", async () => {
   const a = await login(first), b = await login(second);
@@ -253,6 +255,12 @@ it("P14: the twenty-first open step is refused before contacting the peer", asyn
   expect(second.requests()).toBe(before);
   const open = await first.db.select().from(personLinks).where(eq(personLinks.userId, a.user.id));
   expect(open.length).toBe(20);
+  // An Unlink that the other server never answered holds a place too, and gives it back with the answer.
+  await first.db.update(personLinks).set({ state:"failed",pending:null }).where(eq(personLinks.userId,a.user.id));
+  await first.db.update(personLinks).set({ state:"ended",pending:"unlink",id:sql`gen_random_uuid()`,dueAt:new Date(Date.now()+3_600_000) }).where(eq(personLinks.userId,a.user.id));
+  await a.call("person-links/start", body, 403);
+  await first.db.update(personLinks).set({ pending:null }).where(eq(personLinks.step,open[0]!.step));
+  await a.call("person-links/start", body);
 }, 60_000);
 
 it("P15: Unlink commits locally and reaches a returning peer without either person visiting again", async () => {
@@ -644,13 +652,13 @@ async function thread(person: Browser, body:string) {
   const history = await halves(person);
   const half = history.find(h => !h.endedReason) ?? history[0];
   if (!half?.threadIssueId) return 0;
-  return (await person.site.db.select().from(issueComments).where(and(eq(issueComments.issueId,half.threadIssueId),
+  return (await person.site.db.select().from(issueComments).where(and(eq(issueComments.companyId,half.companyId),eq(issueComments.issueId,half.threadIssueId),
     eq(issueComments.body,body)))).length;
 }
 async function outgoing(person: Browser) {
   const [half] = await halves(person);
   const rows = await person.site.db.select().from(primaryAgentLinkMessages).where(and(
-    eq(primaryAgentLinkMessages.linkId,half!.id),eq(primaryAgentLinkMessages.direction,"outbound")));
+    eq(primaryAgentLinkMessages.companyId,half!.companyId),eq(primaryAgentLinkMessages.linkId,half!.id),eq(primaryAgentLinkMessages.direction,"outbound")));
   return rows.map(r => r.state);
 }
 it("P7: a legacy person-made link carries one message and offers Stop, never Unlink", async () => {
@@ -1524,9 +1532,9 @@ it("P25: an inbound message queues a run, Unlink prevents it from starting when 
   await capacity(1);
   await sender(b); // Occupy the one slot with a separate task; never edit that run.
   expect((await (await sender(a))("Message before unlink")).state).toBe("delivered");
-  const threadId = (await halves(b))[0]!.threadIssueId!;
+  const [received] = await halves(b), threadId = received!.threadIssueId!;
   const runs = async () => (await second.db.select({state:heartbeatRuns.status,started:heartbeatRuns.startedAt})
-    .from(heartbeatRuns).where(eq(heartbeatRuns.issueId,threadId))).map(r => [r.state,r.started]);
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,received!.companyId),eq(heartbeatRuns.issueId,threadId)))).map(r => [r.state,r.started]);
   await expect.poll(runs,{timeout:30_000}).toEqual([["queued",null]]);
   await unlink(b,a,id);
   await adminRequest(admin,"POST","task-drain",{});
@@ -2336,3 +2344,11 @@ it("P45: a company link whose answer never came, or that ended, doesn't count; a
   await a.call("person-links/redeem",await authorize(a,b,left,right),200);
   expect(await standing(a)).toEqual(["linked",true,[true]]);
 },120_000);
+
+// By hand, with PERSON_LINK_BROWSER=<video directory> and a built UI, like the paths before the first case.
+for (const device of ["computer","phone"] as const) for (const journey of ["a late confirmation","companies with the same name"] as const) {
+  it.runIf(process.env.PERSON_LINK_BROWSER)("P46: in Chrome on a " + device + ": " + journey, async () => {
+    const { proveJourney } = await import("./helpers/person-links-browser.js");
+    await proveJourney([first,second],process.env.PERSON_LINK_BROWSER!,journey,device);
+  },240_000);
+}

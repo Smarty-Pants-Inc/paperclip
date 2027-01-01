@@ -17,12 +17,14 @@ export function foreignText(text: unknown) {
 }
 
 /**
- * The companies of one server, each with its prefix only where another one reads the same. The server they are on decides
- * that from the whole list, so the mark also stays when just one of the two is taken to the other server.
+ * The companies of one server, all with their prefix as soon as two of them read the same. With only those two marked, a
+ * third one could be named like a marked one. The server they are on decides that from the whole list, so the mark also
+ * stays when just one of them is taken to the other server.
  */
-export const marked = (companies: Company[]): Company[] => companies.map(({ id, name, prefix }) => ({
-  id, name, ...(companies.some(other => other.id !== id && foreignText(other.name) === foreignText(name)) && { prefix }),
-}));
+export function marked(companies: Company[]): Company[] {
+  const same = new Set(companies.map(({ name }) => foreignText(name))).size < companies.length;
+  return companies.map(({ id, name, prefix }) => ({ id, name, ...(same && { prefix }) }));
+}
 export const companyMark = ({ prefix }: Company) => prefix ? " (" + foreignText(prefix) + ")" : "";
 
 /** The class for a line with such a text: when it wraps, what follows is set in, so it never looks like a line of its own. */

@@ -1,8 +1,8 @@
 // Sign only for a disposable fixture with its own in-memory master key.
 // Leave the material on its own instance; return no key or statement to the test runner.
 import { createDecipheriv, createPrivateKey, randomUUID, sign } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { personLinkSigningKeys, type Db } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
+import { companyMemberships, personLinkSigningKeys, primaryAgentLinks, type Db } from "@paperclipai/db";
 
 type Site = { origin: string; db: Db };
 export async function makeRequest(from: Site, to: Site, request: Record<string, unknown>) {
@@ -26,6 +26,12 @@ export async function makeRequest(from: Site, to: Site, request: Record<string, 
     return { status:answer.status, state:data.state, fields:Object.keys(data).sort() };
   };
 }
+
+/** The links of a person's main agents, in the companies that the person belongs or belonged to. */
+export const agentLinksOf = (db: Db, userId: string) => db.select().from(primaryAgentLinks).where(and(
+  inArray(primaryAgentLinks.companyId,db.select({ id:companyMemberships.companyId }).from(companyMemberships).where(and(
+    eq(companyMemberships.principalType,"user"),eq(companyMemberships.principalId,userId)))),
+  eq(primaryAgentLinks.userId,userId)));
 
 /** Nobody reaches this server while the work runs, neither the other server nor a browser. */
 export async function offline(site: { origin: string; http: import("node:http").Server }, work: () => Promise<void>) {

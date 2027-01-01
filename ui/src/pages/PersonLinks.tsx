@@ -80,7 +80,7 @@ export default function PersonLinks() {
   }, [nextDeadline]);
   const stillWaiting = waiting.some(link => Date.parse(link.deadline) > now);
   useEffect(() => {
-    if (busy || !stillWaiting) return;
+    if (busy || !(stillWaiting || pressed.current)) return;
     const timer = window.setTimeout(() => void lookAgain().catch(() => undefined).finally(() => setLooks(n => n + 1)), lookAgainMs);
     return () => window.clearTimeout(timer);
   }, [busy, stillWaiting, looks]);
@@ -100,8 +100,9 @@ export default function PersonLinks() {
   /** The servers settle a waiting link by themselves. Then the companies of that press are linked too, as after an answer at once. */
   async function lookAgain() {
     const data = await load(), link = data.links.find(l => l.id === pressed.current);
-    if (link?.state === "waiting") return;
-    if (!data.links.some(l => l.state === "waiting")) setMessage(pressed.current && !link ? resultNames.failed : "");
+    if (link?.state === "waiting" && !link.canUnlink) return;
+    if (pressed.current) setMessage(!link ? resultNames.failed : link.state === "linked" ? "" : resultNames[link.state]);
+    else if (!data.links.some(l => l.state === "waiting")) setMessage("");
     pressed.current = undefined;
     if (link?.state === "linked" && link.canFinish && link.companies.some(c => !c.linked)) await finish(link, data.companies);
   }
@@ -219,10 +220,15 @@ export default function PersonLinks() {
       const result = await linkRequest<AccountLink>("confirm", { id, account, other: other.id, companies });
       if (result.state !== "linked") {
         setKnown(preview.companies);
-        if (result.state === "waiting") waitFor(id);
-        else setMessage(result.reason ?? resultNames[result.state]);
         setPreview(undefined);
         setCount(undefined);
+        if (result.state === "waiting") {
+          waitFor(id);
+          // The servers may have settled it by now. If this look fails, the next one follows like any other.
+          await lookAgain().catch(() => undefined);
+          return;
+        }
+        setMessage(result.reason ?? resultNames[result.state]);
         await load();
         return;
       }
@@ -246,6 +252,7 @@ export default function PersonLinks() {
   }
 
   async function undo(ids: string[]) {
+    pressed.current = undefined;
     setBusy(true);
     try {
       for (const id of ids) await linkRequest("unlink", { id });

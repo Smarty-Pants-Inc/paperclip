@@ -2,8 +2,8 @@ import { chromium, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
-import { offline } from "./person-link-requests.js";
-import { agents, authSessions, authUsers, companies, companyMemberships, personLinks, primaryAgentLinks, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agentLinksOf, offline } from "./person-link-requests.js";
+import { agents, authSessions, authUsers, companies, companyMemberships, personLinks, userCompanyPreferences, type Db } from "@paperclipai/db";
 
 // Run on the two disposable authenticated servers of the integration fixture
 // with PERSON_LINK_BROWSER=<video directory>, after building the static UI.
@@ -145,35 +145,39 @@ async function proveReasons(page: Page, sites: [Server, Server]) {
   }
 }
 
-const companyLinks = async ({ db }: Server, userId: string) => (await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, userId))).filter(half => !half.endedReason).length;
+const companyLinks = async ({ db }: Server, userId: string) => (await agentLinksOf(db, userId)).filter(half => !half.endedReason).length;
 
 /** The other server can't be reached at the press. The accounts are linked a little later, and so are the companies. */
 async function proveLate(page: Page, sites: [Server, Server]) {
   const open = (server: Server) => page.goto(server.origin + "/link-accounts");
-  const late = async (stays: boolean) => {
+  const late = async (stays: boolean, firstLookIsLate = false) => {
     const { a, b, press } = await twoAccounts(page, sites), link = await press();
+    const settled = async () => (await Promise.all(sites.map((site, n) =>
+      site.db.select().from(personLinks).where(eq(personLinks.userId, [a, b][n]!.userId))))).every(([row]) => row?.state === "linked");
+    const wait = async () => {
+      for (const end = Date.now() + 60_000; !await settled(); await new Promise(next => setTimeout(next, 500))) assert.ok(Date.now() < end, "The servers settle the link by themselves");
+    };
+    // The list that the page reads right after the press arrives only when both servers have confirmed.
+    if (firstLookIsLate) await page.route(sites[1].origin + "/api/person-links", async route => { await wait(); await route.continue(); }, { times: 1 });
     await offline(sites[0], async () => {
       await link.click();
       await page.getByText("Waiting for confirmation. This page goes on by itself.").waitFor();
       if (!stays) await page.goto("about:blank");
     });
-    const settled = async () => (await Promise.all(sites.map(site => site.db.select().from(personLinks)))).every((rows, n) =>
-      rows.find(row => row.userId === [a, b][n]!.userId)?.state === "linked");
-    if (!stays) for (const end = Date.now() + 60_000; !await settled();) {
-      assert.ok(Date.now() < end, "The servers settle the link by themselves");
-      await page.waitForTimeout(500);
-    }
+    if (!stays) await wait();
     return { a, b, links: () => Promise.all([companyLinks(sites[0], a.userId), companyLinks(sites[1], b.userId)]) };
   };
   const left = page.getByText("These companies aren’t linked:"), finish = page.getByRole("button", { name: "Finish linking the companies" });
   const linked = page.locator("main > p").filter({ hasText: /: Linked$/ });
 
-  // He leaves the page open: it goes on by itself.
-  const stayed = await late(true);
-  await linked.waitFor({ timeout: 60_000 });
-  assert.equal(new URL(page.url()).origin, sites[0].origin);
-  assert.deepEqual(await linked.allInnerTexts(), ["Aster Company 1 ↔ Birch Company 1: Linked"]);
-  assert.deepEqual([await left.count(), await stayed.links()], [0, [1, 1]]);
+  // He leaves the page open: it goes on by itself, also when its first look already finds both servers settled.
+  for (const firstLookIsLate of [false, true]) {
+    const stayed = await late(true, firstLookIsLate);
+    await linked.waitFor({ timeout: 60_000 });
+    assert.equal(new URL(page.url()).origin, sites[0].origin);
+    assert.deepEqual(await linked.allInnerTexts(), ["Aster Company 1 ↔ Birch Company 1: Linked"]);
+    assert.deepEqual([await left.count(), await stayed.links()], [0, [1, 1]]);
+  }
 
   // He closed it: the list on either server says what is missing, and one press there links it.
   for (const [from, to, own, other] of [[sites[1], sites[0], "Birch", "Aster"], [sites[0], sites[1], "Aster", "Birch"]] as const) {
@@ -219,30 +223,31 @@ async function proveLate(page: Page, sites: [Server, Server]) {
 
 /** Companies with the same name can be told apart, on both pages and in the result, also when he takes only one of them. */
 async function proveSameNames(page: Page, sites: [Server, Server]) {
-  const people = [await member(page, sites[0], "Aster", false, 3), await member(page, sites[1], "Birch", false, 2)];
+  const people = [await member(page, sites[0], "Aster", false, 4), await member(page, sites[1], "Birch", false, 2)];
   const mark = async (server: Server, userId: string, names: string[], start: string) => {
     const mine = await server.db.select({ id: companyMemberships.companyId }).from(companyMemberships).where(eq(companyMemberships.principalId, userId));
     for (const [n, { id }] of mine.entries()) await server.db.update(companies).set({ name: names[n]!, issuePrefix: start + n }).where(eq(companies.id, id));
   };
   const run = randomUUID().slice(0, 8).toUpperCase();
-  await mark(sites[0], people[0]!.userId, ["Example", "Example ", "Other"], "A" + run);
+  await mark(sites[0], people[0]!.userId, ["Example", "Example ", `Example (A${run}0)`, "Other"], "A" + run);
   await mark(sites[1], people[1]!.userId, ["Same", "Same"], "B" + run);
   await page.goto(sites[0].origin + "/link-accounts");
   const line = (text: string) => text.replace("(left out)", "").replace(/\s+/g, " ").trim();
   const lines = async () => (await page.locator("fieldset label").allInnerTexts()).map(line).sort();
   await page.getByLabel("Other server address").fill(sites[1].origin);
-  assert.deepEqual(await lines(), [`Example (A${run}0)`, `Example (A${run}1)`, "Other"]);
-  await page.locator("fieldset label").filter({ hasText: `(A${run}1)` }).getByRole("checkbox").uncheck();
+  // One of them is named as another one reads with its mark.
+  assert.deepEqual(await lines(), [`Example (A${run}0)`, `Example (A${run}0) (A${run}2)`, `Example (A${run}1)`, `Other (A${run}3)`]);
+  for (const n of [1, 2]) await page.locator("fieldset label").filter({ hasText: `(A${run}${n})` }).getByRole("checkbox").uncheck();
   const link = page.getByRole("button", { name: "Link", exact: true });
   await link.click();
   await page.getByText("Link these two accounts").waitFor();
-  assert.deepEqual(await lines(), [`Same (B${run}0) ↔ Example (A${run}0)`, `Same (B${run}0) ↔ Other`, `Same (B${run}1) ↔ Example (A${run}0)`, `Same (B${run}1) ↔ Other`]);
+  assert.deepEqual(await lines(), [`Same (B${run}0) ↔ Example (A${run}0)`, `Same (B${run}0) ↔ Other (A${run}3)`, `Same (B${run}1) ↔ Example (A${run}0)`, `Same (B${run}1) ↔ Other (A${run}3)`]);
   await page.locator("fieldset label").filter({ hasText: `(B${run}1)` }).first().getByRole("checkbox").uncheck();
   await page.locator("fieldset label").filter({ hasText: `(B${run}1)` }).last().getByRole("checkbox").uncheck();
   await link.click();
   const results = page.locator("main > p").filter({ hasText: " ↔ " });
   await results.nth(1).waitFor();
-  assert.deepEqual((await results.allInnerTexts()).map(line).sort(), [`Example (A${run}0) ↔ Same (B${run}0): Linked`, `Other ↔ Same (B${run}0): Linked`]);
+  assert.deepEqual((await results.allInnerTexts()).map(line).sort(), [`Example (A${run}0) ↔ Same (B${run}0): Linked`, `Other (A${run}3) ↔ Same (B${run}0): Linked`]);
 }
 
 export async function provePersonLinks(sites: [Server,Server], dir: string) {
@@ -312,15 +317,6 @@ export async function provePersonLinks(sites: [Server,Server], dir: string) {
       await unlink.click();
       await page.getByText(/Unlinked here/).waitFor();
     } finally { await personal.close(); }
-    for (const device of [{ viewport: { width: 1120, height: 900 } }, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }]) {
-      for (const prove of [proveLate, proveSameNames]) {
-        const context = await browser.newContext({ recordVideo: { dir }, ...device });
-        try {
-          await prove(await context.newPage(), sites);
-          console.info("PASS person-links/browser", prove.name, device.viewport.width);
-        } finally { await context.close(); }
-      }
-    }
     for (const scenario of ["fresh", "old", "untick"] as const) {
       const old = scenario === "old";
       const [left,right] = old ? [sites[1],sites[0]] : sites;
@@ -359,7 +355,7 @@ export async function provePersonLinks(sites: [Server,Server], dir: string) {
         const expected = scenario === "untick" ? 3 : 4;
         await page.locator("main p").filter({ hasText: /: Linked$/ }).nth(expected - 1).waitFor();
         for (const [site, person] of [[left, a], [right, b]] as const) {
-          const rows = await site.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, person.userId));
+          const rows = await agentLinksOf(site.db, person.userId);
           assert.equal(rows.length, expected);
           assert.ok(rows.every(row => row.peerGeneration !== null && row.confirmedGeneration === row.stopGeneration));
         }
@@ -367,5 +363,16 @@ export async function provePersonLinks(sites: [Server,Server], dir: string) {
         console.info("PASS person-links/browser", scenario, acts);
       } finally { await context.close(); }
     }
+  } finally { await browser.close(); }
+}
+
+export const journeys = { "a late confirmation": proveLate, "companies with the same name": proveSameNames };
+export const devices = { computer: { viewport: { width: 1120, height: 900 } }, phone: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } };
+export async function proveJourney(sites: [Server, Server], dir: string, journey: keyof typeof journeys, device: keyof typeof devices) {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
+  try {
+    const context = await browser.newContext({ recordVideo: { dir }, ...devices[device] });
+    await journeys[journey](await context.newPage(), sites);
+    await context.close();
   } finally { await browser.close(); }
 }

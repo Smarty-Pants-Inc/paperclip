@@ -1,7 +1,7 @@
 import { ApiError } from "./api-error";
 
 export type Account = { id: string; name: string; email: string };
-/** `prefix` is the one of its task numbers. The page shows it where another company of the same server reads the same. */
+/** `prefix` is the one of its task numbers. The page shows it when two companies of the same server read the same. */
 export type Company = { id: string; name: string; prefix?: string };
 export type Choice = { local: string; remote: string };
 export type AccountLink = {
