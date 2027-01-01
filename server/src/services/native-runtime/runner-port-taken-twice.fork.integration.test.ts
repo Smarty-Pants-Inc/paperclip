@@ -262,7 +262,7 @@ describeEmbeddedPostgres("a sandbox whose Runner port stays taken", () => {
     // The object is whole, as its sum says, and its key does not open it.
     await t.db.update(nativeHarnessBackups).set({ reference: sql`jsonb_set(${nativeHarnessBackups.reference}, '{material,tag}', '"AAAAAAAAAAAAAAAAAAAAAA=="'::jsonb)` })
       .where(eq(nativeHarnessBackups.runId, first.id));
-    expect(await lastTurnsOpen(t.db, lease!, asked).catch(() => "nobody knows"), "a later save that does not open").not.toBe(true);
+    expect(await lastTurnsOpen(t.db, lease!, asked), "a later save that nobody can open").toBe(false);
   }, 400_000);
 
   boxIt.each(["the last turn, whose save is gone from the store", "files that were given up unsaved", "folders that a save left out"])("stays in the sandbox while only that has %s", async what => {
