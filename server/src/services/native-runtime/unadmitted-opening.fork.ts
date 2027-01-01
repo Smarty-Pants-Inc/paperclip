@@ -5,7 +5,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { inspectDurablePrpCheckpointHeader, NativeProviderProcessCrashedError, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
-import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { openingWriterStamp } from "./native-harness-backup-stamp.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { personsPiCrash, readKeptPiCrash } from "./native-terminal-hold.js";
@@ -79,12 +79,15 @@ export async function unadmittedOpening(db: Db, binding: Binding, opening: Falle
       !await noWork(db, companyId, [runId, fallen.runId])) return null;
   const [lease, extra] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
     eq(environmentLeases.issueId, issueId), eq(environmentLeases.heartbeatRunId, runId), eq(environmentLeases.status, "active"))).limit(2);
-  if (extra || !lease || lease.providerLeaseId !== providerLeaseId || lease.leasePolicy !== "reuse_by_environment") return null;
+  // Boat keeps a stopped disk for free under its ordinary expiry policy (https://docs.boat.dev/snapshots/stop).
+  // Never buy a snapshot or assume another provider has the same storage terms.
+  if (extra || lease?.provider !== "boat" || lease.providerLeaseId !== providerLeaseId || lease.leasePolicy !== "reuse_by_environment") return null;
   const history = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
     eq(environmentLeases.providerLeaseId, providerLeaseId)));
   const chain = retiredReusableLeasePredecessors(lease, history.filter(row => row.id !== lease.id));
   if (chain?.[0]?.heartbeatRunId !== fallen.runId || chain[1]?.heartbeatRunId !== writer.runId) return null;
-  const stamp = readNativeHarnessBackupStamp(chain[1].metadata?.nativeHarnessBackup, providerLeaseId);
+  const stamp = openingWriterStamp(providerLeaseId, chain[1].metadata?.nativeHarnessBackup,
+    chain[0].metadata?.nativeHarnessBackup, lease.metadata?.nativeHarnessBackup);
   if (!stamp || stamp.normalizedSessionId !== kept.nativeSessionId || stamp.runnerInstanceId !== writer.runnerInstanceId) return null;
   const [backup] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
     eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.runId, writer.runId),
@@ -107,7 +110,8 @@ export async function stoppedOpening(db: Pick<Db, "select">, binding: Binding, v
       typeof pin.providerLeaseId !== "string" || !pin.providerLeaseId || typeof pin.manifestSha256 !== "string") return false;
   const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
     eq(environmentLeases.issueId, issueId), eq(environmentLeases.heartbeatRunId, runId), eq(environmentLeases.id, pin.leaseId),
-    eq(environmentLeases.providerLeaseId, pin.providerLeaseId), eq(environmentLeases.leasePolicy, "retain_on_failure"),
+    eq(environmentLeases.provider, "boat"), eq(environmentLeases.providerLeaseId, pin.providerLeaseId),
+    eq(environmentLeases.leasePolicy, "retain_on_failure"),
     eq(environmentLeases.status, "released")));
   if (!lease || !hasConfirmedSandboxStopAndRetain(lease) || lease.metadata?.reusableLeaseSuccessor) return false;
   const [backup] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)

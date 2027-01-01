@@ -11164,6 +11164,8 @@ async function restorePerTurnRunnerdController(input: {
     }
     const recovered = await resolveNativeControllerRecovery(input.db, {
       ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
+      resumedControllerRunId: input.runnerExecutionTarget.transport === "sandbox" && input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome === "resumed"
+        ? reference.runId : undefined,
     });
     // Fork: a refused cold attach can rotate the physical Runner without
     // changing the provider writer. Never overwrite a different authority.
@@ -29329,7 +29331,7 @@ async function createRunnerdBackendWithinSessionClaim(
         if (!result.recovered && rotatedOpening && openingSaved && sandboxLeaseAcquisition?.outcome === "resumed"
           && result.reason?.includes(STARTUP_UNADMITTED)) {
           const fenced = await unadmittedOpening(input.db, input.execution.binding, rotatedOpening, sandboxLeaseAcquisition.providerLeaseId)
-            .catch(err => { logger.warn({ err }, "Could not verify the saved opening"); return null; });
+            .catch(() => { logger.warn({ runId: input.execution.binding.runId }, "Could not verify the saved opening"); return null; });
           if (!fenced) throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", result.reason);
           input.onProviderCrashSandboxStop?.();
           throw fenced;

@@ -20,11 +20,13 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   const cases = ["task", "chat"].flatMap(where => ["alone", "message", "message before refusal"].map(next => ({ where, next })));
   cases.push({ where: "task", next: "work recorded" }, { where: "task", next: "save withdrawn" });
+  const invalid = ["foreign stamp", "newer stamp", "unknown retention"];
+  cases.push(...invalid.map(next => ({ where: "task", next })));
   for (const where of ["task", "chat"]) {
     for (const next of ["save lost before message", "save lost at allocation", "work at allocation"]) cases.push({ where, next });
   }
   boxIt.each(cases)("requires a stopped source and the last good turn: $where, $next", async ({ where, next }) => {
-    const t = await refusingSandboxTask(fixture);
+    const t = await refusingSandboxTask(fixture, next === "unknown retention" ? { providerKey: "other" } : {});
     const { db, issueId, companyId, agentId, owner, environmentId, heartbeat } = t;
     try {
       const other = await t.otherServer();
@@ -69,6 +71,15 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         }).where(eq(heartbeatRuns.id, fallen.id));
         if (next === "save withdrawn") await db.update(nativeHarnessBackups).set({ status: "superseded" })
           .where(eq(nativeHarnessBackups.runId, first!.id));
+        if (next === "foreign stamp" || next === "newer stamp") {
+          const stamp = next === "foreign stamp" ? { sessionScopeSha256: "a".repeat(64) } : { completedAt: "2099-01-01T00:00:00.000Z" };
+          const current = (await t.runs())[2]!;
+          const changed = await db.update(environmentLeases).set({
+            metadata: sql`jsonb_set(${environmentLeases.metadata}, '{nativeHarnessBackup}',
+              (${environmentLeases.metadata}->'nativeHarnessBackup') || ${JSON.stringify({ ...stamp, manifestSha256: "sha256:" + "b".repeat(64) })}::jsonb)`,
+          }).where(eq(environmentLeases.heartbeatRunId, current.id)).returning({ id: environmentLeases.id });
+          expect(changed).toHaveLength(1);
+        }
         const provider = join(dirname(live), "codex-provider-state.json"), pid = t.boxes.get(old!)!.pid;
         const state = JSON.parse(await readFile(provider, "utf8"));
         await writeFile(provider, JSON.stringify({ ...state, startupAttempt: { ...retired.startup, processId: pid, processGroupId: pid } }));
@@ -98,7 +109,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         result: { result: { code: "command_execution_failed", message: "provider startup ownership remains unadmitted" } } });
       // A message that already arrived can win delivery in the same pass that observes the refusal.
       if (next !== "message before refusal") expect(await t.heard("Check April too.")).toBe(0);
-      if (next === "work recorded" || next === "save withdrawn") {
+      if (next === "work recorded" || next === "save withdrawn" || invalid.includes(next)) {
         expect(refused.errorCode).toBe("native_checkpoint_resume_refused");
         await files();
         await Promise.all([recover(heartbeat.wakeup), other.recover()]);

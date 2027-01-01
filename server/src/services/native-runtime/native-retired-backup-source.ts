@@ -7,7 +7,7 @@ import { executionStartedEventPredicate } from "../pre-dispatch-execution-eviden
 import { hasBoundRemoteStopReceipt, hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
-import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { openingWriterStamp, readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 import { readReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
@@ -104,7 +104,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
           run.pin.leaseId === lease.id && run.pin.manifestSha256 === input.manifestSha256 &&
           await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db,
             { companyId: input.companyId, agentId: run.agentId, issueId: lease.issueId, runId: lease.heartbeatRunId }, run.pin)) {
-        stamp = readNativeHarnessBackupStamp(predecessors[1].metadata?.nativeHarnessBackup, lease.providerLeaseId!);
+        stamp = openingWriterStamp(lease.providerLeaseId!, predecessors[1].metadata?.nativeHarnessBackup,
+          previous.metadata?.nativeHarnessBackup, stamp);
+        if (stamp?.manifestSha256 !== input.manifestSha256) return false;
       }
     }
     if (stamp && stamp.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
@@ -112,9 +114,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         stamp.runnerInstanceId === input.manifest.runnerInstanceId
         // Also when the follower's box was given up since: its end is confirmed as well, and the proof below is the same.
         && (destroyed || obsoleteStopped || await settledRestoreHoldRetiresSource(db, lease))) {
-      const final = readNativeHarnessBackupStamp(previous.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
-      if (!final || final.sessionScopeSha256 !== stamp.sessionScopeSha256 || final.manifestSha256 !== input.manifestSha256 ||
-          Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)) return false;
+      const final = openingWriterStamp(lease.providerLeaseId!, previous.metadata?.nativeHarnessBackup, stamp);
+      if (final?.manifestSha256 !== input.manifestSha256) return false;
       const { preTurnFailure } = await import("./pre-turn-session.js");
       const proof = await preTurnFailure(db, { companyId: input.companyId, issueId: lease.issueId, runId: lease.heartbeatRunId });
       if (!proof || !("retiredLeases" in proof) || proof.inherited !== previous.heartbeatRunId ||

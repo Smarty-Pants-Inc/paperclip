@@ -565,6 +565,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
  * reads evidence; it grants neither command nor acknowledgement authority. */
 export async function resolveNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
+  /** A per-turn controller reopening the same sandbox already has this run's physical journal. */
+  resumedControllerRunId?: string;
 }): Promise<NativeControllerRecoveryOutcome> {
   if (!isNativeSessionId(input.normalizedSessionId)) return { kind: "missing_evidence", reason: "session_binding" };
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
@@ -577,7 +579,10 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   const selection = { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true };
   let source = await findNativeSessionResumeRun(db, selection);
   // Fork: a start that crashed while it opened the conversation has no record of its own. The run before it saved the conversation.
-  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.runnerProfileJson.nativeControllerRecovery == null)
+  // Do not project an older writer over a local failed attach. Its own checkpoint and
+  // the sandbox's suspension still have to pass the normal per-turn restore below the caller.
+  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.id !== input.resumedControllerRunId &&
+      source.runnerProfileJson.nativeControllerRecovery == null)
     source = await writerBeforeFallenOpening(db, input, source, skipped => findNativeSessionRunBefore(db, selection, skipped)) ?? source;
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
