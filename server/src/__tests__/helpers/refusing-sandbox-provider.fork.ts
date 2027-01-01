@@ -439,7 +439,7 @@ createServer({ allowHalfOpen: true }, asked => {
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
   return { pid, service: ownProcesses ? `${socket}.exec` : undefined, outside, /** Every connection into the box breaks. */
-    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid).length,
+    cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid).length, runnerPids: () => runnersOf(pid).map(String),
     /** The Runner crashes: whatever it had started is left to itself. */
     crashRunner: () => { for (const id of runnersOf(pid)) process.kill(id, "SIGKILL"); }, async stop() {
     killAll(pid);
@@ -501,12 +501,18 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean; awaitReview?: boolean;
+  isolatedCompany?: boolean; withoutStop?: boolean;
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
   ownServices?: boolean } = {}) {
-  const { companyId, runtimeRoot, temporary } = fixture.current;
+  const { runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
+  const companyId = options.isolatedCompany ? randomUUID() : fixture.current.companyId;
+  if (options.isolatedCompany) await db.insert(companies).values({
+    id: companyId, name: "Ledger", issuePrefix: "L" + companyId.replaceAll("-", "").slice(0, 10).toUpperCase(),
+    requireBoardApprovalForNewAgents: false,
+  });
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
   const root = join(runtimeRoot, issueId.slice(0, 8)), shared = join(root, "model");
   await mkdir(shared, { recursive: true });
@@ -576,6 +582,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     before?: (method: string, providerLeaseId: string | undefined) => Promise<void>;
     /** Between a release and the word that the box has stopped: a real one takes up to a minute, or throws when it can't confirm it. */
     beforeStopped?: (providerLeaseId: string) => void | Promise<void>;
+    beforeStopReceipt?: () => Promise<void>;
+    /** Provider started the machine but has not yet reported the timeout. */
+    onResumeTimeout?: () => Promise<void>;
     /** The box it already has that the provider hands out when it is asked for a new one. */
     handsOut?: string;
     /** What the provider says of the sandbox's own disk when it hands the sandbox over again. */
@@ -693,7 +702,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
-    "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
+    ...(options.withoutStop ? [] : ["environmentStopLease"]), "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   // A stopped box answers nothing until it is resumed. Some providers start it for any command; a caller must not count on that.
   const asleep = new Set<string>();
@@ -729,6 +738,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       // It started the box, and then its look at the folder failed.
       if (unavailable === "broken") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "the folder can't be read" });
+      if (unavailable === "timeout") await provider.onResumeTimeout?.();
       if (unavailable === "timeout") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: `RPC call "${method}" timed out after 90000ms` });
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       asleep.delete(id);
@@ -761,6 +771,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentStopLease") {
+      if (options.withoutStop) throw new Error("Stop is not supported by this provider");
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       if (provider.cannotStop) throw new Error("This provider has no stop");
       if (provider.refuseStop) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "stop refused" });
@@ -768,6 +779,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await boxOf(id).halt();
       running.delete(id);
       asleep.add(id);
+      await provider.beforeStopReceipt?.();
       return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentInspectLease") {
@@ -883,6 +895,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       press: (...press: unknown[]) => asks({ press }),
       /** This server takes over what a dead server has left, and brings it to its end. */
       takesOver: () => asks({ takesOver: true }),
+      startRecovery: () => asks({ startRecovery: true }),
+      emergencyStop: () => asks({ emergency: { companyId, owner, button: "emergency-stop" } }),
+      emergencyStopWithoutWorker: () => asks({ emergency: { companyId, owner, button: "emergency-stop", offline: true } }),
+      emergencyResume: () => asks({ emergency: { companyId, owner, button: "emergency-resume" } }),
       /** A board message returns when accepted, before the answer. Drain once the run has finished. */
       comment: (body: string) => asks({ comment: { owner, companyId, issueId, body } }),
       drain: () => asks({ drain: true }),
@@ -915,6 +931,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "refused" | "steer" | "call" | "answer"; thread: string; text?: string; before?: number; endless?: boolean; tools?: string[] }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, cleanup, launches, boxes, running, otherServer, runs, drain, wake, say, model,
+    /** A provider allocation for a persisted export-repair fixture. */
+    async exportSource() {
+      const acquired = await call(pluginId, "environmentAcquireLease", {}) as { providerLeaseId: string; metadata: { remoteCwd: string } };
+      return { ...acquired, pluginId, provider: PROVIDER };
+    },
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);

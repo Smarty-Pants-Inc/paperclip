@@ -310,7 +310,8 @@ const ORPHANED_ACTIVE_LEASE_SWEEP_ERROR_KIND = "orphaned_active_lease_sweep_fail
 
 function pendingCleanupRetryDueSql(explicitRetry = false) {
   return sql`case
-    when ${explicitRetry} and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true' then true
+    when ${explicitRetry} and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'
+      and ${environmentLeases.metadata}#>>'{emergencySandboxClose,leaseId}' is distinct from ${environmentLeases.id}::text then true
     else ${pendingCleanupDeadlineSql()} <= ${Date.now()} end`;
 }
 

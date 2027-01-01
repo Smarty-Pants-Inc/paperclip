@@ -152,6 +152,8 @@ POST /api/companies/{companyId}/emergency-stop
 
 Requires a non-viewer board user with company access (`403` for viewers). For an archived company it requires the `owner` or `admin` role, because the stop changes the status to `paused`. It returns `409` if someone archives the company during the request. Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
 
+The pause transaction reserves a stop that keeps the disk for each available reusable sandbox. A locked lease does not delay the pause or run cancellation. The request can stay open while it waits for the writer. It then checks current leases again, but only for the same Emergency STOP. A late reservation gives the controller its own 30-second close window. If the pinned provider worker is down on the server that receives the request, another server or the restarted worker can send it. A provider that returns without a stop method can leave the stop unconfirmed. For leases reserved with the pause, controllers have 30 seconds from the request to close the session. The server stops retrying sandbox wakes and does not request replacements during Emergency STOP. A wake already in progress can start a sandbox even if it times out. Verification waits for a new stop receipt. Cleanup can send that stop once both the close window and the outstanding wake have ended, or after the wake deadline if the caller disappears. The deadline is not a guarantee of provider response time. Other leases, including Runner task plugins and providers whose running worker advertises no stop method at the time of the request, use ordinary cleanup. A successful POST is not confirmation: check `verifiedStopped` below.
+
 ## Company Emergency Resume
 
 ```
@@ -161,7 +163,7 @@ POST /api/companies/{companyId}/emergency-resume
 }
 ```
 
-Requires a non-viewer board user with company access (`403` for viewers). Resumes a company that is paused specifically with `pauseReason: "emergency_stop"`, clearing `pauseReason`, `pausedAt`, `stopReason`, and `stoppedAt`, and re-enabling run dispatch. Returns `422` if the company is archived or paused for another reason (such as a budget hard stop).
+Requires a non-viewer board user with company access (`403` for viewers). Resumes a company that is paused specifically with `pauseReason: "emergency_stop"`, clearing `pauseReason`, `pausedAt`, `stopReason`, and `stoppedAt`, and re-enabling run dispatch. Retained workspace recovery that waited during Emergency STOP can now run again. Time spent stopped does not consume a pending save's 30-minute retry window. Resume does not add attempts or restart an exhausted save. Resume does not cancel a pending sandbox stop. Returns `422` if the company is archived or paused for another reason (such as a budget hard stop).
 
 ## Get Company Stop-Verification Status
 

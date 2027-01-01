@@ -518,6 +518,12 @@
       "measuredMs": 22254
     },
     {
+      "path": "server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts",
+      "category": "restart-lease-soak",
+      "reason": "Real Emergency STOP deadline, process death and a minute of monitoring per case for delayed Runner and workspace activity (13-case pilot).",
+      "measuredMs": 1234320
+    },
+    {
       "path": "server/src/services/native-runtime/external-chat-wait-part-2.integration.test.ts",
       "category": "restart-lease-soak",
       "reason": "Native external-chat response wait integration soak part 2 (split from external-chat-wait.integration.test.ts)",

@@ -104,7 +104,7 @@ export async function retryNativeWorkspaceExport(input: {
           await notifyEnvironmentCleanup(tx, { companyId: input.companyId, runId: input.runId });
           const [lease] = await tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
             releasedAt: now, failureReason: "workspace_export_resume_pending", updatedAt: now,
-            metadata: { ...current.lease.metadata, remoteExecutionTermination: undefined,
+            metadata: { ...current.lease.metadata, remoteExecutionTermination: undefined, emergencySandboxClose: undefined,
             [NATIVE_WORKSPACE_EXPORT_RESUME_KEY]: { schema: "paperclip.workspace-export-resume.v2", requestId,
               companyId: input.companyId, runId: input.runId, leaseId: current.lease.id,
               pluginId: current.lease.metadata?.pluginId,
@@ -154,7 +154,7 @@ export async function retryNativeWorkspaceExport(input: {
         // finalization settlement will stop/retain it again on success or failure.
         await notifyEnvironmentCleanup(tx, { companyId: input.companyId, runId: input.runId });
         await tx.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null, failureReason: null,
-          metadata: { ...current.lease.metadata, remoteExecutionTermination: undefined,
+          metadata: { ...current.lease.metadata, remoteExecutionTermination: undefined, emergencySandboxClose: undefined,
             // Keep stop-only authority through copyback and commitment. A crash
             // before final release must not make the orphan sweeper destroy it.
             pendingCleanupAttemptId: undefined, pendingCleanupInFlight: false,

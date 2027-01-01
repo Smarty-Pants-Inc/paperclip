@@ -39,6 +39,7 @@ export const DELIVERY_QUEUES = {
   runStartHandover: "run-start-handover",
   /** A run waits on a warm session another controller holds: that controller hands it over now. */
   nativeWarmOwnerHandover: "native-warm-owner-handover",
+  nativeEmergencyClose: "native-emergency-close",
   reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",

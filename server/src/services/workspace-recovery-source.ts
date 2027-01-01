@@ -3,7 +3,7 @@ import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-acce
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { liesInside, neverHadTurn } from "./earlier-start-without-turn.fork.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { companies, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
@@ -63,6 +63,13 @@ export function awaitingWorkspaceAdoption(source: "restore" | "restore_or_export
     source === "restore" ? restore : or(restore,
       sql`${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')`),
   )!;
+}
+
+// A save may have to start the stopped machine. Keep the obligation (and its
+// receipts) visible, but give neither discovery nor the scheduler work until Resume.
+export function workspaceRecoveryAllowed() {
+  return sql`not exists (select 1 from ${companies} where ${companies.id} = ${issueRecoveryActions.companyId}
+    and ${companies.status} = 'paused' and ${companies.pauseReason} = 'emergency_stop')`;
 }
 
 export function workspaceRecoverySourceEligible(includeCompleted = false) {

@@ -38,8 +38,8 @@ registerLocalRuntimeApiServer(server);
 await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
 setupRunnerPrpWebSocketServer(server);
 const db = createDb(process.env.DATABASE_URL!) as unknown as Db;
-await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) }),
-  { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
+const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) });
+await deploymentNotifications(db, work, { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 // A queue that is made in the mode in which servers share their work first waits for the table of plug-ins that index.ts keeps. This process has none.
 const mode = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
@@ -58,9 +58,32 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
 
 type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true }) => {
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true }
+  | { ask: number; startRecovery: true }
+  | { ask: number; emergency: { companyId: string; owner: string; button: "emergency-stop" | "emergency-resume"; offline?: boolean } }) => {
   if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
+    if ("startRecovery" in message) {
+      const { registerDbPluginWorkerManager } = await import("../../services/plugin-worker-registry.js");
+      registerDbPluginWorkerManager(db, pluginWorkerManager);
+      const { emergencyWorkers } = await import("../helpers/emergency-stop-board.fork.js");
+      await emergencyWorkers({ db, heartbeat, pluginWorkerManager }, work);
+      return;
+    }
+    if ("emergency" in message) {
+      const { companyId, owner, button } = message.emergency;
+      const { emergencyStopBoard } = await import("../helpers/emergency-stop-board.fork.js");
+      const { registerDbPluginWorkerManager } = await import("../../services/plugin-worker-registry.js");
+      const { default: request } = await import("supertest");
+      // A page process can serve the button before it has started its plugin.
+      const manager = message.emergency.offline
+        ? (await import("../../services/plugin-worker-manager.js")).createPluginWorkerManager()
+        : pluginWorkerManager;
+      registerDbPluginWorkerManager(db, manager);
+      await request(emergencyStopBoard(db, companyId, owner)).post(`/api/companies/${companyId}/${button}`)
+        .send({ reason: "Made-up emergency" }).expect(200);
+      return;
+    }
     if ("drain" in message) return heartbeat.drainActiveRunExecutions();
     if ("comment" in message) {
       const { sandboxBoard } = await import("../helpers/sandbox-board.fork.js");

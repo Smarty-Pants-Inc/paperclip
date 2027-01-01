@@ -50,7 +50,7 @@ import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
-import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
+import { emergencyCloseDeadline, SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
@@ -2670,6 +2670,27 @@ async function warmOwnerRunsWaitedOn(db: Db) {
           .where(and(conversation, eq(heartbeatRuns.id, nativeRunFinalizations.runId))))))));
 }
 
+// The owner can be a predecessor: while a new message is being prepared the
+// lease has already changed hands, but the previous Runner is still warm.
+// Read the reservation, not just the notification or the latest run's boot.
+async function handOverEmergencySandboxes(db: Db, scope: object, hints?: ReadonlySet<string>) {
+  const held = [...warmNativeSessions.values()].filter(entry => entry.providerLeaseId && entry.sandboxLeaseDb
+    && databaseWorkScopeKey(entry.sandboxLeaseDb) === scope && (!hints || hints.has(entry.companyId)));
+  if (!held.length) return;
+  const pending = await db.select().from(environmentLeases).where(and(
+    inArray(environmentLeases.companyId, [...new Set(held.map(entry => entry.companyId))]),
+    eq(environmentLeases.status, "pending_cleanup"),
+    sql`${environmentLeases.metadata}#>>'{emergencySandboxClose,leaseId}' = ${environmentLeases.id}::text`));
+  const owners = [];
+  for (const entry of held) {
+    if (!pending.some(row => row.companyId === entry.companyId && row.environmentId === entry.environmentId
+      && row.providerLeaseId === entry.providerLeaseId && (emergencyCloseDeadline(row) ?? 0) > Date.now())) continue;
+    if (entry.busy) entry.closeOnReleaseReason = "company Emergency STOP";
+    else owners.push(entry);
+  }
+  handOverIdleWarmNativeSessions(scope, owners);
+}
+
 const warmOwnerHandoverScopes = new WeakSet<object>();
 
 /** Hear hand-over requests on this database for as long as the process may hold warm sessions on it. */
@@ -2682,6 +2703,12 @@ function listenForWarmOwnerHandover(db: Db): void {
     });
   };
   try {
+    subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeEmergencyClose, (event, hints) => {
+      if (event !== "settled") return;
+      void handOverEmergencySandboxes(db, scope, hints).catch(error => {
+        logger.warn(boundedErrorFields(error), "could not read emergency sandbox close requests");
+      });
+    });
     subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
       if (event !== "settled") return;
       const bootId = currentControllerBootId();
@@ -2948,7 +2975,10 @@ async function warmSandboxTerminated(db: Db, entry: GivenUpWarmOwner): Promise<b
   return resolved.some(lease => {
     if (!hasRemoteTerminationReceipt(lease)) return false;
     const state = (lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
-    return state === "destroyed" || (state === "stopped" && lease.heartbeatRunId === entry.runId);
+    if (state === "destroyed" || (state === "stopped" && lease.heartbeatRunId === entry.runId)) return true;
+    if (state !== "stopped" || emergencyCloseDeadline(lease) === null) return false;
+    const history = leases.filter(row => row.provider === lease.provider && row.id !== lease.id);
+    return retiredReusableLeasePredecessors(lease, history)?.some(row => row.heartbeatRunId === entry.runId) === true;
   });
 }
 
@@ -3062,6 +3092,11 @@ async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: 
   const failure = markerMissing ? "marker_missing" : error;
   if (closeStaysFailed && entry.sandboxLooks?.failure !== failure) entry.sandboxLooks = { failure, count: 0 };
   const looks = closeStaysFailed && asksSandbox && entry.sandboxLooks!.count++ <= WARM_IDLE_CLOSE_MAX_RETRIES;
+  // An inspection is itself a sandbox command. Check stop evidence first.
+  if (db && asksSandbox && entry.sandboxRunner && (runnerIdMissing || looks || logEvidence)) {
+    try { if (await warmSandboxTerminated(db, entry)) return true; }
+    catch { return false; }
+  }
   const runnerIds = looks && entry.sandboxRunner && db ? await sessionRunnerIds(db, entry) : null;
   const inspection = asksSandbox && entry.sandboxRunner && (runnerIdMissing || looks || logEvidence)
     ? await inspectSandboxSessionRunner({ runner: entry.sandboxRunner.runner, runnerIds: runnerIds ?? [],
@@ -13668,10 +13703,26 @@ function armWarmNativeSessionIdleTimer(
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
     let retry: "agent_directory_busy" | "close_retry" | undefined;
     let repeatedLate = false;
-    const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
+    // A delayed retry may run on a different controller from the one that
+    // stopped the box. Do not reopen its command stream to discover the stop.
+    let alreadyStopped = false;
+    const close = async () => {
+      if (released) return detachReleasedWarmNativeSession(current);
+      if (armOrigin === "close_retry" && current.sandboxLeaseDb && current.providerLeaseId
+        && await warmSandboxTerminated(current.sandboxLeaseDb, current)) {
+        alreadyStopped = true;
+        return;
+      }
+      await closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer");
+    };
+    const closing = close()
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
         if (released) return;
+        if (alreadyStopped) {
+          rememberProvenWarmOwnerClose(current);
+          return;
+        }
         if (armOrigin === "asked_again") logger.info({ runId: current.runId, issueId: current.issueId, askedClose: current.askedCloses?.count },
           "warm native session closed and saved; the other server's run can have it");
         runAfterIdleClose(current);

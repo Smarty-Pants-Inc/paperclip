@@ -49,6 +49,7 @@ import {
 } from "./json-schema-secret-refs.js";
 import { pluginManifestRevision } from "./plugin-manifest-revision.js";
 import { pluginRegistryService } from "./plugin-registry.js";
+import { checkSandboxStart } from "./sandbox-wake.fork.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 type AgentEnvironmentRef = { driver: string; config: Record<string, unknown> | null };
@@ -788,6 +789,7 @@ export async function resumePluginEnvironmentLease(input: {
   let forwardedToWorker = false;
   try {
     const { plugin } = await resolvePluginEnvironmentDriver(input);
+    await checkSandboxStart(input.db, input.companyId);
     forwardedToWorker = true;
     const payload = {
       driverKey: input.config.driverKey,
