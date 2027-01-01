@@ -272,13 +272,22 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   retryS3RequestTimeouts(fileClient);
   refreshS3CredentialsOnRejection(fileClient);
 
-  async function listExactVersions(key: string, signal?: AbortSignal) {
+  /** Marks the two requests of a person's deletion, "which versions are there" and "delete this one". The mark is signed. */
+  function forPerson<C extends ListObjectVersionsCommand | DeleteObjectCommand>(command: C, deletedByPerson?: boolean): C {
+    if (deletedByPerson) (command as DeleteObjectCommand).middlewareStack.add(next => args => {
+      (args.request as { headers: Record<string, string> }).headers["x-paperclip-deleted-by"] = "person";
+      return next(args);
+    }, { step: "build", name: "deletedByPerson" });
+    return command;
+  }
+
+  async function listExactVersions(key: string, signal?: AbortSignal, deletedByPerson?: boolean) {
     const versions = new Set<string>(), cursors = new Set<string>();
     let keyMarker: string | undefined, versionMarker: string | undefined;
     while (true) {
       signal?.throwIfAborted();
-      const output = await client.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: key,
-        KeyMarker: keyMarker, VersionIdMarker: versionMarker, MaxKeys: 1000 }), { abortSignal: signal });
+      const output = await client.send(forPerson(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: key,
+        KeyMarker: keyMarker, VersionIdMarker: versionMarker, MaxKeys: 1000 }), deletedByPerson), { abortSignal: signal });
       if (typeof output.IsTruncated !== "boolean") throw new Error("s3_version_listing_invalid");
       for (const entry of [...(output.Versions ?? []), ...(output.DeleteMarkers ?? [])]) {
         if (typeof entry.Key !== "string" || !entry.Key.startsWith(key) ||
@@ -488,15 +497,18 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async deleteObject(input): Promise<void> {
       const key = buildKey(prefix, input.objectKey);
       if (input.allVersions) {
+        // Hidden first and only once, so that nobody reads it from here on, whatever happens to the rest.
+        if (input.deletedByPerson) await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", () => client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: input.signal }), input.signal), input.signal);
         await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", async () => {
           // Finish listing before deleting: removing a cursor version must not skip later pages.
-          const versions = await listExactVersions(key, input.signal);
+          const versions = await listExactVersions(key, input.signal, input.deletedByPerson);
           for (const versionId of versions) {
             input.signal?.throwIfAborted();
-            await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
+            await client.send(forPerson(new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }), input.deletedByPerson),
               { abortSignal: input.signal });
           }
-          if ((await listExactVersions(key, input.signal)).size) throw new Error("s3_object_versions_still_present");
+          if ((await listExactVersions(key, input.signal, input.deletedByPerson)).size) throw new Error("s3_object_versions_still_present");
         }, input.signal), input.signal);
         return;
       }
