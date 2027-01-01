@@ -711,7 +711,7 @@ export async function buildExecutionContinuation(input: {
   // Ours: a saved snapshot keeps its messages masked (withheld-answers.ts storedContinuationProjection), with the digest of
   // each stored body beside them: an unchanged message is recognised by that digest, never by the text.
   const sameStoredBody = (envelope: Record<string, unknown> | null, prior: Record<string, unknown>,
-    message: ExecutionContinuationEnvelope["messages"][number]) => prior.body === message.body
+    message: ExecutionContinuationEnvelope["messages"][number]) => (!prior.historyRef && prior.body === message.body)
     || object(object(envelope?.[STORED_REVISIONS_KEY]).messages)[message.id] === storedRevisionSha256(message.body);
   const acceptedSnapshotRevision = (message: ExecutionContinuationEnvelope["messages"][number]) => {
     if (!readMessages) return false;
