@@ -101,27 +101,30 @@ describeEmbeddedPostgres("a warm conversation whose last turn the model's provid
     await answered(30);
   }, 300_000);
 
-  // As above, but the server that holds the session never gets to its quick tries: another server, which holds nothing, gives the
-  // sandbox of the ended run back first. Then nothing in this deployment closes the session, until somebody asks for it.
+  // Refuse the first close, but leave the sandbox up for the workspace save. When the owner tries to close
+  // the session at lease release, the other server gives the ended run's sandbox back first.
   boxIt("is closed once more when another server has given its sandbox back first", async () => {
     const other = await t.otherServer();
     await firstTurn(other);
     await t.refuseNextTurn("at once");
-    let released: unknown;
+    let released: string[] | undefined;
     t.provider.refuse = async ({ direction, from }) => {
       if (direction !== "out" || released || !from.includes("/paperclip-runner/sessions/")) return false;
+      const run = (await t.runs())[1]!;
+      if (run.status !== "failed") return true;
       released = [];
       released = (await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
-        .releaseRunLeases((await t.runs())[1]!.id, "failed", (id, error) => process.stdout.write(`RELEASE ${id} ${String(error)}\n`), "stop_and_retain"))
+        .releaseRunLeases(run.id, "failed", (id, error) => process.stdout.write(`RELEASE ${id} ${String(error)}\n`), "stop_and_retain"))
         .map(({ lease }) => lease.status);
       process.stdout.write(`RELEASED ${JSON.stringify(released)}\n`);
       return true;
     };
     await t.say(REFUSED, {}, other.wakeup);
-    await expect.poll(async () => (await t.runs())[1]!.status, { timeout: 60_000 }).toBe("failed");
-    await new Promise(resolve => setTimeout(resolve, 8_000));
+    await expect.poll(() => released, { timeout: 60_000 }).toEqual(["released"]);
+    expect((await t.runs())[1]).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal" } });
     process.stdout.write(`BEFORE ${await seen()}\n`);
     await t.say(WORDS);
     await answered(45);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
   }, 300_000);
 });
