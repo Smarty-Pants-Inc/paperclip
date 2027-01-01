@@ -43,7 +43,10 @@ const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('n
  const [mode,root,source,expected,raw]=process.argv.slice(1),schema='paperclip.native-provider-cache-reclaim.v1';
  if(!['inventory','stage','reclaim'].includes(mode)||!path.isAbsolute(root)||!/^[a-f0-9-]{36}$/.test(source)
    ||!/^sha256:[a-f0-9]{64}$/.test(expected)||await fs.realpath(root)!==root)throw Error('invalid_binding');
- const runtime=path.join(root,'.paperclip-runtime'),runner=path.join(runtime,'paperclip-runner'),pack=path.join(runner,'provider-pack');
+ const runtime=path.join(root,'.paperclip-runtime'),runner=path.join(runtime,'paperclip-runner');
+ // Fork: the pack lies beside its place, under a name of its own, and a link says so. A link to anywhere else stays refused below.
+ const place=path.join(runner,'provider-pack'),behind=await fs.readlink(place).catch(()=>'');
+ const pack=/^provider-pack\.v[0-9]+-[0-9a-f]+$/.test(behind)?path.join(runner,behind):place;
  const sessions=path.join(runner,'sessions'),file=path.join(pack,'provider-pack.json');
  const stat=async p=>fs.lstat(p,{bigint:true}).catch(e=>{if(e.code==='ENOENT')return null;throw e;});
  const directory=async p=>{const x=await fs.lstat(p,{bigint:true});if(!x.isDirectory()||x.isSymbolicLink()||await fs.realpath(p)!==p)throw Error('unsafe_directory');return x;};
