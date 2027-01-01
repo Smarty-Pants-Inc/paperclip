@@ -12,8 +12,14 @@ html[data-ui-float][data-float-talk] .paperclip-task-chat-composer [class*="_pla
 /* However long a name is, its turn's time follows it on the screen. */
 html[data-ui-float] [data-testid="task-chat-agent-identity"] { min-width: 0; overflow-wrap: anywhere; }
 html[data-ui-float] :is([data-testid="task-chat-human-identity"], [data-testid="task-chat-human-identity"] > *) { max-width: 100%; }
+/* A program that writes for somebody keeps its own name whole: where the row is too short, "via …" goes below it. */
+html[data-ui-float] [data-testid="task-chat-human-identity"] > [data-testid="comment-actor-profile"] { flex-wrap: wrap; row-gap: 0; }
+html[data-ui-float] [data-testid="task-chat-human-identity"] > [data-testid="comment-actor-profile"] > .truncate { max-width: 100%; }
+html[data-ui-float] [data-testid="task-chat-human-identity"] > [data-testid="comment-actor-profile"] > [data-slot="avatar"] + .truncate { max-width: calc(100% - 3rem); }
 /* The line in the field's place, why one can't write here, leaves the conversation its room: a long one scrolls in itself. */
 html[data-ui-float][data-float-talk] [data-task-chat-shell] p.py-3[role="status"] { max-height: 30dvh; margin-bottom: 12px; padding-bottom: 0; overflow-y: auto; overflow-wrap: anywhere; scrollbar-width: thin; }
+/* And its first words can be reached, also where a theme centers them. */
+html[data-ui-float][data-float-talk] [data-task-chat-shell] [data-testid="task-chat-thread"] > * > p.py-3[role="status"][class] { align-items: safe center; }
 .fl-details {
   position: absolute;
   z-index: 15;

@@ -332,8 +332,20 @@ test("with long names and large letters on a small screen, a chat's words and ti
   await owner.ok("POST", `/api/issues/${chat.id}/comments`, { body: "How many cakes today?", clientRequestId: randomUUID() });
   const task = await member.ok<{ id: string }>("POST", `/api/companies/${company.id}/issues`, { title: "Wash the trays", status: "todo" });
   await owner.ok("POST", `/api/issues/${task.id}/comments`, { body: "The big ones first." });
+  // A program of the owner's writes too, and signs with its own name.
+  await owner.ok("PATCH", `/api/companies/${company.id}/agent-identity-policy`, { agentIdentityPolicy: "delegated_profiles" });
+  const theirs = await owner.open("/dashboard");
+  const sent = await theirs.request.post(`/api/issues/${task.id}/comments`, {
+    headers: { origin: new URL(theirs.url()).origin, "x-paperclip-actor-profile": "release-notes" },
+    data: { body: "Then the small ones." },
+  });
+  expect(sent.ok(), await sent.text()).toBe(true);
   const page = await member.open("/dashboard");
   await openChat(page, helper);
+  // A theme may center what stands in the field's place.
+  await page.addStyleTag({
+    content: '[data-ui-float][data-float-talk] [data-testid="task-chat-thread"] > .mx-auto:not(.task-chat-composer-dock, [data-reserves-dock]) > p[role="status"] { display: flex; align-items: center; }',
+  });
   if (onPhone()) await page.setViewportSize({ width: 320, height: 568 });
   const answer = talk(page).getByText(/^Reply .*: How many cakes today\?$/);
   await expect(answer).toBeVisible(SLOW);
@@ -350,6 +362,13 @@ test("with long names and large letters on a small screen, a chat's words and ti
     // The line that says who writes leaves the conversation its room, and all of it can be read.
     const room = (await talk(page).boundingBox())!;
     expect(room.height, "room for the conversation").toBeGreaterThanOrEqual(150);
+    const start = await line.evaluate((words) => {
+      words.scrollTop = 0;
+      const range = document.createRange();
+      range.selectNodeContents(words);
+      return range.getClientRects()[0]!.top - words.getBoundingClientRect().top;
+    });
+    expect(start, "the line's beginning can be reached").toBeGreaterThanOrEqual(0);
     await line.evaluate((words) => { words.scrollTop = words.scrollHeight; });
     const end = await line.evaluate((words) => {
       const range = document.createRange();
@@ -363,9 +382,20 @@ test("with long names and large letters on a small screen, a chat's words and ti
   await page.goto(float.url(`/issues/${task.id}`));
   await expect(talk(page).getByText("The big ones first.")).toBeVisible(SLOW);
   const who = talk(page).getByTestId("task-chat-human-identity");
-  for (const words of [who.getByTitle(long), who.locator("[data-float-turn-time]")]) {
-    const { x, width } = (await words.boundingBox())!;
-    expect(x + width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  const person = who.filter({ has: page.getByTitle(long) }), program = who.filter({ has: page.getByTestId("comment-actor-profile") });
+  await expect(program).toBeVisible();
+  for (const letters of ["", "* { font-size: 32px !important; }"]) {
+    if (letters) await page.addStyleTag({ content: letters });
+    const name = program.getByText("release-notes", { exact: true }), via = program.getByText(`via ${long}`);
+    for (const words of [person.getByTitle(long), person.locator("[data-float-turn-time]"), name, via, program.locator("[data-float-turn-time]")]) {
+      const { x, width } = (await words.boundingBox())!;
+      expect(x).toBeGreaterThanOrEqual(0);
+      expect(x + width).toBeLessThanOrEqual(page.viewportSize()!.width);
+    }
+    // The program's own name is whole, and one sees for whom it writes.
+    if (!letters) expect(await name.evaluate((e) => e.scrollWidth - e.clientWidth), "the program's name is cut").toBeLessThanOrEqual(0);
+    expect((await name.boundingBox())!.width).toBeGreaterThan(80);
+    expect((await via.boundingBox())!.width).toBeGreaterThan(80);
   }
 });
 
