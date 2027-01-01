@@ -37,10 +37,10 @@ function line(edit = () => {}) {
 const failure = (title, error, source, { line = 5, got = 'x' } = {}) => `\n FAIL  ${title}\nAssertionError: ${error}\n\n- Expected\n+ Received\n\n- wanted\n+ ${got}\n\n ❯ ${title.split(' > ')[0]}:${line}:3\n      ${line}|   ${source}\n       |   ^\n`;
 const stamp = (text) => text.split('\n').map((row) => `2027-01-01T00:00:00.0000000Z ${row}`).join('\n');
 /** A lane of the full run: it names the package before the file. */
-const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source, more]) => failure(`@example/pkg src/${name}.test.ts > ${more?.title ?? 'works'}`, error, source, more)).join('')}\n##[error]Process completed with exit code 1.`);
+const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project/empty\n\nNo test files found, exiting with code 0\n RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance', 'late'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source, more]) => failure(`@example/pkg src/${name}.test.ts > ${more?.title ?? 'works'}`, error, source, more)).join('')}\n Test Files  1 failed (4)\n##[error]Process completed with exit code 1.`);
 /** The same file alone, as selected-vitest.py prints it. */
 const alone = (files) => files.map(([name, error, source, more]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
-  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > ${more?.title ?? 'works'}`, error, source, more) : more?.skipped ? ` \u2193 src/${name}.test.ts > works` : ` \u2713 src/${name}.test.ts > ${more?.only ?? 'works'} 12ms`, ...(more?.skippedToo ? [` \u2193 src/${name}.test.ts > ${more.skippedToo}`] : []), '      Tests  1 passed (1)'].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
+  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > ${more?.title ?? 'works'}`, error, source, more) : more?.skipped ? ` \u2193 src/${name}.test.ts > works` : ` \u2713 src/${name}.test.ts > ${more?.only ?? 'works'} 12ms`, ...(more?.skippedToo ? [` \u2193 src/${name}.test.ts > ${more.skippedToo}`] : []), ' Test Files  1 passed (1)', '      Tests  1 passed (1)'].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
 
 /** Only GitHub stands in: `gh` answers from a table, and keeps what is posted. */
 function github(answers) {
@@ -91,7 +91,7 @@ const CHANCE = ['chance', 'expected false to be true', 'expect(done).toBe(true)'
 const LATE = ['late', 'expected null to be 4', 'expect(added).toBe(4)'];
 
 /** `comments` stand on the pull requests already. One new red from the older full run to the newest, with what its file says alone on each commit. */
-function play({ edit, old = [OLD], now, again = now, commits, comments = {} }) {
+function play({ edit, old = [OLD], now, again = now, commits, comments = {}, change = () => ({}) }) {
   const { root, shas } = line(edit);
   const hub = github({
     [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
@@ -102,6 +102,7 @@ function play({ edit, old = [OLD], now, again = now, commits, comments = {} }) {
     'actions/jobs/10/logs': lane(old),
     ...watched(again, ...commits),
     'actions/artifacts?name=line-reds': { artifacts: [] },
+    ...change(),
     ...Object.fromEntries(shas.map((sha) => [`commits/${sha}/pulls`, []])),
     ...Object.fromEntries([11, 12, 13].map((pull) => [`issues/${pull}/comments`, comments[pull] ?? []])),
   });
@@ -124,9 +125,15 @@ test('the one clear case: green twice before the landing, red twice with the sam
   assert.equal(state.alone.length, 8);
 });
 
+const CLEAR = { now: [BROKEN], commits: [GREEN, GREEN, [BROKEN], [BROKEN]] };
+/** The third of the eight machines after the repeat: its second look at the first landing's commit has no end. */
+const stopped = (conclusion) => {
+  const jobs = watched([BROKEN], ...CLEAR.commits)['actions/runs/9/jobs'].jobs.map((entry) => (entry.id === 93 ? { ...entry, conclusion } : entry));
+  return { 'actions/runs/9/jobs': { jobs }, 'actions/jobs/93/logs': alone(GREEN).split('\n').filter((row) => !/Test Files|Tests /.test(row)).join('\n') };
+};
+
 /** Each of these has to stand in the open list, with a link and the landings in between, and nobody may be named. */
 const OPEN = {
-  'green when run again': { now: [BROKEN], again: GREEN, commits: [] },
   'red every other time': { now: [BROKEN], commits: [GREEN, GREEN, [BROKEN], [[BROKEN], GREEN]] },
   'red, green and red again between the landings': { now: [BROKEN], commits: [GREEN, [BROKEN], GREEN, [BROKEN]] },
   'red on the older commit, too': { now: [BROKEN], commits: [[BROKEN], [BROKEN], [BROKEN], [BROKEN]] },
@@ -143,6 +150,12 @@ const OPEN = {
   // The file is there from the second landing on. The first two commits get no machine.
   'its file moved': { edit: (index, write, git) => { if (index === 0) write('here', 'a case\n'.repeat(20)); if (index === 2) git('mv', 'pkg/src/here.test.ts', 'pkg/src/there.test.ts'); }, now: [named('works', 'there')], commits: [[named('works', 'there')], [named('works', 'there')]] },
   'its file was split after it broke': { now: [named('works', 'split.part-2')], commits: [[named('works', 'split.part-2')]] },
+  'an older lane without a log': { ...CLEAR, change: () => ({ 'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)'), job(11, 'server (1/2)')] } }) },
+  'an older lane whose log was cut off': { ...CLEAR, change: () => ({ 'actions/jobs/10/logs': lane([OLD]).replace(/^.*Test Files.*\n/m, '') }) },
+  'an older job that was red before its tests': { ...CLEAR, change: () => ({ 'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)'), job(11, 'server (1/2)')] }, 'actions/jobs/11/logs': stamp('##[group]Run pnpm install\n##[error]no space left') }) },
+  'its file did not run in the older run': { ...CLEAR, change: () => ({ 'actions/jobs/10/logs': lane([OLD]).replace(/^.*broken\.test.*\n/m, '') }) },
+  'a repeat that was stopped after its green': { ...CLEAR, change: () => stopped('cancelled') },
+  'a repeat whose log was cut off after its green': { ...CLEAR, change: () => stopped('success') },
   'no result from the repeat': { now: [BROKEN], again: [], commits: [] },
 };
 for (const [what, given] of Object.entries(OPEN)) {
@@ -154,6 +167,13 @@ for (const [what, given] of Object.entries(OPEN)) {
     assert.match(text, /\[server \(1\/2\)\]\(https:\/\/example\.test\/job\/20\)/);
   });
 }
+
+test('reds that were all green when run again stay in the list, and call nobody', () => {
+  const { status, posted, open, text } = play({ now: [BROKEN], again: GREEN, commits: [] });
+  assert.deepEqual([status, posted, open.length], [0, [], 1]);
+  assert.match(text, /red by chance: green when run again[^\n]*by chance in 1 full run: 2/);
+  assert.doesNotMatch(text, /::error/);
+});
 
 test('when the landings are too many to run each, all stay open', () => {
   const many = Array.from({ length: 25 }, (_, index) => named('works', `many${index}`));
