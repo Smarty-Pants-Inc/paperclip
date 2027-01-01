@@ -20,11 +20,10 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { writeLoopbackSandboxPlugin } from "./helpers/stop-loopback-sandbox-plugin.js";
+import { failHandoffReads, TASK_TEXT } from "./helpers/fail-handoff-reads.fork.js";
 
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const HANDOFF = "## Fresh session handoff";
-/** Stands in the error of a read that fails. */
-const TASK_TEXT = "a word of the task";
 /** All that the agent is told in place of the history. `limit` stands there only in a chat that was started over. */
 const unread = (limit = "") => "This conversation is new, and the task's history couldn't be read just now. There may be earlier work. Before you do anything else, "
   + "call `read_previous_session`. If it can't answer yet, call it again after a minute. Then read the task's history with `get_task_history` and `get_task_context`" + limit
@@ -447,17 +446,10 @@ describe("the task's history can't be read for a new conversation", () => {
     await send();
     await waitForCondition("the server saves the run's input", async () =>
       (await db.$client.unsafe("select 1 from pg_locks where locktype = 'advisory' and objid = 4711 and not granted")).length > 0, STEP_MS);
-    // A sequence also counts a read that failed. Only the history's read asks for the key "workflow"; every other one works.
-    await db.$client.unsafe(`create sequence history_reads; alter table issue_documents rename to issue_documents_away;
-      create function read_issue_documents() returns setof issue_documents_away language plpgsql as $$ begin
-        if current_query() like '%''workflow''%' and nextval('history_reads') <= ${fails} then
-          perform pg_sleep(${seconds}); raise exception 'This read fails: ${TASK_TEXT}';
-        end if;
-        return query select * from issue_documents_away; end $$;
-      create view issue_documents as select * from read_issue_documents()`);
+    const restore = await failHandoffReads(db, fails, seconds);
     const back = async () => {
       left.delete(back);
-      await db.$client.unsafe("drop view issue_documents; drop function read_issue_documents; alter table issue_documents_away rename to issue_documents; drop sequence history_reads");
+      await restore();
     };
     left.add(back);
     await release();

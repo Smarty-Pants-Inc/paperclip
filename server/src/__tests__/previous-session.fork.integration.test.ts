@@ -19,6 +19,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { waitForCondition } from "./helpers/native-restart.js";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { writeLoopbackSandboxPlugin } from "./helpers/stop-loopback-sandbox-plugin.js";
+import { failHandoffReads } from "./helpers/fail-handoff-reads.fork.js";
 
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const tool = "read_previous_session";
@@ -121,7 +122,17 @@ async function turn(input) {
     return settle('failed', { code, message, providerFailure: { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'turn',
       category: 'invalid_request', message, providerCode: code, retryability: 'requires_action' } });
   }
-  if (raw.includes('READ-ANYWAY')) await read({ limit: 2 });
+  // A card or a button can start the turn without a comment. Ask even if the catalog omits the tool.
+  if (left('read-once')) {
+    await gate('before-read');
+    said('toolResult', JSON.stringify(await read({})));
+  } else if (left('measure')) {
+    for (let i = 0; i < 3; i++) {
+      await gate('page-' + i);
+      said('toolResult', JSON.stringify(await read({})));
+    }
+    await gate('page-3');
+  } else if (raw.includes('READ-ANYWAY')) await read({ limit: 2 });
   else if (raw.includes('CHOOSE-MARKERS') && !offered && !existsSync(saved('asked'))) {
     // Only this conversation's transcript gets the markers: no reply, comment or summary carries them to a later input.
     const [first, second, ...more] = left('says') ?? ['first-' + randomUUID(), 'second-' + randomUUID()];
@@ -137,6 +148,7 @@ async function turn(input) {
     await gate('turn');
   } else if (offered && raw.includes('LEAVE-UNREAD')) replies.push('I will leave that session unopened.');
   else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
+  if (left('whole-page')) said('toolResult', JSON.stringify(await read({})));
   if (raw.includes('TRY-SELECT') && offered) await read({ runId: randomUUID() });
   if (!replies.length) replies.push('Read done.');
   if (card && card.name) record({ kind: 'raised', result: await raise(card) });
@@ -423,9 +435,10 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     for (const name of ["silent", "full", "away"]) await rm(join(root, "boxes", name), { force: true });
-    for (const name of ["refuses", "raises", "says", "unheard", "unwilling"]) await rm(join(root, name), { force: true });
+    for (const name of ["refuses", "raises", "says", "unheard", "unwilling", "read-once", "measure", "whole-page"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
-    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn", "review", "ending"]) {
+    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn", "review", "ending",
+      "before-read", "page-0", "page-1", "page-2", "page-3"]) {
       const path = join(root, name);
       if (!existsSync(path)) continue;
       const waiting = await open(path, constants.O_RDWR | constants.O_NONBLOCK);
@@ -630,6 +643,54 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     console.info("may not see it", { earlier: earlier.map(run => run.id), next: next.id, ...observed });
     expect(observed).toEqual({ found: [], reader: false, instruction: false, offer: false, explained: false, sentence: 1, audits: 0 });
   }
+  const histories = ["normal", "unread"] as const;
+  type History = typeof histories[number];
+  const withHistories = <const T extends readonly [string, ...unknown[]]>(rows: readonly T[]) =>
+    rows.flatMap(row => histories.map(history => ({ name: row[0], history, row })));
+  const notYours = { outcome: "failed", code: "not_yours", message: refusal };
+
+  // Repeat refusals on independent tasks. Normally the catalog stops Pi. If the handoff can't load
+  // history the server offers the reader, so the same facts have to stop the call inside the reader.
+  // Restore the database before the call: a failed lookup there must never pass for a refusal.
+  async function askInTurn(c: Company, history: History | undefined, startTurn: () => Promise<unknown>) {
+    if (!history) return startTurn(); // The first person's control reads the ordinary two pages.
+    const ask = await gate("before-read");
+    await writeFile(join(root, "read-once"), "true");
+    const restore = history === "unread" ? await failHandoffReads(db, 99) : undefined;
+    try {
+      await startTurn();
+      await ask.reached;
+      expect((await c.runs(c.issueId)).at(-1)?.status).toBe("running");
+    } finally {
+      await restore?.();
+    }
+    await ask.remove();
+  }
+
+  async function verifyRead(c: Company, next: Run, offered: boolean) {
+    const { opens, inputs, requests, reads } = await records(next.id);
+    expect(opens.map(open => [open.method, open.tools!.includes(tool)])).toEqual([["thread/start", offered]]);
+    expect(inputs.map(input => input.offered)).toEqual([offered]);
+    expect(requests.map(request => request.args)).toEqual([{}]);
+    expect(reads.map(read => read.callId)).toEqual([requests[0]!.callId]);
+    if (offered) {
+      expect(next.runnerProfileJson?.previousSessionRead).toEqual({ schema: "paperclip.previous-session-read.v1", runId: next.id });
+      expect(reads[0]!.result).toEqual(notYours);
+    } else {
+      expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+      expect(reads[0]!.result).toMatchObject({ success: false });
+      expect(JSON.stringify(reads[0]!.result)).toContain("Paperclip did not authorize tool " + tool + " for this run");
+    }
+    expect(await c.audits(next.id)).toEqual([]);
+  }
+
+  async function verifyDenied(c: Company, next: Run, earlier: Run[], history: History) {
+    if (history === "normal") await verifyRefused(c, next, earlier);
+    // Only the fallback text here: the wake itself can carry a decision's originRunId.
+    else expectHandoff(handoffOf((await records(next.id)).inputs[0]!.text!), earlier.map(run => run.id), "the task's history couldn't be read just now");
+    await verifyRead(c, next, history === "unread");
+  }
+
   it.each(["pi_rpc", "legacy"] as const)("another person's first input after %s", async provider => {
     const c = await company(provider), first = await c.firstTurn();
     await c.comment("Check the second span.", secondUser);
@@ -644,32 +705,32 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       ? { trustBoundary: { mode: trustPreset, companyId: c.companyId, rootIssueId: c.issueId, issueIds: [c.issueId] } } : {}) } });
   const trustOf = (run: Run) => (run.contextSnapshot?.executionPolicy as { trustPreset?: string } | undefined)?.trustPreset;
 
-  it("an earlier run with low trust is not named to a run with standard trust", async () => {
+  it.each(histories)("an earlier run with low trust is not named to a run with standard trust (%s history)", async history => {
     const c = await company();
     await trust(c, "low_trust_review");
     const first = await c.firstTurn();
     await trust(c, "standard");
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
     expect(next.responsibleUserId).toBe(first.responsibleUserId);
     expect(trustOf(first)).toBe("low_trust_review");
     expect(next.contextSnapshot).not.toHaveProperty("executionPolicy");
-    await verifyRefused(c, next, [first]);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
-  it("an earlier run with standard trust is not named to a run with low trust", async () => {
+  it.each(histories)("an earlier run with standard trust is not named to a run with low trust (%s history)", async history => {
     const c = await company();
     await c.comment("CHOOSE-MARKERS for the first span.");
     const first = await c.ended(c.issueId, 1);
     // Nobody resets the session. The change of trust starts the new conversation.
     await trust(c, "low_trust_review");
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
     expect(next.responsibleUserId).toBe(first.responsibleUserId);
     expect(first.contextSnapshot).not.toHaveProperty("executionPolicy");
     expect(trustOf(next)).toBe("low_trust_review");
     expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
-    await verifyRefused(c, next, [first]);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
   /** The tool results that the provider's saved conversation holds. */
@@ -677,7 +738,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     .filter(line => line.includes('"role":"toolResult"')).join("\n");
   const lastTurnMissing = "The last turn of this session is not in this copy. The task's history has what was kept of it.";
   /** `note`: the copy lacks the newest turn, and each page says so. `refused`: what the first read got before it was made again. */
-  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId], { note, refused = [] }: { note?: string; refused?: unknown[] } = {}) {
+  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId], { note, refused = [], whole = false }: { note?: string; refused?: unknown[]; whole?: boolean } = {}) {
     const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
     const { markers } = await records(firstId);
     expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
@@ -685,25 +746,26 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expectHandoff(inputs[0]!.raw!, earlier);
     expect(unexpected).toHaveLength(0);
     expect(finishes).toHaveLength(1);
-    expect(requests.map(row => row.args)).toEqual([...refused.map(() => ({ limit: 2 })), { limit: 2 }, { offset: 2 }]);
+    expect(requests.map(row => row.args)).toEqual([...refused.map(() => ({ limit: 2 })), { limit: 2 }, { offset: 2 }, ...(whole ? [{}] : [])]);
     expect(new Set(requests.map(row => row.callId)).size).toBe(requests.length);
     expect(reads.map(row => row.callId)).toEqual(requests.map(row => row.callId));
     expect(reads.slice(0, refused.length).map(row => row.result)).toEqual(refused);
-    const pages = reads.slice(refused.length).map(row => row.result);
+    const pages = reads.slice(refused.length, refused.length + 2).map(row => row.result);
     expect(pages.map(page => page.note)).toEqual([note, note]);
     expect(inputs[0]!.raw!.includes(lastTurnMissing), "only the reader says it").toBe(false);
     expect(pages[0]).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }], nextOffset: 2 });
     expect(pages[1]).toEqual({ ...(note ? { note } : {}), entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
+    if (whole) expect(reads.at(-1)!.result).toEqual({ entries: pages.flatMap(page => page.entries), nextOffset: null });
     const saved = await conversation(opens[0]!.threadId!);
     const audit = await c.audits(runId);
-    expect(audit).toHaveLength(2);
+    expect(audit).toHaveLength(whole ? 3 : 2);
     for (const row of audit) {
       expect(row).toMatchObject({ actorType: "agent", actorId: c.agentId, entityId: firstId, runId });
       expect(row.details).toEqual({ rawPayloadRevealed: false });
     }
     for (const marker of [markers!.first!, markers!.second!]) {
       expect(inputs[0]!.raw!.includes(marker)).toBe(false);
-      expect(saved.split(marker)).toHaveLength(2);
+      expect(saved.split(marker)).toHaveLength(whole ? 3 : 2);
       expect(JSON.stringify(audit).includes(marker)).toBe(false);
     }
     return opens[0]!.threadId;
@@ -1094,7 +1156,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expectHandoff(after.inputs[0]!.raw!, [first.id]);
   }, CASE_MS);
 
-  it("another person's message that the turn may have got, although nobody confirmed it, takes part in that turn", async () => {
+  it.each(histories)("another person's message that the turn may have got, although nobody confirmed it, takes part in that turn (%s history)", async history => {
     const c = await company(), turn = await gate("turn");
     await writeFile(join(root, "unheard"), "");
     await c.comment("HOLD-TURN at the first span.");
@@ -1116,11 +1178,10 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[1]?.status === "cancelled", STEP_MS);
     expect((await records(again.id)).processes).toHaveLength(0);
     await c.reset();
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 3);
     expect(next.responsibleUserId).toBe(firstUser.id);
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
   it("a run from before the Runner names no model and no account, so it is not offered", async () => {
@@ -1252,12 +1313,8 @@ return true;`, { companyId: c.companyId, runId: other.id, long, short });
   }, CASE_MS);
 
   it("opens no saved record of another task's runs or cards for a page", async () => {
-    const c = await company();
-    await c.firstTurn();
-    await c.comment("Check the second span.");
-    const next = await c.ended(c.issueId, 2);
+    const c = await company(), first = await c.firstTurn();
     const { id: other } = await api("POST", "/companies/" + c.companyId + "/issues", { title: "Inspect the pier", status: "done" });
-    await kill(); // From here on only the reader opens saved records. The next case gets a new server.
     type Blocks = { runs: number; cards: number };
     const blocks = async () => {
       const rows = await db.execute<{ relname: string; blocks: string }>(sql`select relname, toast_blks_hit + toast_blks_read as blocks from pg_statio_all_tables
@@ -1274,8 +1331,35 @@ return true;`, { companyId: c.companyId, runId: other.id, long, short });
       await waitForCondition("the reads to be counted", async () => { last = now; now = await blocks(); return now.runs === last.runs && now.cards === last.cards && now.runs > before.runs; }, STEP_MS);
       return { runs: now.runs - before.runs, cards: now.cards - before.cards };
     };
-    const page = async () => expect(await callReader(c, next)).toMatchObject({ entries: [{ role: "user" }, { role: "assistant" }, { role: "assistant" }, { role: "assistant" }] });
-    await opened(page); // The server that was stopped can report its last reads late. They count here, not in the next figure.
+    let waiting = await gate("page-0");
+    await writeFile(join(root, "measure"), "true");
+    await c.comment("Check the second span.");
+    await waiting.reached;
+    const live = (await c.runs(c.issueId))[1]!;
+    expect(live.status).toBe("running");
+    expect(live.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: live.id });
+    const { opens, inputs } = await records(live.id);
+    expect(opens.map(open => [open.method, open.tools!.includes(tool)])).toEqual([["thread/start", true]]);
+    expectHandoff(inputs[0]!.raw!, [first.id]);
+    const { markers } = await records(first.id);
+    let count = 0;
+    const page = async () => {
+      const reached = await gate("page-" + ++count);
+      await waiting.remove();
+      await reached.reached;
+      waiting = reached;
+      const { reads } = await records(live.id);
+      expect(reads).toHaveLength(count);
+      expect(reads.at(-1)).toMatchObject({ args: {}, result: { entries: [{ role: "user" }, { role: "assistant", text: markers!.first },
+        { role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null } });
+      const audit = await c.audits(live.id);
+      expect(audit).toHaveLength(count);
+      for (const row of audit) {
+        expect(row).toMatchObject({ actorType: "agent", actorId: c.agentId, entityId: first.id, runId: live.id });
+        expect(row.details).toEqual({ rawPayloadRevealed: false });
+      }
+    };
+    await opened(page); // Let the launch's own reads reach the counters before measuring a page.
     const alone = await opened(page);
     // Six hundred runs and as many answered cards of other tasks, with text that does not compress away.
     await db.execute(sql`with pad as materialized (select string_agg(md5(n::text), '') as text from generate_series(1, 4000) n)
@@ -1295,6 +1379,9 @@ return true;`, { companyId: c.companyId, runId: other.id, long, short });
       await tx.execute(sql`select pg_stat_force_next_flush()`);
     }));
     const among = await opened(page);
+    await waiting.remove();
+    expect((await c.ended(c.issueId, 2)).id).toBe(live.id);
+    expect(await c.audits(live.id)).toHaveLength(3);
     console.info("blocks of saved records", { alone, all, among });
     expect(all.runs, "the measure sees each run").toBeGreaterThan(600 * 10);
     expect(all.cards, "the measure sees each card").toBeGreaterThan(600 * 10);
@@ -1381,7 +1468,6 @@ return true;`, { companyId: c.companyId, runId: other.id, long, short });
   async function inServer<T>(body: string, input: object): Promise<T> {
     const program = join(root, "in-server-" + randomUUID() + ".mts"), at = (path: string) => JSON.stringify(join(serverRoot, path));
     await writeFile(program, `import { createDb } from ${at("../packages/db/src/index.ts")};
-import { readPreviousSession } from ${at("src/services/native-runtime/previous-session-tool.ts")};
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from ${at("src/services/run-secret-redaction.ts")};
 const input = JSON.parse(process.argv[2]!), db = createDb(process.env.DATABASE_URL!);
 const result = await (async () => { ${body} })();
@@ -1397,57 +1483,48 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(line, said.stderr.slice(-2000)).toBeTruthy();
     return JSON.parse(line!.slice("RESULT ".length)) as T;
   }
-  /** The server's reader itself, called for this run. Without an offer no agent gets that far, so this shows what the reader alone refuses.
-   * The run has ended, and the server's tool authority answers only a run at work: so this actor is the one that it makes for such a run.
-   * The server decides its access for itself. Calls through that authority are in settings-change-keeps-conversation. */
-  const callReader = (c: Company, run: Run) => inServer<Record<string, unknown>>(`return await readPreviousSession(db, input, {}, async () => ({ type: "agent", source: "agent_jwt",
-  companyId: input.companyId, agentId: input.agentId, runId: input.runId, keyScope: { kind: "standard" }, onBehalfOfUserId: input.person }) as never);`,
-    { companyId: c.companyId, agentId: c.agentId, issueId: c.issueId, runId: run.id, person: run.responsibleUserId });
-  const notYours = { outcome: "failed", code: "not_yours", message: refusal };
 
-  it.each([
+  it.each(withHistories([
     ["another provider on another login", "example/claude-sample", true],
     ["Gemini on another login, where both connections say the same provider", "example/gemini-sample", true],
     ["DeepSeek behind the same login", "example/deepseek-sample", false],
     ["another login of the same provider", undefined, true],
-  ] as const)("no offer and no read after a move to %s", async (_, model, another) => {
+  ]))("no read after a move to $name ($history history)", async ({ history, row: [, model, another] }) => {
     const c = await company();
     await c.comment("CHOOSE-MARKERS for the first span.");
     const first = await c.ended(c.issueId, 1);
     await c.move({ model, ...(another ? { connection: await c.connect("other-account") } : {}) });
     if (!another) await c.reset(); // Behind one login a change of the model alone goes on in the conversation.
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
     expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
     // The person reads that a new session began, and why. The agent reads no reason, only the one sentence.
     const said = await db.select().from(issueComments).where(and(eq(issueComments.issueId, c.issueId), eq(issueComments.authorType, "system")));
     expect(said.map(row => row.body)).toEqual(["New session · Earlier messages are still available."]);
     if (another) expect(JSON.stringify(said[0]!.metadata)).toContain("the AI account's credential changed");
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
-  it.each([
+  it.each(withHistories([
     ["auto", "example/auto", "example/auto"],
     ["auto with a level", "example/auto(high)", "example/auto(high)"],
     ["such a name for both runs", "example/claude-fable-5-dd-sample", "example/claude-fable-5-dd-sample"],
     ["such a name after a Claude model", "example/claude-sample", "example/claude-fable-5-dd-sample"],
-  ])("no offer and no read where another provider's model can answer the name: %s", async (_, before, after) => {
+  ]))("no read where another provider's model can answer the name: $name ($history history)", async ({ history, row: [, before, after] }) => {
     const c = await company();
     await c.move({ model: before });
     const first = await c.firstTurn();
     await c.move({ model: after });
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
     // Both runs name the model that they asked for, and one login.
     const named = [first, next].map(run => [run.runnerProfileJson, run.contextSnapshot] as Record<string, any>[]);
     expect(named.map(([profile]) => profile!.nativeExecutionInput.provider.model)).toEqual(["paperclip/" + before, "paperclip/" + after]);
     expect(named[1]![1]!.aiConnection.sessionIdentity).toBe(named[0]![1]!.aiConnection.sessionIdentity);
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
-  it("no offer and no read after a failed turn and a move to another provider", async () => {
+  it.each(histories)("no read after a failed turn and a move to another provider (%s history)", async history => {
     const c = await company();
     await writeFile(join(root, "refuses"), "");
     await c.comment("Check the first span.");
@@ -1455,35 +1532,34 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await rm(join(root, "refuses"));
     const refused = (await c.runs(c.issueId))[0]!;
     await c.move({ model: "example/claude-sample", connection: await c.connect("other-account") });
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     await waitForCondition("the run on the other provider", async () => {
       const run = (await c.runs(c.issueId)).at(-1)!;
       return run.id !== refused.id && run.status === "succeeded";
     }, STEP_MS);
     const runs = await c.runs(c.issueId), next = await c.ended(c.issueId, runs.length);
-    await verifyRefused(c, next, runs.slice(0, -1));
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, runs.slice(0, -1), history);
   }, CASE_MS);
 
-  it("an agent without an AI connection names no account on its runs, so nothing is offered", async () => {
+  it.each(histories)("an agent without an AI connection names no account on its runs, so nothing is read (%s history)", async history => {
     const c = await company();
     // The agent's page keeps a connection that an update does not name. So the case takes it off the row, as it also made the row.
     await db.update(agents).set({ runtimeConfig: sql`${agents.runtimeConfig} - 'aiConnection'` }).where(eq(agents.id, c.agentId));
     const first = await c.firstTurn();
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
     for (const run of [first, next]) expect(run.contextSnapshot).not.toHaveProperty("aiConnection");
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
   it("another model of the same provider on the same login still reads the earlier session", async () => {
     const c = await company(), first = await c.firstTurn();
     await c.move({ model: "example/gpt-other" });
+    await writeFile(join(root, "whole-page"), "true");
     await c.comment("Check the second span.");
     const next = await c.ended(c.issueId, 2);
-    await verifyPages(c, first.id, next.id);
-    expect(await callReader(c, next)).toMatchObject({ entries: [{ role: "user" }, { role: "assistant" }, { role: "assistant" }, { role: "assistant" }], nextOffset: null });
+    expect(next.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: next.id });
+    await verifyPages(c, first.id, next.id, [first.id], { whole: true });
   }, CASE_MS);
 
   /** `waits`: the turn ends and leaves the card open. */
@@ -1505,7 +1581,7 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     return { first, card: raised!.id };
   }
 
-  it.each<[string, (c: Company) => Card, Answer]>([
+  it.each(withHistories<[string, (c: Company) => Card, Answer]>([
     ["a question, answered", () => question, north],
     ["a question, withdrawn", () => question, act("withdraw", { reason: "No longer needed." })],
     ["a confirmation, accepted", () => asks("confirmation", {}), act("accept")],
@@ -1517,75 +1593,74 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
       title: "The next span", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Which span comes next?", html: "<p>North or south</p>" } } } }),
       act("decision", { value: { span: "north" }, summary: "North" })],
     ["a connection, withdrawn", () => ({ name: "connection_request", waits: true, args: { service: "notion" } }), act("withdraw", { reason: "No longer needed." })],
-  ])("no offer and no read in the turn that another person's answer to a card starts: %s", async (_, card, answer) => {
+  ]))("no read in the turn that another person's answer to a card starts: $name ($history history)", async ({ history, row: [, card, answer] }) => {
     await api("PATCH", "/instance/settings/experimental", { enableInteractiveDecisionViews: true });
     const c = await company(), { first, card: id } = await turnWithCard(c, card(c));
     await c.reset();
-    await answer(c, id, secondUser);
+    await askInTurn(c, history, () => answer(c, id, secondUser));
     const next = await c.ended(c.issueId, 2);
     expect(next.responsibleUserId, "the turn works for the person whose turn raised the card").toBe(firstUser.id);
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
-  it("no offer and no read in the turn that another person's dismissal of a question starts", async () => {
+  it.each(histories)("no read in the turn that another person's dismissal of a question starts (%s history)", async history => {
     const c = await company(), { first, card } = await turnWithCard(c, question);
     // A turn that says nothing about the open question, and ends on its last words alone, leaves the task waiting for that question.
     await writeFile(join(root, "raises"), JSON.stringify({ waits: "without a report" }));
     await c.comment("Go on with the second span.");
     const second = await c.ended(c.issueId, 2);
     await c.reset();
-    await act("dismiss")(c, card, secondUser);
+    await askInTurn(c, history, () => act("dismiss")(c, card, secondUser));
     const next = await c.ended(c.issueId, 3);
     expect(next.responsibleUserId).toBe(firstUser.id);
-    await verifyRefused(c, next, [first, second]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first, second], history);
   }, CASE_MS);
 
-  it("a conversation that went on with another person's answer to a card is not the first person's alone", async () => {
+  it.each(histories)("a conversation that went on with another person's answer to a card is not the first person's alone (%s history)", async history => {
     const c = await company(), { first, card } = await turnWithCard(c, question);
     await north(c, card, secondUser);
     const answered = await c.ended(c.issueId, 2);
     expect(answered.responsibleUserId).toBe(firstUser.id);
     expect(answered.nativeSessionId).toBe(first.nativeSessionId);
     await c.reset();
-    await c.comment("Check the third span.");
+    await askInTurn(c, history, () => c.comment("Check the third span."));
     const next = await c.ended(c.issueId, 3);
-    await verifyRefused(c, next, [first, answered]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first, answered], history);
     await c.reset();
     await c.comment("Check the fourth span.", secondUser);
     await verifyRefused(c, await c.ended(c.issueId, 4), [first, answered, next]);
   }, CASE_MS);
 
-  it("another person's answer that a failed start did not bring takes part in the turn that brings it", async () => {
+  it.each(histories)("another person's answer that a failed start did not bring takes part in the turn that brings it (%s history)", async history => {
     const c = await company(), { first, card } = await turnWithCard(c, question), full = join(root, "boxes", "full");
     await c.reset();
     await writeFile(full, "");
     await north(c, card, secondUser);
     await waitForCondition("the failed start", async () => (await c.runs(c.issueId))[1]?.status === "failed", STEP_MS);
     await rm(full);
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     await waitForCondition("the turn that brings the answer", async () => (await c.runs(c.issueId)).at(-1)!.status === "succeeded" && (await c.runs(c.issueId)).length > 2, STEP_MS);
     const runs = await c.runs(c.issueId), next = await c.ended(c.issueId, runs.length);
     // Its own record names the message that started it. Only its first input names the card.
     expect(next.contextSnapshot).not.toHaveProperty("interactionId");
     expect(next.runnerProfileJson?.nativeExecutionInput).toMatchObject({ interactionResponses: [{ interactionId: card }] });
     expect(next.responsibleUserId).toBe(firstUser.id);
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
   /** What a run may see of the first turn: nothing if another person had a part in it, and all of it if nobody had. */
-  async function verifySeen(c: Company, next: Run, earlier: Run[], person: Person) {
+  async function verifySeen(c: Company, next: Run, earlier: Run[], history?: History) {
     expect(next.responsibleUserId, "the turn works for the first person").toBe(firstUser.id);
     const { opens, reads } = await records(next.id), { markers } = await records(earlier[0]!.id);
-    if (person === firstUser) {
+    if (!history) {
+      expect(next.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: next.id });
+      const audit = await c.audits(next.id);
+      expect(audit).toHaveLength(reads.length);
+      for (const row of audit) expect(row).toMatchObject({ actorId: c.agentId, entityId: earlier.at(-1)!.id, details: { rawPayloadRevealed: false } });
       expect(opens.map(open => open.offered)).toEqual([true]);
       return expect(reads[0]!.result).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }] });
     }
-    await verifyRefused(c, next, earlier);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, earlier, history);
   }
   /** The second turn is stopped before it opens anything, so only the first one can hold what came in between. */
   async function stopSecondTurn(c: Company, acquire: Awaited<ReturnType<typeof gate>>) {
@@ -1599,9 +1674,13 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
   /** Who asked for the wakes that went into this run. */
   const askedBy = async (run: Run) => [...new Set((await db.select({ id: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
     eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.requestedByActorType, "user")))).map(row => row.id))];
-  const each: [string, () => Person][] = [["another person", () => secondUser], ["the first person herself", () => firstUser]];
+  const each: [string, () => Person, History | undefined][] = [
+    ["another person", () => secondUser, "normal"],
+    ["another person (unread history)", () => secondUser, "unread"],
+    ["the first person herself", () => firstUser, undefined],
+  ];
 
-  it.each(each)("an approval that the first turn asked for, given by %s", async (_, who) => {
+  it.each(each)("an approval that the first turn asked for, given by %s", async (_, who, history) => {
     const c = await company();
     await writeFile(join(root, "raises"), JSON.stringify({ name: "call_api", waits: true, args: { operationId: "POST /api/companies/{companyId}/approvals", pathParams: { companyId: c.companyId },
       body: { type: "request_board_approval", payload: { title: "The north span", summary: "Inspect the north span next." }, issueIds: [c.issueId] } } } satisfies Card));
@@ -1610,14 +1689,14 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     const [approval] = await db.select().from(approvals).where(eq(approvals.companyId, c.companyId));
     expect(approval, JSON.stringify((await records(first.id)).raised)).toMatchObject({ status: "pending", requestedByAgentId: c.agentId });
     await c.reset();
-    await api("POST", "/approvals/" + approval!.id + "/approve", { decisionNote: "North, please." }, who());
+    await askInTurn(c, history, () => api("POST", "/approvals/" + approval!.id + "/approve", { decisionNote: "North, please." }, who()));
     const next = await c.ended(c.issueId, 2);
     expect(next.contextSnapshot).toMatchObject({ approvalId: approval!.id });
     expect(await askedBy(next)).toEqual([who().id]);
-    await verifySeen(c, next, [first], who());
+    await verifySeen(c, next, [first], history);
   }, CASE_MS);
 
-  it.each(each)("an approval that goes into a turn which another one had asked for already, given by %s", async (_, who) => {
+  it.each(each)("an approval that goes into a turn which another one had asked for already, given by %s", async (_, who, history) => {
     const c = await company(), turn = await gate("review"), ending = await gate("ending");
     await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1638,11 +1717,11 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(next.contextSnapshot).toMatchObject({ approvalId: ids[1] });
     expect(next.nativeSessionId).toBe(first.nativeSessionId);
     await c.reset();
-    await c.comment("Check the third span.");
-    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], who());
+    await askInTurn(c, history, () => c.comment("Check the third span."));
+    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], history);
   }, CASE_MS);
 
-  it.each(each)("a decision that stands alone, made by %s", async (_, who) => {
+  it.each(each)("a decision that stands alone, made by %s", async (_, who, history) => {
     const c = await company();
     await writeFile(join(root, "raises"), JSON.stringify({ name: "call_api", args: { operationId: "POST /api/companies/{companyId}/decisions", pathParams: { companyId: c.companyId },
       body: { title: "The next span", body: "Which span comes next?", continuationPolicy: "wake_origin_agent", options: span.options.map(option => ({ ...option, effects: [] })) } } } satisfies Card));
@@ -1651,10 +1730,10 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(decision, JSON.stringify((await records(first.id)).raised)).toMatchObject({ status: "open", originRunId: first.id });
     await c.reset();
     await api("PATCH", "/issues/" + c.issueId, { status: "in_review" });
-    await api("POST", "/decisions/" + decision!.id + "/decide", { optionId: "north" }, who());
+    await askInTurn(c, history, () => api("POST", "/decisions/" + decision!.id + "/decide", { optionId: "north" }, who()));
     const next = await c.ended(c.issueId, 2);
     expect(await askedBy(next), "the wake names nobody").toEqual([]);
-    if (who() === firstUser) return verifySeen(c, next, [first], firstUser);
+    if (history !== "normal") return verifySeen(c, next, [first], history);
     // Not verifyRefused: the task's history brings back the call that made the decision, and its answer names the run that made it.
     const { inputs, opens } = await records(next.id);
     expect(next.responsibleUserId).toBe(firstUser.id);
@@ -1662,10 +1741,10 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(inputs[0]!.raw!.split(refusal)).toHaveLength(2);
     expect(inputs[0]!.raw!.includes(tool)).toBe(false);
     expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyRead(c, next, false);
   }, CASE_MS);
 
-  it.each(each)("a question mark on a remark in a document, set by %s", async (_, who) => {
+  it.each(each)("a question mark on a remark in a document, set by %s", async (_, who, history) => {
     const c = await company(), text = "The bridge has three spans.", quote = "three spans", start = text.indexOf(quote), end = start + quote.length;
     await api("PUT", "/issues/" + c.issueId + "/documents/spans", { title: "Spans", format: "markdown", body: text });
     const first = await c.firstTurn();
@@ -1674,23 +1753,23 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     const thread = await api<{ id: string; comments: { id: string }[] }>("POST", "/issues/" + c.issueId + "/documents/spans/annotations", {
       baseRevisionId: latestRevisionId, baseRevisionNumber: latestRevisionNumber, body: "Two of them are new.", selector: { quote: { exact: quote, prefix: text.slice(0, start), suffix: text.slice(end) },
         position: { normalizedStart: start, normalizedEnd: end, markdownStart: start, markdownEnd: end } } });
-    await api("PUT", "/issues/" + c.issueId + "/documents/spans/annotations/" + thread.id + "/comments/" + thread.comments[0]!.id + "/reactions/question", undefined, who());
+    await askInTurn(c, history, () => api("PUT", "/issues/" + c.issueId + "/documents/spans/annotations/" + thread.id + "/comments/" + thread.comments[0]!.id + "/reactions/question", undefined, who()));
     const next = await c.ended(c.issueId, 2);
     expect(next.contextSnapshot).toMatchObject({ annotationReactionUserId: who().id });
     expect(await askedBy(next)).toEqual([who().id]);
-    await verifySeen(c, next, [first], who());
+    await verifySeen(c, next, [first], history);
   }, CASE_MS);
 
   // Stricter than it has to be: whoever only moves the task on has said nothing that is in the turn.
-  it.each(each)("a turn that %s only set going, without a word", async (_, who) => {
+  it.each(each)("a turn that %s only set going, without a word", async (_, who, history) => {
     const c = await company(), first = await c.firstTurn();
-    await api("PATCH", "/issues/" + c.issueId, { status: "todo" }, who());
+    await askInTurn(c, history, () => api("PATCH", "/issues/" + c.issueId, { status: "todo" }, who()));
     const next = await c.ended(c.issueId, 2);
     expect(await askedBy(next)).toEqual([who().id]);
-    await verifySeen(c, next, [first], who());
+    await verifySeen(c, next, [first], history);
   }, CASE_MS);
 
-  it.each(each)("a turn that %s set going, and that the server had to start a second time", async (_, who) => {
+  it.each(each)("a turn that %s set going, and that the server had to start a second time", async (_, who, history) => {
     const c = await company(), first = await c.firstTurn(), away = join(root, "boxes", "away");
     await writeFile(away, "");
     await api("PATCH", "/issues/" + c.issueId, { status: "todo" }, who());
@@ -1699,11 +1778,11 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(failed).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
     expect(await askedBy(failed!)).toEqual([who().id]);
     await rm(away);
-    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date() }).where(eq(heartbeatRuns.id, retry!.id)); // It would wait for a minute.
+    await askInTurn(c, history, () => db.update(heartbeatRuns).set({ scheduledRetryAt: new Date() }).where(eq(heartbeatRuns.id, retry!.id))); // It would wait for a minute.
     const next = await c.ended(c.issueId, 3);
     expect(next).toMatchObject({ id: retry!.id, retryOfRunId: failed!.id });
     expect(await askedBy(next), "its own wake names nobody").toEqual([]);
-    await verifySeen(c, next, [first], who());
+    await verifySeen(c, next, [first], history);
   }, CASE_MS);
 
   /** A tool call that waits for a person's review. No app is connected here, so the case itself writes it. The server's own routes and jobs settle it. */
@@ -1721,7 +1800,7 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     return id;
   }
 
-  it.each(each)("two tool calls whose reviews come back together, one of them decided by %s", async (_, who) => {
+  it.each(each)("two tool calls whose reviews come back together, one of them decided by %s", async (_, who, history) => {
     const c = await company(), turn = await gate("review");
     await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1738,8 +1817,8 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(await askedBy(next), "only the first decision asked for the turn").toEqual([firstUser.id]);
     expect(next.nativeSessionId).toBe(first.nativeSessionId);
     await c.reset();
-    await c.comment("Check the third span.");
-    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], who());
+    await askInTurn(c, history, () => c.comment("Check the third span."));
+    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], history);
   }, CASE_MS);
 
   it("a review that expired without anybody's decision is nobody's part in the turn", async () => {
@@ -1757,10 +1836,10 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(await askedBy(next), "a word that is no person").toEqual(["board"]);
     await c.reset();
     await c.comment("Check the third span.");
-    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], firstUser);
+    await verifySeen(c, await c.ended(c.issueId, 3), [first, next]);
   }, CASE_MS);
 
-  it.each(each)("a message that the provider did not take into the turn, written by %s", async (_, who) => {
+  it.each(each)("a message that the provider did not take into the turn, written by %s", async (_, who, history) => {
     const c = await company(), turn = await gate("review");
     await writeFile(join(root, "unwilling"), "");
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1776,11 +1855,11 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(await places()).toEqual([{ person: who().id, status: "rejected" }]);
     await stopSecondTurn(c, acquire); // The message comes again in a turn of its own.
     await c.reset();
-    await c.comment("Check the second span.");
-    await verifySeen(c, await c.ended(c.issueId, 3), [first], who());
+    await askInTurn(c, history, () => c.comment("Check the second span."));
+    await verifySeen(c, await c.ended(c.issueId, 3), [first], history);
   }, CASE_MS);
 
-  it.each(each)("a question of the turn itself, dismissed by %s before the turn has ended", async (_, who) => {
+  it.each(each)("a question of the turn itself, dismissed by %s before the turn has ended", async (_, who, history) => {
     const c = await company(), ending = await gate("ending");
     await writeFile(join(root, "raises"), JSON.stringify(question));
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1790,11 +1869,11 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     const first = await c.ended(c.issueId, 1);
     expect(await cardOf(c)).toMatchObject({ dismissedByUserId: who().id, resolvedAt: null });
     await c.reset();
-    await c.comment("Check the second span.");
-    await verifySeen(c, await c.ended(c.issueId, 2), [first], who());
+    await askInTurn(c, history, () => c.comment("Check the second span."));
+    await verifySeen(c, await c.ended(c.issueId, 2), [first], history);
   }, CASE_MS);
 
-  it.each(each)("one verdict of two on a list of the turn itself, given by %s before the turn has ended", async (_, who) => {
+  it.each(each)("one verdict of two on a list of the turn itself, given by %s before the turn has ended", async (_, who, history) => {
     const c = await company(), ending = await gate("ending");
     await writeFile(join(root, "raises"), JSON.stringify(asks("item_verdicts", { items: span.options })));
     await c.comment("CHOOSE-MARKERS for the first span.");
@@ -1806,8 +1885,8 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(await cardOf(c)).toMatchObject({ status: "pending", resolvedByUserId: null, resolvedAt: null });
     await stopSecondTurn(c, acquire); // The verdict also asks for a turn of its own.
     await c.reset();
-    await c.comment("Check the second span.");
-    await verifySeen(c, await c.ended(c.issueId, 3), [first], who());
+    await askInTurn(c, history, () => c.comment("Check the second span."));
+    await verifySeen(c, await c.ended(c.issueId, 3), [first], history);
   }, CASE_MS);
 
   it("a person's own answer to a card reads the earlier session", async () => {
@@ -1817,7 +1896,7 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id);
   }, CASE_MS);
 
-  it("another person's answer that the turn itself waited for takes part in that turn", async () => {
+  it.each(histories)("another person's answer that the turn itself waited for takes part in that turn (%s history)", async history => {
     const c = await company();
     await writeFile(join(root, "raises"), JSON.stringify({ name: "question-in-turn", args: { questions: [{ id: "span", header: "Span", question: "Which span comes next?",
       options: span.options.map(({ label }) => ({ label, description: label })) }] } } satisfies Card));
@@ -1829,10 +1908,9 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(JSON.stringify((await records(first.id)).raised)).toContain("North");
     expect(first.responsibleUserId).toBe(firstUser.id);
     await c.reset();
-    await c.comment("Check the second span.");
+    await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
-    await verifyRefused(c, next, [first]);
-    expect(await callReader(c, next)).toEqual(notYours);
+    await verifyDenied(c, next, [first], history);
   }, CASE_MS);
 
   it("a check that breaks off says nothing about a session, and the next call reads it", async () => {
