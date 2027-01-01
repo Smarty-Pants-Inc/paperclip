@@ -133,7 +133,8 @@ async function buildCursorSkillsDir(config: Record<string, unknown>): Promise<st
 
 type EnsureCursorSkillsInjectedOptions = {
   skillsDir?: string | null;
-  skillsEntries?: Array<{ key: string; runtimeName: string; source: string }>;
+  // Fork: `installedSources` as in PaperclipSkillEntry.
+  skillsEntries?: Array<{ key: string; runtimeName: string; source: string; installedSources?: string[] }>;
   skillsHome?: string;
   linkSkill?: (source: string, target: string) => Promise<void>;
 };
@@ -142,7 +143,7 @@ export async function ensureCursorSkillsInjected(
   onLog: AdapterExecutionContext["onLog"],
   options: EnsureCursorSkillsInjectedOptions = {},
 ) {
-  const skillsEntries = options.skillsEntries
+  const skillsEntries: NonNullable<EnsureCursorSkillsInjectedOptions["skillsEntries"]> = options.skillsEntries
     ?? (options.skillsDir
       ? (await fs.readdir(options.skillsDir, { withFileTypes: true }))
           .filter((entry) => entry.isDirectory())
@@ -178,7 +179,8 @@ export async function ensureCursorSkillsInjected(
   for (const entry of skillsEntries) {
     const target = path.join(skillsHome, entry.runtimeName);
     try {
-      const result = await ensurePaperclipSkillSymlink(entry.source, target, linkSkill);
+      // Fork: also move a link that an earlier server or version left.
+      const result = await ensurePaperclipSkillSymlink(entry.source, target, linkSkill, entry.installedSources);
       if (result === "skipped") continue;
 
       await onLog(

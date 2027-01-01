@@ -96,7 +96,8 @@ function parseModelId(model: string | null): string | null {
 
 async function ensurePiSkillsInjected(
   onLog: AdapterExecutionContext["onLog"],
-  skillsEntries: Array<{ key: string; runtimeName: string; source: string }>,
+  // Fork: `installedSources` as in PaperclipSkillEntry.
+  skillsEntries: Array<{ key: string; runtimeName: string; source: string; installedSources?: string[] }>,
   desiredSkillNames?: string[],
 ) {
   const desiredSet = new Set(desiredSkillNames ?? skillsEntries.map((entry) => entry.key));
@@ -118,7 +119,8 @@ async function ensurePiSkillsInjected(
     const target = path.join(PI_AGENT_SKILLS_DIR, entry.runtimeName);
 
     try {
-      const result = await ensurePaperclipSkillSymlink(entry.source, target);
+      // Fork: also move a link that an earlier server or version left.
+      const result = await ensurePaperclipSkillSymlink(entry.source, target, undefined, entry.installedSources);
       if (result === "skipped") continue;
       await onLog(
         "stderr",

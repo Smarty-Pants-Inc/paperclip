@@ -422,6 +422,8 @@ export type RuntimeSkillVersionSelection = {
 };
 
 type RuntimeSkillEntryOptions = {
+  /** Fork: list every folder that belongs to a version of the skill (see keepsSkillLinks). */
+  listInstalledSources?: boolean;
   environmentRows?: InstalledRuntimeSkill[];
   publishVersion?: (db: Db, version: StoredSkillVersion) => Promise<{ source: string }>;
   selectVersions?: (entries: RuntimeSkillVersionSelection[]) => Promise<Set<string>>;
@@ -6104,6 +6106,22 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return withRuntimeSkillEntries(companyId, options, entries => entries);
   }
 
+  /** Fork: the shared folder of each version, and the folder that servers before shared folders used. */
+  async function installedSkillFolders(companyId: string, skillIds: string[]) {
+    const { runtimeAssetPaths } = await import("./native-runtime/runtime-asset-retention.js");
+    const versions = await db.select({ skillId: companySkillVersions.companySkillId, id: companySkillVersions.id,
+      digest: sql<string | null>`${companySkillVersions.runtimeReceipt}->>'digest'` }).from(companySkillVersions)
+      .where(and(eq(companySkillVersions.companyId, companyId), inArray(companySkillVersions.companySkillId, skillIds)));
+    const folders = new Map<string, string[]>();
+    for (const { skillId, id, digest } of versions) {
+      const own = folders.get(skillId) ?? [];
+      own.push(path.join(resolveManagedSkillsRoot(companyId), "__versions__", skillId, id));
+      if (digest) own.push(runtimeAssetPaths(digest).bundle);
+      folders.set(skillId, own);
+    }
+    return folders;
+  }
+
   async function withRuntimeSkillEntries<T>(
     companyId: string,
     options: RuntimeSkillEntryOptions,
@@ -6117,6 +6135,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       for (const { version, receipt } of rows) if (version) packageReader.remember(version, receipt);
       const entries = await mapWithConcurrency(rows, 8, async row =>
         runtimeEntry(row.selection, await consumeRuntimeSkill(row, options)));
+      // Fork: tell an adapter which older links are its own.
+      if (options.listInstalledSources) {
+        const folders = await installedSkillFolders(companyId, rows.map(row => row.selection.skillId));
+        entries.forEach((entry, index) => { entry.installedSources = folders.get(rows[index]!.selection.skillId); });
+      }
       return measureRunPhase("skills.consume", () => consume(entries));
     });
   }
@@ -7417,7 +7440,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function listReadOnlyRuntimeSkillEntries(
     companyId: string,
-    options: Pick<RuntimeSkillEntryOptions, "versionSelections"> = {},
+    options: Pick<RuntimeSkillEntryOptions, "versionSelections" | "listInstalledSources"> = {},
   ): Promise<PaperclipSkillEntry[]> {
     return listRuntimeSkillEntries(companyId, { ...options, materializeMissing: false });
   }
