@@ -403,9 +403,63 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await checkSave(f, !overdue);
   });
 
+  /** The receipt that a failed run leaves when it blocks its task itself. */
+  async function blockReceipt(f: Save) {
+    const [task] = await h.db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, f.issueId));
+    return { nativeFailureBlock: { runId: f.runId, statusVersion: Number(task!.statusVersion) } };
+  }
+
+  /** The receipt goes onto the hold that is open when the run fails. That can still be the hold of the run before it. */
+  async function blockNotedOnOlderHold(f: Save) {
+    const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const before = new Date(run!.createdAt.getTime() - 60_000), { companyId, issueId } = f;
+    const [older] = await h.db.insert(heartbeatRuns).values({ companyId, issueId, agentId: run!.agentId, scopeKind: "issue", runtimeMode: "native",
+      nativeIssueId: issueId, nativePhase: "terminal_failure", status: "failed", errorCode: "native_session_interrupted",
+      contextSnapshot: { issueId }, createdAt: before, finishedAt: before }).returning();
+    await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "system",
+      returnOwnerAgentId: run!.agentId, cause: "native_session_interrupted", fingerprint: `native-session:${older!.id}`, createdAt: before,
+      nextAction: "Continue the interrupted task.", evidence: { runId: older!.id, ...await blockReceipt(f) } });
+  }
+
+  /** The first try failed, and its retry came due two minutes ago. The worker starts no retry past the deadline.
+   * One that it started in time may still end. */
+  async function dueRetry(f: Save, actionId: string, deadlineIn: number) {
+    const now = Date.now(), dueAt = now - 2 * 60_000, source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId };
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+    const failedAt = now - SYSTEM_RECOVERY_WINDOW_MS + deadlineIn;
+    const first = readSystemRecovery(hold!.evidence)!, trying = reserveSystemRecoveryAttempt(first, failedAt)!;
+    const retry = failSystemRecovery(trying, new SystemRecoveryFailure("provider_unavailable", "retry_transient"), { now: failedAt, retryAfterAt: dueAt });
+    expect(retry).toMatchObject({ state: "scheduled", nextAttemptAt: dueAt, deadlineAt: now + deadlineIn });
+    expect(await updateSystemRecovery(h.db, source, first, trying)).toBe(true);
+    expect(await updateSystemRecovery(h.db, source, trying, retry)).toBe(true);
+    expect(reserveSystemRecoveryAttempt(retry, now) === null).toBe(deadlineIn < 0);
+    return { source, retry, dueAt, now };
+  }
+
+  /** The card says what the system's own check does next: it goes on without these files only if the failure still owns the block. */
+  async function checkGoesOn(f: Save, goesOn: boolean) {
+    expect(await continueHeldExecutions(h.db)).toEqual({ checked: 1, continued: goesOn ? 1 : 0 });
+    const [task] = await h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.status).toBe(goesOn ? "todo" : "blocked");
+    const checks = (await h.db.select().from(issueRecoveryActions).where(holdScope(f))).map(hold => hold.evidence.freshContinuationCheck);
+    if (!goesOn) expect(checks).toContainEqual(expect.objectContaining({ kind: "person_owned", reason: "blocked_by_another_decision" }));
+  }
+
+  it.each(["the failure's", "the failure's, noted on an older hold", "somebody else's"])("the run's own save past its deadline, with a block that is %s", async block => {
+    const f = await fileRecovery("scheduled", { finishedAt: Date.now() - SYSTEM_RECOVERY_WINDOW_MS - 5 * 60_000 });
+    const files = await readHold(f);
+    if (block.endsWith("older hold")) await blockNotedOnOlderHold(f);
+    else if (block === "the failure's") await h.db.update(issueRecoveryActions).set({
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(await blockReceipt(f))}::jsonb` }).where(eq(issueRecoveryActions.id, files.id));
+    await dueRetry(f, files.id, -60_000);
+    await checkSave(f, block !== "somebody else's");
+    await checkGoesOn(f, block !== "somebody else's");
+  });
+
   it.each(["scheduled", "running", "awaiting_evidence", "between stop checks", "exhausted", "not adopted", "overdue", "complete", "ambiguous allocation",
     "retry before its deadline", "retry past its deadline", "retry running past its deadline",
-    "retry past its deadline, blocked by the failure", "retry past its deadline, left to a person"])(
+    "retry past its deadline, blocked by the failure", "retry past its deadline, blocked by the failure and noted on an older hold",
+    "retry past its deadline, left to a person", "retry past its deadline, left to a person on the files' hold"])(
     "checks a continuation hold's own file save alongside a spent save: %s", async phase => {
       const retried = phase.startsWith("retry");
       const f = await fileRecovery("none", phase === "overdue" ? { finishedAt: Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000 }
@@ -415,6 +469,7 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
       const [lease] = await h.db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
         provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "retain_on_failure",
         metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } }).returning();
+      if (phase.endsWith("older hold")) await blockNotedOnOlderHold(f);
       // Pin the historical backfill's source. Changing which incident a future
       // backfill chooses cannot remove the work already adopted by this one.
       const action = await issueRecoveryActionService(h.db).upsertSourceScoped({
@@ -467,16 +522,7 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         expect(await read(action.id)).toMatchObject({ status: "active", ownerType: "system", evidence: { systemRecovery: { state: "exhausted" } } });
       }
       if (retried) {
-        // The first try failed, and its retry came due two minutes ago. The worker starts no retry past the deadline.
-        // One that it started in time may still end.
-        const now = Date.now(), dueAt = now - 2 * 60_000, source = { companyId, issueId, runId, actionId: action.id };
-        const failedAt = now - SYSTEM_RECOVERY_WINDOW_MS + (phase === "retry before its deadline" ? 60_000 : -60_000);
-        const first = readSystemRecovery((await read(action.id)).evidence)!, trying = reserveSystemRecoveryAttempt(first, failedAt)!;
-        const retry = failSystemRecovery(trying, new SystemRecoveryFailure("provider_unavailable", "retry_transient"), { now: failedAt, retryAfterAt: dueAt });
-        expect(retry).toMatchObject({ state: "scheduled", nextAttemptAt: dueAt, deadlineAt: failedAt + SYSTEM_RECOVERY_WINDOW_MS });
-        expect(await updateSystemRecovery(h.db, source, first, trying)).toBe(true);
-        expect(await updateSystemRecovery(h.db, source, trying, retry)).toBe(true);
-        expect(reserveSystemRecoveryAttempt(retry, now) === null).toBe(phase !== "retry before its deadline");
+        const { source, retry, dueAt, now } = await dueRetry(f, action.id, phase === "retry before its deadline" ? 60_000 : -60_000);
         if (phase === "retry running past its deadline") {
           expect(await updateSystemRecovery(h.db, source, retry, reserveSystemRecoveryAttempt(retry, dueAt)!)).toBe(true);
           await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
@@ -484,24 +530,15 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         }
       }
       if (phase.startsWith("retry past its deadline, ")) {
-        // The receipt that a failed run leaves when it blocks its task itself.
-        const [task] = await h.db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issueId));
-        await h.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
-          nativeFailureBlock: { runId, statusVersion: Number(task!.statusVersion) } })}::jsonb` }).where(eq(issueRecoveryActions.id, action.id));
-        if (phase.endsWith("left to a person")) await recordFreshContinuationCheck(h.db, { companyId, actionId: action.id },
+        if (!phase.endsWith("older hold")) await h.db.update(issueRecoveryActions).set({
+          evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(await blockReceipt(f))}::jsonb` }).where(eq(issueRecoveryActions.id, action.id));
+        // The check writes its verdict on the one hold that it picked, for the run as a whole.
+        if (phase.includes("left to a person")) await recordFreshContinuationCheck(h.db, { companyId, actionId: phase.endsWith("files' hold") ? files.id : action.id },
           { kind: "person_owned", reason: "question_pending" });
       }
-      await checkSave(f, !["overdue", "complete", "retry past its deadline", "retry past its deadline, left to a person"].includes(phase));
-      if (phase === "retry past its deadline" || phase === "retry past its deadline, blocked by the failure") {
-        // The card says what the system's own check does next: it goes on without these files only if the failure still owns the block.
-        const goesOn = phase !== "retry past its deadline";
-        resetBacklogContinuationPacingForTests(h.db);
-        expect(await continueHeldExecutions(h.db)).toEqual({ checked: 1, continued: goesOn ? 1 : 0 });
-        const [task] = await h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
-        expect(task!.status).toBe(goesOn ? "todo" : "blocked");
-        const checks = (await h.db.select().from(issueRecoveryActions).where(holdScope(f))).map(hold => hold.evidence.freshContinuationCheck);
-        if (!goesOn) expect(checks).toContainEqual(expect.objectContaining({ kind: "person_owned", reason: "blocked_by_another_decision" }));
-      }
+      const goesOn = phase.startsWith("retry past its deadline, blocked by the failure");
+      await checkSave(f, goesOn || !["overdue", "complete"].includes(phase) && !phase.startsWith("retry past its deadline"));
+      if (goesOn || phase === "retry past its deadline") await checkGoesOn(f, goesOn);
     });
 
   it.each(["scheduled", "running", "awaiting evidence", "complete", "different run"])(
