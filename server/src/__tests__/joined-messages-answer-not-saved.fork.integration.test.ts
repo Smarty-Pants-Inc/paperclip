@@ -31,8 +31,8 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
   }, 120_000);
   afterAll(async () => { resetControllerInstanceLeaseForTests(); vi.unstubAllEnvs(); for (const pool of [db, other]) await pool?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
-  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean; noWaiter?: boolean } = {}) {
-    const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - 300_000, names = new Map<string, string>();
+  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean; noWaiter?: boolean; openingUnanswered?: boolean } = {}) {
+    const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - (options.openingUnanswered ? 760_000 : 300_000), names = new Map<string, string>();
     const at = (seconds: number) => new Date(began + seconds * 1_000);
     await db.insert(companies).values({ id: companyId, name: "Garden", issuePrefix: companyId.slice(0, 8) });
     const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "Gardener", status: "running", adapterType: "process" }).returning();
@@ -88,7 +88,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     await joins(runId, { peas: await say("peas", 30, "cancelled"), leeks: await say("leeks", 40, "cancelled") });
     // The opening has an answer of its own from before; these cases are about the messages that joined.
-    await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "Beans go north.", createdAt: at(20) });
+    if (!options.openingUnanswered) await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "Beans go north.", createdAt: at(20) });
     if (!options.noWaiter) await say("roses", 110, "deferred_issue_execution");
     const deps = createHeartbeatQueueTestDependencies(other);
     deps.getAgent.mockResolvedValue(agent!);
@@ -352,6 +352,37 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await turn.pass();
     expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
     expect(await turn.done()).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    ["one answer for all: only what waits is started", "joint", ["roses"]],
+    ["an answer only for those that joined: the opening is asked again", "steers", ["beans", "roses"]],
+    ["the person changed the opening since: it is asked again", "edited", ["beans", "roses"]],
+    ["no answer at all: everything is asked again", "none", ["beans", "peas", "leeks", "roses"]],
+  ])("the opening was given back as well, and the answer was saved late: %s", async (_name, kind, expected) => {
+    const turn = await turnEnded("succeeded", { openingUnanswered: true });
+    const { runId, companyId, agentId, issueId, names } = turn;
+    // Pi took the opening, then the two that joined; each of them asked for one answer with the opening.
+    await db.insert(heartbeatRunEvents).values([
+      { companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } },
+      { companyId, runId, agentId, seq: 2, eventType: "item.started", sourceEventId: runId + ":2",
+        payload: { prpEvent: { turnId: "turn-1", itemId: "turn-1:input:opening", payload: { kind: "userMessage" } } } },
+    ]);
+    if (kind !== "steers") for (const joined of ["peas", "leeks"]) await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+      array['queuedSteeringAcknowledgements', ${names.get(joined)}::text, 'combinedOpeningId'], to_jsonb(${names.get("beans")}::text))` })
+      .where(eq(heartbeatRuns.id, runId));
+    // The owner is still alive but late. Pause prevents a new run between recovery and the save.
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    await turn.otherServerPasses();
+    const released = Object.keys((await turn.result()).steeredWakeReleases as object).map(id => names.get(id)).sort();
+    expect(released).toEqual(["beans", "leeks", "peas"]);
+    expect(await turn.done()).toEqual([]);
+    if (kind !== "none") await turn.saves(["peas", "leeks"]);
+    if (kind === "edited") await db.insert(activityLog).values({ companyId, actorType: "user", actorId: "person", entityType: "issue", entityId: issueId,
+      action: "issue.queued_comment_edited", details: { commentId: names.get("beans")! } });
+    await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+    await turn.ownEnd(); await turn.pass();
+    expect((await turn.done()).sort(), "each once").toEqual([...expected].sort());
   }, 60_000);
 
   it("don't start when they were given back too early and he has answered them since, unless the person changed one", async () => {

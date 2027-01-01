@@ -179,6 +179,24 @@ export function unclaimedControlPlaneCancellationPredicate() {
     and ${settledRetryPredecessorPredicate()})`;
 }
 
+/** Evidence of a provider turn, not just a request to start its process. Keep
+ * the checkpoint and event checks: a later failure may replace result_json. */
+export function nativeTurnWorkSql(alias: "heartbeat_runs" | "answer_run"): SQL<boolean> {
+  const run = sql.identifier(alias);
+  return sql<boolean>`coalesce(${run}.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
+    or ${run}.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
+    or ${run}.runner_profile_json#>>'{sessionCheckpoint,semanticResult}' is not null
+    or ${run}.runner_profile_json#>>'{sessionCheckpoint,terminal}' is not null
+    or coalesce(${run}.runner_profile_json#>>'{sessionCheckpoint,terminalTurns}', '[]') <> '[]'
+    or coalesce(${run}.runner_profile_json#>>'{sessionCheckpoint,pendingRuntimeRequests}', '[]') <> '[]'
+    -- Keep these probes correlated: otherwise a long chat can make Postgres
+    -- hash the whole event history instead of looking up the candidate run.
+    or exists (select 1 from native_run_results r where r.company_id = ${run}.company_id and r.run_id = ${run}.id offset 0)
+    or exists (select 1 from heartbeat_run_events e where e.company_id = ${run}.company_id and e.run_id = ${run}.id
+      and (e.event_type like 'turn.%' or e.event_type like 'tool.%' or e.event_type like 'item.%'
+        or e.event_type in ('provider.event', 'provider.rpc_result')) offset 0)`;
+}
+
 export function executionStartedEventPredicate() {
   return or(isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType,
     ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, "harness.ready", "session.started",

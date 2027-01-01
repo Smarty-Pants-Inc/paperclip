@@ -367,7 +367,7 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       return { box, companyId, runId, state, admit };
     }
 
-    it("keeps the fresh start while a Runner or detached tool writes, and pins only under the sole lease", async () => {
+    it("opens the save only after the old Runner and its detached tool have ended, and pins only under the sole lease", async () => {
       vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
       try {
         const { companyId, agentId, runId: cut } = await run("failed"), box = await sandbox("tool");
@@ -399,26 +399,18 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
           lease: lease as Input["lease"], environment: {} as Input["environment"], target: { kind: "remote", transport: "sandbox", remoteCwd: root,
             runner: readOnly, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: allocation.providerLeaseId } },
           inspect: async () => ({ state: "active" as const, providerLeaseId: allocation.providerLeaseId, files }) });
-        // Contradictory evidence must not let a live process through. The decision may not stop it either.
-        await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "workspace-recovery", action: "native.runner_lineage_reaped",
-          entityType: "heartbeat_run", entityId: cut, runId: cut, details: { runnerPid: String(box.runner.pid), runnerInstanceId: box.runnerInstanceId,
-            runnerStartFingerprint: `linux:${await currentBoot()}:${box.runner.started}` } });
-        expect(await look()).toBeNull();
-        expect(alive(box.runner.pid)).toBe(true);
-        process.kill(box.runner.pid, "SIGKILL");
-        await vi.waitFor(() => expect(alive(box.runner.pid)).toBe(false));
-        expect(await look()).toBeNull(); // Still a live journal and writer despite the stale receipt.
-        await db.delete(activityLog).where(eq(activityLog.entityId, cut));
-        expect(await look()).toBeNull();
+        // Without every file in place the old Runner's end would open nothing, so it isn't touched.
+        expect(await look("missing")).toBeNull();
+        expect([alive(box.runner.pid), alive(box.tool!.pid)]).toEqual([true, true]);
+        expect(calls).not.toContain("paperclip-runner-lineage-reap");
         const notes = path.join(root, "notes.txt"), before = (await fs.stat(notes)).size;
         await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(before));
-        expect(await lineageEnded(companyId)).toBe(true);
-        expect(alive(box.tool!.pid)).toBe(false);
-        expect(await look("missing")).toBeNull();
+        // This start needs the proof for its choice, so it ends the Runner and its tool itself. Only then is the save opened.
         const back = await look();
         if (!back || typeof back === "string") throw new Error("the real receipt did not open the save");
         expect(back.savedRunId).toBe(saved);
-        for (const action of ["TERM", "KILL", "paperclip-runner-lineage-reap"]) expect(calls).not.toContain(action);
+        expect([alive(box.runner.pid), alive(box.tool!.pid)], "nobody writes any more").toEqual([false, false]);
+        expect(await lineageEnded(companyId)).toBe(true);
         // A second server acquired the same box after inspection but before the pin.
         await db.insert(environmentLeases).values(allocation);
         expect(await goOnFromCrashedTurn(db, binding, back)).toBe(false);

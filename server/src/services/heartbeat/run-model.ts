@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { agents, heartbeatRuns, issues } from "@paperclipai/db";
 import type { ModelMaker } from "./run-slot-settings.js";
 import type { RunModel, RunReasoningEffort } from "@paperclipai/shared";
@@ -44,6 +44,10 @@ export function runModelMakerSql() {
       when 'paperclip_runner' then case ${provider}
         when 'codex' then 'gpt' when 'claude_managed' then 'claude' when 'aws_agentcore' then 'claude'
         when 'acpx' then case ${acpx} when 'claude' then 'claude' when 'codex' then 'gpt' end end end)`;
+  return modelMakerSql(model);
+}
+
+export function modelMakerSql(model: SQL) {
   // Evaluate the model once, not once per pattern: the saved launch profile can be large.
   return sql<ModelMaker | null>`(select case
     when name ~ '(^|/|[.])(?:anthropic[.])?(claude|opus|sonnet|haiku|fable|mythos)([^[:alnum:]]|$)' then 'claude'

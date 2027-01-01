@@ -208,7 +208,9 @@ export function shouldRunServerTypecheck(changedFiles, selectedProjects = []) {
  * `packages/adapter-utils`, `packages/paperclip-eval-kernel`), running `typecheck:typescript` alone is sound
  * and saves ~9s of serial prepare time.
  */
-export function shouldRunRunnerRustTypecheck(changedFiles) {
+export function shouldRunRunnerRustTypecheck(changedFiles, env = {}) {
+  // The workflow restored the release crate by a key over every input: a landing has compiled exactly this code.
+  if (env.PAPERCLIP_RUNNER_CRATE_RESTORED === "true") return false;
   if (!Array.isArray(changedFiles)) return true;
   if (changedFiles.some(isGlobalTypecheckInput)) return true;
   return changedFiles.some(
@@ -317,13 +319,14 @@ export function planLane({
   changedFiles = null,
   resources = DEFAULT_RESOURCE_PROFILE,
   testProgramsConcurrency = resources.testProgramsConcurrency ?? DEFAULT_TEST_PROGRAMS_CONCURRENCY,
+  env = {},
 }) {
   const isPrMode = Array.isArray(changedFiles);
   const selectedBuildGaps = selectBuildGapPackages(buildGapPackages, changedFiles);
   const selectedProjects = orderProjectsLpt(selectTestProjects(changedFiles, projects));
   const runServer = shouldRunServerTypecheck(changedFiles, selectedProjects);
   const runReleaseRegistry = shouldRunReleaseRegistryTests(changedFiles);
-  const runRunnerRust = shouldRunRunnerRustTypecheck(changedFiles);
+  const runRunnerRust = shouldRunRunnerRustTypecheck(changedFiles, env);
   const programSelection = selectTestPrograms(changedFiles);
 
   const typecheckPackage = (name, background, needs) => {
@@ -732,7 +735,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           scope.mode === "pr"
             ? `PR (${scope.changedFiles.length} changed files via ${scope.reason})`
             : `full (${scope.reason})`;
-        const lanePlan = planLane({ buildGapPackages, testLayers, changedFiles: scope.changedFiles, resources });
+        const lanePlan = planLane({ buildGapPackages, testLayers, changedFiles: scope.changedFiles, resources, env: process.env });
         console.log(
           `typecheck lane: ${concurrency} at a time (${availableParallelism()} vCPU, ${(totalmem() / 1024 ** 3).toFixed(1)} GiB; ` +
             `decl=${resources.serverDeclCheckers}, layers=${resources.serverLayerCheckers}, ui=${resources.uiGomaxprocs}); ` +

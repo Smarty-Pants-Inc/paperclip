@@ -58,6 +58,9 @@ jobs:
       contents: read
       id-token: write
       packages: write
+    outputs:
+      # Set only when this run built the image, not when it found the tag.
+      built: ${{ steps.build.outputs.digest }}
     env:
       SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
       STORE: ${{ vars.FIX_LINE_IMAGE_STORE || 'ecr' }}
@@ -369,3 +372,22 @@ jobs:
           outputs: type=cacheonly
           provenance: false
           cache-to: type=registry,ref=${{ steps.cache.outputs.to }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
+
+  # GitHub signs that this workflow built exactly these bytes, so anyone can
+  # check where an image comes from with `gh attestation verify`. An image that
+  # was already in the store is never signed: this run cannot say who built it.
+  # A separate job, so a failed signature is run again without a new build.
+  sign:
+    needs: build-and-push
+    if: needs.build-and-push.outputs.built != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Sign the image's digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ github.repository }}
+          subject-digest: ${{ needs.build-and-push.outputs.built }}

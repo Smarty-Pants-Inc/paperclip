@@ -137,7 +137,8 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     expect(await missingFilesNotices()).toEqual([]);
   }
 
-  boxIt.each(["message", "Retry", "during", "old hold"])("delivers one message in the old conversation: %s", async how => {
+  // "old hold" comes back with the repair for a message that is written while files are recovered: only that one settles such a hold.
+  boxIt.each(["message", "Retry", "during"] as string[])("delivers one message in the old conversation: %s", async how => {
     const run = await failedSave();
     const first = (await recovery())!;
     if (how === "during" || how === "Retry") await say(words);
@@ -145,7 +146,7 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     if (how === "old hold") {
       const [source] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, run.id));
       await recordRequiredWorkspaceRestoreFailure(t.db, run, { workspaceRestoreFailure: "restore_failed" }, source!, { filesNotPutBack: true });
-      expect(await siblings()).toHaveLength(1);
+      expect((await siblings()).map(h => h.outcome)).toEqual(["blocked"]);
     }
     t.provider.refuse = () => false;
     if (how === "message") await say(words);
@@ -154,7 +155,12 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     if (how === "old hold") {
       await rescue();
       await deliver();
-      expect((await siblings())[0]?.outcome).toBe("blocked");
+      // Once the files are back and the original answer is committed, the
+      // old hold has nothing left to protect. Don't replay that turn.
+      expect((await siblings())[0]).toMatchObject({ status: "resolved", outcome: "restored",
+        evidence: { workspaceRecovery: { runId: run.id, status: "recovered" } } });
+      expect((await t.runs())[1]).toMatchObject({ id: run.id, status: "succeeded" });
+      expect(await t.turns()).toHaveLength(2);
       await say(words);
     } else {
       expect(await siblings()).toHaveLength(0);
@@ -265,19 +271,48 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     await heardOnce(run);
   }, 360_000);
 
-  boxIt("a second message does not make the first wait through another rescue", async () => {
-    await failedSave();
+  boxIt.each([
+    ["original sandbox", "this server"],
+    ["next save too", "this server"],
+    ["next save too", "another server"],
+  ] as const)("a second message does not make the first wait through another rescue: %s, %s", async (refusal, sender) => {
+    const run = await failedSave();
+    const mayBox = (run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string }).providerLeaseId;
+    const other = sender === "another server" ? await t.otherServer() : null;
     await say(words);
     const spent = await spend();
     const more = "Check July too.";
-    await say(more);
+    const july = await t.say(more, { conversationSessionGeneration: 0 }, other?.wakeup);
     expect((await recovery())!.generationId).toBe(spent.generationId);
+    // A second failed workspace export must keep July behind April. Don't
+    // also break the separate conversation backup on April's new sandbox.
+    const refuseMay: typeof t.provider.refuse = tr => tr.providerLeaseId === mayBox && tr.direction === "out";
+    t.provider.refuse = tr => refuseMay(tr) ||
+      (refusal === "next save too" && tr.direction === "out" && tr.to.endsWith("/workspace.pcws"));
     await pass();
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     await deliver();
     await deliver();
-    expect(await t.heard(words)).toBeGreaterThan(0);
-    expect(await t.heard(more)).toBeGreaterThan(0);
+    expect(await t.heard(words)).toBe(1);
+    if (refusal === "next save too") {
+      expect(await t.heard(more)).toBe(0);
+      const [waiting] = await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+        sql`${agentWakeupRequests.payload}->>'commentId' = ${july.id}`));
+      expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // Let only April's scheduled save retry come due. No new message or Retry.
+      const april = (await t.runs()).at(-1)!;
+      t.provider.refuse = refuseMay;
+      const dueSave = await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+        .where(and(eq(nativeRunFinalizations.runId, april.id), eq(nativeRunFinalizations.phase, "retryable_failure")))
+        .returning({ id: nativeRunFinalizations.runId });
+      expect(dueSave).toHaveLength(1);
+      await deliver();
+      await deliver();
+    }
+    expect((await t.turns()).slice(2).map(turn => [words, more].filter(text => turn.text!.includes(text))))
+      .toEqual([[words], [more]]);
+    expect(await t.answerCount()).toBe(4);
+    expect((await t.runs()).slice(2).map(r => r.status)).toEqual(["succeeded", "succeeded"]);
     expect(await missingFilesNotices()).toHaveLength(1);
   }, 360_000);
 

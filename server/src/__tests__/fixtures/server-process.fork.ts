@@ -8,6 +8,7 @@ import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { deploymentNotifications } from "../../services/deployment-notifications.js";
+import { keptPredecessorStop } from "../../services/environment-run-orchestrator.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
@@ -33,6 +34,8 @@ process.on("message", (message: Partial<Reply>) => {
 const supportedMethods = JSON.parse(process.env.SERVER_PROCESS_METHODS!) as string[];
 const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }), call } as unknown as PluginWorkerManager;
 
+// A test that shortens this wait in its own process says it here too.
+if (process.env.TEST_KEPT_STOP_WAIT_MS) keptPredecessorStop.waitMs = Number(process.env.TEST_KEPT_STOP_WAIT_MS);
 const server = createServer();
 registerLocalRuntimeApiServer(server);
 await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

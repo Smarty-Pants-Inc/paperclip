@@ -231,7 +231,8 @@ function requiresWakeOriginCheck(wake: Wake): boolean {
   return commentIds(payload).length === 0 && commentIds(context).length === 0;
 }
 
-async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], issueId: string | null, hasComments: boolean, lock: boolean) {
+async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], issueId: string | null, hasComments: boolean, lock: boolean,
+  checkOnly = false) {
   const reason = string(record(run.contextSnapshot).wakeReason);
   const runHasIndependentOrigin = Boolean(run.retryOfRunId || reason &&
     !["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned", "issue_execution_same_name"].includes(reason));
@@ -242,6 +243,7 @@ async function recheckAssignmentWakes(db: Executor, run: Run, wakes: Wake[], iss
     const current = record(record(wake ? wake.payload : run.resultJson)[DENIALS_KEY]).assignment
       ?? await assignmentDenial(db, run, wake, issueId, lock);
     if (!current) continue;
+    if (checkOnly) return current;
     denial ??= current;
     if (wake) await db.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date(),
       error: INTERACTION_DELIVERY_DENIED, updatedAt: new Date(),
@@ -449,6 +451,16 @@ const queuedRunCommentIds = (run: Run, wakes: Wake[]) => [...new Set([...comment
 /** Another writer can hold the task while the claim waits for it. After a longer wait the senders are asked about again. */
 const SENDER_ANSWER_LOCK_WAIT_MS = 1_000;
 
+/** Check a prospective recipient without declining or consuming any of the current owner's input. */
+export async function canTransferQueuedInput(db: Executor, run: Run, wakes: Wake[], issueId: string, agentId: string) {
+  const ids = queuedRunCommentIds(run, wakes);
+  if (await recheckAssignmentWakes(db, { ...run, agentId }, wakes, issueId, ids.length > 0, false, true)) return false;
+  for (const commentId of ids) {
+    if (await queuedCommentInteractionDenial(db, { companyId: run.companyId, issueId, agentId, commentId })) return false;
+  }
+  return true;
+}
+
 /** With `patient: false` it decides nothing and fails (55P03) when somebody holds a row it needs, for example the row of the
  * agent that sent the work, for longer than a moment. What it decides, and on what, is the same either way. */
 export async function recheckQueuedRunInteractions(db: Db, run: Run, { patient = true, askAgain = true }: { patient?: boolean; askAgain?: boolean } = {}): Promise<{
@@ -472,7 +484,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, { patient =
         eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).for("update"),
     ]);
     const current = currentRows[0];
-    if (!current || current.status !== "queued") return { run: current ?? run, denied: false, denials: {} };
+    if (!current || current.status !== "queued" || current.agentId !== run.agentId) return { run: current ?? run, denied: false, denials: {} };
     if (record(current.resultJson).interactionDeliveryDenied === true) {
       return { run: current, denied: true, denials: record(record(current.resultJson)[DENIALS_KEY]) };
     }

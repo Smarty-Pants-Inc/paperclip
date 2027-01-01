@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { assets, projects, runnerApiResponseReservations } from "@paperclipai/db";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
 
 // test-budget:allow-standalone-db: Exercise the locked company quota through real runner API requests.
@@ -13,6 +14,43 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => {
   try { await server?.close(); } finally { vi.unstubAllEnvs(); }
+});
+
+it("counts each saved response once, plus open reservations and pending deletes for this company only", async () => {
+  const { companyId } = await server.fixture();
+  const { companyId: otherId } = await server.fixture();
+  const usage = () => runnerApiCaptureUsageBytes(server.db, companyId);
+  expect(await usage()).toBe(0);
+
+  await server.db.insert(runnerApiResponseReservations).values([
+    { companyId, reservedBytes: 11 },
+    { companyId, reservedBytes: 13, pendingDeleteObjectKey: `${companyId}/runner-api/deleting` },
+    { companyId: otherId, reservedBytes: 101 },
+  ]);
+  expect(await usage()).toBe(11 + 13);
+
+  const file = (owner: string, path: string, byteSize: number) => ({
+    id: randomUUID(), companyId: owner, provider: "local_disk", objectKey: `${owner}/${path}`,
+    contentType: "application/json", byteSize, sha256: "test",
+  });
+  const linked = file(companyId, "runner-api/linked", 17);
+  const legacy = file(companyId, "legacy/linked", 19);
+  const sameSize = file(companyId, "legacy/another", 19);
+  const unrelated = file(companyId, "issues/unrelated", 103);
+  const foreign = file(otherId, "runner-api/foreign", 107);
+  await server.db.insert(assets).values([
+    linked, file(companyId, "runner-api/unlinked", 23), legacy, sameSize, unrelated, foreign,
+  ]);
+  await server.db.insert(runnerApiResponseReservations).values([
+    { companyId, assetId: linked.id, reservedBytes: 109 },
+    { companyId, assetId: legacy.id, reservedBytes: 113 },
+    { companyId, assetId: legacy.id, reservedBytes: 127 },
+    { companyId, assetId: sameSize.id, reservedBytes: 129 },
+    // Neither side of a cross-company link can make an asset count here.
+    { companyId, assetId: foreign.id, reservedBytes: 131 },
+    { companyId: otherId, assetId: unrelated.id, reservedBytes: 137 },
+  ]);
+  expect(await usage()).toBe(11 + 13 + 17 + 2 * 19 + 23);
 });
 
 it("can refuse new captures without evicting old ones, but still completes pending deletes", async () => {

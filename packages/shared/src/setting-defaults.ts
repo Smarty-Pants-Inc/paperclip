@@ -33,6 +33,7 @@ export const DEFAULTABLE_GENERAL_SETTINGS = [
   "feedbackDataSharingPreference",
   "reasoningDisplayDefault", // Fork: "Show reasoning" for a person who has not chosen.
   "uiTheme",
+  "productName",
 ] as const;
 
 export type DefaultableGeneralSetting = (typeof DEFAULTABLE_GENERAL_SETTINGS)[number];

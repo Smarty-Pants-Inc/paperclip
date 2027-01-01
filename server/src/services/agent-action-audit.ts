@@ -3,9 +3,10 @@ import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from
 import { unionAll } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { isCanonicalUuid } from "../database-id-filter.js";
+import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { createActivityDetailsRedactor } from "./activity-log.js";
+import { activityColumns } from "./activity-issue-queries.js";
 import { badRequest } from "../errors.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
@@ -65,7 +66,6 @@ const auditBaseSelect = {
   entityId: activityLog.entityId,
   agentId: activityLog.agentId,
   runId: activityLog.runId,
-  details: activityLog.details,
   createdAt: activityLog.createdAt,
   cursorCreatedAt: sql<string>`to_char(${activityLog.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"),
 };
@@ -177,7 +177,12 @@ export function agentActionAuditService(db: Db) {
       const fallbackRunIds = [...new Set(page
         .filter((row) => row.responsibleUserId == null && row.runId != null)
         .map((row) => row.runId!))];
-      const [commentRows, issueRows, documentRows, fallbackRunRows, redactDetails] = await Promise.all([
+      const [detailRows, commentRows, issueRows, documentRows, fallbackRunRows, redactDetails] = await Promise.all([
+        // Fork: only for the entries of this page, and without the list that older ones hold of every task ever named on theirs.
+        db.select({ id: activityLog.id, details: activityColumns.details }).from(activityLog).where(and(
+          eq(activityLog.companyId, filters.companyId),
+          inUuidArray(activityLog.id, page.map((row) => row.id)),
+        )),
         commentEntityIds.length === 0 ? Promise.resolve([]) : db.select({
           id: issueComments.id, body: issueComments.body, issueId: issues.id, identifier: issues.identifier, title: issues.title,
         }).from(issueComments).innerJoin(issues, and(
@@ -219,6 +224,7 @@ export function agentActionAuditService(db: Db) {
         createActivityDetailsRedactor(db),
       ]);
 
+      const details = new Map(detailRows.map((row) => [row.id, row.details]));
       const comments = new Map(commentRows.map((row) => [row.id, row]));
       const issueMap = new Map(issueRows.map((row) => [row.id, row]));
       const documents = new Map<string, (typeof documentRows)[number]>();
@@ -255,7 +261,7 @@ export function agentActionAuditService(db: Db) {
           responsibleUserId: row.responsibleUserId
             ?? (row.runId ? fallbackRunResponsibleUsers.get(row.runId) ?? null : null),
           createdAt: row.createdAt,
-          details: isIssueDerived && !issueSnippet ? null : redactDetails(row.details),
+          details: isIssueDerived && !issueSnippet ? null : redactDetails(details.get(row.id) ?? null),
           entity: {
             issue: issueSnippet,
             comment: comment ? { id: comment.id, excerpt: excerpt(comment.body) } : null,

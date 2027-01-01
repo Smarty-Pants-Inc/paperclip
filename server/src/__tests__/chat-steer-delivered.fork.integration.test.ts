@@ -76,7 +76,7 @@ const support = await getEmbeddedPostgresTestSupport();
         payload: { issueId: issue!.id, commentId: first, ...reservation(wakeId), _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id, source: "issue.comment",
           wakeReason: "issue_commented", commentId: first, wakeCommentId: first, wakeCommentIds: [first, second] } } });
     }
-    return { scope: { companyId, issueId: issue!.id, agentId }, first, second, runId };
+    return { scope: { companyId, issueId: issue!.id, agentId }, opening: alphaId, first, second, runId };
   }
 
 
@@ -198,8 +198,9 @@ const support = await getEmbeddedPostgresTestSupport();
       if (column?.type === 3802) returned.push(value);
       return previous ? previous(value, column) : value;
     };
+    // The turn broke off before it answered the message it began with, so that one comes back as well.
     try {
-      expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
+      expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.opening, f.second]);
     } finally { transform.from = previous; }
     expect(JSON.stringify(returned).length).toBeLessThan(padding.length);
     expect(returned).toContainEqual({ issueId: f.scope.issueId, conversationSessionGeneration: 0 });

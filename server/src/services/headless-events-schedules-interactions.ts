@@ -61,6 +61,7 @@ import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
 import { assertPublicPeerCommentSource, listIssueDependencyReadinessMap } from "./issues.js";
 import { logger } from "../middleware/logger.js";
+import { questionChoices, readableQuestionPayload } from "./written-question.fork.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
@@ -133,10 +134,7 @@ function serializeInteractionRow(
     if (firstQ?.prompt) {
       prompt = firstQ.prompt;
     }
-    const optionLabels = (firstQ?.options ?? []).map((o) => o.label).filter(Boolean);
-    if (optionLabels.length > 0) {
-      choices = optionLabels;
-    }
+    choices = questionChoices(payload);
   } else {
     const payload = row.payload as RequestConfirmationPayload;
     if (payload?.prompt) {
@@ -399,7 +397,8 @@ export async function askOnIssue(
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
-        payload: payload as IssueThreadInteractionPayload,
+        // Without choices it is a written question.
+        payload: readableQuestionPayload(payload) as IssueThreadInteractionPayload,
       })
       .returning();
 

@@ -2724,6 +2724,7 @@ export {
   type BoardCliAuthAccessLevel,
   type CreateCliAuthChallenge,
   type ResolveCliAuthChallenge,
+  type OwnComputerTarget,
   type CreateBoardApiKey,
   type CurrentUserProfile,
   type AuthSession,
@@ -3325,3 +3326,5 @@ export * from "./validators/primary-agent-link.js";
 export * from "./types/primary-agent-link-message.js";
 export * from "./validators/primary-agent-link-message.js";
 export * from "./microsoft-foundry.js";
+// Fork: the task text page sends a description the way the server keeps it.
+export { normalizeEscapedLineBreaks } from "./validators/text.js";

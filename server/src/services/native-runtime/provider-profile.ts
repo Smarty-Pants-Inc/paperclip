@@ -247,8 +247,10 @@ export function validatePaperclipRunnerDotConfig(config: Record<string, unknown>
 /** Closed personal runtime configuration; model and workspace grants are excluded. */
 export function validatePaperclipRunnerMuseConfig(config: Record<string, unknown>, requireBinding = true): string | null {
   const bindingId = optionalString(config.museBindingId);
+  // A person's own computer has no such setting: its owner's yes to paid extra usage is saved with the connection.
+  const unacknowledged = config.provider !== "own_computer" && config.allowUnmeteredProvider !== true;
   if ((requireBinding && !bindingId) || (bindingId && !/^[0-9a-f-]{36}$/i.test(bindingId))
-      || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
+      || unacknowledged || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
       || optionalString(config.model) || config.dotWorkspaceAccess === true || config.dotAttachmentAccess === true) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_muse_config_invalid", "Muse requires a paired personal-agent binding, per-turn lifecycle and unavailable-usage acknowledgement.");
   }
@@ -266,6 +268,20 @@ export function validatePaperclipRunnerGrokConfig(config: Record<string, unknown
   return bindingId;
 }
 
+export const ANTIGRAVITY_MODEL_NOT_GEMINI = "paperclip_runner_antigravity_model_not_gemini";
+const ANTIGRAVITY_GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9._-]*$/;
+
+function assertAntigravityGeminiModel(model: string): void {
+  if (model.length > 512 || !ANTIGRAVITY_GEMINI_MODEL_PATTERN.test(model)) {
+    // The refusal is also a system comment. Don't publish arbitrary task text as Markdown.
+    const label = /^[a-zA-Z0-9._/-]{1,512}$/.test(model) ? `"${model}"` : "the supplied model ID";
+    throw new PaperclipRunnerProviderProfileError(
+      ANTIGRAVITY_MODEL_NOT_GEMINI,
+      `Google Antigravity only accepts Gemini models (starting with "gemini-"); refused ${label}.`,
+    );
+  }
+}
+
 /** A task may change a Runner model (and supported effort), but not provider identity. */
 export function projectPaperclipRunnerTaskConfig(
   backend: "codex_app_server" | "opencode_server" | "pi_rpc" | "acpx_runtime" | "cursor_cloud_api",
@@ -277,9 +293,24 @@ export function projectPaperclipRunnerTaskConfig(
   const task = backend === "pi_rpc" ? withoutUnchosenPiTaskLevels(asRecord(taskOverrides)) : asRecord(taskOverrides);
   if (backend === "pi_rpc") piRpcThinking(task);
   const config = { ...base };
+  const antigravity = backend === "acpx_runtime" && base.acpxAgent === "antigravity";
+  if (antigravity && task.model !== undefined && task.model !== null && typeof task.model !== "string") {
+    throw new PaperclipRunnerProviderProfileError(
+      ANTIGRAVITY_MODEL_NOT_GEMINI,
+      "Google Antigravity task model override must be a Gemini model ID string.",
+    );
+  }
   // The server resolves a connection's model namespace after task overrides.
   // Carry that model into durable input without allowing routing to change the harness.
-  const model = optionalString(managedModel) ?? optionalString(task.model);
+  const taskModel = optionalString(task.model);
+  const managed = optionalString(managedModel);
+  const model = antigravity ? taskModel ?? managed : managed ?? taskModel;
+  if (antigravity) {
+    if (taskModel !== null) assertAntigravityGeminiModel(taskModel);
+    if (managed !== null) assertAntigravityGeminiModel(managed);
+    const effectiveModel = model ?? optionalString(base.model);
+    if (effectiveModel !== null) assertAntigravityGeminiModel(effectiveModel);
+  }
   const grok = backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "grok_local";
   const supportsEffort = backend === "codex_app_server" || backend === "pi_rpc" || grok || (backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "claude_local");
   const effortKey = supportsEffort
@@ -525,7 +556,8 @@ export function resolvePaperclipRunnerProviderProfile(
   } = {},
 ): PaperclipRunnerProviderProfile {
   const config = asRecord(adapterConfig);
-  const candidate = config.provider ?? "codex";
+  // A person's own computer is served by the Muse worker protocol, so its runs use that profile.
+  const candidate = config.provider === "own_computer" ? "muse" : config.provider ?? "codex";
   if (!isPaperclipRunnerProvider(candidate)) {
     throw new PaperclipRunnerProviderProfileError(
       "paperclip_runner_provider_unsupported",

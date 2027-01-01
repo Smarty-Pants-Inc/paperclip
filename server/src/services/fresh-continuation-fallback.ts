@@ -54,7 +54,7 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { answersBlockedTask, crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -1150,7 +1150,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     .every(hold => hold.cause === "native_workspace_sync_out_retry_exhausted" && spentProviderSave(readSystemRecovery(hold.evidence)))
     ? holds.find(blocksExecution) : undefined;
 
-  const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  // This watchdog already owns one exact resume. A dispatch the gate cancelled before it
+  // started neither needs a new Retry nor displaced the writer. Real successors still win below.
+  const [refused] = crash ? [] : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
@@ -1332,11 +1334,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // leaves that wait for the person (R53).
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
+  // Fork: the crashed start only answered a comment on a task that another one blocks. Its answer goes on, and the block stays.
+  const answersBlocked = crash !== undefined && answersBlockedTask(crash.evidence) && crashDecisionCurrent(issue, crash.evidence);
   const setupHold = run.runtimeMode === "native" && failedBeforeTurn(run) && owned.find(hold =>
     hold.cause === "native_continuation_requires_reconciliation" && hold.status === "resolved" && hold.outcome === "blocked"
     && hold.evidence.runId === run.id && object(hold.evidence.automaticRecovery).replay === "blocked");
   let verifiedWait = false;
-  if (issue.status === "blocked") {
+  if (issue.status === "blocked" && !answersBlocked) {
     const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
     // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
     // is nobody's decision against going on: it ends when those tasks are done. A later bare Block wins, even if the failure
@@ -1355,7 +1359,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: "retry_needed" };
   const newInput = setupHold ? await readSetupHoldInput(tx, setupHold) : null;
   const dependencyBlock = verifiedWait && newInput?.blockerEnded;
-  if (setupHold && issue.status === "blocked" && !dependencyBlock && !ownsBlock)
+  if (setupHold && issue.status === "blocked" && !answersBlocked && !dependencyBlock && !ownsBlock)
     return { kind: "person_owned", reason: "blocked_by_another_decision" };
   if (setupHold && issue.status !== "blocked") {
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
@@ -1638,7 +1642,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: a verified answer resumes work in progress; dispatch would cancel it
   // on todo. Record the actual release under the lock, including the version
   // written by the trigger. A later board decision can still stop delivery.
-  const released = delivery !== "restore_only" && issue.status === "blocked"
+  const released = delivery !== "restore_only" && issue.status === "blocked" && !answersBlocked
     ? (await tx.update(issues).set({ status: answer ? "in_progress" : "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)))
         .returning({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId }))[0]!
@@ -1789,7 +1793,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Blocked so no sweep starts a turn that would repeat the refused run's actions.
     await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
-  } else if (issue.status === "blocked") {
+  } else if (issue.status === "blocked" && !answersBlocked) {
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
       details: { status: released.status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,

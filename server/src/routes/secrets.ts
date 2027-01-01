@@ -160,11 +160,6 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     return context;
   }
 
-  function agentProposalView(row: Awaited<ReturnType<typeof proposals.listForAgent>>[number]) {
-    const { valueFingerprintSha256: _fingerprint, valueLength: _length, ...safe } = row;
-    return safe;
-  }
-
   async function bindingApprovalDecision(req: Parameters<typeof assertBoard>[0], proposal: {
     kind: string;
     targetId: string | null;
@@ -216,7 +211,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
             configPath: body.configPath, justification: body.justification, bindingTargetPolicy: "self_and_reports",
           })
         : (() => { throw unprocessable("kind must be secret or binding"); })();
-    res.status(201).json(agentProposalView(await proposals.view(proposal)));
+    res.status(201).json(await proposals.view(proposal));
   });
 
   router.get("/agents/me/secret-proposals", async (req, res) => {
@@ -229,7 +224,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
     res.json({
-      proposals: rows.slice(0, page.limit).map(agentProposalView),
+      proposals: rows.slice(0, page.limit),
       nextOffset: hasMore ? page.offset + page.limit : null,
     });
   });
@@ -237,7 +232,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.delete("/agents/me/secret-proposals/:id", async (req, res) => {
     const context = await proposalAgentContext(req);
     const proposal = await proposals.transition(context.companyId, req.params.id as string, "withdrawn", { proposerAgentId: context.agentId });
-    res.json(agentProposalView(await proposals.view(proposal)));
+    res.json(await proposals.view(proposal));
   });
 
   router.get("/companies/:companyId/secret-proposals", async (req, res) => {

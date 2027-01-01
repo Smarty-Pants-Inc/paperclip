@@ -57,7 +57,7 @@ describe.skipIf(!support.supported)("plans PostgreSQL keeps", () => {
     expect(await keeps(() => readGitHubResponseRuns(db, [request as never]), "github_response_request")).toEqual({ kept: 5, own: 5 });
   }, 60_000);
 
-  it("holds all six marks, including the one-task hint, but sends a three-task list unmarked", async () => {
+  it("holds all seven marks, the one-task hint and a short list among them, but sends a six-task list unmarked", async () => {
     const own = createDb(temporary.connectionString, { prepare: true, maxConnections: 1 });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -76,16 +76,16 @@ describe.skipIf(!support.supported)("plans PostgreSQL keeps", () => {
       const lastQuery = async () => (await db.execute<{ query: string }>(sql`select query from pg_stat_activity where pid = ${backend!.pid}`))[0]!.query;
       await sweep.listSuspects(scope, null, 100);
       expect(await lastQuery()).toMatch(/^select \/\* paperclip:prepare-long \*\//);
-      await sweep.listSuspects({ companyId, issueIds: [issueId, randomUUID(), randomUUID()] }, null, 100);
+      await sweep.listSuspects({ companyId, issueIds: [issueId, ...Array.from({ length: 5 }, () => randomUUID())] }, null, 100);
       const list = await lastQuery();
       expect(list).toContain('from "issues"');
       expect(list).not.toContain("paperclip:prepare-");
       await sweep.listSuspects({ companyId, issueIds: [randomUUID(), randomUUID()] }, null, 100);
       const held = await own.execute<{ mark: string }>(sql`select distinct substring(statement from 'paperclip:prepare-(?:pin:)?([a-z0-9.-]+)') as mark from pg_prepared_statements
         where statement like '%paperclip:prepare-%' and statement not like '%pg_prepared_statements%' order by 1`);
-      expect(held.map(({ mark }) => mark)).toEqual(["chat.native-progress-page", "chat.run-origin-walk", "execution-blocker.verify-candidate",
+      expect(held.map(({ mark }) => mark)).toEqual(["assigned-work.issue-list", "chat.native-progress-page", "chat.run-origin-walk", "execution-blocker.verify-candidate",
         "github.response-run-state", "long", "native.response-presentation"]);
-      expect(preparedStatementStats(own)).toMatchObject({ pinned: 5 });
+      expect(preparedStatementStats(own)).toMatchObject({ pinned: 6 });
       expect(warn.mock.calls.filter(([line]) => String(line).includes("Prepared statement mark"))).toEqual([]);
     } finally { warn.mockRestore(); await own.$client.end({ timeout: 1 }); }
   }, 60_000);

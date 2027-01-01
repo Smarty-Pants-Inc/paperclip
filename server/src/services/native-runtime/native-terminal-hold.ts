@@ -50,9 +50,13 @@ export function automaticCrashResume(context: Record<string, unknown>) {
     (context.source === "execution.reconciled" || context.crashStatusVersion !== undefined);
 }
 
+/** Fork: a start that only answers a comment, on a task that another one blocks, leaves the task as it is and never checks it
+ * out. When such a start crashed, its hold and the run that resumes it say so. */
+export const answersBlockedTask = (receipt: Record<string, unknown>) => receipt.crashTaskStatus === "blocked";
+
 export function crashDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null },
   receipt: Record<string, unknown>) {
-  return task.status === "in_progress" && task.statusVersion === receipt.crashStatusVersion
+  return task.status === (answersBlockedTask(receipt) ? "blocked" : "in_progress") && task.statusVersion === receipt.crashStatusVersion
     && task.lastStatusDecisionId === receipt.crashStatusDecisionId;
 }
 
@@ -70,7 +74,7 @@ export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, k
   const automatic = saved?.kind === "dependency" || saved?.kind === "recorded" ? saved : null;
   if (!automatic && !automaticCrashResume(context)) return true;
   if (!task || task.id !== context.issueId || task.assigneeAgentId !== run.agentId ||
-      task.executionRunId !== run.id || task.checkoutRunId !== run.id) return false;
+      task.executionRunId !== run.id || task.checkoutRunId !== (answersBlockedTask(context) ? null : run.id)) return false;
   // The adjacent savedRunCurrent verifies the version, including runnable moves by people or agents.
   if (automatic?.kind === "recorded") return ["todo", "in_progress"].includes(task.status)
     && task.lastStatusDecisionId === automatic.lastStatusDecisionId;

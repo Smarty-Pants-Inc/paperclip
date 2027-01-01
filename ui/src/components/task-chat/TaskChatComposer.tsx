@@ -48,14 +48,14 @@ import {
   saveDraftSubmission,
   clearDraftSubmission,
   settleDraftSubmission,
+  textAbove,
   type ChatSendDelivery,
   type ChatSendMode,
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
-import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
-import { describeError, errorStatus } from "@/api/errors";
+import { describeError, errorCopy, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
@@ -245,9 +245,10 @@ interface TaskChatComposerProps {
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
-  queuedEdit?: { commentId: string; body: string; original?: string; stale?: boolean } | null;
+  queuedEdit?: { commentId: string; body: string; stale?: boolean; revision?: string; conflict?: boolean } | null;
+  onQueuedEditChange?: (body: string) => void;
   onSaveQueuedEdit?: (commentId: string, body: string) => Promise<void>;
-  onCancelQueuedEdit?: () => void;
+  onCancelQueuedEdit?: (savedBody?: string) => void;
   pause?: TaskComposerPause | null;
   takeover?: TaskChatComposerTakeover | null;
   onWelcomeChoicesRevealed?: () => void;
@@ -506,6 +507,7 @@ export function TaskChatComposer({
   mobile = false,
   draftKey,
   queuedEdit = null,
+  onQueuedEditChange,
   onSaveQueuedEdit,
   onCancelQueuedEdit,
   pause = null,
@@ -630,6 +632,7 @@ export function TaskChatComposer({
   const pendingAssigneeRef = useRef(pendingAssignee);
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MarkdownEditorRef>(null);
   const bodyRef = useRef(creation?.value ?? draft.read());
   if (creation) bodyRef.current = creation.value;
@@ -690,6 +693,10 @@ export function TaskChatComposer({
       return;
     }
     setBody(value);
+    if (queuedEdit) {
+      if (savingQueuedEditIdRef.current !== queuedEdit.commentId) onQueuedEditChange?.(value);
+      return;
+    }
     const pending = pendingDraftRef.current;
     if (!pending || pending.draftKey !== draftKey ||
         loadDraftSubmission(pending.draftKey)?.attemptId !== pending.attemptId) return;
@@ -751,9 +758,16 @@ export function TaskChatComposer({
   queuedEditRef.current = queuedEdit;
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
-  // Fork: the composer reads each character only while a queued message is open in it.
-  const readQueuedEdit = () => queuedEdit ? draft.read() : "";
-  useKeptQueuedEdit(draftKey, queuedEdit ?? null, useSyncExternalStore(draft.subscribe, readQueuedEdit, readQueuedEdit), submitting);
+  // While this edit is being saved, and until it closes, the box holds the next message and not the edit.
+  const savingQueuedEditIdRef = useRef<string | null>(null);
+  // On a phone the edit and the row are two places in the page, each with an editor of its own. Whoever is in
+  // the box when an edit is saved keeps the editor they type in, until they leave it.
+  const [keepsEditor, setKeepsEditor] = useState(false);
+
+  useEffect(() => {
+    // Sent with the button: see onBlur of the input.
+    if (keepsEditor && !queuedEdit && !hasText && !inputRef.current?.contains(document.activeElement)) setKeepsEditor(false);
+  }, [keepsEditor, queuedEdit, hasText]);
 
   useLayoutEffect(() => {
     setTakeoverBusy(false);
@@ -762,12 +776,17 @@ export function TaskChatComposer({
   }, [takeover?.id]);
   useEffect(() => setTakeoverCollapsed(false), [takeover?.openRequests]);
 
+  // Restore the warning before the new revision can be saved, including
+  // when an earlier composer received the rejection. Typing doesn't reset it.
+  const conflictRevision = queuedEdit?.conflict && !queuedEdit.stale ? queuedEdit.revision : undefined;
+  useLayoutEffect(() => {
+    setActionError(conflictRevision !== undefined ? errorCopy("queued_comment_revision_conflict").body : null);
+  }, [queuedEdit?.commentId, conflictRevision]);
+
   useEffect(() => {
     const previousId = previousQueuedEditIdRef.current;
     const nextEdit = queuedEdit;
     const nextId = nextEdit?.commentId ?? null;
-    // A save error belongs to the edit that produced it.
-    if (previousId !== nextId) setActionError(null);
 
     if (nextEdit && previousId !== nextId) {
       if (!queuedEditBackupRef.current) {
@@ -778,6 +797,11 @@ export function TaskChatComposer({
           pendingAssignee: pendingAssigneeRef.current,
         };
         if (draftKey) saveDraft(draftKey, bodyRef.current);
+      } else if (previousId && savingQueuedEditIdRef.current === previousId) {
+        // Another edit is opened during the save: what was typed since waits with the draft.
+        queuedEditBackupRef.current.body = textAbove(queuedEditBackupRef.current.body, bodyRef.current);
+        if (draftKey) saveDraft(draftKey, queuedEditBackupRef.current.body);
+        savingQueuedEditIdRef.current = null;
       }
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
@@ -790,14 +814,20 @@ export function TaskChatComposer({
     } else if (!nextId && previousId) {
       const backup = queuedEditBackupRef.current;
       if (backup) {
-        bodyRef.current = backup.body;
-        setBody(backup.body);
+        // Cancel gives up the text in the box with the edit. A save emptied the box when it began: what is
+        // in it now was typed since, and stays, below the draft from before the edit.
+        const typed = savingQueuedEditIdRef.current === previousId ? bodyRef.current : "";
+        const nextBody = textAbove(backup.body, typed);
+        if (typed.trim()) editorRef.current?.setValue?.(nextBody, 0);
+        bodyRef.current = nextBody;
+        setBody(nextBody);
         setAttachments(backup.attachments);
         setPendingMode(backup.pendingMode);
         setPendingAssignee(backup.pendingAssignee);
-        if (draftKey) saveDraft(draftKey, backup.body);
+        if (draftKey) saveDraft(draftKey, nextBody);
       }
       queuedEditBackupRef.current = null;
+      savingQueuedEditIdRef.current = null;
       requestAnimationFrame(() => editorRef.current?.focus());
     }
 
@@ -865,9 +895,15 @@ export function TaskChatComposer({
     return draft.subscribe(scheduleSave);
   }, [draft, creation?.value, draftKey, queuedEdit, submitting]);
 
+  // Leaving during the save of an edit: the edit is stored on its own, what was typed since goes with the draft.
+  const keepTypedDuringSave = (key: string) => {
+    if (savingQueuedEditIdRef.current && bodyRef.current.trim())
+      saveDraft(key, textAbove(queuedEditBackupRef.current?.body ?? "", bodyRef.current));
+  };
   useEffect(() => {
     return () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
+      if (draftKey) keepTypedDuringSave(draftKey);
       if (draftKey && !queuedEditRef.current && !submittingRef.current)
         saveDraft(draftKey, bodyRef.current);
     };
@@ -889,6 +925,7 @@ export function TaskChatComposer({
   useEffect(() => {
     if (!draftKey) return;
     const flushDraft = () => {
+      keepTypedDuringSave(draftKey);
       if (!queuedEditRef.current && !submittingRef.current)
         saveDraft(draftKey, bodyRef.current);
     };
@@ -932,7 +969,7 @@ export function TaskChatComposer({
     ?? "Unassigned";
   const assigneeName =
     assigneeLabel === "Unassigned" ? "the agent" : assigneeLabel;
-  const phoneRow = mobile && !creation && !queuedEdit;
+  const phoneRow = mobile && !creation && !queuedEdit && !keepsEditor;
   const effectivePlaceholder = queuedEdit
     ? "Edit queued message…"
     : (placeholder ?? (phoneRow && pendingMode === "standard" ? "Message…" : modePlaceholder(pendingMode, assigneeName, mobile)));
@@ -1457,14 +1494,53 @@ export function TaskChatComposer({
       return;
     }
 
+    // A queued edit is not a new send. Its exact text stays stored as the edit
+    // through a failed or slow save, and never becomes the ordinary draft. The
+    // box empties meanwhile: what is typed there is for the next message.
+    if (queuedEdit) {
+      if (!onSaveQueuedEdit) return;
+      onQueuedEditChange?.(submittedBody);
+      savingQueuedEditIdRef.current = queuedEdit.commentId;
+      bodyRef.current = "";
+      setBody("");
+      editorRef.current?.clear?.();
+      submittingRef.current = true;
+      setSubmitting(true);
+      setActionError(null);
+      try {
+        await onSaveQueuedEdit(queuedEdit.commentId, submittedBody);
+        if (inputRef.current?.contains(document.activeElement)) setKeepsEditor(true);
+        onCancelQueuedEdit?.(submittedBody);
+      } catch (error) {
+        if (mountedTaskKey.current === draftKey && queuedEditRef.current?.commentId === queuedEdit.commentId) {
+          // The edit is open again, above what was typed since. Not when another edit was opened meanwhile and
+          // then this one again: the box holds the edit itself then.
+          if (savingQueuedEditIdRef.current === queuedEdit.commentId) {
+            savingQueuedEditIdRef.current = null;
+            const typed = bodyRef.current;
+            const restoredBody = textAbove(submittedBody, typed);
+            if (typed.trim()) {
+              editorRef.current?.setValue?.(restoredBody, 0);
+              // A reload breaks the save off after the draft took this text (keepTypedDuringSave): keep it once.
+              if (draftKey) saveDraft(draftKey, queuedEditBackupRef.current?.body ?? "");
+            }
+            bodyRef.current = restoredBody;
+            setBody(restoredBody);
+            onQueuedEditChange?.(restoredBody);
+          }
+          setActionError(describeError(error, { action: "save this queued message" }).body);
+        }
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+      return;
+    }
+
     const refLines = attachedRefs
       .map((item) => `${isImage(item) ? "!" : ""}[${escapeMarkdownLabel(item.name)}](${item.contentPath})`)
       .join("\n");
-    // A queued edit must preserve the complete Markdown source. Normal sends
-    // keep the longstanding trimmed-body behavior.
-    const fullBody = queuedEdit
-      ? submittedBody
-      : [trimmed, refLines].filter(Boolean).join("\n\n");
+    const fullBody = [trimmed, refLines].filter(Boolean).join("\n\n");
     const hasReassignment =
       showAssignee && assigneeValue !== currentAssigneeValue;
     const reassignment = hasReassignment
@@ -1482,7 +1558,7 @@ export function TaskChatComposer({
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
     }
-    if (draftKey && !queuedEdit) {
+    if (draftKey) {
       if (
         submittedAttachments.some(
           (item) => item.status === "attached" && item.attachmentId,
@@ -1498,7 +1574,7 @@ export function TaskChatComposer({
     editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
-    if (!queuedEdit) setInterruptNoticeDraftKey(null);
+    setInterruptNoticeDraftKey(null);
     submittingRef.current = true;
     setSubmitting(true);
     let attemptId: string | null = null;
@@ -1506,20 +1582,6 @@ export function TaskChatComposer({
     let request: ComposerSendRequest | null = null;
     const requestOwner = draftOwner;
     try {
-      if (queuedEdit) {
-        if (!onSaveQueuedEdit) return;
-        setActionError(null);
-        try {
-          await onSaveQueuedEdit(queuedEdit.commentId, fullBody);
-        } catch (error) {
-          // A rejected edit keeps its text below; say why it was not saved.
-          if (mountedTaskKey.current === draftKey && queuedEditRef.current?.commentId === queuedEdit.commentId)
-            setActionError(describeError(error, { action: "save this queued message" }).body);
-          throw error;
-        }
-        onCancelQueuedEdit?.();
-        return;
-      }
       if (sendMode !== workMode && onWorkModeChange) {
         await onWorkModeChange(sendMode);
       }
@@ -1616,7 +1678,7 @@ export function TaskChatComposer({
       }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
-      if (!queuedEdit && classifySendFailure(error) === "rejected")
+      if (classifySendFailure(error) === "rejected")
         setActionError(describeError(error, { action: "send this message" }).body);
       const nextDraft = bodyRef.current;
       // Not delivered, or not known to be: keep it and resend with the same
@@ -1808,7 +1870,14 @@ export function TaskChatComposer({
   // Share the editor instance/handlers between the legacy layout and the phone row.
   const composerInput = (
     <div
+      ref={inputRef}
       data-testid="task-chat-composer-input"
+      onBlur={keepsEditor && !queuedEdit ? ({ currentTarget, relatedTarget }) => {
+        // Not under a finger that is on its way to Send, and not when only the window loses the focus.
+        const stays = currentTarget.contains(document.activeElement) ||
+          currentTarget.closest("[data-editor-autocomplete-anchor]")?.contains(relatedTarget);
+        if (!stays) setKeepsEditor(false);
+      } : undefined}
       className={phoneRow ? undefined : "min-h-(--sz-48px)"}
       onScrollEndCapture={phoneRow ? (event) => {
         const field = event.target;
@@ -2430,7 +2499,7 @@ export function TaskChatComposer({
             {queuedEdit ? (
               <button
                 type="button"
-                onClick={onCancelQueuedEdit}
+                onClick={() => onCancelQueuedEdit?.()}
                 disabled={submitting}
                 className="h-8 shrink-0 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
               >

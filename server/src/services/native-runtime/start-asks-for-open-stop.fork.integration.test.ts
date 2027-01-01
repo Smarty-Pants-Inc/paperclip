@@ -12,6 +12,7 @@ import { agents, companies, environmentLeases, environments, heartbeatRunEvents,
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRunOrchestrator, keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -29,7 +30,7 @@ type Answer = "yes" | "no" | "silence";
 describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 8);
   let t: Task;
   beforeEach(async () => {
     if (!boxSupported) return;

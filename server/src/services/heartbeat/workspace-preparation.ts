@@ -887,7 +887,11 @@ async function prepareHeartbeatWorkspaceLocked(
     selectedEnvironmentId: selectedEnvironmentId ?? localEnvironment.id,
     localEnvironmentId: localEnvironment.id,
     adapterType: agent.adapterType,
-    adapterConfig: parseObject(agent.adapterConfig),
+    // Reattaching this very run must use its admitted window even if the
+    // agent's override was set or cleared while the controller was away.
+    adapterConfig: persistedNativeExecutionInput?.session.lifecyclePolicy.mode === "warm"
+      ? { ...parseObject(agent.adapterConfig), runnerIdleTimeoutOverrideMs: persistedNativeExecutionInput.session.lifecyclePolicy.idleTimeoutMs }
+      : parseObject(agent.adapterConfig),
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,

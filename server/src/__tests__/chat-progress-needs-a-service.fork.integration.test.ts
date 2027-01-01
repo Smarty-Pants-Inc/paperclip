@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { chatConversations, chatEndpoints, chatGitHubConfigurations, chatMessageLinks, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns, subscribeDatabaseWork } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.js";
-import { loadNativeChatProgressScopes } from "../services/chat-native-progress.js";
+import { loadNativeChatProgressScopes, nativeProgressPageQuery } from "../services/chat-native-progress.js";
 import { nativeChatProgressWork } from "../services/chat-native-progress-work.js";
 import { chatChannelService } from "../services/chat-channels.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -39,6 +39,18 @@ describe.skipIf(!support.supported)("progress for outside chats", () => {
     await db.insert(heartbeatRunEvents).values({ companyId: chat.companyId, agentId: chat.agentId, runId, seq: 1,
       eventType: "item.completed", createdAt: new Date(Date.now() - 60_000) });
   }
+  it("shows the planner the fixed publication states on a global progress read", async () => {
+    const chat = await fixtures.create();
+    await runAtWork(chat);
+    const page = nativeProgressPageQuery(db, { since: new Date(0), cursor: null, pageSize: 200 });
+    for (const state of ["pending", "retry", "streaming", "published", "failed"] as const) {
+      await db.update(chatPublications).set({ state }).where(eq(chatPublications.companyId, chat.companyId));
+      const matches = (await page).filter(row => row.issueId === chat.issueId);
+      expect(matches).toHaveLength(state === "failed" ? 0 : 1);
+      expect(page.toSQL().params).not.toContain(state);
+    }
+  });
+
   async function withoutService(chat: Chat) {
     await db.delete(chatMessageLinks).where(eq(chatMessageLinks.companyId, chat.companyId));
     await db.delete(chatPublications).where(eq(chatPublications.companyId, chat.companyId));

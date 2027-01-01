@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
@@ -254,8 +254,14 @@ describe.skipIf(!support.supported)("the answer to a promoted message shows on t
     expect(await outcome(runId)).toEqual(shown);
     await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     await quiet();
+    // The run before hers had no message to answer. Since it ends waiting, its own closing message shows, too.
     const replies = await db.select({ runId: issueComments.createdByRunId }).from(issueComments)
       .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "agent")));
-    expect(replies).toEqual([{ runId }]);
+    const ran = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
+    const [before, ...more] = ran.filter(run => run.id !== runId);
+    expect(more, "nothing else ran").toEqual([]);
+    expect(replies.filter(reply => reply.runId === runId), "her message is answered once").toHaveLength(1);
+    expect(replies.filter(reply => reply.runId !== runId)).toEqual([{ runId: before!.id }]);
   }, 60_000);
 });

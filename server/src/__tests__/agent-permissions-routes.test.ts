@@ -240,6 +240,8 @@ function registerModuleMocks() {
 
 function createDbStub(options: { requireBoardApprovalForNewAgents?: boolean } = {}) {
   return {
+    // The database's clock, which a Stop asks for the time of its press.
+    execute: vi.fn(async () => [{ at: "2026-01-01T00:00:00.000000Z" }]),
     select: vi.fn().mockReturnValue({
       from: vi.fn().mockReturnValue({
         where: vi.fn().mockReturnValue({

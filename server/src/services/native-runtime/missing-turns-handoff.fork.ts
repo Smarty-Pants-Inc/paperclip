@@ -5,7 +5,7 @@ import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { lastSavedTurnNotice, opensSameSandboxSave, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { lastSavedTurnNotice, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
 
@@ -60,13 +60,15 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, runIds))) : [];
   // This run's own text can already hold the message of the turn that was cut, or of the start that fell behind it, whole. Such an order isn't told twice,
   // unless it was changed since. The message of a turn that was answered stays beside its answer.
-  const unanswered = opensSameSandboxSave(pin) ? missing.filter(turn => turn.id === pin.lostRunId || turn.id === pin.retry?.failedRunId).flatMap(turn => messagesOf(turn.context)) : [];
+  const unanswered = opensTheSaveInstead(pin) ? missing.filter(turn => turn.id === pin.lostRunId || turn.id === pin.retry?.failedRunId).flatMap(turn => messagesOf(turn.context)) : [];
   const ids = unanswered.filter(id => run?.delivered?.[id]), whole = run?.issueId && ids.length ? (await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt }).from(issueComments)
     .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, run.issueId), inArray(issueComments.id, ids))))
     .filter(message => run.delivered![message.id] === message.updatedAt.toISOString()).map(message => message.id) : [];
+  const { continuationOriginCommentIds } = await import("../execution-continuation.js");
   const said = run?.issueId && missing.length ? await buildNativeSessionHandoff({ db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
     // The messages of this run are in its own text.
     excludeCommentIds: [...new Set([...messagesOf(run.context), ...whole])],
+    openingRun: { id: runId, takenIn: () => continuationOriginCommentIds(run.context) },
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}),
     missing: { runIds, unfinished: pin.ended !== undefined, commentIds: missing.flatMap(turn => messagesOf(turn.context)),
