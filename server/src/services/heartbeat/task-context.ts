@@ -190,10 +190,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       const turns = await confirmationTurns(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, mode: issueRef.workMode === "planning" && isConversation(issueContext) ? "standard" : issueRef.workMode,
         personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, commentIds,
         repeatsRunId: repeatedRunId(context),
-        ownIds: interactionId ? [interactionId, ...cards] : cards });
+        startedFor: interactionId, ownIds: interactionId ? [interactionId, ...cards] : cards });
       // An accepted confirmation that this run takes along comes as its own turn would have brought it: a kept
       // conversation is given only what is new, and that start never told it. Other adapters get every decision in each turn's text.
-      if (turns.bring.length) context.interactionIds = [...cards, ...turns.bring];
+      const kept = cards.filter(id => !turns.past.includes(id));
+      if (turns.bring.length || kept.length < cards.length) context.interactionIds = [...kept, ...turns.bring];
       if (agent.adapterType === "paperclip_runner") context.confirmationTurns = turns;
       else context.confirmationTurns = { later: turns.later };
     }

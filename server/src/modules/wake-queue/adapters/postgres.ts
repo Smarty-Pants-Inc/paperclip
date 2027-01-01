@@ -460,9 +460,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           continue;
         }
         const later = row.payload?.mutation === "interaction" && row.payload.interactionStatus === "accepted" && !row.payload.queuedCommentInterrupt
-          ? await laterWordsOwed(tx, { companyId, issueId, interactionId: String(row.payload.interactionId) }) : [];
-        if (later.length) {
-          row.payload = withQueuedCommentIdsInWakePayload(row.payload, later);
+          ? await laterWordsOwed(tx, { companyId, issueId, interactionId: String(row.payload.interactionId) }) : null;
+        if (later?.hers.length) {
+          row.payload = withQueuedCommentIdsInWakePayload(row.payload, later.hers);
+          for (const author of new Set(later.others.map(one => one.author))) {
+            await tx.insert(agentWakeupRequests).values({ companyId, agentId: row.agentId, source: "automation", triggerDetail: "system", reason: "issue_execution_deferred", status: DEFERRED_WAKE_STATUS,
+              requestedByActorType: "user", requestedByActorId: author, payload: withQueuedCommentIdsInWakePayload({ issueId, mutation: "comment",
+                [DEFERRED_WAKE_CONTEXT_KEY]: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented" } }, later.others.filter(one => one.author === author).map(one => one.id)) });
+          }
           await tx.update(agentWakeupRequests).set({ payload: row.payload, updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
         }
         // Fork: a refused assignment can be newer than the stopped review.

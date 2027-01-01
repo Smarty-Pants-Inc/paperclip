@@ -561,6 +561,41 @@ describe("a confirmation has one executing turn", () => {
     expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
   }, 120_000);
 
+  it.each(["the Plan has changed", "eight days have passed"])("a repeat that copied the yes from a failed repeat is due when %s: it has nothing of the yes", async since => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await t.settle("listed");
+    await t.fall();
+    if (since === "the Plan has changed") await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByUserId: t.person });
+    else await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '9 days'`, resolvedAt: sql`now() - interval '8 days'` }).where(eq(issueThreadInteractions.id, plan.id));
+    const before = (await t.turns()).length, retryOfRunId = (await t.runs()).at(-1)!.id;
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId: t.issueId },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_continuation_needed", source: "issue.continuation_recovery", retryOfRunId, interactionIds: [plan.id] } });
+    await t.drain();
+    const turns = (await t.turns()).slice(before);
+    expect(turns.length).toBeGreaterThan(0);
+    expect(turns.filter(turn => turn.text.includes(check))).toEqual([]);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toHaveLength(since === "the Plan has changed" ? 1 : 0);
+  }, 120_000);
+
+  it("her yes, her message and another member's wait, and one start gets no computer: all three come, his message in his name and her yes in hers", async () => {
+    const t = await scenario(false, 1, true);
+    await t.decide();
+    const before = (await t.turns()).length;
+    await t.message();
+    const blair = await t.other("Check April.");
+    let falls = 1;
+    t.hooks.beforeSelection = async () => { if (falls-- > 0) throw new Error("The sandbox didn't come up"); };
+    await t.settle("listed");
+    await t.drain();
+    const turns = (await t.turns()).slice(before);
+    expect(turns.filter(turn => turn.text.includes(check) && turn.text.includes("And check June."))).toHaveLength(1);
+    expect(turns.some(turn => turn.text.includes("Check April."))).toBe(true);
+    const runs = (await t.runs()).filter(run => run.status === "succeeded");
+    expect(runs.some(run => run.responsibleUserId === blair)).toBe(true);
+    expect(runs.filter(run => (run.contextSnapshot?.confirmationTurns as { own?: string[] } | undefined)?.own?.length).map(run => run.responsibleUserId)).toEqual([t.person]);
+  }, 120_000);
+
   it.each(["its start waits", "its start fell", "its start fell and she writes", "its next try is due"])("a newer revision of the Plan needs a new yes: %s, and the older one starts nothing", async when => {
     const t = await scenario(false, 1, true);
     const plan = await approvedPlan(t);
