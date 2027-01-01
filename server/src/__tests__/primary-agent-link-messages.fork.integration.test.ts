@@ -149,7 +149,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const res = await request(s.app).post("/api/auth/sign-up/email").set("origin", s.origin)
       .send({ name: label, email: `${label}-${randomUUID()}@example.test`, password: randomUUID() });
     expect(res.status, res.text).toBe(200);
-    browsers.set(res.body.user.id, (res.get("set-cookie") ?? []).map((cookie) => cookie.split(";")[0]).join("; "));
+    browsers.set(res.body.user.id, [res.get("set-cookie") ?? []].flat().map((cookie) => cookie.split(";")[0]).join("; "));
     return res.body.user.id as string;
   }
 
