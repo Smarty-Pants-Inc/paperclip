@@ -2,7 +2,7 @@ import { and, eq, gt, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
-import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening, runnableChatWake } from "./conversation-owed-input.js";
+import { inSavedOrder, ownQuestionClosed, unansweredHandedInputs, unansweredSteeredOpening, runnableChatWake } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -392,6 +392,9 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   return [];
 }
 
+const askedItselfSql = sql`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId}
+  and card.source_run_id = ${heartbeatRuns.id} and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation'))`;
+
 /**
  * Whether a chat turn with joined messages has ended well while its own server is still saving the answer: no decision about the answer is recorded
  * yet, and that server lives. "Not saved yet" is not "not answered": until then nobody else judges the joined messages. A server that is gone saves
@@ -411,7 +414,10 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       sql`exists (select 1 from (select jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements') = 'object'
           then ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' else '{}'::jsonb end) as id
           union all select jsonb_array_elements_text(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') = 'array'
-          then ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' else '[]'::jsonb end)) taken
+          then ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' else '[]'::jsonb end)
+          -- What opened the turn together comes back only through the turn's own question.
+          union all select jsonb_array_elements_text(case when ${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null and ${askedItselfSql}
+          then ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' else '[]'::jsonb end)) taken
         where not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? taken.id, false))`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));
 }
@@ -583,7 +589,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     if (opening) for (const openingId of opening.commentIds) {
       if (released[openingId] || holds[openingId]) continue;
       const waiting = await ownCardTakingUp(tx, input.companyId, run.id, openingId, "pending");
-      if (!waiting && !opening.comesBack) continue;
+      if (!waiting && !(opening.comesBack ||= !opening.broke && await ownQuestionClosed(tx, input.companyId, run.id))) continue;
       if (!waiting) { goBack.push(openingId); behindAnswer ||= await ownCardTakingUp(tx, input.companyId, run.id, openingId) !== null; continue; }
       held = true;
       holds[openingId] = { cardId: waiting.id, covers: waiting.covers, issueId: opening.issueId, generation, at: now.toISOString(), opening: { userId: opening.userId } };

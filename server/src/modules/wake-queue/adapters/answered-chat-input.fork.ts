@@ -36,7 +36,7 @@ async function openingAnsweredByItsTurn(tx: Db, companyId: string, issueId: stri
       and chat.status not in ('done', 'cancelled') and turn.context_snapshot->>'conversationSessionGeneration' = chat.conversation_session_generation::text
     where person.company_id = ${companyId}::uuid and person.issue_id = ${issueId}::uuid and person.deleted_at is null
       and person.id in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)}) and (turn.context_snapshot->>'wakeCommentId' = person.id::text
-        or turn.context_snapshot->'carriedQuestionCommentIds' ? person.id::text)
+        or turn.context_snapshot->'wakeCommentIds' ? person.id::text or turn.context_snapshot->'carriedQuestionCommentIds' ? person.id::text)
       and not exists (select 1 from activity_log edited where edited.company_id = person.company_id and edited.entity_type = 'issue'
         and edited.entity_id = ${issueId}::text and edited.action = 'issue.queued_comment_edited'
         and edited.details->>'commentId' = person.id::text and edited.created_at > turn.started_at)`)];

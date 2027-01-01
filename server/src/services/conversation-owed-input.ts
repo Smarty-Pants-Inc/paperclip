@@ -224,6 +224,13 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
+const CLOSED_QUESTION = sql`card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null)`;
+/** Read again after waiting for the card's row: the person may have closed the question in that very moment, and then it holds nothing any more. */
+export async function ownQuestionClosed(db: Pick<Db, "execute">, companyId: string, runId: string) {
+  return (await db.execute(sql`select 1 from issue_thread_interactions card where card.company_id = ${companyId}::uuid and card.source_run_id = ${runId}::uuid
+    and ${CLOSED_QUESTION} limit 1`)).length > 0;
+}
+
 /** A first-turn steer may leave its own opening unanswered. Use the same per-message
  * evidence as Retry, and never revive a different session, a Stop, or an ordinary task. */
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
@@ -236,7 +243,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'`,
     /* The turn's own question, which the person has closed while it still worked: it holds nothing any more. */
     asked: sql<boolean>`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
-      and card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null))`,
+      and ${CLOSED_QUESTION})`,
     joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)` })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
@@ -267,7 +274,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   // own retry. Messages that only opened a turn together were heard: they come back if the turn asked about one of them and the person has closed that
   // question since. While it waits, it holds them all.
   const comesBack = row.joined || (!row.broke && (row.asked || (Array.isArray(row.carried) && row.carried.length > 0)));
-  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds, comesBack } : null;
+  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds, comesBack, broke: row.broke } : null;
 }
 
 /** A continuation can lose its input IDs during setup. Inherit only from
