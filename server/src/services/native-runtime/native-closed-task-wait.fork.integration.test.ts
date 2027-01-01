@@ -18,6 +18,9 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { registerProviderTraceRetentionWork } from "../provider-trace-retention-work.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
@@ -127,21 +130,24 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
   /** Only the server's workers settle the folder, return its box and close the trace, soon and before any other run starts. */
   async function expectFree(run: typeof heartbeatRuns.$inferSelect, stopped = false) {
     await expect.poll(async () => (await workspaceOf(run)).metadata?.remoteWorkspace, { timeout: 40_000, interval: 250 }).toMatchObject({ dirty: false, writerRunId: null });
-    await expect.poll(async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, run.id)))[0]?.status,
-      { timeout: 40_000, interval: 250 }).toBe("released");
+    await expect.poll(async () => {
+      const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, run.id));
+      // A closed task's box can be put away by now.
+      return lease?.status === "expired" && lease.failureReason?.startsWith("issue_terminal_") ? "released" : lease?.status;
+    }, { timeout: 40_000, interval: 250 }).toBe("released");
     if (!stopped) await expect.poll(() => trace(run.id), { timeout: 40_000, interval: 250 }).not.toBe("capturing");
     expect(await t.runs(), "nothing starts meanwhile").toHaveLength(2);
     if (!stopped) expect(await t.holds()).toEqual([]);
   }
   /** The next run answers these words, once, in the conversation that the first turn left. */
-  async function expectAnswer(words: string) {
+  async function expectAnswer(words: string, boxes = 1) {
     await expect.poll(async () => (await t.runs()).slice(2).map(run => [run.status, run.errorCode]), { timeout: 60_000, interval: 250 }).toEqual([["succeeded", null]]);
     await t.heartbeat.drainActiveRunExecutions();
     expect(await t.heard(words), "the comment reaches the model once").toBe(1);
     const opens = await t.opens();
     expect(opens.slice(1), "the same conversation").toEqual([{ event: "resume", thread: opens[0]!.thread }]);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
-    expect(t.boxes.size).toBe(1);
+    expect(t.boxes.size).toBe(boxes);
     expect((await workspaceOf((await t.runs())[1]!)).metadata?.remoteWorkspaceAbandonedEpochs).toBeUndefined();
     expect((await task()).status).not.toBe("blocked");
   }
@@ -188,6 +194,77 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
     expect(await change(person("session"), { status: "todo" })).toMatchObject({ status: 200 });
     await recheck(second.id);
     await expectAnswer(WORDS);
+  }, 300_000);
+
+  const leaseOf = async (runId: string) => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId)))[0]!;
+  /** A person closes the task, and the server clears its box up only once the waiting run has ended and given the box back: the route is
+   * held right behind its change of the task, where it writes the task's history. */
+  async function closesAndClearsUpLast(status: "done" | "cancelled", runId: string) {
+    let isHeld!: () => void, goOn!: () => void;
+    const held = new Promise<void>(resolve => { isHeld = resolve; }), released = new Promise<void>(resolve => { goOn = resolve; });
+    await t.db.execute(sql.raw(`create or replace function hold_closing() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(4711); return new; end $$`));
+    await t.db.execute(sql.raw(`create trigger hold_closing before insert on activity_log for each row when (new.action = 'issue.updated') execute function hold_closing()`));
+    const holding = t.db.transaction(async tx => { await tx.execute(sql`select pg_advisory_xact_lock(4711)`); isHeld(); await released; });
+    try {
+      await held;
+      const closing = change(person("session"), { status }).then(answer => answer);
+      await expect.poll(async () => (await task()).status, { timeout: 30_000, interval: 50 }).toBe(status);
+      await recheck(runId);
+      await expect.poll(async () => (await leaseOf(runId)).status, { timeout: 40_000, interval: 250 }).toBe("released");
+      goOn();
+      expect(await closing).toMatchObject({ status: 200 });
+    } finally {
+      goOn();
+      await holding;
+      await t.db.execute(sql.raw("drop trigger hold_closing on activity_log"));
+    }
+  }
+  /** The task's box is gone, as its end says. */
+  const expectBoxGone = (runId: string, status: "done" | "cancelled", state: "destroyed" | "stopped") => expect.poll(() => leaseOf(runId), { timeout: 40_000, interval: 250 })
+    .toMatchObject({ status: "expired", failureReason: `issue_terminal_${status}`, metadata: { remoteExecutionTermination: { state } } });
+
+  // The close of the conversation noted its last save on the lease of the run before, after the waiting run had taken the box over.
+  boxIt("is answered once, in the same conversation, when the closed task's box was put away before a person opens it again", async () => {
+    const { second } = await commentWaits();
+    t.provider.destroyOnlyStops = true; // As Boat does.
+    await startWorkers();
+    await closesAndClearsUpLast("cancelled", second.id);
+    await expectBoxGone(second.id, "cancelled", "stopped");
+    expect(await t.heard(WORDS)).toBe(0);
+    expect(await change(person("session"), { status: "todo" })).toMatchObject({ status: 200 });
+    await expectAnswer(WORDS, 2);
+  }, 300_000);
+
+  boxIt("keeps the conversation when a person stops the run that waits and then closes the task", async () => {
+    const { second } = await commentWaits();
+    await startWorkers();
+    expect(await api(person("session")).post(`/api/heartbeat-runs/${second.id}/cancel`).send({})).toMatchObject({ status: 200 });
+    await expect.poll(async () => (await leaseOf(second.id)).status, { timeout: 40_000, interval: 250 }).toBe("released");
+    expect(await change(person("session"), { status: "done" })).toMatchObject({ status: 200 });
+    await expectBoxGone(second.id, "done", "destroyed");
+    await t.say("And May.");
+    await expectAnswer("And May.");
+  }, 300_000);
+
+  boxIt("is answered once, in a new conversation, without another message, when nobody can say that the run only waited", async () => {
+    const { second } = await commentWaits();
+    await startWorkers();
+    await closesAndClearsUpLast("done", second.id);
+    await expectBoxGone(second.id, "done", "destroyed");
+    // It had asked for a Runner: what that one did in the box is gone with the box.
+    await appendHeartbeatRunEvent(t.db, { companyId: t.companyId, runId: second.id, agentId: t.agentId, eventType: PROCESS_START_REQUESTED,
+      stream: "system", level: "info", message: "Runner asked for", payload: {} });
+    expect(await change(person("session"), { status: "todo" })).toMatchObject({ status: 200 });
+    // The server's own recovery, as often as its queue asks for it (index.ts).
+    await expect.poll(async () => {
+      await settleUnrecoverableExecutions(t.db);
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.heartbeat.resumeQueuedRuns();
+      return (await t.runs()).slice(2).map(run => [run.status, run.errorCode]);
+    }, { timeout: 90_000, interval: 1_000 }).toEqual([["failed", "runner_harness_state_mismatch"], ["succeeded", null]]);
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(await t.heard(WORDS), "the comment reaches the model once").toBe(1);
+    expect((await t.opens()).map(open => open.event), "another conversation").toEqual(["start", "start"]);
   }, 300_000);
 
   boxIt("leaves the folder free after a person's Stop, and the next comment is answered in the same conversation", async () => {

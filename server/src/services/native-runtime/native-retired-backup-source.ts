@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, notExists, notInArray, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
+import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
@@ -10,6 +11,7 @@ import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
+import { runNeverBeganAfterItsWait } from "./refused-waiter-end-receipt.js";
 
 /** Durable run events that prove a provider session did work in a run. */
 export const NATIVE_PROVIDER_DURABLE_EVENT_TYPES = new Set([
@@ -98,7 +100,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     // handed over. The stopped follower inherited the earlier stamp, not the
     // final one. It inherited none when no save had finished before the box
     // changed hands. Only its own undelivered attach permits reading the
-    // direct predecessor's current publication on that exact handoff.
+    // direct predecessor's current publication on that exact handoff, or its
+    // end while it still waited for that close.
     const previous = predecessors[0];
     if (stamp?.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
         lease.issueId && previous.issueId === lease.issueId &&
@@ -110,8 +113,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
           Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)))) return false;
       const { preTurnFailure } = await import("./pre-turn-session.js");
       const proof = await preTurnFailure(db, { companyId: input.companyId, issueId: lease.issueId, runId: lease.heartbeatRunId });
-      if (!proof || !("retiredLeases" in proof) || proof.inherited !== previous.heartbeatRunId ||
-          !proof.retiredLeases.some(row => row.id === lease.id) || proof.sessionId !== input.normalizedSessionId) return false;
+      const undelivered = proof && "retiredLeases" in proof && proof.inherited === previous.heartbeatRunId &&
+        proof.retiredLeases.some(row => row.id === lease.id) && proof.sessionId === input.normalizedSessionId;
+      if (!undelivered && !await endedInItsWait(db, lease, input.normalizedSessionId)) return false;
       const [saved] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
         eq(nativeHarnessBackups.companyId, input.companyId), eq(nativeHarnessBackups.issueId, lease.issueId),
         eq(nativeHarnessBackups.runId, previous.heartbeatRunId), eq(nativeHarnessBackups.status, "current"),
@@ -147,6 +151,20 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (lease.status !== "pending_cleanup") return false;
   }
   return false;
+}
+
+/**
+ * Fork: this lease's run ended while it only waited for the server that held the conversation: its task was closed, somebody stopped it,
+ * or the wait was over. It took the sandbox over on paper and asked for no Runner there, so the conversation is as the run before left it.
+ */
+async function endedInItsWait(db: Db, lease: typeof environmentLeases.$inferSelect, normalizedSessionId: string): Promise<boolean> {
+  const run = { companyId: lease.companyId, id: lease.heartbeatRunId! };
+  const [untouched] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+    eq(heartbeatRuns.nativeIssueId, lease.issueId!), eq(heartbeatRuns.nativeSessionId, normalizedSessionId),
+    notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate())))));
+  return untouched !== undefined && await runNeverBeganAfterItsWait(db, run);
 }
 
 export { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
