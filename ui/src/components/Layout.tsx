@@ -22,6 +22,7 @@ import { DeferredCommandPalette } from "./DeferredCommandPalette";
 import { ToastViewport } from "./ToastViewport";
 import { AnnouncementWell } from "./AnnouncementWell";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
+import { SmartOnWholeScreen } from "@/features/smarts";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { WorktreeBanner } from "./WorktreeBanner";
 import { DevRestartBanner } from "./DevRestartBanner";
@@ -865,6 +866,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       <ToastViewport />
       {isMobile ? <AnnouncementWell health={health} placement="floating" /> : null}
       <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
+      <SmartOnWholeScreen />
       </div>
     </ChatSetupSidebarProvider>
     </CoordinatorChatReferencesProvider>
