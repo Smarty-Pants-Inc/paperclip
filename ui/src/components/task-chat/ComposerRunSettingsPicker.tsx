@@ -217,9 +217,9 @@ export function ComposerRunSettingsPicker({
   const unsupportedEffort = provider === "pi_rpc" && choices.length && effectiveEffort && !choices.includes(effectiveEffort) ? effectiveEffort : null;
   const unsupportedLabel = unsupportedEffort ? `${levelName(unsupportedEffort)}, not offered` : null;
   const effectiveEffortLabel = unsupportedLabel ?? (effectiveEffort ? levelName(effectiveEffort) : "Default");
-  const effortLabel = unsupportedLabel ?? (effort ? levelName(effort) : piLevel ? `Default (${effectiveEffortLabel})` : "Default");
   const nextEffort = effort ?? defaultEffort;
   const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
+  const effortLabel = unsupportedLabel ?? (effort ? levelName(effort) : piLevel ? `Default (${nextEffortLabel})` : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
   // Fork: the closed composer has room for the answering model only.
