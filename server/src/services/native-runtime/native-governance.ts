@@ -1,5 +1,5 @@
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
-import { approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
+import { approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { columnPlaceholder, preparedStatement } from "../prepared-statements.js";
@@ -206,22 +206,24 @@ export async function conversationTurnAnswered(input: {
 /**
  * The task was already cancelled when this run's accepted result was committed. Nothing waits on that task any more,
  * so a yielded answer is saved like a finished one. A question the run asked on its own card stays on that card.
- * Live run completion and background presentation recovery both use this rule.
+ * Live run completion and background presentation recovery both use this rule, and take the answer from the returned turn.
  */
 export async function answeredCancelledTask(input: {
   db: Db;
   companyId: string;
   issueId: string;
   runId: string;
-}): Promise<boolean> {
-  const [decision] = await input.db.select({ id: statusDecisions.id })
+}): Promise<{ acceptedTurnId: string | null } | null> {
+  const [accepted] = await input.db.select({ acceptedTurnId: nativeRunResults.turnId })
     .from(nativeRunFinalizations)
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId), eq(nativeRunResults.runId, nativeRunFinalizations.runId)))
     .innerJoin(statusDecisions, and(eq(statusDecisions.id, nativeRunFinalizations.decisionId),
       eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.runId, nativeRunFinalizations.runId),
       eq(statusDecisions.reasonCode, "terminal_status_preserved"), eq(statusDecisions.toStatus, "cancelled")))
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
       eq(nativeRunFinalizations.runId, input.runId))).limit(1);
-  return Boolean(decision) && !(await pendingNativeInteraction({ ...input, createdByRun: true }));
+  return accepted && !(await pendingNativeInteraction({ ...input, createdByRun: true })) ? accepted : null;
 }
 
 /**

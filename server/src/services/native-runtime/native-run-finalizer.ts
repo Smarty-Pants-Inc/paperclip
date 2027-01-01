@@ -1428,7 +1428,7 @@ async function recoverCommittedNativeChatResponseInScope(
       const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
       const externalChatTaskReply = !conversation && externalChatContext;
       const taskCancelled = !conversation && !externalChatContext && result.reportedWorkDisposition === "yielded" &&
-        decision.reasonCode === "terminal_status_preserved" && await answeredCancelledTask({ db: tx, ...input });
+        decision.reasonCode === "terminal_status_preserved" ? await answeredCancelledTask({ db: tx, ...input }) : null;
       const boardResponseTaskReply = !conversation && !externalChatContext &&
         result.reportedWorkDisposition === "yielded" &&
         terminal.reportedWorkDisposition === "yielded" &&
@@ -1481,7 +1481,7 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
         // On a cancelled task the live path can still post after this one: both read the answer in the same way.
-        let finalAgentMessage = taskCancelled ? await findLatestFinalAgentMessage(tx, input) : selectHeartbeatRunFinalAgentMessage({
+        let finalAgentMessage = taskCancelled ? await findLatestFinalAgentMessage(tx, { ...input, ...taskCancelled }) : selectHeartbeatRunFinalAgentMessage({
           candidates: rows.flatMap((row) => {
             const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
             return candidate ? [candidate] : [];
@@ -1514,7 +1514,7 @@ async function recoverCommittedNativeChatResponseInScope(
           chatProseBesideCard: conversation && (chatProseBesideCardEnabled() || displayOnly ||
             (finalAgentMessage !== null && await finalFollowsOwnCard(tx, { companyId: input.companyId, issueId: input.issueId, runId: run.id, finalSeq: finalAgentMessage.seq }))),
           nativeFinalAnswer: true,
-          taskCancelled,
+          taskCancelled: taskCancelled !== null,
           runComments: comments,
           // The same answered rule as live run completion.
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
