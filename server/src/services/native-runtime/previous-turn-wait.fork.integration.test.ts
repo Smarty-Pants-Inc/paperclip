@@ -19,6 +19,7 @@ import { logger } from "../../middleware/logger.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const FIRST = "Check April too.", MORE = "And May?", LATER = "And June?", MINUTE = 60_000;
@@ -164,6 +165,8 @@ describeEmbeddedPostgres("a start beside a turn that may still be at work", () =
     }
     return minutes;
   }
+  /** From the first refusal to the newest start, in minutes: the skipped time and the real one together. */
+  const sinceFirstRefusal = async () => ((await last()).startedAt!.getTime() - (await taskRuns()).find(run => run.error?.startsWith("retry_"))!.finishedAt!.getTime()) / MINUTE;
   const seen = async () => JSON.stringify((await taskRuns()).map(run => [run.status, run.errorCode, run.scheduledRetryReason, run.error?.slice(0, 160)]), null, 1);
 
   boxIt.each([[false, "Retry", "its server is gone"], [true, "Retry", "its server is gone"], [false, "a message", "its server is gone"], [true, "a message", "its server is gone"],
@@ -203,9 +206,13 @@ describeEmbeddedPostgres("a start beside a turn that may still be at work", () =
     await goesOn();
     // The provider's own error can carry a key. The log names the kind of failure only.
     const unconfirmed = said.mock.calls.filter(call => call[1] === "an ordered sandbox stop is not confirmed yet").map(call => call[0]);
+    const askedAgain = said.mock.calls.filter(call => call[1] === "predecessor sandbox stop is still unconfirmed; acquiring as before").map(call => call[0]);
     said.mockRestore();
     expect(unconfirmed.length).toBeGreaterThan(0);
     for (const entry of unconfirmed) expect(entry).toEqual({ errorKind: "ordered_stop_unconfirmed", providerStopFailure: null, leaseId: expect.any(String) });
+    // The start that goes on asks for the same stop once more while it takes its own sandbox.
+    for (const entry of askedAgain) expect(entry).toMatchObject({ errorKind: "predecessor_stop_unconfirmed", providerStopFailure: null });
+    for (const entry of askedAgain) expect(entry).not.toHaveProperty("err");
     expect((await last()).status, await seen()).toBe("succeeded");
     // Its Runner ends by itself when its connection hasn't been renewed for an hour, and that was before this start could be refused.
     // From the first refusal to the new start, the skipped time and the real one together.
@@ -238,13 +245,21 @@ describeEmbeddedPostgres("a start beside a turn that may still be at work", () =
     expect(await t.turns()).toHaveLength(3);
   }, 420_000);
 
-  boxIt("goes on after two minutes when that turn's files are saved", async () => {
-    const old = await turnWithoutItsServer({ saved: true }), provider = realStops(old, false);
+  // Saved files are no proof: an old turn can work on after its last save, and two at once can send something twice.
+  boxIt.each([["the stop is confirmed", true], ["nobody confirms the stop", false]] as const)("waits for the stop also when that turn's files are saved, and about an hour at most (%s)", async (_what, confirms) => {
+    const old = await turnWithoutItsServer({ saved: true }), provider = realStops(old, confirms);
     await press();
-    expect((await page()).interruption).toMatchObject({ retryWait: { message: PREVIOUS_TURN_WORDS.waiting } });
-    const minutes = await goesOn();
+    expect((await page()).interruption).toMatchObject({ retryWait: { message: PREVIOUS_TURN_WORDS.waitingForStop } });
+    await goesOn();
     expect((await last()).status, await seen()).toBe("succeeded");
-    expect(minutes).toBeLessThan(3);
+    const minutes = await sinceFirstRefusal();
+    if (confirms) {
+      expect(minutes).toBeLessThan(3);
+      expect(await lines(old.box, "old-turn.txt"), "nothing ran beside it").toBe(provider.atStop()!.lines);
+    } else {
+      expect(minutes).toBeGreaterThan(61);
+      expect(minutes).toBeLessThan(62);
+    }
     expect(provider.woken()).toBe(false);
     // What was saved before is there. What that turn wrote last can be on its old computer only, so nobody tells the agent that the files are the same.
     const text = (await t.turns()).at(-1)!.text ?? "";
@@ -252,6 +267,47 @@ describeEmbeddedPostgres("a start beside a turn that may still be at work", () =
     expect(text).toContain("The task is the same;");
     expect(text).not.toContain("its files are the same");
     expect(text).toContain("may be missing from the saved files");
+  }, 420_000);
+
+  boxIt("waits as well after /new in a chat, which has no turn of its own", async () => {
+    const old = await turnWithoutItsServer({ chat: true, connectionLost: true }), provider = realStops(old, true);
+    await write("/new");
+    await write(MORE);
+    expect((await last()).status, await seen()).toBe("scheduled_retry");
+    expect(await t.turns(), "nobody works beside the old turn").toHaveLength(2);
+    await goesOn();
+    expect((await last()).status, await seen()).toBe("succeeded");
+    expect(provider.atStop()).toMatchObject({ turns: 2 });
+    expect(await lines(old.box, "old-turn.txt")).toBe(provider.atStop()!.lines);
+    expect(await t.heard(MORE)).toBe(1);
+  }, 300_000);
+
+  // To save files the server wakes a stopped computer. If it can't be stopped again, its entry gets the earlier confirmation back, with a note.
+  boxIt("doesn't believe an old confirmation once that computer was opened again", async () => {
+    const old = await turnWithoutItsServer({ connectionLost: true }), now = new Date();
+    const entry = (note: object) => t.db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: now,
+      metadata: { ...old.lease.metadata, remoteExecutionTermination: remoteTerminationReceipt(old.lease, { providerLeaseId: old.id, state: "stopped" }), ...note } }).where(eq(environmentLeases.id, old.lease.id));
+    await entry({ sandboxOpenInDoubt: { since: now.toISOString(), stops: 0 } });
+    await press();
+    expect((await last()).status, await seen()).toBe("scheduled_retry");
+    expect(await goesOn(3)).toBeGreaterThan(2);
+    expect((await last()).status, await seen()).toBe("scheduled_retry");
+    expect(await t.turns(), "nobody works beside the old turn").toHaveLength(2);
+    // The provider has confirmed the stop at last.
+    await entry({});
+    await goesOn();
+    expect((await last()).status, await seen()).toBe("succeeded");
+    expect(await t.turns()).toHaveLength(3);
+  }, 300_000);
+
+  boxIt("goes on at once when the provider says that the computer is gone", async () => {
+    const old = await turnWithoutItsServer({ connectionLost: true });
+    const box = t.boxes.get(old.id)!;
+    t.boxes.delete(old.id);
+    await box.stop();
+    await press();
+    expect((await last()).status, await seen()).toBe("succeeded");
+    expect((await t.runs()).filter(run => run.error?.startsWith("retry_")), await seen()).toEqual([]);
   }, 240_000);
 
   boxIt("waits as well when the task was given to another agent in the meantime", async () => {
@@ -286,9 +342,12 @@ describeEmbeddedPostgres("a start beside a turn that may still be at work", () =
       "(setsid sh -c 'while :; do echo theirs >> /box/later-start.txt; sleep 1; done' >/dev/null 2>&1 &)"] });
     await expect.poll(() => lines(old.box, "later-start.txt"), { timeout: 20_000 }).toBeGreaterThan(1);
     await press();
-    const minutes = await goesOn();
+    await goesOn();
+    const minutes = await sinceFirstRefusal();
     expect((await last()).status, await seen()).toBe("succeeded");
-    expect(minutes).toBeLessThan(3);
+    // Nobody may stop it, so nobody can prove that the old turn is over: this start waits the whole time.
+    expect(minutes).toBeGreaterThan(61);
+    expect(minutes).toBeLessThan(62);
     expect(provider.atStop(), "no stop reached it").toBeUndefined();
     const written = await lines(old.box, "later-start.txt");
     await expect.poll(() => lines(old.box, "later-start.txt"), { timeout: 20_000 }).toBeGreaterThan(written);
@@ -296,7 +355,7 @@ describeEmbeddedPostgres("a start beside a turn that may still be at work", () =
     expect(now).toMatchObject({ status: "active", heartbeatRunId: later!.id, metadata: theirs!.metadata });
     expect([...t.boxes.keys()].at(-1), "this task goes on in a computer of its own").not.toBe(old.id);
     await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, later!.id));
-  }, 300_000);
+  }, 420_000);
 
   boxIt.each([[false, "Retry", "a message"], [true, "Retry", "a message"], [true, "a message", "Retry"]] as const)(
   "answers both once when the other comes while it waits (chat: %s, %s, then %s)", async (chat, how, then) => {

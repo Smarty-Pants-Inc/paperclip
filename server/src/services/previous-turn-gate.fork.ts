@@ -10,21 +10,40 @@ import { turnWasDispatchedSql } from "./heartbeat/restart-interrupted-turn.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { lastTurnEvent } from "./native-runtime/ended-turn-unsaved.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-execution-start-evidence.js";
-import { PreviousTurnAtWorkError, PREVIOUS_TURN_AT_WORK_CODE, PREVIOUS_TURN_LEFT_AFTER_WAITS, PREVIOUS_TURN_PENDING_CODE, PREVIOUS_TURN_STOP_AFTER_WAITS,
-  PREVIOUS_TURN_UNPROVEN_AFTER_MS, PREVIOUS_TURN_WAIT_CODES, RETRY_SANDBOX_STOP_ORDERED_CODE } from "./previous-turn-wait.fork.js";
+import { PreviousTurnAtWorkError, PREVIOUS_TURN_AT_WORK_CODE, PREVIOUS_TURN_PENDING_CODE, PREVIOUS_TURN_STOP_AFTER_WAITS,
+  PREVIOUS_TURN_UNPROVEN_AFTER_MS, PREVIOUS_TURN_WAIT_CODES, RETRY_SANDBOX_STOP_ORDERED_CODE, waitedForTurnsMs } from "./previous-turn-wait.fork.js";
 import { nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
 import { readRemoteWorkspaceWriterHold, remoteWorkspaceHoldRefusesStart } from "./remote-workspace-writer-hold.js";
 import { hasRemoteTerminationReceipt, remoteExecutionHasStopped } from "./remote-execution-termination.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
-import { sandboxSeenDestroyed } from "./reusable-sandbox-resume-replacement.js";
+import { readUpSince, restartNamedAfter } from "./native-runtime/last-saved-turn.fork.js";
+import { readSandboxOpenInDoubt } from "./sandbox-open-in-doubt.fork.js";
 import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { lastSaveFallbackDue } from "./workspace-recovery-fallback.js";
 
 type Lease = typeof environmentLeases.$inferSelect;
+type Runtime = ReturnType<typeof import("./environment-runtime.js").environmentRuntimeService>;
+
+/** How a start looks at the sandboxes of earlier turns. Nothing here wakes one. */
+export function looksAtSandboxes(runtime: Runtime, environments: Pick<ReturnType<typeof import("./environments.js").environmentService>, "getById" | "getCompanyLeaseById">) {
+  const stored = async (row: Lease) => {
+    const environment = row.environmentId ? await environments.getById(row.environmentId) : null;
+    const lease = environment && await environments.getCompanyLeaseById(row.companyId, row.id);
+    return environment && lease ? { environment, lease } : null;
+  };
+  return {
+    inspect: async (row: Lease) => { const at = await stored(row); return at ? runtime.inspectRunLeaseAllocation?.(at) : undefined; },
+    upSince: async (row: Lease) => { const at = await stored(row).catch(() => null); return at ? readUpSince(command => runtime.execute({ ...at, ...command })) : Number.NaN; },
+  };
+}
 /** `leases`: the last lease on each sandbox of that turn, its own or the one of a later start that took the sandbox over. `taken`: of these, the
  * ones where that later start is at work or has answered. The sandbox is its own now: no order to stop goes there, and no mark. */
-type Turn = { id: string; agentId: string; leases: Lease[]; taken: Set<string>; saved: boolean; gaveUp: boolean };
+type Turn = { id: string; agentId: string; leases: Lease[]; taken: Set<string>; saved: boolean; gaveUp: boolean;
+  /** When the turn began, by this server's clock. */
+  began: number;
+  /** The server opened its stopped sandbox again, and nobody has confirmed a stop since: the old receipt is no proof (sandbox-open-in-doubt.fork.ts). */
+  openInDoubt: boolean };
 const ENDED_STATUSES = ["failed", "cancelled", "interrupted", "timed_out"];
 /** A start that found the folder held waits under this code (workspace-preparation.ts). */
 const FOLDER_HELD_CODE = "workspace_busy";
@@ -37,8 +56,11 @@ const STOPPABLE_STATUSES = ["active", "released", "retained", "pending_cleanup"]
  * worked there: a task can be given to another one in the meantime.
  *
  * Such a sandbox is asked to stop after 90 seconds, and keeps its disk. The start goes on once the stop is confirmed. Without that it
- * goes on after two minutes if that turn's files are saved, and after about an hour if they are not. Until then this throws, and the
- * same start is planned again (previous-turn-wait.fork.ts).
+ * goes on after about an hour, whether that turn's files are saved or not: it can work on after its last save. Until then this throws, and
+ * the same start is planned again (previous-turn-wait.fork.ts).
+ *
+ * A sandbox that is destroyed, or that started again after the turn had begun, has nothing of it at work any more. The second one is no case
+ * for this at all: the start goes on in it, from the last saved turn (last-saved-turn.fork.ts).
  *
  * A folder with unsaved files is then taken from that turn, as when a person's Retry leaves them: the task goes on from its last save,
  * and the unsaved files stay where they are, recorded on the folder. Not before the rescue of these files has ended or given up, also when
@@ -54,6 +76,8 @@ export async function settlePreviousTurn(db: Db, input: {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId">; issueId: string; waits: number;
   /** The provider's own look at a sandbox. */
   inspect: (lease: Lease) => PluginEnvironmentLeaseObservation | undefined | Promise<PluginEnvironmentLeaseObservation | undefined>;
+  /** Since when a sandbox is up that the provider sees at work. NaN: nobody knows. */
+  upSince: (lease: Lease) => Promise<number>;
   /** Asks the provider now to carry out a stop that was ordered. */
   sendStop: (lease: Lease) => Promise<boolean>;
 }): Promise<false | { saved: boolean; ownTurn: boolean }> {
@@ -62,12 +86,17 @@ export async function settlePreviousTurn(db: Db, input: {
   const holderId = authority?.writerRunId && authority.writerRunId !== run.id ? authority.writerRunId : null;
   // Its files are being rescued: the folder is free when that ends, by its own bound.
   if (holderId && await pendingFailedWriterCapture(db, { id: holderId, companyId })) return false;
-  const turns = await unfinishedTurns(db, { companyId, issueId, exceptRunId: run.id, holderId });
+  const turns: Turn[] = [], open: Turn[] = [];
+  for (const turn of await unfinishedTurns(db, { companyId, issueId, exceptRunId: run.id, holderId })) {
+    const now = await sandboxesNow(db, companyId, turn, input);
+    if (now === "restarted") continue;
+    turns.push(turn);
+    if (now !== "stopped") open.push(turn);
+  }
   if (!turns.length) return false;
-  const open: Turn[] = [];
-  for (const turn of turns) if (!await sandboxesStopped(db, companyId, turn, input.inspect)) open.push(turn);
   const unsaved = open.filter(turn => !turn.saved), waitFor = unsaved.length ? unsaved : open;
-  const mayBeAtWork = open.length > 0 && (unsaved.length ? await waitedMs(db, run, issueId, unsaved) < PREVIOUS_TURN_UNPROVEN_AFTER_MS : waits < PREVIOUS_TURN_LEFT_AFTER_WAITS);
+  const waited = (waiting: Turn[], codes?: readonly string[]) => waitedForTurnsMs(db, { companyId, issueId, turnIds: waiting.map(turn => turn.id), codes });
+  const mayBeAtWork = open.length > 0 && await waited(open) < PREVIOUS_TURN_UNPROVEN_AFTER_MS;
   if (mayBeAtWork) {
     // A failed turn's rescue is written down by its own work, which hears of it here at the latest.
     if (waits === 0 && unsaved.length) await db.transaction(async tx => { for (const turn of unsaved) await notifyCancelledWorkspacePreservation(tx, { companyId, runId: turn.id }); });
@@ -80,7 +109,7 @@ export async function settlePreviousTurn(db: Db, input: {
     logger.warn({ runId: run.id, issueId, previousRunIds: open.map(turn => turn.id), saved: !unsaved.length }, "a start goes on although an earlier turn's sandbox was never proven to have stopped");
   }
   const holder = turns.find(turn => turn.id === holderId && !turn.saved);
-  const waitIsOver = holder ? await waitedMs(db, run, issueId, [holder], [...PREVIOUS_TURN_WAIT_CODES, FOLDER_HELD_CODE]) >= PREVIOUS_TURN_UNPROVEN_AFTER_MS : true;
+  const waitIsOver = holder ? await waited([holder], [...PREVIOUS_TURN_WAIT_CODES, FOLDER_HELD_CODE]) >= PREVIOUS_TURN_UNPROVEN_AFTER_MS : true;
   const held = holder ? await db.transaction(async tx => {
     // The order in which every other owner of these rows takes them; the folder comes last, in the fence itself.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
@@ -122,16 +151,6 @@ async function rescueGoesOn(tx: Db, run: typeof heartbeatRuns.$inferSelect): Pro
   return ["scheduled", "running", "awaiting_evidence"].includes(rescue.state) || lastSaveFallbackDue(hold.evidence, rescue);
 }
 
-/** How long ago a start of this task was first refused because of one of these turns. */
-async function waitedMs(db: Db, run: { companyId: string }, issueId: string, turns: Turn[], codes: readonly string[] = PREVIOUS_TURN_WAIT_CODES): Promise<number> {
-  const [first] = await db.select({ ms: sql<string | null>`extract(epoch from (now() - min(${heartbeatRuns.finishedAt}))) * 1000` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), inArray(heartbeatRuns.errorCode, [...codes]),
-    sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
-    // The newest of them has to be over, so an older refusal, because of an older turn, doesn't count.
-    sql`${heartbeatRuns.createdAt} > (select max(source.created_at) from heartbeat_runs source where source.company_id = ${run.companyId} and source.id in (${sql.join(turns.map(turn => sql`${turn.id}::uuid`), sql`, `)}))`));
-  return first?.ms == null ? 0 : Number(first.ms);
-}
-
 async function folderAuthority(db: Db, companyId: string, issueId: string): Promise<RemoteWorkspaceAuthority | null> {
   const [bound] = await db.select({ metadata: executionWorkspaces.metadata }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
@@ -140,12 +159,15 @@ async function folderAuthority(db: Db, companyId: string, issueId: string): Prom
 }
 
 /** This task's written-off turns that really began, never handed in a result, and are not known to have ended: the one that still holds the
- * folder, and any later than the task's last good turn: the same agent's, or one that had to pass here itself. A sandbox that can't be asked to stop any more, because another one took its place,
- * is nothing to wait for. Whoever has a result is only being saved; the folder's own hold waits for that. */
+ * folder, and any later than the task's last good turn, which had to pass here itself. A run that succeeded without a turn says nothing about them, for
+ * example /new in a chat. A sandbox that can't be asked to stop any more, because another one took its place, is nothing to wait for. Whoever has a result is only being saved; the folder's own hold waits for that. */
 async function unfinishedTurns(db: Db, input: { companyId: string; issueId: string; exceptRunId: string; holderId: string | null }): Promise<Turn[]> {
   const ofTask = and(eq(heartbeatRuns.companyId, input.companyId), sql`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`);
   const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}'`,
+    began: sql<string | null>`(select extract(epoch from turn.created_at) * 1000 from heartbeat_run_events turn where turn.company_id = ${input.companyId}
+      and turn.run_id = heartbeat_runs.id and turn.event_type = 'turn.started' order by turn.seq desc limit 1)`,
+    noEnd: sql<boolean>`coalesce(${lastTurnEvent(input.companyId, sql`${heartbeatRuns.id}`)}, 'turn.started') = 'turn.started'`,
     // HQ gave it up itself. Whatever that failure is called: only its Runner can say that the turn has ended, or the end of that Runner's own
     // process. A turn that a person stopped has its own way to end (person-stop-result.ts).
     endUnheard: sql<boolean>`${heartbeatRuns.status} = 'failed' and ${heartbeatRuns.resultJson}->'personStop' is null
@@ -158,7 +180,8 @@ async function unfinishedTurns(db: Db, input: { companyId: string; issueId: stri
       sql`(${turnWasDispatchedSql})`,
       sql`not exists (select 1 from ${nativeRunFinalizations} done where done.company_id = ${input.companyId} and done.run_id = ${heartbeatRuns.id} and done.result_id is not null)`,
       sql`(${heartbeatRuns.id}::text is not distinct from ${input.holderId}::text or not exists (select 1 from ${heartbeatRuns} good where good.company_id = ${input.companyId}
-        and (good.agent_id = ${heartbeatRuns.agentId} or good.runtime_mode = 'native') and good.status = 'succeeded' and good.created_at > ${heartbeatRuns.createdAt}
+        and good.runtime_mode = 'native' and good.status = 'succeeded' and good.created_at > ${heartbeatRuns.createdAt}
+        and exists (select 1 from heartbeat_run_events answered where answered.company_id = good.company_id and answered.run_id = good.id and answered.event_type = 'turn.started')
         and coalesce(good.native_issue_id::text, good.issue_id::text, good.context_snapshot->>'issueId') = ${input.issueId}))`))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(20);
   if (!rows.length) return [];
@@ -172,8 +195,10 @@ async function unfinishedTurns(db: Db, input: { companyId: string; issueId: stri
     if (!own.some(lease => STOPPABLE_STATUSES.includes(lease.status)) || !await hasNativeExecutionStartEvidence(db, row)) continue;
     const saved = row.folder !== "prepared", known = await nativeTurnState(db, input.companyId, row.id);
     // Given up, and "ended" only because its sandbox was stopped or because nobody hears from it any more: it can still be at work in there.
-    const state = known === "ended" && (row.endUnheard || await nativeManualAdmissionHoldsExecution(db, { companyId: input.companyId, runId: row.id })) ? "gave_up" : known;
-    if (state !== "ended" || row.id === input.holderId && !saved) turns.push({ id: row.id, agentId: row.agentId, leases: own, taken, saved, gaveUp: state === "gave_up" });
+    const openInDoubt = [...own, ...leases.filter(lease => lease.heartbeatRunId === row.id)].some(lease => readSandboxOpenInDoubt(lease.metadata) !== null);
+    const state = known === "ended" && (row.endUnheard || openInDoubt && row.noEnd || await nativeManualAdmissionHoldsExecution(db, { companyId: input.companyId, runId: row.id })) ? "gave_up" : known;
+    if (state !== "ended" || row.id === input.holderId && !saved) turns.push({ id: row.id, agentId: row.agentId, leases: own, taken, saved, gaveUp: state === "gave_up",
+      began: Number(row.began ?? Number.NaN), openInDoubt });
   }
   return turns;
 }
@@ -196,20 +221,30 @@ async function takenLeases(db: Db, companyId: string, last: Map<string, Lease>, 
   return new Set(later.filter(lease => atWork.some(run => run.id === lease.heartbeatRunId)).map(lease => lease.id));
 }
 
-async function sandboxesStopped(db: Db, companyId: string, turn: Turn, inspect: Parameters<typeof settlePreviousTurn>[1]["inspect"]): Promise<boolean> {
-  if (turn.leases.every(lease => lease.heartbeatRunId === turn.id) && await remoteExecutionHasStopped(db, companyId, turn.id, { acceptStopped: true })) return true;
+/** `stopped`: nothing of that turn is at work any more, and its sandbox is not for the next one: a wake can bring the old programs back.
+ * `restarted`: every one of its sandboxes started again after the turn had begun, so none of its programs is left to come back. That holds for
+ * one that was stopped after that, too, where the provider names the restart. Each is asked once. No answer means that nobody knows. */
+async function sandboxesNow(db: Db, companyId: string, turn: Turn, { inspect, upSince }: Pick<Parameters<typeof settlePreviousTurn>[1], "inspect" | "upSince">): Promise<"stopped" | "restarted" | "open"> {
+  const allStopped = !turn.openInDoubt && turn.leases.every(lease => lease.heartbeatRunId === turn.id) && await remoteExecutionHasStopped(db, companyId, turn.id, { acceptStopped: true });
+  let restarted = true, stopped = true;
   for (const lease of turn.leases) {
-    // Nothing is at work in a sandbox that the provider sees destroyed. No answer means that nobody knows.
-    if (!hasRemoteTerminationReceipt(lease) && !await sandboxSeenDestroyed(lease, () => inspect(lease))) return false;
+    const proven = allStopped || !turn.openInDoubt && hasRemoteTerminationReceipt(lease);
+    const look = await Promise.resolve().then(() => inspect(lease)).catch(() => undefined);
+    const seen = look && lease.providerLeaseId !== null && look.providerLeaseId === lease.providerLeaseId ? look : null;
+    if (!proven && seen?.state !== "destroyed") stopped = false;
+    restarted &&= seen !== null && seen.state !== "destroyed" && !turn.taken.has(lease.id)
+      && (restartNamedAfter(seen, turn.began) || !proven && seen.state === "active" && await upSince(lease) > turn.began);
   }
-  return true;
+  return restarted ? "restarted" : stopped ? "stopped" : "open";
 }
 
 /** The sandbox keeps its disk. The order goes out at once, and the clean-up repeats it until the provider confirms it. One that stands
  * is not given twice, only sent again. True once every sandbox of that turn is stopped. One that a later start has taken gets no order. */
 async function stopNow(db: Db, turn: Turn, retryRunId: string, sendStop: (lease: Lease) => Promise<boolean>): Promise<boolean> {
   let stopped = true;
-  for (const lease of turn.leases) if (STOPPABLE_STATUSES.includes(lease.status) && !hasRemoteTerminationReceipt(lease)) {
+  for (const lease of turn.leases) if (STOPPABLE_STATUSES.includes(lease.status) && (turn.openInDoubt || !hasRemoteTerminationReceipt(lease))) {
+    // The server's own work asks for that stop already, and takes the note away with the answer (sandbox-open-in-doubt-stop.fork.ts).
+    if (turn.openInDoubt) { stopped = false; continue; }
     if (turn.taken.has(lease.id)) { stopped = false; continue; }
     // Nobody may have taken it since it was read either.
     const ordered = await prepareUnconfirmedSourceSandboxStop(db, lease, { [STOPPED_BY_RETRY_KEY]: { runId: retryRunId } }, sql`not exists (

@@ -143,7 +143,6 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   previousSessionUnconfirmed?: boolean;
   environmentProviderWaitName?: string | null;
   savedConversationWait?: string | null;
-  previousTurnAtWork?: boolean; // Fork
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -671,7 +670,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Fork: a Retry that waits for an earlier turn in its sandbox. Nobody has to press anything.
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === PREVIOUS_TURN_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false,
-      retryWait: { reason: PREVIOUS_TURN_WAIT_RETRY_REASON, message: run.previousTurnAtWork ? PREVIOUS_TURN_WORDS.waitingForStop : PREVIOUS_TURN_WORDS.waiting } };
+      retryWait: { reason: PREVIOUS_TURN_WAIT_RETRY_REASON, message: PREVIOUS_TURN_WORDS.waitingForStop } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons().has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON && !system

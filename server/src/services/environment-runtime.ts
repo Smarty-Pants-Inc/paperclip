@@ -1,4 +1,4 @@
-import { ORDERED_STOP_MS, PREVIOUS_TURN_LEFT_AFTER_WAITS, PREVIOUS_TURN_STOP_AFTER_WAITS } from "./previous-turn-wait.fork.js";
+import { ORDERED_STOP_MS, PREVIOUS_TURN_UNPROVEN_AFTER_MS, PREVIOUS_TURN_STOP_AFTER_WAITS } from "./previous-turn-wait.fork.js";
 import { keepSandboxForHomeLeftOut, letHomeLeftOutGo } from "./home-left-out.fork.js";
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -2675,15 +2675,15 @@ function createSandboxEnvironmentDriver(
                 // destroy would have ended it, a kept sandbox does not.
                 const unretiredRunId = readReplaceBeforeReuseMarker((current ?? lease).metadata)?.predecessorRunId;
                 const [stored] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
-                // Once a Retry has ordered the stop there, no later one waits for that turn again.
+                // That a Retry has ordered the stop there is no proof. Its confirmation is.
                 // Fork: nor is anything at work in a sandbox that is proven stopped.
-                const turn = unretiredRunId && !stoppedByRetry(current ?? lease) && !(stored && hasRemoteTerminationReceipt(stored)) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
+                const turn = unretiredRunId && !(stored && hasRemoteTerminationReceipt(stored)) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
                 if (turn !== "ended") {
                   // Fork: nothing is at work in a sandbox that the provider sees destroyed. It is an ordinary lost one, as for any other start.
                   if (await destroyedAtProvider(lease)) return;
                   const waits = input.retry!.previousTurnWaits ?? 0;
                   const ordered = (turn === "gave_up" || waits >= PREVIOUS_TURN_STOP_AFTER_WAITS) && await orderStop(lease, ["released", "retained"]);
-                  if (ordered || waits < PREVIOUS_TURN_LEFT_AFTER_WAITS) {
+                  if ((input.retry!.previousTurnWaitMs ?? 0) < PREVIOUS_TURN_UNPROVEN_AFTER_MS) {
                     if (!turnNotEnded || !ordered) turnNotEnded = new OutdatedSandboxTurnNotEndedError(lease.providerLeaseId!, ordered);
                     return void untouchedLeases.push(lease);
                   }
@@ -2891,7 +2891,8 @@ function createSandboxEnvironmentDriver(
               executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause,
               providerCannotStart: idleStartWaitSpent, providerConfirmedAbsent: confirmedAbsent, oldConversation,
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
-              failedRetryResume: input.retry ? { canStop: input.adapterType === "paperclip_runner" && canStop(reusableLease) } : undefined,
+              failedRetryResume: input.retry ? { canStop: input.adapterType === "paperclip_runner" && canStop(reusableLease),
+                waitIsOver: (input.retry.previousTurnWaitMs ?? 0) >= PREVIOUS_TURN_UNPROVEN_AFTER_MS } : undefined,
             });
             if (plan !== "stop") return plan;
             const deadline = warmSaveDeadline(reusableLease);

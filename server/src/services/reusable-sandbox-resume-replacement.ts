@@ -63,6 +63,8 @@ export interface RetrySandboxPolicy {
   tied: boolean;
   /** How often this Retry already waited for the earlier turn in its sandbox (`previous-turn-wait.fork.ts`). */
   previousTurnWaits?: number;
+  /** How long ago the first of these waits began. Two starts at once are only ruled out by a proof, or by about an hour. */
+  previousTurnWaitMs?: number;
   /** The task's saved conversation and the run that wrote it last. The new lease names both when the conversation was
    * left behind, so that a next Retry, which can be tied to it again after a failed start, does not look for it there. */
   saved: { sessionId: string; writerRunId: string } | null;
@@ -252,7 +254,7 @@ export async function reusableSandboxReplacementPlan(input: {
   /** Set for a Retry that may give up the conversation: `oldConversationForRetry`, read once for the whole acquisition. */
   oldConversation?: () => Promise<OldConversation>;
   /** Only after a failed resume. A timeout alone is not proof that the older writer's turn ended. */
-  failedRetryResume?: { canStop: boolean };
+  failedRetryResume?: { canStop: boolean; /** Nobody has confirmed the stop for about an hour. */ waitIsOver: boolean };
 }): Promise<ReusableSandboxReplacementPlan | "stop" | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
@@ -303,7 +305,7 @@ export async function reusableSandboxReplacementPlan(input: {
   // This is after the access, idle owner, committed workspace and storage checks. Never order a stop
   // just because the sandbox fits poorly: give the matching box its actual resume attempt first.
   if (input.failedRetryResume?.canStop && input.unretiredOwnerRunId && backup !== "current") {
-    if (stoppedByRetry(lease)) return "keep";
+    if (input.failedRetryResume.waitIsOver || hasRemoteTerminationReceipt(lease)) return "keep";
     const turn = await nativeTurnState(db, lease.companyId, input.unretiredOwnerRunId);
     if (turn !== "ended") return "stop"; // When it is sent is the caller's: a turn with an open end gets its 90 seconds first.
   }
