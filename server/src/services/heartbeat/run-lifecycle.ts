@@ -6,6 +6,7 @@ import { WORKSPACE_SAVE_EVENT_TYPE } from "../native-runtime/workspace-save-even
 import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../workspace-recovery-codes.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
+import { restoreClosedStopPromotion } from "../saved-receipt-authority.js";
 import { noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -1208,6 +1209,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
       const updated = await write(tx);
+      if (updated?.errorCode === "continuation_task_ownership_changed" && await restoreClosedStopPromotion(tx, updated, new Date())) {
+        updated.resultJson = { ...updated.resultJson, savedReceiptReturned: true };
+        await tx.update(heartbeatRuns).set({ resultJson: updated.resultJson })
+          .where(and(eq(heartbeatRuns.companyId, updated.companyId), eq(heartbeatRuns.id, updated.id)));
+      }
       if (updated?.resultJson?.queuedSteeringAcknowledgements && isHeartbeatRunTerminalStatus(status)) {
         await noteSteeredWakeRelease(tx, { companyId: updated.companyId, runId: updated.id });
       }

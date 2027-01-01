@@ -16,6 +16,45 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
+/** Board cancellation happens while the task still looks open. Restore only
+ * inside the status write, never in that gap, and only this close's own run. */
+export async function restoreTerminalizedPromotion(tx: Db, companyId: string, issueId: string, runId: string, stopId: string) {
+  const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.errorCode, "issue_terminalized"),
+    sql`${heartbeatRuns.resultJson}->>'issueMutationStopId' = ${stopId}`)).for("no key update");
+  if (run && await restoreClosedStopPromotion(tx, run, new Date())) {
+    await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+  }
+}
+
+/** A board Stop promoted this waiting comment, but the person closed the
+ * task before dispatch. Put the same receipt back under its original owner.
+ * This is not permission to reopen: only the ordinary queue may consume it. */
+export async function restoreClosedStopPromotion(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
+  const issueId = run.contextSnapshot?.issueId;
+  // A board close cancels an opening *before* writing its status. Native
+  // selection can charge setup, but only the first-turn fence admits input.
+  const closing = run.errorCode === "issue_terminalized" && run.runtimeMode === "native"
+    && run.resultJson?.terminalizationStopConfirmed === true && typeof run.resultJson.issueMutationStopId === "string";
+  if (typeof issueId !== "string" || run.status !== "cancelled" || !run.wakeupRequestId
+      || run.resultJson?.firstTurnDispatchCommitted || (!closing && (parseObject(run.usageJson?.budgetDispatch).handedOffAt
+        || !["continuation_task_ownership_changed", "issue_terminal_status"].includes(run.errorCode ?? "")))) return null;
+  const [saved] = await tx.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null,
+    claimedAt: null, finishedAt: null, error: null, updatedAt: now,
+  }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    inArray(agentWakeupRequests.status, closing ? ["cancelled"] : ["queued", "claimed"]), eq(agentWakeupRequests.reason, "issue_execution_promoted"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`exists (select 1 from issues i join heartbeat_runs prior on prior.company_id = i.company_id and prior.native_issue_id = i.id
+      where i.company_id = ${run.companyId} and i.id = ${issueId} and i.status in ('done','cancelled')
+        and i.assignee_agent_id = ${run.agentId} and i.assignee_user_id is null and prior.agent_id = i.assignee_agent_id
+        and prior.id::text = ${agentWakeupRequests.payload}->>'promotedAfterPersonStopRunId'
+        and prior.result_json->'personStop' is not null)`)).returning({ id: agentWakeupRequests.id });
+  return saved?.id ?? null;
+}
+
 type Wake = typeof agentWakeupRequests.$inferSelect;
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">;
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" |
@@ -320,6 +359,8 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
 /** Only the run still bound to this receipt can hand it back. Never restore
  * input from a previous provider attempt on a re-dispatched run. */
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
+  const promoted = await restoreClosedStopPromotion(tx, run, now);
+  if (promoted) return promoted;
   const decision = savedDecision(run);
   if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
   if (decision.kind === "recorded") {

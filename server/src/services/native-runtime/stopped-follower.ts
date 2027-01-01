@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest, nativeExecutionHasStopped } from "../acknowledged-native-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
@@ -123,7 +123,7 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
 export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">, input: {
-  companyId: string; runId: string; userId: string; commentId: string;
+  companyId: string; runId: string; userId: string; commentId: string; waitingWakeId?: string;
 }): Promise<boolean> {
   try {
     const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
@@ -133,7 +133,21 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     const result = object(run.resultJson), startup = result.startupCancellation;
     if (object(result.nativeCancellation).dispatched !== false || !startup || typeof startup !== "object" || Array.isArray(startup)
       || result.firstTurnDispatchCommitted === true) return false;
-    if (result.cancelledByActorType !== "user" || result.cancelledByUserId !== input.userId) return false;
+    if (result.cancelledByActorType !== "user") return false;
+    if (result.cancelledByUserId !== input.userId) {
+      // A board comment already queued for this opening should get ordinary
+      // session matching. A different writer arriving after Stop still starts fresh.
+      const at = object(result.personStop).requestedAt;
+      if (typeof at !== "string" || !input.waitingWakeId) return false;
+      const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, run.nativeIssueId),
+          eq(issueComments.id, input.commentId), sql`${issueComments.createdAt} < ${at}::timestamptz`))
+        .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.waitingWakeId),
+          eq(agentWakeupRequests.requestedByActorType, "user"),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${run.nativeIssueId}
+            and ${agentWakeupRequests.payload}->>'commentId' = ${input.commentId}`));
+      if (!waiting) return false;
+    }
     const [comment] = await db.select({ authorType: issueComments.authorType, authorUserId: issueComments.authorUserId })
       .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, run.nativeIssueId),
         eq(issueComments.id, input.commentId), isNull(issueComments.deletedAt))).limit(1);

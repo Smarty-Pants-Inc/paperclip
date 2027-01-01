@@ -8831,7 +8831,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       if (crossProcessWorkEnabled()) {
         // One transaction admits against the current run and claim, not the route's initial status.
-        const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
+        const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null }, rejectStopOnHeldSave);
         if (admitted.kind === "turn" || admitted.kind === "hold") await announceStop();
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
         if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
@@ -8839,7 +8839,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
-        if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
@@ -8910,9 +8909,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
     if (existing.status === "queued") await stopQueuedRun(db, existing, { pressedAt, userId: req.actor.userId ?? null });
     await cancelStoppedRun();
-    async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect) {
+    async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect, target: Pick<Db, "select"> = db) {
       if (run.status !== "running" || !run.nativeIssueId) return;
-      const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      const [hold] = await target.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
         .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"),
           eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
           eq(heartbeatRuns.nativeIssueId, issueRecoveryActions.sourceIssueId)))

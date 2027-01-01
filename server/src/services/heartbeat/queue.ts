@@ -3906,16 +3906,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const inSilence = WAITS_FOR_ITS_END.includes(waitReason) && !(action.outcome === "false_positive"
         && ["execution_settling", "remote_cleanup"].includes(waitReason));
       if (inSilence && (stoppedRunStillEnds(action) || Date.now() < hinted.requestedAt.getTime() + PUT_AWAY_MS)) continue;
-      // Fork: the result behind the hold can have closed the task meanwhile. Ordinary admission starts nothing on a finished
-      // task; the stranded-queue drain below knows when a person's message reopens it.
-      const [task] = await db.select({ status: issues.status }).from(issues)
-        .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
-      if (task?.status === "done") continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
       if (inSilence && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
       resolvedPersonQueues.add(key);
       if (!pick) continue;
       const { wake, predatesStop, followsStop, runnerRun, messageAt } = pick;
+      const [task] = await db.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
       if (action.outcome === "cancelled" && parseObject(wake.payload?.executionWait).reason === CRASH_START_WAIT
         && !await mayStartAfterStoppedStart(db, { companyId: hinted.companyId, issueId, runId: action.evidence.runId }, wake)) continue;
       try {
@@ -8755,7 +8752,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
-                { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
+                { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper,
+                  waitingWakeId: !issue.conversationAgentId && !durableRequest && !opts.queuedCommentInterruptId
+                    ? opts.queuedCommentRequestId : undefined })))
               Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot)); // Fork: nobody asked for it.
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;

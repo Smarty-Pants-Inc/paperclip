@@ -28,6 +28,7 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from "../services/tool-content-guards.js";
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
+import { restoreTerminalizedPromotion } from "../services/saved-receipt-authority.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
@@ -19064,8 +19065,10 @@ export function issueRoutes(
         ? patchActorSourceTrust ?? await sourceTrustForActorWrite(existing, actor)
         : undefined;
       const dispatchEffects: PostCommitEffect[] = [];
+      const closingRun = terminalizingIssue && !assigneeWillChange && req.actor.type === "board" ? interruptedRunId : null;
       const shouldUseTransactionalIssueUpdate =
         !!queued ||
+        Boolean(closingRun) ||
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
         commentWithAdapterOverrides ||
@@ -19104,6 +19107,9 @@ export function issueRoutes(
               const result = await cancelOnIssueCompletion(tx as unknown as Db, retiring, id);
               if (result.outcome !== "cancelled") throw completionConflict();
               dispatchEffects.push(...result.postCommitEffects);
+            }
+            if (closingRun && isClosedIssueStatus(updated.status)) {
+              await restoreTerminalizedPromotion(tx as unknown as Db, updated.companyId, updated.id, closingRun, issueMutationStopId);
             }
             if (endPiHeldTurn) await requestHeldNativeConfigurationEnd(tx as unknown as Db, {
               companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id,

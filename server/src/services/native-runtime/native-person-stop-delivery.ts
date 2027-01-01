@@ -187,7 +187,8 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
   return true;
 }
 
-export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt: string; userId: string | null; requestId: string | null }) {
+export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt: string; userId: string | null; requestId: string | null },
+  checkFinalization?: (run: Run, tx: Tx) => Promise<void>) {
   const issueId = existing.nativeIssueId ?? existing.issueId ?? object(existing.contextSnapshot).issueId;
   return db.transaction(async (tx): Promise<PersonStopAdmission> => {
     const [task] = typeof issueId === "string" ? await tx.select({ id: issues.id, executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId }).from(issues)
@@ -231,12 +232,19 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const [finishing] = await tx.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations)
       .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
     if (finishing?.resultId) {
+      await checkFinalization?.(run, tx);
       // Fork: as the route's mark does, say that the first press found the answer already accepted.
       const confirmed: Stop = { ...mark, ...(records.mark?.requestedAt === undefined ? { afterResult: true } : {}) };
       delete confirmed.pending;
       delete confirmed.deferred;
       await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: confirmed, attempts,
         presses: [...presses, { ...press, target: "finalization", attemptId: null }] });
+      // The accepted result stands. A later Stop still returns the sender's
+      // unread messages under the same task, wake and run locks.
+      if (input.userId && task?.assigneeAgentId === run.agentId && (!task.executionRunId || task.executionRunId === run.id)) {
+        await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId, agentId: run.agentId, issueId: task.id },
+          { userId: input.userId, pressedAt: input.pressedAt }, { cutoff: "press", lockedWakeIds });
+      }
       return { kind: "finalization", pressId: press.pressId };
     }
     if (!ended) {

@@ -34,6 +34,9 @@ import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/ru
 import { emptyStartupStop } from "../../../services/native-runtime/startup-stop-release.fork.js";
 import { notifyEnvironmentCleanup } from "../../../services/environment-cleanup-notifications.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
+import { micros } from "../../../services/person-stop-clock.js";
+import { effectivePersonStopPresses } from "../../../services/native-runtime/native-person-stop-delivery.js";
+import { lockQueuedStopWakes, returnQueuedStopInput } from "../../../services/person-stop-before-turn.js";
 import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
@@ -477,6 +480,84 @@ function nonPersonTaskWake(companyId: string, issueId: string) {
   );
 }
 
+// Releasing work requires stronger evidence than suppressing an alarm. Only
+// a settled board Stop with a complete set of named cutoffs can split a wake.
+// The user attribution of an ordinary cancellation is never a press.
+function confirmedBoardPresses(run: ReleaseRun) {
+  const marks = run.resultJson ?? {}, stop = parseObject(marks.personStop);
+  const presses = new Map<string, string>();
+  for (const [user, at] of Object.entries(parseObject(stop.byUser))) {
+    if (!user || typeof at !== "string" || !Number.isFinite(micros(at))) return null;
+    presses.set(user, at);
+  }
+  if (typeof stop.userId !== "string" || !presses.has(stop.userId) || typeof stop.lastUserId !== "string"
+      || presses.get(stop.lastUserId) !== stop.lastPressedAt || stop.pending != null) return null;
+  const cancellation = readRunCancellation(marks);
+  if (cancellation?.source !== "operator" || !cancellation.expected || cancellation.initiator.type !== "user"
+      || !cancellation.initiator.id || !presses.has(cancellation.initiator.id)
+      || !["Cancelled by a user", "Cancelled by a board operator"].includes(cancellation.reason)) return null;
+  // Same competing actions as the request and alarm readers. A mixed record
+  // is not permission to consume anybody's input.
+  if (["operatorInterrupted", "interruptionSource", "queuedCommentInterruptQueueId", "terminalizationStopConfirmed",
+    "reassignmentStopRequested", "reassignmentStopConfirmed", "issueMutationStopId", "cancelledByIssueStatus",
+    "cancelledInteractionId", "withdrawnInteractionId", "pauseTurnStop", "treeHoldTurnStop", "pauseStop"]
+    .some(key => marks[key] != null)) return null;
+  for (const { userId, pressedAt } of effectivePersonStopPresses(run)) {
+    const at = userId && presses.get(userId);
+    if (!at || typeof pressedAt !== "string" || !(micros(at) >= micros(pressedAt))) return null;
+  }
+  return presses;
+}
+
+/** Ordinary board input is still owed to its author when somebody else
+ * stopped this run. Restrict the normal release drain to those receipts:
+ * never turn release into a Retry, answer a card or restart the opening. */
+async function otherAuthorsAtStop(tx: Parameters<typeof lockQueuedStopWakes>[0], run: ReleaseRun, issue: IssueRow) {
+  const scope = { companyId: run.companyId, issueId: issue.id, agentId: run.agentId };
+  const ids = await lockQueuedStopWakes(tx, scope);
+  if (!ids.length) return [];
+  // A full cancellation, unlike a turn-only interrupt, may have no prior
+  // hand-back. Split out the presser's part before inspecting a shared wake.
+  const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+      eq(heartbeatRuns.status, "cancelled"))).for("no key update");
+  const presses = current && confirmedBoardPresses({ ...run, ...current });
+  if (!presses) return [];
+  for (const [userId, pressedAt] of presses) {
+    await returnQueuedStopInput(tx, { ...scope, id: run.id }, { userId, pressedAt }, { lockedWakeIds: ids });
+  }
+  const wakes = await tx.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.requestedByActorType, "user"), inArray(agentWakeupRequests.id, ids)));
+  const opening = new Set([...extractWakeCommentIds(parseObject(run.contextSnapshot)),
+    ...queuedCommentIdsFromRunContext(run.contextSnapshot)]);
+  const eligible: string[] = [];
+  for (const wake of wakes) {
+    const candidate = toDeferredWakeCandidate(wake);
+    if (candidate.wakeReason !== "issue_commented" || wake.payload?.queuedCommentInterrupt || wake.payload?.interactionId
+        || wake.payload?.preDispatchInputOnly || wake.payload?.taskRetry || wake.idempotencyKey?.startsWith("chat-inbound:")) continue;
+    const words = candidate.queuedCommentIds;
+    if (!words.length || words.some(id => !isUuidLike(id) || opening.has(id))) continue;
+    const authors = await tx.select({ id: issueComments.id, user: issueComments.authorUserId,
+      sent: sql<string>`(extract(epoch from ${issueComments.createdAt}) * 1000000)::bigint::text` }).from(issueComments).where(and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, words),
+      eq(issueComments.authorType, "user"), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+      sql`coalesce(${issueComments.metadata}->>'sourceChannel', '') = ''`));
+    if (authors.length !== words.length || authors.some(a => {
+      if (!a.user) return true;
+      const own = presses.get(a.user);
+      return own != null && !(Number(a.sent) > micros(own));
+    })) continue;
+    const writer = authors.find(a => a.id === words.at(-1))!.user!;
+    if (wake.requestedByActorId !== writer)
+      await tx.update(agentWakeupRequests).set({ requestedByActorId: writer })
+        .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId)));
+    eligible.push(wake.id);
+  }
+  return eligible;
+}
+
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
   const decisions = new Map<string, SavedDecision>();
@@ -509,6 +590,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), wakeOfNoUnknownAnswer,
+              // A closure beat this promotion. It stays in line for an
+              // explicit reopening, not a reason to reopen or discard it.
+              task?.status === "done" || task?.status === "cancelled"
+                ? sql`${agentWakeupRequests.payload}->>'promotedAfterPersonStopRunId' is null` : undefined,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -2574,9 +2659,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
           legacyExecutionNeedsReconciliation: evidence.kind === "complete" && !agentRunSupersededByFreshContinuation(run) &&
             await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, evidence.run),
-          // An operator stop never promotes old queued work by itself. The
-          // next explicit wake adopts those messages atomically when it
-          // queues a run.
+          // Operator Stop closes the broad drain. A narrow allowlist of other
+          // authors’ pending comments is computed below under the task lock.
           executionCancellationAcknowledged:
             isAcknowledgedNativeReassignmentStop(run) ||
             (run.status === "cancelled" &&
@@ -2593,7 +2677,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           issueRow?.assigneeAgentId && !issueRow.assigneeUserId && issueRow.assigneeAgentId !== run.agentId
           ? issueRow.assigneeAgentId : undefined;
 
-        if (preDrain.kind === "released" && !handoffAssigneeAgentId) {
+        const otherAuthorStop = preDrain.kind === "released" && !handoffAssigneeAgentId && !settledHoldRelease
+          && decidePreDrain({ ...preDrainFacts, executionCancellationAcknowledged: false }).kind === "proceed"
+          && run.runtimeMode === "native" && run.status === "cancelled" && confirmedBoardPresses(run)
+          && issueRow && !issueRow.hiddenAt && !issueRow.conversationAgentId && issueRow.originKind !== "chat_channel"
+          && ["todo", "in_progress", "in_review"].includes(issueRow.status) && issueRow.assigneeAgentId === run.agentId
+          && !issueRow.assigneeUserId;
+        if (preDrain.kind === "released" && !handoffAssigneeAgentId && !otherAuthorStop) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -2714,10 +2804,12 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
+        const otherWakes = otherAuthorStop ? await otherAuthorsAtStop(rawTx, run, issueRow) : undefined;
+        if (otherWakes && !otherWakes.length) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
           recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps),
-          transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds, issueRow) });
+          transaction: buildTransaction(tx, deps, db, run, otherWakes ?? settledHoldWakeIds, issueRow) });
         if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
           await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop);
         }

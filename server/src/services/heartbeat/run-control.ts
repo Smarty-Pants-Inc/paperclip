@@ -1,6 +1,5 @@
 import { issueTreeControlService } from "../issue-tree-control.js";
-import { authorStopPress, stopPress } from "../person-stop-clock.js";
-import { keepCancellationPressSql } from "../person-stop-result.js";
+import { advancePress, stopPress } from "../person-stop-clock.js";
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
@@ -1561,14 +1560,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else if ((legacyContinuation || stoppedNativeContinuation) && !returned && !ownStop) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
-        const own = stoppedNativeContinuation ? authorStopPress(run.resultJson, requestedByActorId) : undefined;
-        const boundary = own === null ? null : own ?? stopPress(run.resultJson, false) ?? await lastPersonStopPressAt(db, run) ?? userStopBoundaryAt(run)?.toISOString();
+        const boundary = stopPress(run.resultJson, false) ?? await lastPersonStopPressAt(db, run) ?? userStopBoundaryAt(run)?.toISOString();
         const [comment] = await db.select().from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"),
           eq(issueComments.authorUserId, requestedByActorId), isNull(issueComments.deletedAt),
           isNull(issueComments.createdByRunId),
-          own === null ? undefined : sql`${issueComments.createdAt} > ${boundary ?? null}::timestamptz`,
+          sql`${issueComments.createdAt} > ${boundary ?? null}::timestamptz`,
         ));
         if (!comment?.body.trim()) continue;
       } else if (!stoppedNativeContinuation && !ownStop && !(commentId && requestedByActorId && wake.requestedByActorType === "user"
@@ -2388,6 +2386,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,
             options.cancellationRequestedByUserId ?? null);
           cancellationClaimed = true;
+          // A delivery of an already claimed request isn't another press.
+          if (parseObject(current.resultJson?.startupCancellation).cancellationRequestId === options.cancellationRequestId) {
+            options = { ...options, personStopPressedAt: undefined };
+          }
         }
         // Revoke the source's write authority under task -> run lock order
         // before waiting for process/native Stop.
@@ -2419,10 +2421,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ...parseObject(currentRun.resultJson?.startupCancellation) },
         } : {};
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
+        // The board route supplies this person's own time. Routed cancellations
+        // carry the entire attempt's last time; their owner records each
+        // press separately. Never attribute the group's cutoff to one user.
+        const at = options.personStopPressedAt, userId = attribution.cancelledByUserId;
+        const press = reason === "Cancelled by a user" && at && typeof userId === "string" && userId && currentRun.runtimeMode === "native"
+          && currentRun.status === "running" && !options.expectedStatus && !committedBudgetCancellation
+          ? sql`jsonb_build_object('personStop', ${JSON.stringify({ userId, requestedAt: at })}::jsonb
+            || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb) || ${advancePress(at, userId)})`
+          : sql`'{}'::jsonb`;
         const [fenced] = await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             ...attribution, executionCancellation: { state: "requested", requestedAt, request: stopRequest }, ...guardedCancellation,
-          })}::jsonb`,
+          })}::jsonb || ${press}`,
         }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run!.companyId),
           inArray(heartbeatRuns.status, cancellableStatuses))).returning();
         if (options.expectedStatus && !fenced) return false;
@@ -2690,12 +2701,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 // Stop may have read the row before adapter settlement saved
                 // a required-copyback receipt. Merge into current database JSON
                 // and leave those server-owned fields to the restore recorder.
-                resultJson: keepCancellationPressSql(preserveWorkspaceRestoreRecoveryMetadataSql({
+                resultJson: preserveWorkspaceRestoreRecoveryMetadataSql({
                   ...resultJson,
                   ...(!running ? { executionCancellation: {
                     state: "requested", requestedAt: new Date().toISOString(),
                   } } : {}),
-                }, true)),
+                }, true),
                 updatedAt: new Date(),
               })
               .where(
@@ -2915,7 +2926,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // apart takes it through onSettlementError.
       if (cancellationOutcome.updated && cancelled) await (async () => {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
-        await setWakeupStatus(run.wakeupRequestId, "cancelled", {
+        if (!cancelled.resultJson?.savedReceiptReturned) await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,
         }, run.id);

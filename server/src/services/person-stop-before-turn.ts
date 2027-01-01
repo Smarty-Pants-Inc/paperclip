@@ -163,7 +163,8 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
     await tx.update(agentWakeupRequests).set(left.length || waiting.answer ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
-    (${heartbeatRuns.resultJson}->'personStop') || ${advancePress(pressedAt, userId)} || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
+    coalesce(${heartbeatRuns.resultJson}->'personStop', ${JSON.stringify({ userId, requestedAt: pressedAt })}::jsonb)
+      || ${advancePress(pressedAt, userId)} || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
   return mine.length;
 }
 
