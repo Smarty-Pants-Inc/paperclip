@@ -37,12 +37,22 @@ async function until<T>(description: string, check: () => Promise<T | null | und
   }
 }
 
+/** Takes turns until one fits. Unlike until(), it passes an error on: a turn that fails ends the case. */
+async function turnUntil<T>(description: string, turn: () => Promise<T>, fits: (offered: T) => boolean, timeoutMs: number): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const offered = await turn();
+    if (fits(offered)) return offered;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${description}; the last turn was offered ${JSON.stringify(offered)}`);
+  }
+}
+
 type App = { name: string; appId: string; publicKey: string; repositories: string[]; state: "ok" | "suspended" | "silent" | "down"; owner?: string; requests: number };
 const text = (name: string) => `Checklist for ${name}.`;
 
 /** GitHub: the installations and tokens of api.github.com, and the hosted tool server. It logs whose token read what. */
 function gitHub() {
-  const apps = new Map<string, App>(), tokens = new Map<string, App>(), reads: string[] = [];
+  const apps = new Map<string, App>(), tokens = new Map<string, App>(), writers = new Set<string>(), reads: string[] = [];
   const string = { type: "string" };
   const tools = [
     { name: "get_file_contents", description: "Get a file from a GitHub repository", annotations: { readOnlyHint: true },
@@ -67,6 +77,7 @@ function gitHub() {
         if (!app) return json(res, 401, {});
         if (call.id === undefined) { res.writeHead(202); return res.end(); }
         const { owner, repo } = call.params?.arguments ?? {}, repository = owner && repo ? `${owner}/${repo}` : call.params?.name;
+        if (call.params?.name === "create_branch" && !writers.has(bearer)) return json(res, 200, { jsonrpc: "2.0", id: call.id, error: { code: -32603, message: "Resource not accessible by integration" } });
         if (call.method === "tools/call") reads.push(`${repository} with the token of ${app.name}`);
         return json(res, 200, { jsonrpc: "2.0", id: call.id, result: call.method === "initialize"
           ? { protocolVersion: call.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stand-in", version: "1" } }
@@ -78,8 +89,10 @@ function gitHub() {
       if (app && mint && app.state !== "ok") return json(res, 403, { message: "This installation has been suspended" });
       if (app && mint) {
         const token = `made-up-${randomBytes(12).toString("hex")}`;
+        const { permissions } = JSON.parse(body) as { permissions: Record<string, string> };
         tokens.set(token, app);
-        return json(res, 201, { token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { contents: "read", issues: "read", pull_requests: "read", metadata: "read" }, repository_selection: "selected" });
+        if (permissions.contents === "write") writers.add(token);
+        return json(res, 201, { token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { ...permissions, metadata: "read" }, repository_selection: "selected" });
       }
       if (app) {
         app.requests++;
@@ -261,7 +274,7 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
         github.apps.set(id, installation);
         const connected = await api<{ connectionId: string; catalog: { id: string; toolName: string }[] }>("POST", `/companies/${companyId}/tools/apps/connect`, {
           galleryKey: "github", connectionMethodKey: "app-installation", name, ...(own ? { grantKind: "agent", subjectAgentId: agentId } : { grantKind: "organization" }),
-          configValues: { version: "1", appId: installation.appId, installationId: id, repositories: repositories.join(", "), permissionProfile: "read" }, credentialValues: { "credentials.privateKey": privateKey } });
+          configValues: { version: "1", appId: installation.appId, installationId: id, repositories: repositories.join(", "), permissionProfile: only === "create_branch" ? "author" : "read" }, credentialValues: { "credentials.privateKey": privateKey } });
         await api("POST", `/companies/${companyId}/tools/apps/${connected.connectionId}/finish`, {
           enabledCatalogEntryIds: connected.catalog.filter(entry => only ? entry.toolName === only : entry.toolName !== "create_branch").map(entry => entry.id), askFirstCatalogEntryIds: [],
           agentInstructions: { enabled: guidance, text: text(name) }, access: own ? { agentIds: [agentId] } : "all_agents" });
@@ -366,8 +379,8 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     first.state = second.state = "down";
     expect((await turn()).tools).toEqual([]);
     first.state = second.state = "ok";
-    const offered = await until("the Apps to be offered", async () => { const { tools } = await turn(); return tools.length > 0 && tools; }, 60_000);
-    expect(offered).toEqual(["Newer: get_file_contents", "Older: get_file_contents"]);
+    const offered = await turnUntil("the Apps to be offered", () => turn(), ({ tools }) => tools.length > 0, 60_000);
+    expect(offered.tools).toEqual(["Newer: get_file_contents", "Older: get_file_contents"]);
   }, 300_000);
 
   it("omits an own App whose installation owner differs from its saved repositories", async () => {
@@ -390,7 +403,7 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     for (const _ of ["first", "second"]) expect(await turn()).toMatchObject({ texts: ["Older"], leftOut: ["Newer"], tools: tools("Older") });
     newer.installation.state = "ok";
     // The next check is due 30 seconds after the first one, or a minute after the second.
-    await until("the restored App's guidance", async () => (await turn()).texts.includes("Newer"));
+    await turnUntil("the restored App's guidance", () => turn(), ({ texts }) => texts.includes("Newer"), 180_000);
     expect(await turn({ app: "Newer", repo: "newer" })).toMatchObject({ texts: ["Newer", "Older"], leftOut: [],
       tools: ["Newer: get_file_contents", ...tools("Older")], reads: ["acme/newer with the token of Newer"] });
   }, 300_000);
