@@ -35,6 +35,14 @@ function deadlineReads(queryClient: QueryClient, deadlineKey: string): DeadlineR
   return reads;
 }
 
+/** Read again what this page shows. `cancelRefetch` replaces a read under way only if an earlier one was answered. A
+ * page's first read has no such answer, so a lost one is called off first, or every later try would only join it. */
+async function readAgain(queryClient: QueryClient, companyId: string, replaceLost: boolean) {
+  const queryKey = queryKeys.attention(companyId);
+  if (replaceLost) await queryClient.cancelQueries({ queryKey, predicate: (query) => query.state.data === undefined });
+  await queryClient.invalidateQueries({ queryKey }, { cancelRefetch: replaceLost });
+}
+
 export interface CoordinatorAttentionCountOptions {
   /** Optional off-surface polling interval (foreground tabs only); on Decisions and
    * coordinator Needs Attention, the active surface owns refreshes via live updates. */
@@ -100,8 +108,7 @@ export function useCoordinatorAttentionCount(
       if (serverNow() >= due && performance.now() >= reads.notBefore) {
         reads.notBefore = performance.now() + (PAUSES_MS[reads.started] ?? LATER_PAUSE_MS);
         reads.started += 1;
-        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) },
-          { cancelRefetch: reads.started % READS_PER_LOST_READ === 0 });
+        void readAgain(queryClient, companyId, reads.started % READS_PER_LOST_READ === 0);
       }
       const wait = Math.max(due - serverNow(), reads.notBefore - performance.now(), 0);
       timer = window.setTimeout(readWhenDue, Math.min(wait, MAX_TIMER_MS));

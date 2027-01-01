@@ -73,7 +73,7 @@ interface Flow {
   hears: (at?: number) => Promise<(from?: number) => Promise<void>>;
 }
 
-interface FlowOptions { clockAheadMs?: number; dueInMs?: number; path?: "decisions" | "issues" | "issues?view=needs_attention" }
+interface FlowOptions { clockAheadMs?: number; dueInMs?: number; path?: "decisions" | "issues" | "issues?view=needs_attention"; endsInInbox?: boolean }
 
 async function openPage(page: Page, url: string, clockAheadMs: number) {
   await page.addInitScript((aheadMs) => {
@@ -131,12 +131,12 @@ async function runFlow(page: Page, width: number, companyId: string, due: number
 
 let companiesTaken = 0;
 /** An agent's task is refused while its person has a page open: on a computer and on a phone at once, each in its own company. */
-function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisions" }: FlowOptions, run: (flow: Flow) => Promise<void>) {
+function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisions", endsInInbox = path === "decisions" }: FlowOptions, run: (flow: Flow) => Promise<void>) {
   const firstCompany = companiesTaken;
   companiesTaken += 2;
   test(name, async ({ browser }) => {
     const windows = await Promise.all([1280, 393].map(async (width, index) => ({ width, companyId: COMPANIES[firstCompany + index]!,
-      prefix: `RF${String.fromCharCode(65 + firstCompany + index)}`, page: await browser.newPage({ viewport: { width, height: 844 } }) })));
+      prefix: `R${"FG"[Math.floor((firstCompany + index) / 26)]}${String.fromCharCode(65 + (firstCompany + index) % 26)}`, page: await browser.newPage({ viewport: { width, height: 844 } }) })));
     await withDb(async (db) => { for (const { companyId, prefix } of windows) await seedCompany(db, companyId, prefix); });
     await Promise.all(windows.map(async ({ page, prefix }) => {
       await openPage(page, `/${prefix}/${path}`, clockAheadMs);
@@ -145,7 +145,7 @@ function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisio
     }));
     const due = Date.now() + dueInMs;
     await withDb(async (db) => { for (const { companyId, prefix } of windows) await seedRefusal(db, companyId, prefix, due); });
-    const results = await Promise.allSettled(windows.map(({ width, page, companyId }) => runFlow(page, width, companyId, due, path === "decisions", run)
+    const results = await Promise.allSettled(windows.map(({ width, page, companyId }) => runFlow(page, width, companyId, due, endsInInbox, run)
       .catch((error: Error) => { throw new Error(`${width}px: ${error.message}`, { cause: error }); })));
     await Promise.all(windows.map(({ page }) => page.close()));
     const failed = results.flatMap((result) => result.status === "rejected" ? [(result.reason as Error).message] : []);
@@ -251,6 +251,20 @@ for (const [who, path] of [["they receive it", "decisions"], ["the tasks that ne
     expect(lost).toBe(true);
   });
 }
+
+flow("the Inbox receives it when it was opened just before the hour and its very first read gets no answer at all", { path: "issues", endsInInbox: true }, async ({ page, companyId, due, hears }) => {
+  // The page knows the hour from another one's number. The Inbox itself has never had an answer.
+  let lost = 0;
+  await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, async (route) => {
+    if (lost === 0) { lost += 1; return; }
+    await route.continue();
+  });
+  const arrives = await hears();
+  await until(due - 2_000);
+  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
+  await expect.poll(() => lost).toBe(1);
+  await arrives(due + 17_000);
+});
 
 flow("a card that the person put off comes back at its time", { dueInMs: -MINUTE_MS }, async ({ page, companyId, hears }) => {
   const feed = await (await page.request.get(`/api/companies/${companyId}/attention?view=mine&all=true`)).json();
