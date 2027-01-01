@@ -3,6 +3,7 @@ import { chatActions, chatConversations, chatDeliveries, chatEndpointLeases, cha
   chatEndpoints, chatMessageLinks, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
+import { pinnedColumn } from "../../prepared-pins.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
 import { githubResponseExecution, takesUpSettledRequest } from "./response-execution.js";
 import { readGitHubResponseRuns, runRevisitsRequest, type GitHubResponseRunRead } from "./response-run-state.js";
@@ -90,8 +91,13 @@ export function registerGitHubTerminalResponseWork(
       if (conversations.length === 0) return [];
       issueConversationIds = conversations.map((c) => c.id);
     }
+    // Fork: keep the common task lookup prepared even when the ordinary slots have filled.
+    // Other filter combinations and continuation pages must not compete for pinned slots.
+    const byIssue = scope?.issueId && !scope.deliveryId && !scope.conversationId && !scope.endpointId
+      && !scope.repositoryId && !scope.number && !cursor && !actionId;
     return db.select({
-      id: chatActions.id, companyId: chatActions.companyId, endpointId: chatActions.endpointId,
+      id: byIssue ? pinnedColumn("github.terminal-by-issue", chatActions.id) : chatActions.id,
+      companyId: chatActions.companyId, endpointId: chatActions.endpointId,
       deliveryId: chatActions.deliveryId, conversationId: chatConversations.id, issueId: issues.id,
       agentId: chatEndpoints.assignedAgentId, issueStatus: issues.status,
       deliveryCreatedAt: chatDeliveries.createdAt, repositoryId, number,

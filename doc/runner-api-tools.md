@@ -110,11 +110,15 @@ before creating a file. A completed capture settles to its actual byte count;
 failed/interrupted captures retain the full reservation to bound retry loops.
 A process restart does not reset that budget. Small inline responses without explicit export and reads
 of existing assets need no reservation. Concurrent large captures are limited
-to **two per company and four per server process**, including the storage upload
+to **three per company and six per server process**, including the storage upload
 and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`.
-Successful REST reads can wait up to two seconds for a slot, with at most two
-waiting reads per company and eight per server process. A release lets an eligible
-read finish its existing response. If the queue is full or the wait expires, the
+Successful REST reads can wait up to 30 seconds for a slot. Up to 16 reads
+(24 MiB) per company and 32 reads (48 MiB) per server process can wait.
+Each read counts at least the stated length, even when compressed, or the bytes
+already buffered, whichever is larger. If the decoded size is unknown, the
+minimum charge is 1.5 MiB. These limits do not apply to a free slot.
+When a slot opens, eligible completed tool results go first. A waiting read
+continues its existing response. If the queue is full or the wait expires, the
 read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
 responses still fail immediately at slot contention. The large result of an
 assigned app tool waits up to 30 seconds, because the tool has already run; these
@@ -138,11 +142,53 @@ safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or
 unlimited setting is accepted. This quota covers API snapshots, not all company
 attachments. Storage capacity and backend limits still apply.
 
-By default, Paperclip can evict older eligible snapshots to make room. Set
-`PAPERCLIP_RUNNER_API_CAPTURE_EVICTION=off` to refuse new captures with
-`api_response_company_storage_limit` instead if the reservation would exceed
-that quota. Deletions already marked for cleanup still run. Unset the variable
-or use any value other than `off` to keep the default behavior.
+By default, Paperclip deletes no snapshot to make room: a capture that would
+exceed the quota is refused with `api_response_company_storage_limit`. Set
+`PAPERCLIP_RUNNER_API_CAPTURE_EVICTION=on` to let it evict older eligible
+snapshots instead. Any other value keeps the default behavior. Deletions
+already marked for cleanup still run.
+
+While there is clearly room, a save does not add up all stored snapshots under
+the company lock. Each server process adds them up in the background, after 10
+minutes or 2,000 newer reservations, whichever comes first. A save then adds only
+the newer reservations. The full sum still runs under the lock when a process has
+no recent sum, when 5,000 or more reservations are newer, and in the last
+sixteenth of the quota. Only the full sum can refuse a save or start an eviction.
+When a background sum failed, or left room and was then used up, the next one can
+start a tenth of the 10 minutes after the last one began. When the sum itself
+showed no room, the next one waits the whole 10 minutes, however many
+reservations are newer. `PAPERCLIP_RUNNER_API_CAPTURE_REMEASURE_SECONDS` changes
+the 10 minutes. It takes a whole number of seconds with one to four digits; a
+longer number, or any other text, means the default of 600. `0` or `off` makes
+every save run the full sum.
+
+The database writes the number of the inserting transaction into
+`runner_api_response_reservations.inserted_xact`, and a save uses it to find the
+newer reservations. After a restart, a crash or a restore, a process forgets its
+sum. Do not add a stored snapshot without a reservation, put back old rows with
+their old numbers, or delete a reservation and keep its snapshot: a save can miss
+those bytes until the next background sum, which logs the difference.
+
+While there is clearly room, a save does not add up all stored snapshots under
+the company lock. Each server process adds them up in the background, after 10
+minutes or 2,000 newer reservations, whichever comes first. A save then adds only
+the newer reservations. The full sum still runs under the lock when a process has
+no recent sum, when 5,000 or more reservations are newer, and in the last
+sixteenth of the quota. Only the full sum can refuse a save or start an eviction.
+When a background sum failed, or left room and was then used up, the next one can
+start a tenth of the 10 minutes after the last one began. When the sum itself
+showed no room, the next one waits the whole 10 minutes, however many
+reservations are newer. `PAPERCLIP_RUNNER_API_CAPTURE_REMEASURE_SECONDS` changes
+the 10 minutes. It takes a whole number of seconds with one to four digits; a
+longer number, or any other text, means the default of 600. `0` or `off` makes
+every save run the full sum.
+
+The database writes the number of the inserting transaction into
+`runner_api_response_reservations.inserted_xact`, and a save uses it to find the
+newer reservations. After a restart, a crash or a restore, a process forgets its
+sum. Do not add a stored snapshot without a reservation, put back old rows with
+their old numbers, or delete a reservation and keep its snapshot: a save can miss
+those bytes until the next background sum, which logs the difference.
 
 Handled pre-storage failures release the company reservation after temporary
 file cleanup, but retain the run's charge against retry loops. After a metadata
@@ -174,7 +220,8 @@ content operation with `responseText`:
 The result contains `data` as text (including JSON), plus `responseText` with
 `offsetBytes`, `nextOffsetBytes`, and `totalBytes`. Continue at `nextOffsetBytes`
 until it is null. Windows end at UTF-8 boundaries. The limit defaults to 24 KiB
-and accepts 4–24,576 bytes. The server rejects binary content, invalid UTF-8,
+and accepts at least 4 bytes. The tool caps larger requests at 24,576 bytes and
+reports the applied limit in `responseText.limitBytes`. The server rejects binary content, invalid UTF-8,
 and offsets inside a code point or beyond the response. This option only works
 with GET; never repeat a mutation to retrieve another part of its response. On
 a write, an empty or default `responseText` (`{}` or `offsetBytes: 0`) and

@@ -20,7 +20,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  */
 
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, ne, or, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
@@ -35,6 +35,7 @@ import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cl
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
+import { clearEarlierConversations } from "./native-runtime/earlier-conversation-files.fork.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -47,6 +48,7 @@ import type {
 import {
   resolveRunnerEnvironmentForRun,
   resolveRunnerReconnectGraceMsForRun,
+  runnerIdleTimeoutOverrideMs,
   runnerLifecycleDefaultNeedsLeaseProbe,
   resolveWarmRunnerIdleTimeoutMsForRun,
 } from "./runner-environment-lifecycle.js";
@@ -256,8 +258,29 @@ function formatProvisionFailureDetail(result: {
  * most one targeted stop-only attempt in a short fresh fence and makes it
  * outside, clipped to the one deadline. An older pending stop is left to the
  * sweep: the sandbox of the scope's last run is the one to resume.
+ * Fork: also when that run failed and its sandbox is kept for its files
+ * (`retain_on_failure`). Its sandbox isn't resumed, but the task's saved
+ * conversation opens in a new one only once that stop is confirmed. A kept
+ * sandbox counts for its own task only.
  */
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
+/** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that:
+ * how long a start waits for it, what each later one waits at least, and the pause before it asks again when its own request
+ * stayed without a confirmation. */
+export const keptPredecessorStop = { waitMs: 450_000, leastMs: PREDECESSOR_STOP_ARBITRATION_MS, pauseMs: 10_000 };
+
+/** Fork: the wait counts once for a kept sandbox, from the first start that came after its run. Counted anew by each start, a
+ * person who stopped a waiting start and wrote again would wait it all a second time. The end of the run itself doesn't count:
+ * the server's own next start can come ten minutes later. */
+async function keptPredecessorWaitMs(db: Db, scope: PredecessorStopScope, endedAt: Date | null): Promise<number> {
+  const { waitMs, leastMs } = keptPredecessorStop;
+  if (!endedAt || !scope.issueId) return waitMs;
+  const [first] = await db.select({ startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.agentId), gte(heartbeatRuns.startedAt, endedAt),
+    ne(heartbeatRuns.id, scope.heartbeatRunId), or(eq(heartbeatRuns.nativeIssueId, scope.issueId), eq(heartbeatRuns.issueId, scope.issueId)),
+  )).orderBy(asc(heartbeatRuns.startedAt)).limit(1);
+  return first?.startedAt ? Math.min(waitMs, Math.max(Math.min(leastMs, waitMs), first.startedAt.getTime() + waitMs - Date.now())) : waitMs;
+}
 
 export type PredecessorStopPlan = {
   companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
@@ -265,19 +288,22 @@ export type PredecessorStopPlan = {
   leaseId: string; predecessorRunId: string;
   /** One deadline for the whole arbitration, `performance.now()` milliseconds. */
   deadlineAt: number; enteredAt: number;
+  /** Fork: its sandbox is kept for its files. */
+  kept?: boolean;
 };
 type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environmentId" | "heartbeatRunId" | "agentId"
   | "issueId" | "executionWorkspaceId">;
 
 async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
-  const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
-    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
+  const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, policy: environmentLeases.leasePolicy, metadata: environmentLeases.metadata,
+    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status, runEndedAt: heartbeatRuns.finishedAt }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(
       eq(environmentLeases.companyId, scope.companyId),
       eq(environmentLeases.environmentId, scope.environmentId),
-      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      or(eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+        scope.issueId ? and(eq(environmentLeases.leasePolicy, "retain_on_failure"), eq(environmentLeases.issueId, scope.issueId)) : undefined),
       ne(environmentLeases.heartbeatRunId, scope.heartbeatRunId),
       scope.executionWorkspaceId
         ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
@@ -322,6 +348,10 @@ function providerRenewsLeaseForRun(metadata: Record<string, unknown> | null | un
   return typeof runId === "string" && renewal?.runId === runId
     && typeof renewal.until === "number" && Number.isFinite(renewal.until) && renewal.until > Date.now();
 }
+
+/** This is a start's first command. A sandbox that just woke up can answer it late, so it has the bridge's own limit for one
+ * control command, as the GitHub launchers have. */
+const CLEAR_CONVERSATIONS_TIMEOUT_MS = 30_000;
 
 export function environmentRunOrchestrator(
   db: Db,
@@ -541,7 +571,8 @@ export function environmentRunOrchestrator(
       const newest = await newestScopedReusableLease(db, scope);
       if (!newest?.pendingStop || !newest.runId) return null;
       return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
-        enteredAt, deadlineAt: enteredAt + PREDECESSOR_STOP_ARBITRATION_MS };
+        kept: newest.policy === "retain_on_failure",
+        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? await keptPredecessorWaitMs(db, scope, newest.runEndedAt) : PREDECESSOR_STOP_ARBITRATION_MS) };
     } catch (error) {
       logger.warn({ err: error, runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
       return null;
@@ -565,15 +596,25 @@ export function environmentRunOrchestrator(
     // A declined claim is not a decision: the owner is observed again, and a new claim waits for a change.
     let last: string | null = null;
     let declined = false;
-    for (;;) {
+    // Fork: a kept sandbox can take minutes to stop. After a few seconds the person reads that this turn waits for the last one.
+    let stopped = false, askAgainAt = 0, line: Promise<void> | undefined;
+    const say = async (state: "saving_last_turn" | "restored" | "save_not_finished") => {
+      const { endSaidWait, writeSaveWait } = await import("./native-runtime/owner-wait-line.fork.js");
+      const waiting = { companyId: plan.companyId, agentId: plan.agentId, runId: plan.heartbeatRunId };
+      await (state === "saving_last_turn" ? writeSaveWait(db, waiting, state) : endSaidWait(db, waiting, state));
+    };
+    const lineFailed = (error: unknown) => { logger.warn({ ...log, err: error }, "could not say that a run waits for its predecessor's sandbox"); };
+    const saysSo = setTimeout(() => { line = say("saving_last_turn").catch(lineFailed); }, 5_000);
+    try { for (;;) {
       options.signal?.throwIfAborted();
       const observed = await observePredecessorStop(db, plan);
       const remaining = plan.deadlineAt - performance.now();
       if (observed !== last) logger.info({ ...log, observed, atMs: elapsed() }, "predecessor sandbox stop observed");
       if (observed === "owned") declined = false;
       last = observed;
+      if (observed === "settled") stopped = true;
       if (observed === "superseded" || observed === "settled" || remaining <= 0) break;
-      if (observed === "missed" && !declined) {
+      if (observed === "missed" && !declined && performance.now() >= askAgainAt) {
         const claim = await options.claimFence(async () => {
           const newest = await newestScopedReusableLease(db, plan);
           if (newest?.id !== plan.leaseId || !newest.pendingStop || newest.inFlight || plan.deadlineAt <= performance.now()) return null;
@@ -585,7 +626,8 @@ export function environmentRunOrchestrator(
             heartbeatRunId: plan.predecessorRunId });
         });
         logger.info({ ...log, claimed: Boolean(claim), atMs: elapsed() }, "predecessor sandbox stop claim");
-        if (!claim) { declined = true; continue; }
+        // Fork: somebody else had the kept sandbox at that moment. It's asked again, or the start would wait its whole time in vain.
+        if (!claim) { if (plan.kept) askAgainAt = performance.now() + keptPredecessorStop.pauseMs; else declined = true; continue; }
         if (options.signal?.aborted || plan.deadlineAt <= performance.now()) {
           // The owned attempt is settled without a receipt before any exit: no call after abort or the deadline.
           await environmentRuntime.abandonClaimedStopOnly(claim);
@@ -598,12 +640,16 @@ export function environmentRunOrchestrator(
             logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
             return false;
           });
+          stopped = confirmed;
           logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
+          // Fork: the sandbox still gives its files away. Ask again after a pause, until the deadline; meanwhile the clean-up may confirm it.
+          if (!confirmed && plan.kept) { askAgainAt = performance.now() + keptPredecessorStop.pauseMs; continue; }
         }
         break;
       }
       await delay(Math.min(500, remaining), undefined, options.signal ? { signal: options.signal } : undefined);
-    }
+    } } finally { clearTimeout(saysSo); }
+    if (line) { await line; await say(stopped ? "restored" : "save_not_finished").catch(lineFailed); }
     options.signal?.throwIfAborted();
     // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
     return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
@@ -681,6 +727,7 @@ export function environmentRunOrchestrator(
     }
 
     // Step 2: Acquire lease
+    const idleOverrideMs = runnerIdleTimeoutOverrideMs(input.adapterConfig);
     const warmRunnerIdleTimeoutMs = resolveWarmRunnerIdleTimeoutMsForRun(
       selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, lifecycleDefaultContext,
     );
@@ -702,7 +749,10 @@ export function environmentRunOrchestrator(
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
       newRunHarness: newTaskHostRunHarness(environment.driver, input),
-      warmRunnerIdleTimeoutMs,
+      // Plugin tasks hash the resolved environment for placement. Keep this
+      // run's override separate, just like a sandbox provider's warm window.
+      warmRunnerIdleTimeoutMs: environment.driver === "plugin" && environment.config.runnerLifecycleMode === "warm"
+        ? idleOverrideMs : warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
       ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
     };
@@ -823,6 +873,12 @@ export function environmentRunOrchestrator(
       [, executionTransport] = await allSettledOrThrow([activityLogPromise, resolveTransportPromise] as const);
     }
     const preResolvedSandboxConfig = toPreResolvedSandboxTargetConfig(environment);
+    if (preResolvedSandboxConfig && warmRunnerIdleTimeoutMs !== undefined && idleOverrideMs !== undefined) {
+      // Change just the target, not the environment checked against the saved
+      // boot binding. Explicit agent warmth otherwise reads legacy idleTimeoutMs.
+      preResolvedSandboxConfig.runnerIdleTimeoutMs = idleOverrideMs;
+      if (input.adapterConfig?.lifecycleMode === "warm") preResolvedSandboxConfig.runnerLifecycleMode = "warm";
+    }
     return {
       environment, lease: leaseRecord.lease, leaseContext: leaseRecord.leaseContext, executionTransport,
       ...(input.deferActivityLog ? { activityLogPromise } : {}),
@@ -902,12 +958,29 @@ export function environmentRunOrchestrator(
       effectiveExecutionWorkspaceMode,
     } = input;
     let { lease, persistedExecutionWorkspace } = input;
-    const withAcquisitionReceipt = (target: AdapterExecutionTarget | null): AdapterExecutionTarget | null => {
-      if (!input.sandboxLeaseAcquisition || target?.kind !== "remote" || target.transport !== "sandbox") return target;
-      if (lease.providerLeaseId !== input.sandboxLeaseAcquisition.providerLeaseId) {
+    let conversationStage: string | undefined;
+    const assertSandboxLease = () => {
+      if (input.sandboxLeaseAcquisition && lease.providerLeaseId !== input.sandboxLeaseAcquisition.providerLeaseId) {
         throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
       }
-      return { ...target, sandboxLeaseAcquisition: input.sandboxLeaseAcquisition };
+    };
+    // Only provider-backed sandboxes support direct execution. Clear the last
+    // dispatch's private files before either workspace path can run user code.
+    if (environment.driver === "sandbox" && lease.metadata?.sandboxProviderPlugin) {
+      assertSandboxLease();
+      await input.assertOwned?.();
+      const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
+      const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
+        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
+      if (cleared.timedOut || cleared.exitCode !== 0) {
+        throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
+      }
+      conversationStage = cleared.stdout.trim();
+    }
+    const withAcquisitionReceipt = (target: AdapterExecutionTarget | null): AdapterExecutionTarget | null => {
+      if (target?.kind !== "remote" || target.transport !== "sandbox") return target;
+      assertSandboxLease();
+      return { ...target, conversationStage, sandboxLeaseAcquisition: input.sandboxLeaseAcquisition ?? target.sandboxLeaseAcquisition };
     };
     const remoteAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
     if (remoteAuthority && persistedExecutionWorkspace) {
@@ -1243,6 +1316,8 @@ export function environmentRunOrchestrator(
     cancelActiveWork?: boolean;
 
     respectCleanupDeadlines?: boolean;
+    /** Fork: hears of each lease left to the run's own server, and until when. */
+    waitsForServer?: (leaseId: string, until: number) => void;
     /** Explicit paperclip_runner resource lifecycle. Omitted for legacy adapters. */
     providerResourceDisposition?: ProviderResourceDisposition;
     nativeLifecycleTelemetry?: {
@@ -1267,7 +1342,8 @@ export function environmentRunOrchestrator(
         input.providerResourceDisposition,
       ];
       if (input.cancelActiveWork) releaseArgs[4] = true;
-      if (input.respectCleanupDeadlines) releaseArgs[5] = { respectCleanupDeadlines: true };
+      if (input.respectCleanupDeadlines || input.waitsForServer) releaseArgs[5] = {
+        ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}), ...(input.waitsForServer ? { waitsForServer: input.waitsForServer } : {}) };
       releasedLeases = await environmentRuntime.releaseRunLeases(...releaseArgs);
     } catch (err) {
       result.errors.push({ leaseId: "*", error: err });

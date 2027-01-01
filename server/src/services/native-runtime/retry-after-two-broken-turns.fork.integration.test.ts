@@ -8,6 +8,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { authUsers, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 describeEmbeddedPostgres("Retry after the server's own second try broke off too", () => {
@@ -29,7 +30,7 @@ describeEmbeddedPostgres("Retry after the server's own second try broke off too"
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
 
   /** One answered turn, then the person's message, whose turn and the server's own second try end in these ways. */
   async function brokenOff(where: "task" | "chat", ...ends: Parameters<Awaited<ReturnType<typeof sandboxConversation>>["failNext"]>) {
@@ -114,7 +115,8 @@ describeEmbeddedPostgres("Retry after the server's own second try broke off too"
     expect((await talk.heard()).slice(known).map(turn => turn.thread), await report()).toEqual([first]);
   }, 300_000);
 
-  boxIt.each([["task", "refused", "refused"], ["task", "broken", "refused"], ["chat", "refused", "refused"], ["chat", "broken", "refused"],
+  // Not on a task that is refused at once: it waits for the person after one start and offers no Retry (refused-turn-goes-on).
+  boxIt.each([["task", "broken", "refused"], ["chat", "refused", "refused"], ["chat", "broken", "refused"],
     ["task", "rejected", "rejected"], ["chat", "broken", "rejected"]] as const)(
     "what the provider refused or rejected isn't sent once more into the same conversation: %s, %s and then %s", async (where, first, second) => {
       const { talk, report, quiet, retry, first: old } = await brokenOff(where, first, second), known = (await talk.heard()).length;

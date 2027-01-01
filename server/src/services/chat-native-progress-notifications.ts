@@ -1,4 +1,4 @@
-import { databaseWorkCommitNotification, publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
+import { databaseWorkCommitNotification, publishDatabaseWorkSettled, sendCommittedDatabaseWorkHint } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { ChatRunProjectionScope } from "./chat-run-publication-policy.js";
 
@@ -10,6 +10,9 @@ export function chatNativeProgressCommitNotification(owner: object): string | nu
   return databaseWorkCommitNotification(owner, DELIVERY_QUEUES.chatNativeProgress);
 }
 
-export function publishChatNativeProgressSettled(owner: object, scope: ChatRunProjectionScope): void {
-  publishDatabaseWorkSettled(owner, DELIVERY_QUEUES.chatNativeProgress, JSON.stringify({ companyId: scope.companyId, issueId: scope.issueId }));
+/** `notified`: the committed statement carried the notification itself. Otherwise the other servers hear of it now. */
+export function publishChatNativeProgressSettled(owner: object, scope: ChatRunProjectionScope, notified = true): void {
+  const hint = JSON.stringify({ companyId: scope.companyId, issueId: scope.issueId });
+  publishDatabaseWorkSettled(owner, DELIVERY_QUEUES.chatNativeProgress, hint);
+  if (!notified) sendCommittedDatabaseWorkHint(owner, DELIVERY_QUEUES.chatNativeProgress, hint);
 }

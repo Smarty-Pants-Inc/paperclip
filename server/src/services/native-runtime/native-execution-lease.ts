@@ -469,7 +469,10 @@ export async function releaseUnstartedNativeExecutionClaim(input: {
   db: Db; runId: string; companyId: string; issueId: string; leaseOwner: string; attempt: number;
 }): Promise<boolean> {
   const released = await input.db.update(nativeRunFinalizations)
-    .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
+    .set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date(),
+      // Fork: the only claim this start ever had ends before a Runner was asked for. A further claim clears the word.
+      ...(input.attempt === 1 ? { failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+        || jsonb_build_object('noRunnerAskedFor', ${nativeRunFinalizations.controllerGeneration} = 1)` } : {}) })
     .where(and(eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.companyId, input.companyId),
       eq(nativeRunFinalizations.issueId, input.issueId), eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
       eq(nativeRunFinalizations.attempt, input.attempt), eq(nativeRunFinalizations.phase, "observed"),

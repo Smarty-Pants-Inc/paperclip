@@ -6,7 +6,7 @@ import { useTaskChatExpansion } from "./expansion-state";
 import { useTaskChatReaderAway } from "./reader-position";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
-import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
+import { agentQueueWaitOf, modelWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
@@ -194,7 +194,10 @@ interface RunnerHeaderProps {
 function runnerWaitingLabel({ runId, status, execution, preparationLabel }: RunnerHeaderProps, waitingToStart = false) {
   if (status === "stopping") return "Stopping…";
   if (isTerminalRunStatus(status)) return null;
-  if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) return execution.label;
+  if (status === "running" && execution?.phase === "retry_scheduled") return null;
+  if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) {
+    return modelWaitOf(execution) ?? execution.label;
+  }
   if (preparationLabel) return preparationLabel === "Starting…"
     ? waitingToStart ? WAITING_TO_START_LABEL : "Getting ready"
     : preparationLabel;
@@ -319,7 +322,7 @@ function RunnerTurnContent({
   allowSummaryFallback = true,
   awaitingContinuation = false,
   continuationLabel = null,
-  pendingWaitLabel = null,
+  pendingWaitLabel,
   waitSummary = null,
   continuedAfterSteering = false,
   endingOwnedElsewhere = false,
@@ -378,7 +381,7 @@ function RunnerTurnContent({
   awaitingContinuation?: boolean;
   /** Read-side reason/addressee evidence; a yield alone never names a person. */
   continuationLabel?: string | null;
-  /** A retry admission wait owned by this exact run's interruption projection. */
+  /** The thread supplies null when the status line owns the wait. Standalone turns derive it. */
   pendingWaitLabel?: string | null;
   /** The accepted yielded result's wait summary, when known. */
   waitSummary?: string | null;
@@ -422,7 +425,10 @@ function RunnerTurnContent({
       item.disposition === "yielded",
   );
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
-  const pendingWait = pendingWaitLabel ?? pendingRunWaitLabel(status, execution);
+  // Fork: a live run that waits for its provider says so in the status line (TaskChatStatusLine), and only there.
+  const waitsForProvider = execution?.phase === "waiting_for_provider" && (status === "running" || status === "queued");
+  const pendingWait = waitsForProvider ? null : pendingWaitLabel === undefined || status === "running" || status === "stopping"
+    ? pendingRunWaitLabel(status, execution) : pendingWaitLabel;
   const failed = terminalStatusFailed(status) && !pendingWait;
   const cancelled = failed && status === "cancelled";
   const waitingForContinuation = !failed && !personStopped && (awaitingContinuation || (yielded && !acceptedWake));
@@ -731,8 +737,8 @@ function RunnerTurnContent({
         <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /></>}
     /> });
   }
-  // The header owns named waits, including submission delays before a run ID exists.
-  if (dockRunId === undefined && execution?.phase !== "waiting_for_provider" && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
+  // Pending waits have a footer. The header owns other holds, including submission delays before a run ID exists.
+  if (dockRunId === undefined && execution?.phase !== "waiting_for_provider" && (!final || final.streaming) && currentActivityItems.length === 0 && !pendingWait && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
       <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
@@ -765,7 +771,7 @@ function RunnerTurnContent({
     >
       <TaskChatPlacedGroup
         header={hasContent || dockRunId === undefined ? header ?? (showHeader ? <TaskChatRunnerHeader hasContent={hasContent} runId={runId} agentName={agentName} agentIcon={agentIcon} agent={agent}
-          status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
+          status={status} execution={execution} statusContent={pendingWait ? false : undefined} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
           finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null) : null}
         identity={fastReplyText ? null : <TaskChatAnswerIdentity><TaskChatAgentIdentity agentName={agentName ?? final?.authorName ?? "Agent"} agentIcon={agentIcon} agent={agent} /></TaskChatAnswerIdentity>}
         parts={parts} renderParts={renderParts}

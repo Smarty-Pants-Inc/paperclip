@@ -153,6 +153,8 @@ export function buildNativeContinuationPrompt(input: {
   if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
   // The same for the one-time notice that the agent's own agent-file change was refused and put back.
   if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return null;
+  // Fork: answers to several cards wait for one turn after a refusal. Only the full framing carries every card's outcome.
+  if (Array.isArray(rawWake.savedInteractionIds) && rawWake.savedInteractionIds.length > 0) return null;
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.
@@ -227,6 +229,7 @@ export function buildNativeContinuationPrompt(input: {
   const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+    ...(wake.monitorEvent ? { monitorEvent: wake.monitorEvent } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(savedFolderNotice ? { savedFolderNotice } : {}),
     // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
