@@ -5255,6 +5255,9 @@ export function issueRoutes(
       status: "cancelled",
       outcome: "cancelled",
       resolutionNote,
+      // Fork: the change of the task stands, and its next start waits until the files are saved, another agent's as well. Not when a person
+      // has the task now: nobody would close the hold for them once the rescue is over.
+      unlessRescued: !input.issue.assigneeUserId,
     }, dbOrTx);
     if (!resolved) return activeRecoveryAction;
 

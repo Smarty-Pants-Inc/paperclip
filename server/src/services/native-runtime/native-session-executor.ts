@@ -54,7 +54,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
-import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, hasFewerEntries, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
@@ -151,7 +151,7 @@ import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { lastTryInConversation } from "./called-off-start.fork.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
-import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART, LOST_SAVE, storageIsSound } from "./unread-saved-conversation.fork.js";
 import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -13206,7 +13206,7 @@ async function restoreInterruptedStartHarness(input: {
 }
 
 async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecutionInput, root: string,
-  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart = {}) {
+  limits: { idleMs: number; totalMs?: number; replaceLocal?: boolean; afterStop?: boolean } = { idleMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }, start: UnreadStart = {}) {
   const storage = durableNativeHarnessStorage();
   if (!storage) return;
   // Stop or lease loss during startup aborts this source, including before this
@@ -13214,7 +13214,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const startupSignal = nativeSessionStartups.get(execution.binding.runId)?.providerPackSourceAbort.signal;
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
-  const stop = completed ? undefined : startupSignal;
+  const stop = completed || limits.afterStop ? undefined : startupSignal;
   const back = await readLastSavedTurnPin(db, execution.binding);
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
     // The start that nobody confirmed can have saved itself since. That save holds its message, so the one before it is opened.
@@ -13484,6 +13484,29 @@ async function savedHarnessBackup(input: { db: Db; root: string; execution: Nati
     return null;
   }
   return verifyNativeHarnessBackupStreamed(copy);
+}
+
+/** Fork: what this server can say of the last save before a close compares a start's own copy with it. `whole`: it can say that the new copy is
+ * older. The server's file can be damaged while the stored one is good: then that one is fetched first. A Stop that ended the start doesn't end
+ * this look. `gone`: the store has no whole one either. `doubtful`: it says so twice, but nothing shows that the store itself is sound. */
+async function lastSaveState(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string }, lastSave: string): Promise<"whole" | "gone" | "doubtful"> {
+  const whole = async () => await verifyNativeHarnessBackupStreamed({ ...input, recordRefusal: false }, [lastSave]) !== null;
+  if (await whole()) return "whole";
+  if (!durableNativeHarnessStorage() || !(await resumableNativeHarnessBackupManifests(input, [lastSave])).length) return "gone";
+  logger.warn({ runId: input.execution.binding.runId }, "A file of the server's own copy of the last save is damaged or missing; fetching the stored copy before a new one can take its place");
+  for (let second = false; ; second = true) {
+    try {
+      await restoreDurableHarnessForExecution(input.db, input.execution, input.root, { ...interruptedStartDownloadLimits, replaceLocal: true, afterStop: true });
+      return await whole() ? "whole" : "gone";
+    } catch (error) {
+      if (!isLostSave(error) && !isDamagedNativeHarnessBackup(error)) throw error;
+      // One such answer can be wrong. As for a start that reads its save (unreadSaveError), it is believed at a second look, a minute later, and
+      // only of a store that is sound otherwise.
+      const storage = second ? durableNativeHarnessStorage() : null;
+      if (second) return storage && await storageIsSound(input.db, storage, input.execution.binding) ? "gone" : "doubtful";
+      await new Promise(resolve => setTimeout(resolve, LOST_SAVE.secondLookMs));
+    }
+  }
 }
 
 export function verifyNativeHarnessBackup(input: {
@@ -30452,11 +30475,12 @@ async function createRunnerdBackendWithinSessionClaim(
                 }
                 // Fork: a start that never had a turn added nothing. When the sandbox shows less of the conversation than its save has,
                 // the save stays as it is: the copy of an older version would take the last turn away, and nobody would be told.
-                // Only a save that is whole says so. In the place of a damaged one the new copy is the better one.
+                // Only a save that is whole says so. In the place of one that is damaged in the store, too, the new copy is the better one.
                 const lastSave = resolve(harnessBackupRoot(root), "current");
-                if (pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
-                  && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))
-                  && await verifyNativeHarnessBackupStreamed({ db: input.db, recordRefusal: false, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, [lastSave])) {
+                const last = pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
+                  ? await lastSaveState({ db: input.db, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, lastSave) : null;
+                if (last === "whole" && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))
+                  || last === "doubtful" && await hasFewerEntries(lastSave, pendingRoot, nativeSessionKey(input.execution))) {
                   await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
                   return;
                 }
@@ -30582,7 +30606,18 @@ async function createRunnerdBackendWithinSessionClaim(
       ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
           const savedHistories = async () => {
             await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
-            return savedConversationFiles(resolve(harnessBackupRoot(root), "current"), nativeSessionKey(input.execution));
+            // No sandbox holds what a damaged file of this server's copy says. So the stored copy takes its place first. While the store
+            // doesn't give it out, only the number of entries tells an older version.
+            const lastSave = resolve(harnessBackupRoot(root), "current"), copy = { db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId };
+            const damaged = async () => (await resumableNativeHarnessBackupManifests(copy, [lastSave])).length > 0
+              && !await verifyNativeHarnessBackupStreamed({ ...copy, recordRefusal: false }, [lastSave]);
+            let stillDamaged = await damaged();
+            if (stillDamaged) {
+              await restoreDurableHarnessForExecution(input.db, input.execution, root, { ...interruptedStartDownloadLimits, replaceLocal: true }).catch((error: unknown) =>
+                logger.warn({ ...boundedErrorFields(error), runId: input.execution.binding.runId }, "The store doesn't give out the save whose copy on this server is damaged"));
+              stillDamaged = await damaged();
+            }
+            return savedConversationFiles(lastSave, nativeSessionKey(input.execution), stillDamaged);
           };
           // Fork: a server without files of its own goes on from the fallen start's saved state, and nothing collides. The
           // sandbox's own conversation is asked about all the same.
