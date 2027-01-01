@@ -6,15 +6,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { and, eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { executionWorkspaceSnapshots as snapshots, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { loadWorkspaceDeltaSaves } from "../storage/config.js";
+import { recordOnSave } from "./remote-workspace-delta-record.fork.js";
 
-/** `bytes`: the size of the three objects together, as the store has them. */
-export type Pair = { companyId: string; workspaceId: string; saveId: string; besideId: string; bytes: number };
-/** `not_compared`: the base or one of the two is gone, or the comparison itself failed. `left_out`: by lot, because too many were waiting. */
-export type Comparison = { result: "equal" | "different" | "not_compared" | "left_out"; reason?: string; seconds?: number; entries?: number;
+/** `bytes`: the size of the three objects together, as the store has them. `folderBytes`: what the folder's files add up to. */
+export type Pair = { companyId: string; workspaceId: string; saveId: string; besideId: string; bytes: number; folderBytes: number };
+/** `not_compared`: the base or one of the two is gone, or the comparison itself failed. `left_out`: by lot, because too many were waiting.
+ * `written`: all that the comparison wrote to the disk, as the system counted it. */
+export type Comparison = { result: "equal" | "different" | "not_compared" | "left_out"; reason?: string; seconds?: number; entries?: number; written?: number;
   bytes?: { whole: number; delta: number; base: number } };
 
 /** So many pairs wait at most. Of one more, any of them is left out. */
@@ -26,29 +28,29 @@ let working = false;
 /** Takes a pair up for comparison and returns at once. What waits here when the server ends is not compared: its row simply says nothing of a result. */
 export function compareLater(db: Db, pair: Pair) {
   waiting.push({ db, pair });
-  if (waiting.length > MOST_WAITING) { const [left] = waiting.splice(randomInt(waiting.length), 1); void record(left!.db, left!.pair, { result: "left_out" }); }
+  if (waiting.length > MOST_WAITING) { const [left] = waiting.splice(randomInt(waiting.length), 1); record(left!.db, left!.pair, { result: "left_out" }); }
   if (!working) void work();
 }
 
 async function work() {
   working = true;
   for (let next = waiting.shift(); next; next = waiting.shift()) {
-    const began = performance.now();
-    await record(next.db, next.pair, await compareInOwnProcess(next.pair));
-    // Each object is written twice, encrypted and not, to the disk that the saves of this server need too. So the next pair waits until
-    // that much is fair, also when this one broke off. The wait keeps no server from ending.
-    const rest = 2 * next.pair.bytes / loadWorkspaceDeltaSaves().compareBytesPerSecond * 1_000 - (performance.now() - began);
+    const { bytes, folderBytes } = next.pair, began = performance.now(), comparison = await compareInOwnProcess(next.pair);
+    record(next.db, next.pair, comparison);
+    // It writes to the disk that the saves of this server need too: each object encrypted and not, one that looked damaged once more, and the
+    // folder's Git objects. So the next pair waits until all of that is fair. Of a process that broke off nobody knows it, so the most is taken.
+    const written = comparison.written ?? 4 * bytes + folderBytes, rest = written / loadWorkspaceDeltaSaves().compareBytesPerSecond * 1_000 - (performance.now() - began);
+    // The wait keeps no server from ending.
     if (rest > 0) await new Promise(resolve => { setTimeout(resolve, rest).unref(); });
   }
   working = false;
 }
 
-async function record(db: Db, pair: Pair, comparison: Comparison) {
+/** Nothing waits until it is on the row, not even the next pair. */
+function record(db: Db, pair: Pair, comparison: Comparison) {
   if (comparison.result === "different") logger.error({ ...pair, ...comparison }, "The delta beside a workspace save does not make the same folder as the save itself");
-  await db.update(snapshots).set({ metadata: sql`jsonb_set(${snapshots.metadata}, '{beside,compared}', ${JSON.stringify({ ...comparison, at: new Date().toISOString() })}::jsonb)` })
-    .where(and(eq(snapshots.companyId, pair.companyId), eq(snapshots.executionWorkspaceId, pair.workspaceId), eq(snapshots.id, pair.saveId),
-      sql`${snapshots.metadata}->'beside'->>'id' = ${pair.besideId}`))
-    .catch((error: unknown) => logger.warn({ err: error, ...pair }, "The comparison of a workspace save with the delta beside it could not be recorded"));
+  void recordOnSave(db, pair, sql`jsonb_set(${snapshots.metadata}, '{beside,compared}', ${JSON.stringify({ ...comparison, at: new Date().toISOString() })}::jsonb)`,
+    sql`${snapshots.metadata}->'beside'->>'id' = ${pair.besideId}`);
 }
 
 async function compareInOwnProcess(pair: Pair): Promise<Comparison> {

@@ -1,14 +1,16 @@
 // Fork: a save can leave out what the folder's last whole save has. This file decides when: the server's setting, the base, its limits and
 // the question whether the store still has it. `beside` writes such a delta next to an ordinary whole save, only to be compared with it.
+import { setTimeout as pause } from "node:timers/promises";
 import { and, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { executionWorkspaceSnapshots as snapshots, type Db } from "@paperclipai/db";
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { loadRemoteWorkspaceSnapshotRetention, loadWorkspaceDeltaSaves, type WorkspaceDeltaSaveConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
-import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH } from "./remote-workspace-archive-io.js";
+import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, untilAborted } from "./remote-workspace-archive-io.js";
 import { DELTA_OVER_BYTES } from "./remote-workspace-transport.js";
 import { compareLater } from "./remote-workspace-delta-compare.fork.js";
+import { recordOnSave } from "./remote-workspace-delta-record.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { BASE_INVALID, baseReference, besideReference, DELTA_INVALID, isStoredWhole, uploadBesideDelta, type BesideDelta, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
@@ -49,10 +51,10 @@ const baseOf = (rule: DeltaRule, current: Row) => rule.mode === "on" ? current.b
  * Asks the store for a base. One that is gone, or not as long as its row says, is asked for a second time a little later. Then it goes on record
  * and into the log. The caller saves whole.
  */
-export async function hasBase(input: Folder & { db: Db; storage: StorageService; runId: string; epoch: number }, base: WorkspaceSnapshotRef, beside = false): Promise<boolean> {
-  if (await isStoredWhole(input.storage, base)) return true;
-  await new Promise(resolve => setTimeout(resolve, 3_000));
-  if (await isStoredWhole(input.storage, base)) return true;
+export async function hasBase(input: Folder & { db: Db; storage: StorageService; runId: string; epoch: number }, base: WorkspaceSnapshotRef, beside = false, signal?: AbortSignal): Promise<boolean> {
+  if (await isStoredWhole(input.storage, base, signal)) return true;
+  await pause(3_000, undefined, { signal });
+  if (await isStoredWhole(input.storage, base, signal)) return true;
   const { db, storage: _, ...found } = input;
   if (!beside) await recordLostBase(db, { ...found, base });
   logger.error({ ...found, snapshotId: base.id, objectKey: base.objectKey, beside }, "The store no longer has the whole save that a workspace's deltas need. This save is whole");
@@ -68,14 +70,13 @@ export async function findDeltaBase(input: Parameters<typeof hasBase>[0], rule: 
   const current = await read(input.db, input, currentId), id = current && baseOf(rule, current);
   const named = id ? baseReference(await read(input.db, input, id)) : null, began = performance.now();
   if (!named) return { named, base: null, lost: false };
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("remote_workspace_snapshot_base_unanswered")), trial ? trial.leftMs : BASE_ANSWER_MS); });
+  const signal = AbortSignal.timeout(Math.max(0, Math.floor(trial ? trial.leftMs : BASE_ANSWER_MS)));
   try {
-    return await Promise.race([hasBase(input, named, trial !== null), late]) ? { named, base: named, lost: false } : { named, base: null, lost: trial === null, without: "base_gone" };
+    return await untilAborted(hasBase(input, named, trial !== null, signal), signal) ? { named, base: named, lost: false } : { named, base: null, lost: trial === null, without: "base_gone" };
   } catch (error) {
     logger.warn({ err: error, companyId: input.companyId, workspaceId: input.workspaceId, runId: input.runId }, "The store didn't say whether it has the whole save that a delta needs. This save is whole");
     return { named, base: null, lost: false, without: "base_unanswered" };
-  } finally { clearTimeout(timer); if (trial) trial.leftMs -= performance.now() - began; }
+  } finally { if (trial) trial.leftMs -= performance.now() - began; }
 }
 
 /**
@@ -116,7 +117,9 @@ export type Trial = { leftMs: number };
  * What became of a trial that left no delta beside its save: `different` if the two didn't fit together, `given_up` if it couldn't be done. It stands on the
  * whole save's row, in `metadata.besideResult`, from the moment the save counts. Until the trial is over it says that the server has ended: then nobody else can say so.
  */
-export type TrialResult = { result: "different" | "given_up"; reason: string; base: { snapshotId: string }; heldMs: number };
+export type TrialResult = { result: "different" | "given_up"; reason: string; base: { snapshotId: string }; heldMs: number;
+  /** Where the delta can lie, if the store had begun to take it. */
+  objectKey?: string };
 export const trialResult = (trial: Trial, base: WorkspaceSnapshotRef, reason: string, result: TrialResult["result"] = "given_up"): TrialResult =>
   ({ result, reason, base: { snapshotId: base.id }, heldMs: Math.round(TRIAL_LIMIT_MS - trial.leftMs) });
 export const TRIAL_OPEN = "server_ended";
@@ -133,23 +136,29 @@ function trialFailure(error: unknown, late: boolean): [reason: string, result?: 
 
 /** Lays the delta beside its whole save, which is committed by now. Whatever goes wrong stands on that save's row and in the log, and costs the save nothing. */
 export async function layDeltaBeside(input: Folder & { db: Db; storage: StorageService; saveId: string; base: WorkspaceSnapshotRef; parentId: string; trial: Trial;
-  fetch: () => Promise<{ archivePath: string; manifestDigest: string; sha256: string; byteSize: number; cleanup: () => Promise<unknown> }> }): Promise<void> {
-  const { db, storage, base, trial } = input, began = performance.now(), left = trial.leftMs, signal = AbortSignal.timeout(Math.max(0, Math.floor(left)));
-  const held = () => { trial.leftMs = left - (performance.now() - began); return Math.round(TRIAL_LIMIT_MS - trial.leftMs); };
+  fetch: (signal: AbortSignal) => Promise<{ archivePath: string; manifestDigest: string; sha256: string; byteSize: number; cleanup: () => Promise<unknown> }> }): Promise<void> {
+  const { db, storage, base, trial } = input, began = performance.now(), leftMs = trial.leftMs, signal = AbortSignal.timeout(Math.max(0, Math.floor(leftMs)));
+  const left = () => trial.leftMs = leftMs - (performance.now() - began);
+  let objectKey: string | undefined, publishing = false;
   const lay = async () => {
-    const got = await input.fetch();
+    const got = await input.fetch(signal);
     try {
       const [row, parent] = [await read(db, input, input.saveId), await read(db, input, input.parentId)];
       const laid = await uploadBesideDelta({ db, storage, row: row!, base, before: parent!.id === base.id ? null : besideReference(parent!),
-        archivePath: got.archivePath, manifestDigest: got.manifestDigest, expectedArchive: { sha256: got.sha256, byteSize: got.byteSize }, signal, held, stillOpen });
+        archivePath: got.archivePath, manifestDigest: got.manifestDigest, expectedArchive: { sha256: got.sha256, byteSize: got.byteSize }, signal, left, stillOpen,
+        sending: key => { objectKey = key; }, publishing: () => { publishing = true; return Math.round(TRIAL_LIMIT_MS - left()); } });
       if (laid && loadWorkspaceDeltaSaves().compares) compareLater(db, { companyId: input.companyId, workspaceId: input.workspaceId, saveId: input.saveId,
-        besideId: laid.id, bytes: row!.byteSize! + base.byteSize + laid.byteSize });
+        besideId: laid.id, bytes: row!.byteSize! + base.byteSize + laid.byteSize, folderBytes: (row!.metadata!.folder as FolderSize).bytes });
     } finally { await got.cleanup(); }
   };
-  await Promise.race([lay(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]).catch(async (error: unknown) => {
-    held(); const result = trialResult(trial, base, ...trialFailure(error, signal.aborted));
+  const laying = lay();
+  // When its time is over the trial is given up, whatever still hangs. Only a result that is being written to the row at that moment stands.
+  const settled = untilAborted(laying, signal).catch((error: unknown) => publishing ? laying : Promise.reject(error)).catch(async (error: unknown) => {
+    left(); const result: TrialResult = { ...trialResult(trial, base, ...trialFailure(error, signal.aborted)), ...(objectKey ? { objectKey } : {}) };
     logger[result.result === "different" ? "error" : "warn"]({ err: error, companyId: input.companyId, workspaceId: input.workspaceId, snapshotId: input.saveId, ...result },
       "No delta was laid beside this workspace save. The save itself is whole and in place");
-    await db.update(snapshots).set({ metadata: sql`${snapshots.metadata} || ${JSON.stringify({ besideResult: result })}::jsonb` }).where(and(own(input), eq(snapshots.id, input.saveId), stillOpen));
-  }).catch((error: unknown) => logger.warn({ err: error, snapshotId: input.saveId }, "The end of a trial beside a workspace save could not be recorded"));
+    await recordOnSave(db, input, sql`${snapshots.metadata} || ${JSON.stringify({ besideResult: result })}::jsonb`, stillOpen);
+  });
+  // That too needs the row. The turn goes on when the time is over, and the result follows.
+  await untilAborted(settled, signal).catch(() => undefined);
 }
