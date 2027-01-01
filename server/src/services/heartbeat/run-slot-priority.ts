@@ -6,7 +6,7 @@ import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-sessio
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
-import { engineerRoleSql, modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { engineerRoleSql, modelRoomSql, reservedPlaceFreeSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { HOLDS_MANY, waitingPriorities } from "./run-priority.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
@@ -97,7 +97,7 @@ const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'p
   where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
 
 /** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
- * back, and only with `reserved`. */
+ * back, and only with `reserved`, and those of an agent that has one of its guaranteed places free (`placeFree`). */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
   const r = heartbeatRuns, i = issues, limit = serverRunLimit();
   // What each agent has at work, counted once an agent, not anew for every run of it that waits.
@@ -111,7 +111,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       room: modelRoomSql(),
     }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
-    reserved: reservedRunSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
+    reserved: reservedRunSql(), placeFree: limit === null ? sql<boolean>`false` : reservedPlaceFreeSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
     readsFinishedWork: sql<boolean>`coalesce(${agents.metadata}->'readsFinishedWork' = 'true'::jsonb, false)`,
     // How many more runs its agent can take now; none while the agent may not work.
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
@@ -129,7 +129,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     .leftJoin(i, runTaskSql())
     .leftJoin(work, eq(work.agentId, r.agentId))
     .where(and(sql`${r.status} = 'queued'`, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
-      limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
+      limit === null ? undefined : or(serverRunHasRoomSql(limit), reservedPlaceFreeSql(), reserved ? reservedRunSql() : undefined)))
     .orderBy(r.createdAt, r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
   const eligible = rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)

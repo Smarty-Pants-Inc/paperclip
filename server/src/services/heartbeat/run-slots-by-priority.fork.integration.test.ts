@@ -1102,6 +1102,35 @@ describe("a free place goes to the most important waiting task", () => {
     expect(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"))).toBe(2);
   }, 120_000);
 
+  it.each(["the line", "its own new run"])("starts one run of an agent with a guaranteed place when every place is taken, asked by %s", async by => {
+    const s = server(2);
+    await works(2);
+    const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 1 } } });
+    const older = await waits("low", { agentId }), better = await waits("high", { agentId }), other = await waits("critical");
+    const look = by === "the line" ? s.drain : async () => { await s.queue.startNextQueuedRunForAgent(agentId); await s.settle(); };
+    await look();
+    await look();
+    expect(s.started, "one place, and nothing for the others").toEqual([better.runId]);
+    await s.ends(better.runId);
+    await look();
+    expect(s.started, "the next one when it is free again").toEqual([better.runId, older.runId]);
+    await s.endsTurn((await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.agentId} <> ${agentId}`)))[0]!);
+    expect(s.started, "a guaranteed one counts toward the limit as well").toEqual([better.runId, older.runId]);
+    await s.ends(older.runId);
+    await s.drain();
+    expect(s.started).toEqual([better.runId, older.runId, other.runId]);
+  });
+
+  it("gives the last ordinary place to the line and the guaranteed one beside it", async () => {
+    const s = server(2);
+    await works(1);
+    const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 1 } } });
+    const own = await waits("low", { agentId }), waiting = await waits("high"), best = await waits("critical");
+    await s.drain();
+    expect(s.started).toEqual([best.runId, own.runId]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.runId)))[0]!.status).toBe("queued");
+  });
+
   it("gives no further place once the server shuts down", async () => {
     const busy = await works(2), critical = await waits("critical"), s = server(2);
     await waits("high");

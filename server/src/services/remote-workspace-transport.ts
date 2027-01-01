@@ -440,7 +440,10 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
       ['-C',repo,'-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','protocol.allow=never',...args],{encoding:'buffer',maxBuffer:268435456,
        timeout:Math.max(1,until-Date.now()),env:{PATH:process.env.PATH,GIT_OPTIONAL_LOCKS:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'}});
     const says=crypto.createHash('sha256').update((await git(['ls-files','-s','-v','-t','-z'])).stdout);
-    if(await git(['rev-parse','-q','--verify','HEAD^{commit}']).then(()=>true,()=>false))says.update((await git(['diff-index','--cached','--raw','-z','HEAD','--'])).stdout);
+    // Before the first commit that is the empty tree. Only this comparison tells a staged empty file from one that "git add -N" announced, which
+    // it leaves out (--ita-invisible-in-index).
+    const base=await git(['rev-parse','-q','--verify','HEAD^{commit}']).then(()=>'HEAD',async()=>(await git(['hash-object','-t','tree','/dev/null'])).stdout.toString().trim());
+    says.update((await git(['diff-index','--cached','--ita-invisible-in-index','--raw','-z',base,'--'])).stdout);
     return says.digest('hex');};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);

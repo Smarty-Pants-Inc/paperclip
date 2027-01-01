@@ -83,8 +83,10 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (!predecessors) return false;
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     // Done, Cancelled, or a destroy after the turn, retires the reusable lease even when the provider stops rather than destroys the sandbox.
+    // Fork: so does having given it up for another sandbox, whatever the start that did so had met there.
     const obsoleteStopped = lease.status === "expired"
-      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(givenUpReason(lease) ?? "")
+      && (reusableSandboxRetired(lease)
+        || ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(givenUpReason(lease) ?? ""))
       && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
       && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
@@ -248,8 +250,9 @@ async function idleWarmSourceRetiresBackup(
       eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, triedBy))).limit(1);
     if (trying && !TERMINAL_SOURCE_RUN_STATUSES.has(trying.status)) return false;
   }
-  // The marker of a start that asked for another sandbox. Its stop still has to be proved below.
-  const replacement = nonExportPendingCleanup && !replacedPending && !hasStopOnlyCleanup(lease) && !Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup")
+  // The marker of a start that asked for another sandbox. Its stop still has to be proved below, unless the sandbox was given up: no start
+  // gets it then, also while its removal is on its way (`pendingCleanupInFlight`).
+  const replacement = nonExportPendingCleanup && !reusableSandboxRetired(lease) && !hasStopOnlyCleanup(lease) && !Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup")
     ? readReplaceBeforeReuseMarker(lease.metadata) : null;
   if (lease.leasePolicy !== "reuse_by_environment"
     || (!idleRetainedOrReleased && !nonExportPendingCleanup && !replacedPending)
