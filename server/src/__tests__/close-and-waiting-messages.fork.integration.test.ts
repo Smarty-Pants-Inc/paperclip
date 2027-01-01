@@ -506,6 +506,17 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     await expect.poll(async () => (await t.wakesOf()).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
   }, 60_000);
 
+  // Nothing starts for her message there, and no wake names it. A worker that asks for the next ready task gets this one, and reads what stands on it.
+  it.each(["done", "cancelled"] as const)("a message waits on a task without an agent and without a channel: %s is refused, and the next worker gets the task", async status => {
+    await set({ assigneeAgentId: null, status: "todo" });
+    expect((await request(t.asPerson()).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." })).status).toBe(201);
+    await isRefused(() => byY({ status }));
+    expect(await t.wakesOf()).toEqual([]);
+    const claimed = await short(theRun(t.yRun), "claim", { ready: true });
+    expect(claimed.status, JSON.stringify(claimed.body).slice(0, 300)).toBe(200);
+    expect(JSON.stringify(claimed.body)).toContain(t.x);
+  }, 60_000);
+
   it("an agent that has no run is asked as well", async () => {
     await set({ status: "in_review" });
     const hers = await t.personWrites(), server = t.as(null as never);
@@ -802,14 +813,6 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       await goesThrough(await change(t.as(own), { status: "done" }));
       await t.end(own);
       expect(await t.heard(hers)).toBe(true);
-    }, 60_000);
-
-    it.each(["a message", "an answer"] as const)("when the task has no agent whom %s could reach", async what => {
-      await set({ assigneeAgentId: null, status: "todo" });
-      if (what === "an answer") await answersCard();
-      else expect((await request(t.asPerson()).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." })).status).toBe(201);
-      await goesThrough(await byY({ status: "cancelled" }), "cancelled");
-      expect(await t.wakesOf(), "nothing was to bring it").toEqual([]);
     }, 60_000);
 
     describe("when nobody brings her message any more:", () => {

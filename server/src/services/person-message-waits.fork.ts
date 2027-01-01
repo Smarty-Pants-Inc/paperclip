@@ -106,32 +106,27 @@ const personsEmail = sql`(${issueComments.authorType} = 'system' and exists (sel
 const wroteItself = sql`exists (select 1 from ${chatMessageLinks} link join ${chatDeliveries} delivery on delivery.id = link.delivery_id and delivery.company_id = link.company_id
   where link.company_id = ${issueComments.companyId} and link.comment_id = ${issueComments.id}
     and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual')`;
-/** The comment came from a chat or a mailbox. */
-const cameByChannel = sql`exists (select 1 from ${chatMessageLinks} link where link.company_id = ${issueComments.companyId} and link.comment_id = ${issueComments.id} and link.direction = 'inbound')`;
 /** A person's own words, in whatever way they came. */
 const personsWords = ({ companyId, id }: Task) => and(or(personAuthorSql(companyId, id), personsEmail), sql`not ${wroteItself}`,
   isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt));
 
 /**
  * What a person sent a moment ago and no start names yet: a message or a card. A run that was at work then has taken the message in, or it waits behind that
- * run. On a task without an agent nothing starts for it, unless the task stands in a channel: there an agent still takes it up, by itself or from the
- * channel's pool, and reads the message then. A message from a chat or a mailbox has an agent of its own.
+ * run. It doesn't matter whether the task has an agent: a worker can still take it from its channel or from the company's queue, and no wake tells of that.
  */
 async function justSent(db: Db, task: Task): Promise<"answer" | "message" | null> {
   const { companyId, id: issueId } = task, card = issueThreadInteractions;
-  const [inLine] = task.assigneeAgentId ? [] : await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNotNull(issues.channelId)));
-  const reachesAnAgent = Boolean(task.assigneeAgentId || inLine);
   const unnamed = (id: SQL) => sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
     and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and strpos(${agentWakeupRequests.payload}::text, ${id}::text) > 0)`;
   // The answer to a question is delivered by a record of its own. Another card's answer has none.
   const delivery = (status: SQL) => sql`exists (select 1 from ${issueQuestionResponseDeliveries} sent where sent.interaction_id = ${card.id} and ${status})`;
-  const [answer] = !reachesAnAgent ? [] : await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
+  const [answer] = await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
     or(delivery(sql`sent.status in ('pending', 'delivering')`),
       and(sql`not ${delivery(sql`true`)}`, gt(card.resolvedAt, JUST_NOW), unnamed(sql`${card.id}`),
         or(eq(card.continuationPolicy, "wake_assignee"), and(eq(card.continuationPolicy, "wake_assignee_on_accept"), eq(card.status, "accepted"))))))).limit(1);
   if (answer?.by) return "answer";
   const [message] = await db.select({ by: issueComments.authorType }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    gt(issueComments.createdAt, JUST_NOW), personsWords(task), reachesAnAgent ? undefined : cameByChannel, unnamed(sql`${issueComments.id}`),
+    gt(issueComments.createdAt, JUST_NOW), personsWords(task), unnamed(sql`${issueComments.id}`),
     sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${runsOfTask(task)} and ${heartbeatRuns.startedAt} <= ${issueComments.createdAt}
       and coalesce(${heartbeatRuns.finishedAt}, now()) >= ${issueComments.createdAt})`)).limit(1);
   return message?.by ? "message" : null;

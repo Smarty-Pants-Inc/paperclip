@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { issueComments } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { processAgent, startServer, terminal, until, WITHOUT_PERIODIC_RECOVERY, type Json, type Server } from "./helpers/moved-task-server.js";
 
@@ -41,7 +43,12 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   async function openTask(title: string) {
     return (await server.api<Json>("create task", "POST", `/companies/${companyId}/issues`, { title, status: "backlog" })).id as string;
   }
-  const say = (taskId: string) => server.api<Json>("post message", "POST", `/issues/${taskId}/comments`, { body: MESSAGE });
+  /** A message that was written a minute ago. What a person wrote just now holds up an agent's delete by a rule of its own (person-message-waits.fork.ts). */
+  async function say(taskId: string) {
+    const message = await server.api<Json>("post message", "POST", `/issues/${taskId}/comments`, { body: MESSAGE });
+    await server.db.update(issueComments).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(issueComments.id, message.id as string));
+    return message;
+  }
   const ask = (taskId: string) => server.api<Json>("ask", "POST", `/issues/${taskId}/interactions`, {
     kind: "request_confirmation", idempotencyKey: randomUUID(), title: "Send it?", continuationPolicy: "none", payload: { version: 1, prompt: "Send the April figures?" },
   });
