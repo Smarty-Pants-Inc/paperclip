@@ -88,6 +88,9 @@ export type ResolveIssueRecoveryActionInput = {
   outcome: IssueRecoveryActionOutcome;
   resolutionNote?: string | null;
   sourceTerminal?: boolean;
+  /** Fork: the caller decided by what it read earlier. If a rescue of the task's files has taken the hold over since, it stays the
+   * rescue's: nobody else would save the files or confirm the computer's stop. */
+  unlessRescued?: boolean;
 };
 
 export const SOURCE_TERMINAL_RESOLUTION = "source_terminal";
@@ -724,6 +727,9 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     }
     if (input.fingerprint) {
       predicates.push(eq(issueRecoveryActions.fingerprint, input.fingerprint));
+    }
+    if (input.unlessRescued) {
+      predicates.push(sql`coalesce(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}', '') not in ('scheduled', 'running', 'awaiting_evidence')`);
     }
 
     const [candidate] = await dbOrTx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
