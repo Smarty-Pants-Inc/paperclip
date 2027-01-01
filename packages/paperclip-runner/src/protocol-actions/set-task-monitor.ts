@@ -7,7 +7,7 @@ export const setTaskMonitorInputSchema = {
   additionalProperties: false,
   required: ["idempotencyKey", "monitor"],
   properties: {
-    taskId: { type: "string", description: "Owned task UUID. Omit for the active task." },
+    taskId: { type: "string", description: "Owned task ID (UUID or short number like SMA-123). Omit for the active task." },
     idempotencyKey: { type: "string", minLength: 1, maxLength: 240, description: "Reuse with identical arguments on retries." },
     monitor: {
       type: ["object", "null"],
