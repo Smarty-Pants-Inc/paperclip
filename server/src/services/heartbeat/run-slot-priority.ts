@@ -5,8 +5,9 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-u
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
+import { fallenStartsSql, type NextRun } from "./fallen-starts.js";
 import { runModelMakerSql } from "./run-model.js";
-import { engineerRoleSql, modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { engineerRoleSql, modelRoomSql, reservedPlaceFreeSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { HOLDS_MANY, waitingPriorities } from "./run-priority.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
@@ -64,17 +65,28 @@ export async function readRunForSlot(db: Db, runId: string): Promise<"free" | "h
 /** How often in a row a task's runs may be cut off before the next one waits like any other: one that never gets through
  * must not take every free place. */
 const CUT_OFF_IN_A_ROW = 3;
-const cutOffCodes = sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVIDER_PROCESS_CRASHED, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE]
+// Built at each use: the crash code comes from a module that can still be loading when this one is read.
+const cutOffCodes = () => sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVIDER_PROCESS_CRASHED, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE]
   .map(code => sql`${code}`), sql`, `);
 
 /** Whether the agent's last run of this task had its place and lost it to a lost machine, a lost Runner or this server,
- * not to anything the agent or a person did. Null when the task has not run yet. */
-const cutOffSql = () => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
+ * not to anything the agent or a person did. Null when the task has not run yet. For a run that has begun: when it began. */
+export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper) => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
   from (select before.created_at, before.status in ('failed', 'timed_out', 'interrupted') and before.error_code is not null
-      and (before.error_code in (${cutOffCodes}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
-    from heartbeat_runs before where before.company_id = ${heartbeatRuns.companyId} and before.issue_id = ${issues.id}
-      and before.agent_id = ${heartbeatRuns.agentId} and before.started_at is not null and before.id <> ${heartbeatRuns.id}
+      and (before.error_code in (${cutOffCodes()}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
+    from heartbeat_runs before where before.company_id = ${run.companyId} and before.issue_id = ${issueId}
+      and before.agent_id = ${run.agentId} and before.started_at < coalesce(${run.startedAt}, 'infinity') and before.id <> ${run.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
+
+/** Since when a run counts as waiting: it goes on with the time that the starts before it had waited which fell before the agent
+ * could begin. Only time in the line counts, not the time between two of them, and time that two of them waited side by side
+ * counts once. After `CUT_OFF_IN_A_ROW` such falls in a row it waits anew: one that never gets through must not keep the longest
+ * wait's place. */
+export const waitsSinceSql = (run: NextRun, issueId: SQLWrapper) => sql<Date>`coalesce((select case when count(*) < ${CUT_OFF_IN_A_ROW}
+    then ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0') end
+  from (select fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
+      max(least(fallen.started_at, ${run.createdAt})) over (order by fallen.created_at, fallen.id rows between unbounded preceding and 1 preceding) as counted
+    from ${fallenStartsSql(run, issueId, CUT_OFF_IN_A_ROW)} fallen) waited), ${run.createdAt})`;
 
 /** From how many blocked tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
  * each hour it waits, all of them wait. Those that wait behind a waiting one count, too: a chain of four has one that can
@@ -96,7 +108,7 @@ const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'p
   where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
 
 /** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
- * back, and only with `reserved`. */
+ * back, and only with `reserved`, and those of an agent that has one of its guaranteed places free (`placeFree`). */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
   const r = heartbeatRuns, i = issues, limit = serverRunLimit();
   // What each agent has at work, counted once an agent, not anew for every run of it that waits.
@@ -110,14 +122,14 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       room: modelRoomSql(),
     }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
-    reserved: reservedRunSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
+    reserved: reservedRunSql(), placeFree: limit === null ? sql<boolean>`false` : reservedPlaceFreeSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
     readsFinishedWork: sql<boolean>`coalesce(${agents.metadata}->'readsFinishedWork' = 'true'::jsonb, false)`,
     // How many more runs its agent can take now; none while the agent may not work.
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
         and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then ${maxConcurrentRunsSql()}
       - coalesce(${work.runs}, 0) else 0 end)::int`,
     agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
-    cutOff: cutOffSql(),
+    cutOff: cutOffSql(r, i.id),
     checkEnded: checkEndedSql(r.contextSnapshot),
     leads: leadsSql,
     // Terminal roots cannot inherit a priority, so they are absent from the shared walk below.
@@ -128,8 +140,8 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     .leftJoin(i, runTaskSql())
     .leftJoin(work, eq(work.agentId, r.agentId))
     .where(and(sql`${r.status} = 'queued'`, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
-      limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
-    .orderBy(r.createdAt, r.id);
+      limit === null ? undefined : or(serverRunHasRoomSql(limit), reservedPlaceFreeSql(), reserved ? reservedRunSql() : undefined)))
+    .orderBy(waitsSinceSql(r, i.id), r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
   const eligible = rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
     || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));

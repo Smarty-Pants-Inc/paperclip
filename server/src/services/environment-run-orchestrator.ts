@@ -1316,8 +1316,6 @@ export function environmentRunOrchestrator(
     cancelActiveWork?: boolean;
 
     respectCleanupDeadlines?: boolean;
-    /** Fork: hears of each lease left to the run's own server, and until when. */
-    waitsForServer?: (leaseId: string, until: number) => void;
     /** Explicit paperclip_runner resource lifecycle. Omitted for legacy adapters. */
     providerResourceDisposition?: ProviderResourceDisposition;
     nativeLifecycleTelemetry?: {
@@ -1342,8 +1340,7 @@ export function environmentRunOrchestrator(
         input.providerResourceDisposition,
       ];
       if (input.cancelActiveWork) releaseArgs[4] = true;
-      if (input.respectCleanupDeadlines || input.waitsForServer) releaseArgs[5] = {
-        ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}), ...(input.waitsForServer ? { waitsForServer: input.waitsForServer } : {}) };
+      if (input.respectCleanupDeadlines) releaseArgs[5] = { respectCleanupDeadlines: true };
       releasedLeases = await environmentRuntime.releaseRunLeases(...releaseArgs);
     } catch (err) {
       result.errors.push({ leaseId: "*", error: err });

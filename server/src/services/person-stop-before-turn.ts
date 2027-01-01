@@ -18,6 +18,7 @@ import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { answerCustody } from "./question-response-delivery.js";
+import { holdFallenAnswersAtStop } from "./fallen-card-answer.fork.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -119,6 +120,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // never convert unread answers into Stop holds or return queued messages to the composer.
   if (typeof asRecord(run?.result?.treeHoldTurnStop)?.holdId === "string") return;
   await answerCustody.hold(tx, { ...stopped, runId }, pressedAt);
+  await holdFallenAnswersAtStop(tx, { ...stopped, runId }, pressedAt);
   const wakes = options.lockedWakeIds
     ? options.lockedWakeIds.length ? await tx.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, options.lockedWakeIds),
       queuedStopWakes(stopped))).orderBy(agentWakeupRequests.id) : []
@@ -282,6 +284,7 @@ export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
     const [current] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
     const result = asRecord(current?.resultJson);
+    if (current?.status === "queued" && stop.userId) await holdFallenAnswersAtStop(tx, { companyId: current.companyId, agentId: current.agentId, issueId, runId: current.id }, stop.pressedAt);
     if (current?.status !== "running" || result?.personStop || result?.startupCancellation || result?.cancellation) return;
     await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
   }), 3, { shouldRetry: error => postgresErrorCode(error) === "40P01" });
@@ -536,8 +539,10 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
       .filter((id): id is string => typeof id === "string" && isUuidLike(id)))]; };
   const wakeIds = (payload: unknown) => [...new Set([...queuedCommentIdsFromWakePayload(payload),
     ...contextIds(asRecord(payload)?._paperclipWakeContext), ...contextIds(payload)])];
-  if (settleWakeInput && typeof issueId === "string") await answerCustody.hold(target, {
-    companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
+  if (settleWakeInput && typeof issueId === "string") {
+    await answerCustody.hold(target, { companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
+    await holdFallenAnswersAtStop(target, { companyId: run.companyId, agentId: run.agentId, issueId, runId }, pressedAt);
+  }
   const wakes = settleWakeInput ? await target.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     or(eq(agentWakeupRequests.runId, run.id), ...(run.wakeupRequestId ? [eq(agentWakeupRequests.id, run.wakeupRequestId)] : []),
@@ -547,6 +552,9 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
+  // Fork: the run that brings an answer names the message its card came from. The turn that asked had that one.
+  const { answer } = waitingInput(context);
+  if (answer && typeof context?.sourceCommentId === "string") received.push(context.sourceCommentId);
   // Keep UUID lock order; the stable sort retains it for equal request times.
   // As in returnQueuedStopInput, never hand back or prune an answer's source comment. Other messages that ride on an answer
   // which still waits for its own turn do go back; the stopped run's own answer is left to its custody.

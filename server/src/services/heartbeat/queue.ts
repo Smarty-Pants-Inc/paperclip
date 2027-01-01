@@ -4769,7 +4769,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const line = lineUpForSlots(canStart.filter(run => !run.reserved), asks.agentIds);
     // The spare-place pass may retry resting runs. Keep movable ones behind the main
     // line, but give them the same provider choice and single-run claim even there.
-    const others = new Map<string, Set<string>>(), spare = [];
+    const others = new Map<string, Set<string>>(), spare: typeof canStart = [];
     if (asks.all) {
       const included = new Set(canStart);
       for (const run of waiting) {
@@ -4785,6 +4785,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     for (const [key, rest] of memory.codingRefusals) if (rest.until < now - 120_000) memory.codingRefusals.delete(key);
     const startedByMaker: ModelSlots = {};
+    // Once the server is full only an agent with a free guaranteed place (`reservedRuns`) still gets one. The claim counts both again.
+    let full = false;
+    const onlyGuaranteed = () => {
+      full = true;
+      for (const runs of [line, spare]) for (let at = runs.length - 1; at >= 0; at--) if (!runs[at]!.placeFree) runs.splice(at, 1);
+    };
     while ((line.length || spare.length) && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
       if (!line.length) line.push(...lineUpForSlots(spare.splice(0), asks.agentIds));
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more
@@ -4811,13 +4817,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       // A start that answers late has its place, too.
       const isRun = ({ id }: { id: string }) => id === run.id;
-      const claimed = await offer(run.agentId, new Set([run.id]), answer => { if (answer.some(isRun)) gaveSlot(memory, run); });
-      if (claimed === NO_PLACE) return;
+      const claimed = await offer(run.agentId, new Set([run.id]), answer => {
+        if (!answer.some(isRun)) return;
+        // A guaranteed place is none of those that the line gives.
+        if (full) memory.resting.delete(run.id);
+        else gaveSlot(memory, run);
+      });
+      if (claimed === NO_PLACE) {
+        // The server is full, and so are this agent's guaranteed places.
+        onlyGuaranteed();
+        for (const runs of [line, spare]) for (let at = runs.length - 1; at >= 0; at--) if (runs[at]!.agentId === run.agentId) runs.splice(at, 1);
+        continue;
+      }
       const started = claimed.some(isRun);
       if (started || claimed === MODEL_FULL) usedModelSlot(line, startedByMaker, run, claimed === MODEL_FULL);
       if (claimed === MODEL_FULL) continue;
       if (started) refused = 0;
-      if (await serverRunAtCapacity(db) || (await getSchedulingSuppression()).suppressed) return;
+      if (!full && await serverRunAtCapacity(db)) onlyGuaranteed();
+      if ((await getSchedulingSuppression()).suppressed) return;
       // Somebody asked meanwhile, perhaps a person with a new request: the next place goes by the line as it is now.
       if (started && memory.next) {
         void lookAtRunSlots(asks);
@@ -4831,7 +4848,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (++refused % 20 === 0 && !run.person) line.sort((a, b) => Number(a.rank === run.rank) - Number(b.rank === run.rank));
     }
     // An unrestricted pass for a coder could also pick up a held or refused transfer.
-    if (isRunAdmissionClosed() || memory.open.size >= RUN_SLOT_OPEN_STARTS) return;
+    if (full || isRunAdmissionClosed() || memory.open.size >= RUN_SLOT_OPEN_STARTS) return;
     for (const [id, ids] of others) if (await offer(id, coders?.has(id) ? ids : undefined) === NO_PLACE) return;
   }
 
@@ -8771,7 +8788,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           // Fork: nor does a message begin anew that came back after a start that left the conversation as it was. Asked again under the lock,
           // and only for the person that start acted for. Else it begins anew (crash-start-returned.fork.ts).
-          const keptAfter = opts.contextSnapshot?.crashStartKept;
+          // After two falls an older start's look can bring the message here before the look of the start it came back from, which alone says so.
+          // The message names that start itself.
+          const saidKept = opts.contextSnapshot?.crashStartKept;
+          const keptAfter = saidKept ?? (enrichedContextSnapshot.forceFreshSession === true ? opts.payload?.crashStartReturned : undefined);
           delete enrichedContextSnapshot.crashStartKept;
           if (typeof keptAfter === "string" && !opts.taskRetryRequestId) {
             if (opts.queuedCommentRequestId && enrichedContextSnapshot.previousRunId === keptAfter

@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "../scripts/ci/vitest-unit-gate.ts";
+import { offByList } from "../scripts/ci/unit-gate.mjs";
 import unitTestsOff from "../scripts/ci/unit-tests-off.json" with { type: "json" };
 
 export default defineConfig({
@@ -21,7 +22,7 @@ export default defineConfig({
     ],
   },
   test: {
-    exclude: [...configDefaults.exclude, ...unitTestsOff["server"]],
+    exclude: [...configDefaults.exclude, ...offByList(unitTestsOff["server"])],
     environment: "node",
     include: ["src/**/*.test.ts", "scripts/**/*.test.mjs"],
     // Each server suite boots + tears down its own embedded Postgres in

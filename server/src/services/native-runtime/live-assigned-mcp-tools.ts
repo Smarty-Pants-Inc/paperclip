@@ -3,6 +3,7 @@ import { usesLiveApps } from "./app-tool-contract.js";
 import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
+import { defaultWarmTurnPrepareCache } from "../heartbeat/warm-turn-prepare-cache.js";
 import { RunInstructionsChanged, type RunToolBinding, type ToolGatewayService } from "../tool-gateway.js";
 import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, isPullRequestRead, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
@@ -191,6 +192,8 @@ export function createLiveAssignedMcpTools(input: {
         },
       }), onDemand, () => review, () => pullRequestRead).catch((error: unknown) => {
         if (!(error instanceof RunInstructionsChanged)) throw error;
+        // Fork: as in the tool authority, the next turn must not replay the preparation that these instructions replace.
+        defaultWarmTurnPrepareCache.invalidateAgent(binding.companyId, binding.agentId);
         refreshedInstructions = new Map(refreshedInstructions).set(error.connectionId, error.instructions);
         // A normal structured refusal: runner error messages can truncate the end of the block.
         return {

@@ -78,6 +78,14 @@ describe("the fingerprint of an unchanged workspace", () => {
     prepare(); const before = digest(); act(); expect(digest()).not.toBe(before);
   });
 
+  it.each([["before the first commit", false], ["after it", true]])("changes when an announced empty file is staged whose contents Git already has, %s", (_when, committed) => {
+    if (!committed) { rmSync(at(".git"), { recursive: true }); git("init", "-q", "-b", "main"); }
+    writeFileSync(at("e.txt"), ""); git("add", "-N", "e.txt"); const empty = git("hash-object", "-w", "e.txt").toString().trim();
+    const before = digest(); expect(digest()).toBe(before);
+    git("update-index", "--cacheinfo", `100644,${empty},e.txt`);
+    expect(digest()).not.toBe(before);
+  });
+
   it("gives the same whole digest while nothing happens", () => {
     const before = look(); expect(look()).toEqual(before);
   });

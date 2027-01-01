@@ -2284,7 +2284,6 @@ async function retireWarmPredecessorSteps(
         await sayEnded("restored");
         return "forgotten";
       }
-      await sayEnded("save_not_finished");
       entry.retirementUnproven = true;
       if (onOtherSandbox) {
         logger.warn(

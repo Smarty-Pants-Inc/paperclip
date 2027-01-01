@@ -13,12 +13,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
+import { afterAll, beforeAll, expect, it as vitestIt, onTestFinished } from "vitest";
+import { inParts } from "../__tests__/helpers/test-parts.fork.js";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns,
   instanceUserRoles, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import type { EndControllerCommand } from "../__tests__/fixtures/run-log-end-controller.fork.js";
 import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-store.fork.js";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
+
+const it = inParts(vitestIt, 2);
 
 const BUCKET = "run-log-closed-whole";
 type Refusal = { method: string; matches: (key: string) => boolean; once: boolean; met: () => void; until?: Promise<void>; missing?: boolean };

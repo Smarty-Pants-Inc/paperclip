@@ -18,6 +18,7 @@ import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { assignTask, handoffTask } from "../services/headless-task-workflows.js";
 import { HELD_ANSWER_PLACEHOLDER } from "../services/held-answer-reads.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueService } from "../services/issues.js";
@@ -712,6 +713,20 @@ describe("Stop-held question answers", () => {
     // The purge refuses an agent that asked a question (as before this change); nothing is lost or detached.
     await expect(f.removeAgent()).rejects.toThrow();
     expect((await f.delivery()).status).toBe("reserved");
+  });
+
+  it.each([["/assign", "LARCHES"], ["/handoff", "ASPENS"]])("10: an answer that a Stop holds goes along with %s and starts nothing by itself", async (way, word) => {
+    const f = await stopped(word), next = id();
+    await f.worker(next);
+    const by = { companyId: f.companyId, companyName: word, companyPrefix: word, agentIdentityPolicy: "open_local_profiles" as const, principalType: "user" as const,
+      userId: f.userId, agentId: null, agentName: null, agentRole: null, actorProfile: null, scopes: null, isInstanceAdmin: true, responsibleUserId: f.userId };
+    const heartbeat = { wakeup: async () => null } as never;
+    await (way === "/assign" ? assignTask(db, f.issueId, by, { assigneeAgentId: next }, { heartbeat })
+      : handoffTask(db, f.issueId, by, { assignee: next }, undefined, { heartbeat }));
+    expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await db.select({ id: runs.id }).from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.agentId, next)))).toEqual([]);
+    expect((await f.start((await f.send(next)).id, next))?.match(new RegExp(word, "g"))).toHaveLength(1);
   });
 
   it("10: deleting the questioner is refused, and the card and its saved answer stay held", async () => {

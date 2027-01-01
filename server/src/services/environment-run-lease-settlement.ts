@@ -5,7 +5,6 @@ import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js"
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
-import { peerWarmCloseHoldEnds, warmSessionServer } from "./warm-sandbox-expiry.js";
 import { allowLegacyShutdownWorkspaceCleanup } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
 import { OPERATOR_ATTESTED_PROCESS_SPACE, type OwnerProof } from "./owner-proof.js";
@@ -70,12 +69,8 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
     }
     // Fork: the release worker may still be saving the newest turn even
     // without a borrower. A Stop cuts short only its own run's close.
-    // The proof judged the stamp; after a hand-over the turn's server is another one, and can be up. A mark counts here
-    // only for this server's own release: with its server gone, nobody is closing that session any more.
     const owed = readWarmCloseOwed(lease);
-    if (await peerWarmCloseHoldEnds(tx, lease, context.now.getTime()) !== null
-      || owed && (owed.borrowedCloseBootId || run?.status !== "cancelled") && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > context.now.getTime()
-        && (owed.borrowedCloseBootId ?? await warmSessionServer(tx, lease) ?? currentControllerBootId()) === currentControllerBootId())
+    if (owed && (owed.borrowedCloseBootId || run?.status !== "cancelled") && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > context.now.getTime())
       return { settled: false, reason: "predecessor_close_pending" };
     const kept = await keptByAnotherObligation(tx, lease);
     if (kept) return { settled: false, reason: kept };

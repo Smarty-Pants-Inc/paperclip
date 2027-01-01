@@ -1031,7 +1031,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           // Ours: what a start that failed, or that the person's own parking held off, didn't bring (answers-not-brought.fork.ts). An outside chat's
           // answer has a delivery of its own.
           const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
-            { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
+            { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, personId: run.responsibleUserId });
           if (owed?.messageIds.length) {
             const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
             context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];

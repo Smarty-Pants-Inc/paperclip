@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { heldAndNotSettled } from "./question-response-delivery.js";
+import { answersStartingAfter } from "./fallen-card-answer.fork.js";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -410,7 +411,9 @@ export async function buildExecutionContinuation(input: {
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
   const ownIds = new Set(continuationOriginCommentIds(input.context));
   const handedOn = new Set(waiting.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)).filter(id => !ownIds.has(id)));
-  const told = interactions.filter(row => !waiting.some(({ payload }) => payload?.interactionId === row.id));
+  // Nor is another person's turn given an answer that starts once more by itself.
+  const startsAfter = input.runId && interactions.length ? await answersStartingAfter(db, { companyId, issueId, runId: input.runId }) : new Set<string>();
+  const told = interactions.filter(row => !startsAfter.has(row.id) && !waiting.some(({ payload }) => payload?.interactionId === row.id));
   const triggerInteraction = interactions.find(
     (row) => !row.withheld && row.id === input.context.interactionId,
   );
