@@ -60,6 +60,7 @@ describeEmbeddedPostgres("one Stop just as a reply ends by itself, then the next
         return { seen, said: JSON.stringify({ ...seen, why: after.map(run => run.errorCode) }) };
       } };
   }
+  const attemptOf = (run: typeof heartbeatRuns.$inferSelect) => (run.resultJson?.personStopAttempts as { state: string; ownerBootId?: string }[] | undefined)?.[0];
   const kept = { runs: ["succeeded", "succeeded"], next: 201, conversations: 1, knew: [0, 1] };
   const modes = ["one process", "cross-process work"];
   const held = { modelArgs: ["--hold-first-durable-turn", "--held-output", "--held-output-count", "20"] };
@@ -75,6 +76,50 @@ describeEmbeddedPostgres("one Stop just as a reply ends by itself, then the next
     expect((await runs())[0]!.status).toBe("running");
     const { seen, said } = await next(await stop());
     expect(seen, said).toEqual({ stop: 200, atPi: ["refused"], ...kept });
+  }, 420_000);
+
+  // The provider cuts the reply short just as Stop is pressed. Such a run ends as cancelled, with or without the Stop. The conversation goes on all the same.
+  boxIt.each(modes.flatMap(mode => (["refusal-first", "end-first"] as const).map(order => ({ mode, order }))))(
+    "$mode, the provider cuts the turn short, $order: keeps the conversation", async ({ mode, order }) => {
+    const { task, events, stop, next } = await start(mode, { modelArgs: null }, task => task.keepTurnEnd(order, true));
+    await waitForCondition("the provider to cut the turn", task.turnEndKept, 120_000);
+    await waitForCondition("the server to have the turn", async () => await events("turn.started") > 0, 60_000);
+    const { seen, said } = await next(await stop());
+    expect(seen, said).toEqual({ stop: 200, atPi: ["refused"], ...kept, runs: ["cancelled", "succeeded"] });
+  }, 420_000);
+
+  // Nobody knows whether such a Stop worked, so the saved end of the turn must not make it one that came too late: the run keeps it.
+  boxIt("cross-process work, Pi never answers the Stop and its turn ends: the Stop stays on the run", async () => {
+    const { task, runs, events, stop } = await start("cross-process work", { modelArgs: null }, task => task.keepTurnEnd("unanswered"));
+    await waitForCondition("Pi to end the turn", task.turnEndKept, 120_000);
+    await waitForCondition("the server to have the turn", async () => await events("turn.started") > 0, 60_000);
+    await stop();
+    const attempt = async () => attemptOf((await runs())[0]!);
+    await waitForCondition("the Stop to be settled", async () => (await attempt())?.state !== "pending", 60_000);
+    expect({ atPi: await task.stopsAtPi(), attempt: (await attempt())?.state, mark: ((await runs())[0]!.resultJson?.personStop as { userId?: string } | undefined)?.userId })
+      .toEqual({ atPi: ["unanswered"], attempt: "unconfirmed", mark: task.owner });
+  }, 420_000);
+
+  // A server can lose the run while it waits for the end of the turn, and the next owner sends the Stop again. What the first one learns is not about that one.
+  boxIt("cross-process work, a newer owner has sent the Stop again: the first one leaves it alone", async () => {
+    const newer = "00000000-0000-4000-8000-000000000001";
+    const { task, runs, events, stop, turn } = await start("cross-process work", { modelArgs: null }, task => task.keepTurnEnd("refusal-first"));
+    void turn.catch(() => undefined);
+    await waitForCondition("Pi to end the turn", task.turnEndKept, 120_000);
+    await waitForCondition("the server to have the turn", async () => await events("turn.started") > 0, 60_000);
+    // The newer owner has both, the run and the Stop, from the moment in which the end of the turn is saved.
+    await task.db.execute(sql.raw(`create function take_over() returns trigger language plpgsql as $$ begin
+      update native_run_finalizations set controller_boot_id = '${newer}' where run_id = new.run_id;
+      update heartbeat_runs set result_json = jsonb_set(result_json, '{personStopAttempts,0,ownerBootId}', '"${newer}"') where id = new.run_id;
+      return null; end $$`));
+    await task.db.execute(sql`create trigger take_over after insert on heartbeat_run_events for each row when (new.event_type = 'turn.completed') execute function take_over()`);
+    try {
+      // The press is answered as open after 20 s. The first server has given up by then.
+      expect((await stop()).status).toBe(202);
+      expect({ ended: await events("turn.completed"), attempt: attemptOf((await runs())[0]!) }).toMatchObject({ ended: 1, attempt: { state: "pending", ownerBootId: newer } });
+    } finally {
+      await task.db.execute(sql`drop function take_over cascade`);
+    }
   }, 420_000);
 
   boxIt.each(modes)("%s, nobody presses Stop: keeps the run and the conversation", async mode => {

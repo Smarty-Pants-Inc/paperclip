@@ -105,8 +105,8 @@ function meetStop(id, line) {
     // The file says which of the two the Runner reads first: Pi's refusal, or the end of the turn. Or the end takes its time: Pi saves the turn's history.
     const { give, order } = keptEnd;
     keptEnd = undefined;
-    if (order === "end-first") give();
-    refuseStop(id);
+    if (order === "end-first" || order === "unanswered") give();
+    if (order === "unanswered") log({ event: "stop", thread, unanswered: true }); else refuseStop(id);
     if (order === "refusal-first") give();
     if (order === "end-later") setTimeout(give, 2_000);
     return true;
@@ -130,7 +130,10 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
   const give = sent => process.stdout.write(JSON.stringify(sent).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
   if (frame.method === "turn/completed" && existsSync(shared + "/keep-turn-end")) {
-    keptEnd = { give: () => give(frame), order: readFileSync(shared + "/keep-turn-end", "utf8") };
+    const [order, cut] = readFileSync(shared + "/keep-turn-end", "utf8").split(" ");
+    // The provider cut the turn short: nobody asked for it, and the reply is not finished.
+    if (cut) frame.params.turn.status = "interrupted";
+    keptEnd = { give: () => give(frame), order };
     rmSync(shared + "/keep-turn-end");
     log({ event: "ended", thread });
     return;
@@ -472,7 +475,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     // The model can be in the middle of writing its last line.
     .split("\n").slice(0, -1)
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "stop" | "ended"; thread: string; text?: string; before?: number; files?: string[]; folder?: string;
-      refused?: boolean; at: number }) : [];
+      refused?: boolean; unanswered?: boolean; at: number }) : [];
   return { db, companyId, agentId, issueId, owner, startController, stops,
     openedAt: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ at }) => at),
     /** The box slept: reading its pack takes this long from now on. */
@@ -530,14 +533,15 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     /** Pi answers the next Stop at once and keeps its turn open until a second Stop, or until `endStoppedTurn`. */
     keepStoppedTurn: () => writeFile(join(shared, "keep-stopped-turn"), ""),
     endStoppedTurn: () => writeFile(join(shared, "end-stopped-turn"), ""),
-    /** The next turn ends in Pi, and the report of that end is kept back until a Stop reaches Pi, which refuses it. */
-    keepTurnEnd: (order: "refusal-first" | "end-first" | "end-later") => writeFile(join(shared, "keep-turn-end"), order),
+    /** The next turn ends in Pi, by itself or cut short by the provider, and the report of that end is kept back until a Stop reaches Pi, which refuses it, or
+     * never answers it. */
+    keepTurnEnd: (order: "refusal-first" | "end-first" | "end-later" | "unanswered", cut = false) => writeFile(join(shared, "keep-turn-end"), cut ? `${order} cut` : order),
     /** Pi refuses every person's Stop from now on, and its turn goes on. */
     refuseStops: () => writeFile(join(shared, "refuse-stops"), ""),
     /** Whether Pi ended a turn whose end was kept back. */
     turnEndKept: async () => (await model()).some(e => e.event === "ended"),
     /** The person's Stops that reached Pi, and whether Pi refused each. */
-    stopsAtPi: async () => (await model()).filter(e => e.event === "stop").map(({ refused }) => refused ? "refused" : "accepted"),
+    stopsAtPi: async () => (await model()).filter(e => e.event === "stop").map(({ refused, unanswered }) => unanswered ? "unanswered" : refused ? "refused" : "accepted"),
     /** Each turn as the model got it: the words, and the text files in the task's folder. */
     heard: async () => (await model()).filter(e => e.event === "turn"),
     async close() {

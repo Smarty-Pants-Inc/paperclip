@@ -285,7 +285,9 @@ async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expe
 
 async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"], turnOver = false) {
   const { owner } = target;
-  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", (saved, presses) => {
+  // Without the lease this server may settle only what it sent itself: a newer owner can have sent the Stop again.
+  const own = (saved: Attempt) => saved.ownerBootId === owner.bootId && saved.ownerGeneration === owner.generation;
+  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending" && (!turnOver || own(saved)), (saved, presses) => {
     // An unconfirmed interrupt owes the run cancellation a single server's Stop falls back to, under one
     // request identity: the first of its presses that sent one, otherwise a new one for its first press.
     const canonical = presses.find(press => press.requestId) ?? presses[0];
@@ -351,7 +353,7 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
   const missed = result === "no_turn" && !attempt.dispatchedAt;
   // Fork: a run that ends its turn by itself can give up its lease at any moment. Its saved end is a fact without that lease.
   await settlePersonStopAttempt(db, target, attempt, missed ? "no_turn" : result && result !== "no_turn" ? "acknowledged" : "unconfirmed",
-    missed && await readNativeTurnEnd(db, companyId, runId, attempt.turnId) !== undefined);
+    missed && await readNativeTurnEnd(db, companyId, runId, attempt.turnId) === "turn.completed");
 }
 
 /** The owner binds a held Stop (pressed before any turn was published) to the run's first turn once it

@@ -15214,7 +15214,7 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
       }),
     ]);
   } catch (error) {
-    const end = input.reason === "person_stop" && !input.onlyIfHeldIdle ? await endOfUnstoppedTurn(active, turnId, error, until) : undefined;
+    const end = input.reason === "person_stop" && !input.onlyIfHeldIdle && providerRefusedStop(error) ? await endOfRefusedTurn(active, turnId, until) : undefined;
     // An earlier press has ended this turn: this one gets the same answer.
     if (end && active.stoppedTurn?.turnId === turnId) return { turnId };
     if (end === "turn.completed") return "no_turn";
@@ -15226,14 +15226,21 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
   return { turnId };
 }
 
+/** Fork: the provider's own answer that it did not take the Stop. When no answer came, the Runner writes the same code and another text: the Stop can have
+ * worked then, and its turn's end proves nothing about it. */
+function providerRefusedStop(error: unknown) {
+  const result = error instanceof Error && "runnerCommandResult" in error ? record(error.runnerCommandResult) : {};
+  const { code, message } = "result" in result ? record(result.result) : result;
+  return code === "command_execution_failed" && typeof message === "string" && /^Codex turn interrupt failed: Codex turn\/interrupt failed: \{/.test(message);
+}
+
 /** Fork: Pi refuses a Stop on a turn that it has ended, and already while it saves that turn's history, which takes it up to 8 s. The Stop is too late then,
  * but the refusal alone doesn't say so: Pi refuses for other reasons too. What tells is the Runner's own event of the turn's end. It is waited for as long as
- * this Stop may take. A Stop that got no answer isn't waited for any longer. Without that event the caller cancels the run. */
-async function endOfUnstoppedTurn(active: ActiveNativeSession, turnId: string, error: unknown, until: number) {
-  const refused = error instanceof Error && ("runnerCommandResult" in error || "code" in error && error.code === "already_terminal");
+ * this Stop may take. Without that event the caller cancels the run. */
+async function endOfRefusedTurn(active: ActiveNativeSession, turnId: string, until: number) {
   for (;;) {
     const end = await active.savedTurnEnd?.(turnId);
-    if (end || !refused || active.cancelRequested || Date.now() >= until) return end;
+    if (end || active.cancelRequested || Date.now() >= until) return end;
     await new Promise(resolve => setTimeout(resolve, 100));
   }
 }
