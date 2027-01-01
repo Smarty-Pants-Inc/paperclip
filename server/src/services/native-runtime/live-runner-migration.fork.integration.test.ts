@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, copyFile, mkdir, readFile, rename, stat, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -19,12 +19,14 @@ import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { encodeCheckpoint, type SavedRecord } from "./checkpoint-file.fork.js";
+import { getStorageService } from "../../storage/index.js";
 
 const refused = {
   task: "task_changed", savedTask: "saved_scope_changed", person: "person_changed", missingPerson: "person_changed",
   replay: "state_changed", replaced: "state_changed", disabled: "disabled", unset: "disabled", unreadable: "state_unreadable", ended: "not_attached",
 } as const;
-const scenarios = ["returns", ...Object.keys(refused) as (keyof typeof refused)[], "timing"] as const;
+const scenarios = ["returns", "stateInFile", ...Object.keys(refused) as (keyof typeof refused)[], "timing"] as const;
 
 describeEmbeddedPostgres("return to an attached Runner", () => {
   const environment = nativeRestartFixture();
@@ -158,6 +160,36 @@ describeEmbeddedPostgres("return to an attached Runner", () => {
           authorAgentId: author!.id, body: "One more turn." }).returning();
         expect(await nextTurn(comment!.id)).toMatchObject({ fastPathHit: true });
         expect(await runnerPid()).toBe(pid);
+        return;
+      }
+      if (scenario === "stateInFile") {
+        // The saved state of the last turn lies in a file, as after HQ's own move. Real encoding and storage.
+        const moveLatest = async () => {
+          const { runId } = latest.binding;
+          const binding = { companyId, issueId, runId };
+          const saved = await db.execute<SavedRecord>(sql`
+            select part, to_char(updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US') as at, material::text
+            from native_runner_checkpoints where run_id=${runId}::uuid and part not in ('header','moved') order by part`);
+          expect(saved.length).toBeGreaterThan(0);
+          const { files, marker } = encodeCheckpoint(binding, saved);
+          for (const [objectKey, body] of files) await getStorageService().putFile({ companyId, namespace: "runner-checkpoints",
+            objectKey, body, contentType: "application/octet-stream", originalFilename: null });
+          await db.transaction(async tx => {
+            await tx.execute(sql`delete from native_runner_checkpoints where run_id=${runId}::uuid and part <> 'header'`);
+            await tx.insert(nativeRunnerCheckpoints).values({ ...binding, part: "moved", material: marker });
+          });
+          return runId;
+        };
+        const inFile = async (runId: string) => (await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
+          .where(and(eq(nativeRunnerCheckpoints.runId, runId), eq(nativeRunnerCheckpoints.part, "moved")))).length;
+        for (let i = 0; i < 2; ++i) {
+          const moved = await moveLatest();
+          expect(await inFile(moved)).toBe(1);
+          expect(await nextTurn()).toMatchObject({ fastPathHit: true });
+          expect(await inFile(moved)).toBe(0);
+          expect(await nextTurn()).toMatchObject({ fastPathHit: true });
+          expect(await runnerPid()).toBe(pid);
+        }
         return;
       }
       if (scenario === "timing") {
