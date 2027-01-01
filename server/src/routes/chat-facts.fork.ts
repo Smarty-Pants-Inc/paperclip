@@ -42,13 +42,15 @@ export function chatFactsRoutes(db: Db) {
     const companyPrefix = req.params.companyPrefix.includes("\0") ? "" : req.params.companyPrefix;
 
     const facts = await withFreshAuthorizationReads(() => db.transaction(async (tx) => {
-      const [member] = await tx.select({ companyId: companies.id, membershipRole: companyMemberships.membershipRole })
+      const [signedIn] = await tx.select({ member: companyMemberships })
         .from(authSessions)
-        .innerJoin(companyMemberships, and(
+        .leftJoin(companies, eq(companies.issuePrefix, companyPrefix.trim().toUpperCase()))
+        .leftJoin(companyMemberships, and(eq(companyMemberships.companyId, companies.id),
           eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, authSessions.userId), eq(companyMemberships.status, "active")))
-        .innerJoin(companies, and(eq(companies.id, companyMemberships.companyId), eq(companies.issuePrefix, companyPrefix.trim().toUpperCase())))
         .where(and(eq(authSessions.id, sessionId), eq(authSessions.userId, userId), gt(authSessions.expiresAt, sql`now()`)))
         .limit(1);
+      if (!signedIn) return "signed out";
+      const { member } = signedIn;
       const companyId = member?.companyId ?? NO_COMPANY;
       const actor: AuthorizationActor = { type, source, userId, companyIds: [companyId],
         memberships: member ? [{ companyId, membershipRole: member.membershipRole, status: "active" }] : [] };
@@ -59,6 +61,8 @@ export function chatFactsRoutes(db: Db) {
       return member && scope.allowed && agents.allowed && chat ? { userId, companyId, ...chat, mayRead: true } : null;
     }, { isolationLevel: "repeatable read", accessMode: "read only" }));
 
+    // The server can remember a sign-in for a few seconds after it has ended in the database.
+    if (facts === "signed out") return answer(res, 401, { error: "Unauthorized" });
     if (!facts) return answer(res, 404, { error: "Chat not found" });
     // Names this sign-in without telling its id. A new sign-in is a new session, and a sign-out ends it.
     const signIn = createHash("sha256").update(`chat-facts:${sessionId}`).digest("base64url");
