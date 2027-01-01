@@ -7,7 +7,7 @@ import { desc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
-import { agents, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, issueComments, issues } from "@paperclipai/db";
+import { agents, agentTaskSessions, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -94,6 +94,7 @@ describeEmbeddedPostgres("a start that can't open the task's saved folder, and t
     await t.say("Check March."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
     expect((await t.runs()).map(run => run.status)).toEqual(["succeeded"]);
     await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'nativeHarnessBackup'` }).where(eq(environmentLeases.companyId, t.companyId));
+    await t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, t.companyId));
     const before = (await workspace()).id, lost = [...t.boxes.keys()];
     t.provider.resume = id => lost.includes(id) ? "expired" : undefined;
     await t.say("Check May."); await t.drain();
@@ -106,6 +107,7 @@ describeEmbeddedPostgres("a start that can't open the task's saved folder, and t
   boxIt("gets out with the next press also after a Retry that fell there", async () => {
     await t.say("Check March."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
     const before = (await workspace()).id;
+    await t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, t.companyId));
     await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
     t.provider.before = method => { if (method === "environmentAcquireLease") throw new Error('runner_harness_backup_unavailable: reusable sandbox "box" was confirmed lost, but no complete verified failover backup is available'); };
     await t.say("Check May."); await t.drain();
