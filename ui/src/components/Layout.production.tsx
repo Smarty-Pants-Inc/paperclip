@@ -5,6 +5,7 @@ import { CloudTrialGate } from "./CloudTrialGate";
 import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
+import { SmartOnWholeScreen } from "@/features/smarts";
 import {
   lazy,
   Suspense,
@@ -641,6 +642,7 @@ export function Layout() {
         ) : null}
         <ToastViewport />
         <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
+        <SmartOnWholeScreen />
       </div>
     </ChatSetupSidebarProvider>
   );

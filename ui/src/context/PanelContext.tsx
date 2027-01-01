@@ -11,6 +11,9 @@ interface PanelContextValue {
   panelVisible: boolean;
   panelShowsArtifact: boolean;
   setPanelShowsArtifact: (showsArtifact: boolean) => void;
+  /** A living document is in the panel. It needs more room than the other tabs, and has a whole screen of its own. */
+  panelHoldsDocument: boolean;
+  setPanelHoldsDocument: (holdsDocument: boolean) => void;
   openPanel: (content: ReactNode, options?: { contentMode?: SidePanelContentMode }) => void;
   closePanel: () => void;
   setPanelVisible: (visible: boolean) => void;
@@ -49,6 +52,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [panelContent, setPanelContent] = useState<ReactNode | null>(null);
   const [panelContentMode, setPanelContentMode] = useState<SidePanelContentMode>("padded");
   const [panelShowsArtifact, setPanelShowsArtifact] = useState(false);
+  const [panelHoldsDocument, setPanelHoldsDocument] = useState(false);
   const [classicPanelVisible, setPanelVisibleState] = useState(readPreference);
   const [coordinatorPanelVisible, setCoordinatorPanelVisible] = useState(false);
   const { enabled: coordinatorWorkspaceEnabled, userId } = useCoordinatorWorkspaceEnabled();
@@ -101,6 +105,8 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         panelVisible,
         panelShowsArtifact,
         setPanelShowsArtifact,
+        panelHoldsDocument,
+        setPanelHoldsDocument,
         openPanel,
         closePanel,
         setPanelVisible,
