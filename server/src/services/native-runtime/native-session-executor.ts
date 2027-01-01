@@ -30606,7 +30606,18 @@ async function createRunnerdBackendWithinSessionClaim(
       ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
           const savedHistories = async () => {
             await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
-            return savedConversationFiles(resolve(harnessBackupRoot(root), "current"), nativeSessionKey(input.execution));
+            // No sandbox holds what a damaged file of this server's copy says. So the stored copy takes its place first. While the store
+            // doesn't give it out, only the number of entries tells an older version.
+            const lastSave = resolve(harnessBackupRoot(root), "current"), copy = { db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId };
+            const damaged = async () => (await resumableNativeHarnessBackupManifests(copy, [lastSave])).length > 0
+              && !await verifyNativeHarnessBackupStreamed({ ...copy, recordRefusal: false }, [lastSave]);
+            let stillDamaged = await damaged();
+            if (stillDamaged) {
+              await restoreDurableHarnessForExecution(input.db, input.execution, root, { ...interruptedStartDownloadLimits, replaceLocal: true }).catch((error: unknown) =>
+                logger.warn({ ...boundedErrorFields(error), runId: input.execution.binding.runId }, "The store doesn't give out the save whose copy on this server is damaged"));
+              stillDamaged = await damaged();
+            }
+            return savedConversationFiles(lastSave, nativeSessionKey(input.execution), stillDamaged);
           };
           // Fork: a server without files of its own goes on from the fallen start's saved state, and nothing collides. The
           // sandbox's own conversation is asked about all the same.
