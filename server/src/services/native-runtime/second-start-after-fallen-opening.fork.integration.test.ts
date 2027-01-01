@@ -11,7 +11,8 @@ import { dirname, join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunnerCheckpoints } from "@paperclipai/db";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation-hq.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -22,6 +23,9 @@ import { requestTaskRetry } from "../task-retry.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { encryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
+
+const parts = 4;
+const realProcessIt = inParts(nativeTest, parts);
 
 type Json = Record<string, any>;
 type Archive = Parameters<typeof archiveRemoteRunnerAuthorityState>[0];
@@ -229,7 +233,7 @@ describeEmbeddedPostgres("the start after one that fell while Pi opened the conv
 describeEmbeddedPostgres("the start after a fallen one, on another server", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? nativeTest : nativeTest.skip, parts);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
