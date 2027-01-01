@@ -27,7 +27,7 @@ import { createHash } from 'node:crypto';
 import * as selector from './near-suites.mjs';
 import { offByList, unitTestFiles } from './unit-gate.mjs';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { promisify, parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -110,7 +110,7 @@ function expectedLanes(blocks, log, pr, selected, plan) {
     const fixed = matrix({ server: 0, native: 0 });
     const server = Number(totals[0][1]) - fixed.near_general.length;
     const native = Number(totals[0][2]) - fixed.near_runner.length;
-    if (server < 1 || server > 12 || native < 1 || native > 18) throw new Error('Invalid selected job totals');
+    if (server < 1 || server > 18 || native < 1 || native > 24) throw new Error('Invalid selected job totals');
     const selectedJobs = matrix({ server, native });
     near = { general_tests: selectedJobs.near_general, verify_paperclip_runner: selectedJobs.near_runner };
   }
@@ -198,7 +198,7 @@ const MADE_UP = /[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d{4}-\d\d-\d\dT[\d
  */
 const legacyShape = (error) => {
   const text = error.replace(/\/tmp\/[^\s'"`]+/g, tempPath).replace(/\s+/g, ' ').trim();
-  const [, seen, wanted] = /^(.*?Error: expected .*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
+  const [, seen, wanted] = /^(.*?Error: expected\b.*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
   return seen.replace(MADE_UP, '#') + wanted
     .replace(/( to have a length of (\d+) but got )\+?(\d+)/, (_, words, want, got) => `${words}${Number(got) < Number(want) ? 'fewer' : 'more'}`)
     .replace(MADE_UP, (found) => (/^\d{1,4}$/.test(found) ? found : '#'));
@@ -217,10 +217,14 @@ export const errorShape = (text) => text.replace(/\/tmp\/[^\s'"`]+/g, tempPath)
   .replace(/^(AssertionError: )[0-9a-f]{6}( succeeded - session=)/, '$1<id>$2')
   .replace(/\s+/g, ' ').trim();
 
+// Keep the line number first: line-reds strips it to compare moved assertions.
+const LOCATION = /^\d+: (?!\/|\.\.\/)[^:\s]+\.[cm]?[jt]sx?:\d+(?:: |$)/;
+const hasEvidence = row => LOCATION.test(row.at ?? '');
 export const failureKey = ({ title, error, at, file }) => error?.trim()
-  ? JSON.stringify([file ?? '', plain(title), errorShape(error), plain(at ?? '')]) : null;
+  ? JSON.stringify([file ?? '', plain(title), errorShape(error), at ?? '']) : null;
 
-const keyFor = ({ title, file }, shown) => failureKey({ title, file, ...shown });
+// Only the strict reader grants exemptions. A missing source location cannot match one.
+const keyFor = ({ title, file }, shown) => hasEvidence(shown) ? failureKey({ title, file, ...shown }) : null;
 
 // A clipped object or a generic assertion heading can describe many different faults.
 // Compare the diff too, without copying its contents into the checked-in list.
@@ -234,10 +238,36 @@ export const holdsTests = (file) => /\.(?:test|spec|journey)\.[cm]?[jt]sx?$|\.rs
 const COMMON = /\b(?:to[A-Z]\w*|expect|locator|failed|AssertionError|TypeError|Error|expected|received|to|be|not|have|deeply|equal|a|length|of|but|got|Object|is|equality|Test|timed|out|in|ms|less|greater|than|null|undefined|true|false)\b|[\W_]/g;
 
 /** Does the row say more than "something was not as expected"? */
-export const telling = (row) => (row.at ?? '').replace(/^\d+: /, '').replace(/\.(?:not\.)?to\w+\([^)]*\);?|\bawait\b|\s/g, '').length >= 8 || Boolean(row.error && legacyShape(row.error.split(' | detail ')[0]).replace(COMMON, '').length >= 6);
+export const telling = (row) => (row.at ?? '').replace(LOCATION, '').replace(/\.(?:not\.)?to\w+\([^)]*\);?|\bawait\b|\s/g, '').length >= 8 || Boolean(row.error && legacyShape(row.error.split(' | detail ')[0]).replace(COMMON, '').length >= 6);
 
 /** `dirs` maps a package name to its folder. Vitest prints the project and a path inside it, or a path below the folder it runs in. */
 const placed = (project, path, root, dirs) => (dirs[project] !== undefined ? [dirs[project], path] : [root, path]).filter(Boolean).join('/');
+
+// Vitest reports paths relative to the project. Node and Playwright also print
+// absolute checkout paths. Never turn a path outside the checkout into a basename.
+const checkout = fileURLToPath(new URL('../../', import.meta.url));
+function repositoryPath(path, dir = '') {
+  if (path.startsWith('file:')) {
+    try { path = fileURLToPath(path); } catch { return ''; }
+  }
+  if (path.startsWith('/')) {
+    path = path.startsWith(checkout) ? path.slice(checkout.length)
+      : path.replace(/^\/home\/runner\/work\/[^/]+\/[^/]+(?:\/|$)/, '');
+  } else path = posix.join(dir, path);
+  path = posix.normalize(path);
+  return /^(?:\/|\.\.(?:\/|$)|\.$)/.test(path) ? '' : path;
+}
+
+function assertionSite({ site, frame, error }, browser) {
+  // A whole-test timeout belongs to the test declaration, not the next teardown error.
+  if (browser && site === undefined && !frame && /^Test timeout /.test(error)) {
+    const declared = / › (\S+):(\d+):(\d+) ›/.exec(browser[1]);
+    const path = declared && repositoryPath(declared[1]);
+    return path ? declared[2] + ': ' + path + ':' + declared[3] : '';
+  }
+  if (!site || (frame && frame[1] !== site.line)) return '';
+  return site.line + ': ' + site.path + ':' + site.column + (frame ? ': ' + plain(frame[2]) : '');
+}
 
 /**
  * Failing titles of one job's log, each with its file and every error under it: its text and the line of the test it stands on.
@@ -250,10 +280,10 @@ export function readFailures(log, dirs = {}) {
   let suites = false;
   const heading = /^\s*FAIL\s|^\s+\d+\) \[|^✖ /;
   const stackLine = /^\s*(?:❯|at)\s+/;
-  const errorsAfter = (index, browser) => {
+  const errorsAfter = (index, browser, dir) => {
     const errors = [];
     let open = null;
-    let source = '';
+    let source;
     let collecting = false;
     let inCause = false;
     // A rendered value can span hundreds of lines. Stop at report boundaries,
@@ -282,9 +312,9 @@ export function readFailures(log, dirs = {}) {
         // and an error without a code frame cannot match a row with an assertion.
         if (browser && open && /^Error: element\(s\) not found/.test(text)) open.error = `${open.error} | ${text}`.slice(0, 400);
         else {
-          errors.push(open = { error: text, at: '', detail: [] });
+          errors.push(open = { error: text, detail: [] });
           inCause = false;
-          source = '';
+          source = null;
           collecting = true;
         }
         continue;
@@ -303,15 +333,19 @@ export function readFailures(log, dirs = {}) {
       if (browser && /^\s*(?:Call [Ll]og|Error Context|attachment #)/.test(line)) collecting = false;
       if (collecting && line.trim()) open.detail.push(line);
       if (inCause) continue;
-      if (stack && !open.at) {
-        const site = /([^/\\\s()]+\.[cm]?[jt]sx?):(\d+):\d+\)?\s*$/.exec(line);
-        if (site) open.at = site[1] + ':' + site[2];
+      // Vitest prints the location before the frame; Playwright prints the full
+      // stack after it. Never substitute a later caller for an unreadable site.
+      if (stack && open.site === undefined) {
+        if (browser && /^\s*at \S+\.[cm]?[jt]sx?:\d+\s*$/.test(line)) continue;
+        const site = /(?:^|[\s(])([^\s()]+\.[cm]?[jt]sx?):(\d+):(\d+)\)?\s*$/.exec(line);
+        const path = site && repositoryPath(site[1], dir);
+        open.site = path ? { path, line: site[2], column: site[3] } : null;
       }
-      if (frame) source = frame[1] + ': ' + plain(frame[2]);
+      if (frame) source = frame;
       if (source && /^\s+\|\s+\^/.test(line)) {
-        open.at = source;
-        if (browser) open = null;
-        else source = '';
+        open.frame = source;
+        if (!browser && !open.site) open.site = null;
+        source = null;
       }
     }
     return errors.length ? errors : [{ error: '', at: '' }];
@@ -333,15 +367,17 @@ export function readFailures(log, dirs = {}) {
     if (nodePath) {
       for (const frame of lines.slice(index + 1, index + 70)) {
         if (heading.test(frame)) break;
-        const path = /file:\/\/\/home\/runner\/work\/[^/]+\/[^/]+\/(.+):\d+:\d+/.exec(frame)?.[1];
+        const url = /(file:\/\/\/[^\s()]+):\d+:\d+/.exec(frame)?.[1];
+        const path = url && repositoryPath(url);
         if (path?.endsWith('/' + nodePath)) { nodePath = path; break; }
       }
     }
     const file = vitest ? placed(vitest[2], vitest[3], root, dirs) : browser ? browser[2] : nodePath || '';
-    const errors = errorsAfter(index, Boolean(browser)).map(({ error, at, detail }) => ({
+    const dir = vitest ? dirs[vitest[2]] ?? root : '';
+    const errors = errorsAfter(index, browser, dir).map(({ error, detail, site, frame }) => ({
       error: detail?.some(line => !/^\s*(?:[-+] (?:Expected|Received):?|\+ actual - expected)\s*$/.test(line))
         ? error + ' | detail ' + fingerprint(detail.join('\n')) : error,
-      at: at || (browser && /:(\d+):\d+ ›/.exec(hit[1])?.[1]) || '',
+      at: assertionSite({ site, frame, error }, browser),
     }));
     // Node repeats a name in a short summary, without an error. Do not let that
     // summary erase a real failure; a missing error in a test report stays unknown.
@@ -361,7 +397,7 @@ export function readFailures(log, dirs = {}) {
 /** Folder a Vitest command runs in, from its own headline, below the checkout. */
 function runRoot(line) {
   const hit = /^\s*RUN\s+v\S+\s+(\/\S+)/.exec(line);
-  return hit ? hit[1].replace(/^\/home\/runner\/work\/[^/]+\/[^/]+\/?/, '') : undefined;
+  return hit ? repositoryPath(hit[1]) : undefined;
 }
 
 /** Test files of which at least one test ran in this log. A file whose tests were all skipped is not among them. */
@@ -435,13 +471,10 @@ export function outsideErrors(log) {
 /** The annotated error lines of a job, for jobs that fail without a test title. */
 export const jobErrors = (log) => [...new Set(strip(log).split('\n').filter((line) => /^##\[error\]/.test(line)).map((line) => line.slice(9).trim()))];
 
-// A bare assertion heading is not evidence, nor is a hash of just two labels.
-const hasEvidence = row => Boolean(row.at?.trim() || / \| detail [a-f0-9]{20}$/.test(row.error ?? ''));
-
 /** A row that can't tell faults apart would wave through a new one: refuse the whole list. */
 export function checkKnown(known) {
   for (const row of known.standing ?? []) {
-    if (!row.title?.trim() || !row.error?.trim() || !hasEvidence(row)) throw new Error('Missing error, assertion or values: ' + row.title);
+    if (!row.title?.trim() || !row.error?.trim() || !hasEvidence(row)) throw new Error('Missing error or source location: ' + row.title);
   }
   if (known.open?.length) {
     const window = new Set(known.openRuns);
@@ -449,13 +482,13 @@ export function checkKnown(known) {
       throw new Error('Expected ten distinct whole runs for open failures');
     }
     for (const row of known.open) {
-      if (!row.file?.trim() || !row.title?.trim() || !row.error?.trim() || !row.at?.trim()
+      if (!row.file?.trim() || !row.title?.trim() || !row.error?.trim() || !hasEvidence(row)
         || !Array.isArray(row.runs) || row.runs.length !== window.size || new Set(row.runs).size !== window.size
         || !row.runs.every(id => window.has(id))) throw new Error('Incomplete open evidence: ' + row.title);
     }
   }
   const exceptions = [...(known.intermittent ?? []).filter(row => !row.reviewOnly), ...(known.byDesign ?? [])];
-  const loose = exceptions.filter(row => !row.title || !row.error || !row.at || /length of #|to deeply equal \{[^}]*: #/.test(row.error) || !telling(row));
+  const loose = exceptions.filter(row => !row.title || !row.error || !hasEvidence(row) || /length of #|to deeply equal \{[^}]*: #/.test(row.error) || !telling(row));
   if (loose.length) throw new Error(`Rows that would cover other faults too: ${loose.map((row) => `${row.title}: ${row.error ?? 'no error'}`).join('; ')}`);
   return known;
 }
@@ -513,7 +546,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr, event }) {
   // A recorded observation is not permission to ignore a missing message or an unread assertion.
   const chance = new Set((known.intermittent ?? []).filter(row => !row.reviewOnly && row.at).map(failureKey).filter(Boolean));
   const listed = new Set((known.standing ?? []).map(row => plain(row.title)));
-  const open = new Set((known.open ?? []).map(failureKey));
+  const open = new Set((known.open ?? []).map(failureKey).filter(Boolean));
   const openTitles = new Set((known.open ?? []).map(row => JSON.stringify([row.file, plain(row.title)])));
   const touched = new Set([...ownTests, ...(pr?.changedPaths ?? pr?.files ?? [])]);
   const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0,
@@ -522,7 +555,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr, event }) {
   const ran = new Set(), skipped = new Set(), browserPassed = new Set();
   const complete = new Map();
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
-  const full = !!pr || (process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped'));
+  const full = !!pr || suiteDue(jobs);
   const plan = confirmedPlan(jobs, pr);
   const off = ownTests.length || jobs.some(job => GATE.test(job.name) && job.log?.includes('ci-count: server plan '))
     ? disabledTests() : new Set();
@@ -712,7 +745,13 @@ async function jobLog(path) {
   }
 }
 
+function suiteDue(jobs) {
+  return process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped');
+}
+
 export function learn({ jobs, known, dirs, run, base, event }) {
+  // A legitimate no-op count is not evidence for replacing the baseline.
+  if (!suiteDue(jobs)) throw new Error('Not a whole run: suite skipped');
   const learned = judge({ jobs, known: { ...known, standing: [], intermittent: [], byDesign: [], unhandled: [] }, dirs, event });
   const incomplete = [...learned.unread, ...learned.notRun];
   if (incomplete.length) throw new Error(`Not a whole run: ${incomplete.join('; ')}`);
@@ -727,7 +766,7 @@ export function learn({ jobs, known, dirs, run, base, event }) {
     if (failure.suite || failure.errors.some(shown => !shown.error)) throw new Error('Cannot learn a suite or a missing error: ' + failure.title);
     for (const shown of failure.errors) {
       const row = { title: failure.title, error: errorShape(shown.error), file: failure.file, at: shown.at };
-      if (!hasEvidence(row)) throw new Error('Cannot learn a failure without a line or values: ' + row.title);
+      if (!hasEvidence(row)) throw new Error('Cannot learn a failure without a source location: ' + row.title);
       if (tracked.has(plain(row.title))) Object.assign(row, { reviewOnly: true, tracking: tracked.get(plain(row.title)) });
       rows.set(failureKey(row), row);
     }
@@ -761,7 +800,7 @@ async function main() {
   const { repo, run } = values;
   const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion,status,labels,steps:((.steps // [])|map(.number))}|@json']))
     .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((job) => isJob(job) && (!SELF.test(job.name) || job.conclusion != null));
-  if (!listed.length) throw new Error('No workflow jobs found for run ' + run);
+  if (!listed.length) throw new Error((values.learn ? 'Not a whole run: ' : '') + 'No workflow jobs found for run ' + run);
   const info = JSON.parse(await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '{id,event,path,head_sha,pull_requests,referenced_workflows}']));
   // Bind the dispatch exemption to the requested run, not the calling process's event.
   const event = String(info.id) === run && !values.pr && info.path === '.github/workflows/fix-line-ci.yml'

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -21,6 +21,7 @@ const red = `  1) ${title}
     Error: pin not visible
     > 18 | expect(pin).toBeVisible();
          | ^
+        at /home/runner/work/paperclip/paperclip/tests/e2e/pinned-navigation.journey.ts:18:9
 
   1 failed
 ##[error]${configs[0]} failed: exit 1
@@ -37,9 +38,9 @@ const checks = ['policy', 'Build', 'Typecheck + Release Registry', 'Docker conte
 const saveBuilds = { name: 'Save the builds and packages that the lanes read', conclusion: 'success' };
 const fullLanes = [
   ...checks, 'Canary Dry Run',
-  ...[...numbered(12, n => `server (${n})`), 'chat (1/1)', 'workspaces-a (1/1)', 'workspaces-b (1/1)', 'workspaces-c']
+  ...[...numbered(18, n => `server (${n})`), 'chat (1/1)', 'workspaces-a (1/1)', 'workspaces-b (1/1)', 'workspaces-c']
     .map(label => `General tests (${label})`),
-  ...['static checks', 'rust', ...numbered(3, n => `vitest package (${n})`), ...numbered(18, n => `vitest native server (${n})`)]
+  ...['static checks', 'rust', ...numbered(3, n => `vitest package (${n})`), ...numbered(24, n => `vitest native server (${n})`)]
     .map(label => `Verify Paperclip Runner (${label})`),
   ...numbered(4, n => `Verify serialized server suites (${n})`),
   ...numbered(2, n => `Runner support suite (${n})`),
@@ -47,7 +48,7 @@ const fullLanes = [
 ].map(name => ({ name, conclusion: 'success' }));
 const runFull = (jobs, env, files, options) => run([...fullLanes, ...(files ? [] : [saveBuilds]), ...jobs], env, files, options);
 
-function run(jobs, env = {}, files, { baseline = red, twin, refresh = false, list } = {}) {
+function run(jobs, env = {}, files, { baseline = red, twin, refresh = false, list, refuseLearn = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-count-'));
   const out = join(dir, 'result.json');
   const known = join(dir, 'known.json');
@@ -77,6 +78,14 @@ else if (path.includes('/compare/')) console.log(head);
 else throw new Error(path);
 `, { mode: 0o755 });
   const args = [count, '--run', '42', '--repo', 'example/project', '--base', 'abcd1234', '--known', known];
+  if (refuseLearn) {
+    assert.throws(() => execFileSync(process.execPath, [...args, '--learn', out], {
+      env: { PATH: dir + delimiter + process.env.PATH, JOBS: JSON.stringify(jobs), ...env },
+      stdio: 'pipe',
+    }), /Not a whole run/);
+    assert.equal(existsSync(out), false);
+    return;
+  }
   if (refresh) {
     const clean = [...fullLanes, saveBuilds, ...browser, own];
     execFileSync(process.execPath, [...args, '--learn', known], {
@@ -119,7 +128,7 @@ test('a Node assertion compares the actual value and its location independently'
 
   'true' !== '1'
 
-      at TestContext.<anonymous> (file:///checkout/scripts/probe-antigravity-metadata.test.mjs:121:10)
+      at TestContext.<anonymous> (${new URL('../../scripts/probe-antigravity-metadata.test.mjs', import.meta.url)}:121:10)
 `;
   compare(log, log.replace("'true'", "'0'"), log.replace(':121:', ':120:'));
   assert.throws(() => checkKnown({ standing: [{ title, error: 'AssertionError: Expected values to be strictly equal:' }] }), /Missing/);
@@ -137,6 +146,26 @@ AssertionError: expected false to be true // Object.is equality
        |       ^
 `;
   compare(log, log.replaceAll('163', '149'), log + 'Caused by: Error: another fault');
+});
+
+test('the same assertion in a different file or folder is a new failure', () => {
+  const report = path => ` FAIL  server/src/check.integration.test.ts > checks both requests
+AssertionError: expected 503 to be 202
+ ❯ ${path}:3:18
+      3| expect(status).toBe(202)
+       |                ^
+ ❯ server/src/check.integration.test.ts:24:2
+`;
+  const site = 'server/src/followup.ts';
+  const original = report(site);
+  compare(original, report('server/src/retry.ts'), report('server/other/followup.ts'),
+    original.replace(' ❯ ' + site + ':3:18', ''), report('/outside/checkout/' + site));
+  const hosted = report('/home/runner/work/paperclip/paperclip/' + site);
+  const local = report(fileURLToPath(new URL('../../' + site, import.meta.url)));
+  for (const log of [hosted, local]) {
+    const result = strictRun([{ name: 'reported tests', conclusion: 'failure', log }], { FULL_CI: 'false' }, original);
+    assert.equal(result.standing, 1);
+  }
 });
 
 test('a second error after a Vitest code frame needs no repeated FAIL heading', () => {
@@ -234,7 +263,7 @@ test('same Node title and filename in two directories cannot share a standing ro
 ✖ same name (1.2ms)
   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
   1 !== 2
-      at TestContext.<anonymous> (file:///checkout/a/demo.test.mjs:4:5)
+      at TestContext.<anonymous> (${new URL('../../a/demo.test.mjs', import.meta.url)}:4:5)
 `;
   const other = log.replaceAll('a/demo', 'b/demo');
   compare(log, other);
@@ -449,11 +478,11 @@ test('a full run needs every hosted server and Runner lane, even if a workflow r
 
   const jobs = fullLanes.map(lane => ({ ...lane, name: 'suite / ' + lane.name }));
   assert.equal(run([...whole, ...jobs], {}, files).state, 'success');
-  const last = jobs.find(j => j.name.endsWith('(18/18))'));
+  const last = jobs.find(j => j.name.endsWith('(24/24))'));
   last.conclusion = 'skipped';
   const skipped = run([...whole, ...jobs], {}, files);
   assert.equal(skipped.state, 'pending');
-  assert.ok(skipped.unread.some(reason => reason.includes('18/18')));
+  assert.ok(skipped.unread.some(reason => reason.includes('24/24')));
   last.conclusion = 'cancelled';
   const cancelled = run([...whole, ...jobs], {}, files);
   assert.equal(cancelled.state, 'pending');
@@ -582,9 +611,18 @@ test('only a verified manual run may skip saving the builds outside a pull reque
   assert.throws(() => learn({ ...refresh, event: 'push' }), /Not a whole run/);
 });
 
-test('a selected run can use twelve server lanes without the optional workspace', () => {
+test('a skipped suite or a trigger without any planned work cannot write a baseline', () => {
+  const trigger = { name: 'Is a run due', conclusion: 'success' };
+  const skipped = { name: 'suite', conclusion: 'skipped' };
+  for (const jobs of [[trigger, skipped], [trigger], []]) {
+    run(jobs, {}, undefined, { refuseLearn: true });
+  }
+  run([trigger], { FULL_CI: 'false' }, undefined, { refuseLearn: true });
+});
+
+test('a selected run can use eighteen server lanes without the optional workspace', () => {
   const gate = planned(list([one]));
-  gate.log = gate.log.replace('Machines: 4', 'Machines: 15');
+  gate.log = gate.log.replace('Machines: 4', 'Machines: 21');
   const lanes = fullLanes.filter(j => j.name.startsWith('General tests (server')).map(j => ({ ...j }));
   lanes[0].log = ` ✓ ${one} (1 test)`;
   assert.equal(run([gate, ...lanes, ...selected, own], {}, []).state, 'success');
@@ -636,6 +674,8 @@ Error: cleanup did not finish
   assert.equal(exact.open.length, 1);
   assert.match(exact.line, /0 OWN, 1 open on the line/);
   for (const changed of [read(log.replace('cleanup did not finish', 'different failure')), read(log, [file]),
+    read(log.replace(file + ':43', 'server/src/other.ts:43')),
+    read(log.replace(file + ':43', 'server/other/example.integration.test.ts:43')),
     read(log, [], { ...list, open: open.slice(0, 1) })]) {
     assert.equal(changed.own.length, 1);
     assert.equal(changed.open.length, 0);
