@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { assets, connectionGrants, createDb, heartbeatRuns, issueAttachments, issues, issueThreadInteractions, projectWorkspaces, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
+import { assets, connectionGrants, createDb, heartbeatRuns, issueAttachments, issues, issueThreadInteractions, projectWorkspaces, toolActionRequests, toolInvocations, toolMcpElicitations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
 import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
@@ -59,6 +59,8 @@ type Behaviour = {
   triesAgain?: boolean;
   /** What becomes of the call that carries on after the upload's own repeat: the action runs, and then this happens. */
   later?: "drops" | "hangs" | "forgets its state";
+  /** Against the extension's rules, the app asks for the file again after it has the answer to its question. */
+  asksForTheFileAgain?: boolean;
   onLater?: () => void;
 };
 
@@ -188,6 +190,7 @@ async function startApp() {
             jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Unknown requestState" } }));
           return;
         }
+        if (behaviour.asksForTheFileAgain && message.params.inputResponses) { send(answer(name, args, undefined)); return; }
         if (behaviour.afterQuestion && message.params.inputResponses) {
           if (pending.has(requestState) && message.params.inputResponses.confirm.content.save) {
             send({ content: [{ type: "text", text: "Saved " + requestState + " " + pending.get(requestState)!.key }] });
@@ -570,6 +573,33 @@ const support = await getEmbeddedPostgresTestSupport();
     await answerQuestion(run.issueId);
     expect(JSON.stringify(await run.use("save_clip", clipArgs))).toContain("Saved");
     expect(app.stored.size).toBe(2);
+  }, 60_000);
+
+  it("says the action may have run when the server ended while it carried the answer, and never repeats the call", async () => {
+    app.behaviour.afterQuestion = true;
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/elicitation_required/);
+    await answerQuestion(run.issueId);
+    // What a server leaves that ends during the call: it still runs by the record, and its hold on the answer runs out.
+    await db.update(toolInvocations).set({ status: "executing" }).where(eq(toolInvocations.companyId, run.companyId));
+    await db.update(toolMcpElicitations).set({ claimedUntil: new Date(Date.now() - 1000) }).where(eq(toolMcpElicitations.issueId, run.issueId));
+    run.restart((await import("../services/tool-gateway.js?ended" as "../services/tool-gateway.js")).createToolGatewayService);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/It may have run/);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/NOT sent again/);
+    expect(app.calls).toHaveLength(2);
+  }, 60_000);
+
+  it("does not use a person's answer again when the app asks for the file a second time", async () => {
+    app.behaviour.afterQuestion = true;
+    app.behaviour.asksForTheFileAgain = true;
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/elicitation_required/);
+    await answerQuestion(run.issueId);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/asked for the same file twice/);
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/asked a question/);
+    // The first call, its repeat after the upload, the answer; then the same call from its start, and that one's repeat.
+    expect(app.calls.map(({ requestState }) => requestState !== undefined)).toEqual([false, true, true, false, true]);
+    expect(app.ran).toHaveLength(0);
   }, 60_000);
 
   it("sends ten files in one call", async () => {

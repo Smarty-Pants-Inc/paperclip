@@ -9071,7 +9071,7 @@ export function createToolGatewayService(
    */
   async function collectElicitationRound(call: McpElicitationCall, input: {
     invocationId: string; era: "modern" | "legacy"; questionHash?: string; claimMs: number;
-  }): Promise<{ row: McpElicitationRow; requestState: string | null; responses: Record<string, McpElicitationResponse> } | null> {
+  }): Promise<{ row: McpElicitationRow; requestState: string | null; responses: Record<string, McpElicitationResponse>; cutOff: boolean } | null> {
     const { session } = call;
     const rows = await db.select().from(toolMcpElicitations).where(and(
       eq(toolMcpElicitations.companyId, session.companyId), eq(toolMcpElicitations.issueId, session.issueId),
@@ -9108,7 +9108,8 @@ export function createToolGatewayService(
         await db.update(toolMcpElicitations).set({ status: "expired", claimedUntil: null, updatedAt: new Date() }).where(eq(toolMcpElicitations.id, claimed.id));
         return null;
       }
-      return { row: claimed, requestState, responses };
+      // A call that ends gives its claim back. One that ran out belongs to a call the server never finished.
+      return { row: claimed, requestState, responses, cutOff: row.claimedUntil !== null };
     }
     return null;
   }
@@ -10424,6 +10425,11 @@ export function createToolGatewayService(
           if (saved.redactions) {
             prior = uploadQuestionRedactions.get(saved.redactions);
             if (!prior) {
+              // Cut off while it carried the answers to an app that has the files: the action may have run.
+              if (elicitationClaim.cutOff) {
+                fileAction = "unknown";
+                throw fileActionUnknown();
+              }
               // What to keep out of the app's answer is gone, so this round can't go on. The same call starts over.
               await expireElicitationRound(elicitationClaim.row, elicitationCall!);
               elicitationClaim = null;
@@ -10919,7 +10925,10 @@ export function createToolGatewayService(
       async function answerUploadRequest(interim: unknown): Promise<unknown> {
         // Targets nobody asked for are refused here, so they never reach an agent or a record.
         if (!fileCall) throw new McpFileUploadError(422, "The app asked for a file this call does not have. The action did not run.", "mcp_file_upload_request_invalid");
-        if (filesSent) throw askedTwice();
+        if (filesSent) {
+          await spendFileState();
+          throw askedTwice();
+        }
         const request = readMcpUploadRequest(interim, fileCall.files);
         // From here the app has them. Should the transfer fail, the same call starts over.
         await spendFileState();
