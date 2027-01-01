@@ -16,6 +16,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { issueService } from "../issues.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { returnedMessageMayStart } from "./crash-start-returned.fork.js";
+import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { CRASH_START_OWED_TEXT, withCrashStartWait } from "./crash-start-waiting.fork.js";
 import { completeTerminatedLocalNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
@@ -401,6 +402,28 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await t.passes();
     await eachOnce(t, 1);
     expect(await t.runs()).toHaveLength(3);
+  }, 180_000);
+
+  // With several servers the press waits on the run for the one that has the turn. That server is gone, so the press reached nobody.
+  realProcessIt.each(["was in the run that fell", "waits beside it"])("a press of Stop that no server carried out: nothing starts while it is undecided, and then the message that %s is answered once, in the saved conversation", async where => {
+    const t = await task("exit", where === "waits beside it" ? "workspace" : "opening");
+    if (where === "waits beside it") await t.write(VIOLET);
+    await writeFile(t.mode, "ok");
+    const pressedAt = new Date().toISOString(), attempt = { companyId: t.companyId, attemptId: randomUUID(), turnId: "turn", state: "pending" };
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+      personStop: { requestedAt: pressedAt, userId: t.owner, interrupt: attempt }, personStopAttempts: [attempt],
+      personStopPresses: [{ pressId: randomUUID(), requestId: null, userId: t.owner, pressedAt, target: "turn", attemptId: attempt.attemptId }] })}::jsonb` })
+      .where(eq(heartbeatRuns.id, t.crashed.id));
+    await t.passes();
+    expect(await t.runs()).toHaveLength(2);
+    expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.cause)).toEqual(["native_provider_process_crashed"]);
+    expect(await t.db.transaction(tx => settleOvertakenPersonStop(tx, t.companyId, t.crashed.id)), "it missed").toBe(true);
+    // The next look, which would come by its own time.
+    await t.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'` }).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    await t.passes();
+    expect((await t.runs()).map(run => [run.status, run.nativeSessionId])).toEqual(["succeeded", "failed", "succeeded"].map(status => [status, t.first.nativeSessionId]));
+    expect(sum((await t.heard()).violet)).toBe(1);
+    expect(await t.waiting()).toEqual([]);
   }, 180_000);
 
   realProcessIt("a person who blocks the task ends the wait: no start of the server's own, and their message is answered as at any blocked task", async () => {
