@@ -191,6 +191,8 @@ describe("Board answer after interrupted preparation", () => {
   ])("publishes only an authorized answer: %s", async scenario => {
     const { runId, issueId, commentId } = await attempt(scenario);
     const publish = ["direct", "retry", "two retries"].includes(scenario);
+    // A start after another failure isn't this lane's: the person's comment is still unanswered, so unanswered-comment-reply.fork.ts answers it.
+    const expected = scenario === "other lane" ? [{ body: `${answer}\n\nWait for a response.` }] : publish ? [{ body: answer }] : [];
     for (let pass = 0; pass < 2; pass++) {
       await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
@@ -198,7 +200,7 @@ describe("Board answer after interrupted preparation", () => {
       expect(decision).toBeTruthy();
       const replies = await db.select({ body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, agentId)));
-      expect(replies, `${scenario}: ${decision.reasonCode}`).toEqual(publish ? [{ body: answer }] : []);
+      expect(replies, `${scenario}: ${decision.reasonCode}`).toEqual(expected);
       if (scenario === "direct") expect(decision).toMatchObject({ reasonCode: "board_response_waiting", decisionJson: {
         boardResponseWait: { runId, sourceCommentId: commentId, sourceUserId: userId } } });
       else if (scenario !== "card" && scenario !== "approval") expect(decision.reasonCode).toBe("response_wake_waiting_for_input");
