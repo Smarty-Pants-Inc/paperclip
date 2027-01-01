@@ -51,7 +51,7 @@ function confirmedPlan(jobs, pr) {
 }
 
 // A selected file needs a result, not just a mention, an all-skipped row or another file in the same shard.
-function countServer(jobs, didRun, verdict) {
+function countServer(jobs, didRun, skipped, changed, verdict) {
   const gate = jobs.find(job => GATE.test(job.name) && job.conclusion === 'success');
   const lines = [...strip(gate?.log ?? '').matchAll(/^ci-count: server plan (.+)$/gm)];
   if (!lines.length) return; // full suite or a base that predates the inventory
@@ -63,10 +63,23 @@ function countServer(jobs, didRun, verdict) {
       || files.length !== chosen || new Set(files).size !== chosen || files.some(file => !file.startsWith('server/'))) {
       throw new Error('incomplete inventory');
     }
-    const missing = files.filter(file => !didRun(file));
-    verdict.server = { chosen, held, reallyRun: chosen - missing.length, missing };
+    // As in run-vitest-stable.mjs and server/vitest.config.ts. Neither list comes from the tested head.
+    const base = name => JSON.parse(readFileSync(new URL(name, import.meta.url), 'utf8'));
+    const off = new Set(base('./unit-tests-off.json').server.map(file => 'server/' + file));
+    const reasons = base('./server-skip-reasons.json');
+    const omitted = [], excused = [], missing = [];
+    let reallyRun = 0;
+    for (const file of files) {
+      if (off.has(file)) omitted.push(file + ': switched off on the base');
+      else if (!/^server\/(?:src\/.+\.test\.ts|scripts\/.+\.test\.mjs)$/.test(file)) omitted.push(file + ': outside the server lanes');
+      else if (didRun(file)) reallyRun++;
+      else if (skipped.has(file) && !changed.has(file) && reasons[file]?.trim()) excused.push(file + ': ' + reasons[file]);
+      else missing.push(file);
+    }
+    verdict.server = { chosen: chosen - omitted.length, held, reallyRun, missing, omitted, excused };
+    for (const file of missing) if (!verdict.notRun.includes(file)) verdict.notRun.push(file);
   } catch {
-    verdict.unread.push('Incomplete server test inventory');
+    verdict.unread.push('Incomplete server test inventory or base lists');
   }
 }
 
@@ -165,7 +178,7 @@ function runRoot(line) {
 }
 
 /** Test files of which at least one test ran in this log. A file whose tests were all skipped is not among them. */
-export function filesRun(log, dirs = {}) {
+export function filesRun(log, dirs = {}, skipped = new Set()) {
   const ran = new Set();
   let root = '';
   let step = '';
@@ -178,7 +191,9 @@ export function filesRun(log, dirs = {}) {
     }
     root = runRoot(line) ?? root;
     const vitest = /^\s*[✓❯✘×]\s+(?:(\S+)\s+)?(\S+\.(?:test|spec)\.\w+) \(\d+ tests?(?: \|[^)]*)?\)/.exec(line);
-    if (vitest) ran.add(placed(vitest[1], vitest[2], root, dirs));
+    if (vitest && !/\(0 tests?\b/.test(line)) ran.add(placed(vitest[1], vitest[2], root, dirs));
+    const allSkipped = /^\s*↓\s+(?:(\S+)\s+)?(\S+\.test\.\w+) \(([1-9]\d*) tests? \| \3 skipped\)/.exec(line);
+    if (allSkipped) skipped.add(placed(allSkipped[1], allSkipped[2], root, dirs));
     const browser = /^\s*[✓✘]\s+\d+ \[[^\]]+\] › (\S+?):\d+:\d+ › /.exec(line);
     if (browser) ran.add(browser[1]);
     // Node doesn't say which file a result belongs to: only a step that names exactly one file proves that it ran.
@@ -247,7 +262,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   const standing = new Map((known.standing ?? []).map((entry) => [plain(entry.title), entry.error]));
   const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0 };
   const seen = new Map();
-  const ran = new Set();
+  const ran = new Set(), skipped = new Set();
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
   const full = !!pr || (process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped'));
   const plan = confirmedPlan(jobs, pr);
@@ -272,7 +287,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
         }
       }
     }
-    if (job.log) for (const file of filesRun(job.log, dirs)) ran.add(file);
+    if (job.log) for (const file of filesRun(job.log, dirs, skipped)) ran.add(file);
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
     if (job.conclusion !== 'failure') { verdict.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`); continue; }
     if (known.summaryJobs?.includes(job.name)) continue;
@@ -315,11 +330,11 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
     // Beside a known error the new one is what a person has to read.
     verdict.own.push({ ...failure, error: [...new Set(failure.errors.map((shown) => shown.error))].join(' ; also: ').slice(0, 600) });
   }
-  countServer(jobs, didRun, verdict);
   for (const file of new Set([...ownTests, ...changed])) {
     const config = BROWSER.test(file) && file.endsWith('.config.ts');
     if (!(config ? finished.has(file.slice('tests/e2e/'.length)) : didRun(file))) verdict.notRun.push(file);
   }
+  countServer(jobs, didRun, skipped, new Set([...ownTests, ...(pr?.files ?? [])]), verdict);
   verdict.state = verdict.unread.length ? 'pending' : verdict.own.length || verdict.notRun.length ? 'failure' : 'success';
   return verdict;
 }
@@ -337,10 +352,10 @@ export function report(verdict, line) {
   const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows.map((row) => (typeof row === 'string' ? `- ${row}` : `- ${row.title}\n  - \`${row.error || 'no error line found'}\` (${row.job})`)), ''] : []);
   const server = verdict.server;
   return [`## ${line}`, '', `${verdict.titles} failing titles, ${verdict.standing} of them standing on the line.`, '',
-    ...(server ? [`Server files: ${server.chosen} chosen, ${server.reallyRun} really run, ${server.missing.length} missing, ${server.held} held back.`, '',
-      ...list('Selected server files without results', server.missing)] : []),
+    ...(server ? [`Server files: ${server.chosen} chosen, ${server.reallyRun} really run, ${server.missing.length} missing, ${server.excused.length} skipped with a reason, ${server.held} held back.`, '',
+      ...list('Not chosen by a server lane', server.omitted), ...list('All cases skipped with a reason', server.excused)] : []),
     ...list('To read: the change\'s own until cleared', verdict.own), ...list('No result', verdict.unread),
-    ...list('Own test files of which no log shows that they ran', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
+    ...list('Required files without results', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
     ...list('Red by design (twin green)', verdict.byDesign), ...list('Standing, but with another error than on the line', verdict.changed)].join('\n');
 }
 

@@ -83,20 +83,31 @@ test('a selected browser file and its changed config each need their own evidenc
 });
 
 test('compare the gate inventory to distinct server files with results, not skips or extra files', () => {
-  const files = ['server/src/first.test.ts', 'server/src/second.test.ts'];
-  const plan = { chosen: 2, held: 7, files };
+  const live = 'server/src/services/native-runtime/native-session-epoch.live.test.ts';
+  const files = ['server/src/first.test.ts', 'server/src/second.test.ts', 'server/src/absent.test.ts', live,
+    'server/test-baselines/lifecycle-heartbeat.test.ts'];
+  const plan = { chosen: files.length, held: 7, files };
   const jobs = [
     { name: 'suite / Full-suite plan', conclusion: 'success', log: 'ci-count: server plan ' + JSON.stringify(plan) + '\n' },
     { name: 'suite / General tests (server (1/1))', conclusion: 'success', log: [
       ' ✓ server/src/first.test.ts (2 tests)', ' ✓ server/src/first.test.ts (2 tests)',
       ' ↓ server/src/second.test.ts (1 test | 1 skipped)', ' ✓ server/src/extra.test.ts (1 test)',
+      ' ↓ ' + live + ' (1 test | 1 skipped)',
     ].join('\n') },
     { name: native, conclusion: 'success', log: green },
   ];
   const result = run(jobs, {}, []);
-  assert.deepEqual(result.server, { chosen: 2, held: 7, reallyRun: 1, missing: [files[1]] });
-  assert.ok(run(jobs, {}, [files[1]]).notRun.includes(files[1]));
-  jobs[0].log = jobs[0].log.replace('"chosen":2', '"chosen":3');
+  assert.equal(result.state, 'failure');
+  assert.equal(result.server.chosen, 4);
+  assert.equal(result.server.reallyRun, 1);
+  assert.deepEqual(result.server.missing, files.slice(1, 3));
+  assert.deepEqual(result.notRun, result.server.missing);
+  assert.ok(result.server.omitted[0].includes(files[4]));
+  assert.ok(result.server.excused[0].includes(live));
+  assert.ok(run(jobs, {}, [live]).notRun.includes(live));
+  jobs[1].log = jobs[1].log.split('\n').slice(0, -1).join('\n');
+  assert.ok(run(jobs, {}, []).notRun.includes(live), 'even a live file must give a result row');
+  jobs[0].log = jobs[0].log.replace('"chosen":5', '"chosen":6');
   assert.equal(run(jobs, {}, []).state, 'pending');
 });
 

@@ -1,0 +1,11 @@
+{
+  "server/src/__tests__/onepassword-secrets-provider.live.integration.test.ts": "Requires the opt-in live 1Password vault and service access.",
+  "server/src/services/native-runtime/native-session-epoch.live.test.ts": "Requires an opt-in live Codex session and resume.",
+  "server/src/services/native-runtime/quarantined-task-retry.live.test.ts": "Requires an opt-in live Codex retry after quarantine.",
+  "server/src/services/native-runtime/refused-task-retry.live.test.ts": "Requires an opt-in live Codex retry after refusal.",
+  "server/src/services/native-runtime/runner-tool-results.live.test.ts": "Requires an opt-in live Codex turn through the Runner.",
+  "server/src/services/native-runtime/workspace-discovery.live.test.ts": "Requires live Codex workspace discovery and a second turn.",
+  "server/src/services/native-runtime/native-warm-transition-restart.integration.test.ts": "Requires the warm-transition fixture directory and an external test database.",
+  "server/src/services/provider-trace-cancellation.integration.test.ts": "Requires a configured S3 test endpoint.",
+  "server/src/services/provider-trace-retention.integration.test.ts": "Requires an external evidence-migration test database."
+}
