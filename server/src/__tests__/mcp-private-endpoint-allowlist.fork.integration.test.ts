@@ -44,6 +44,9 @@ describe.skipIf(!support.supported)("a public instance with one private MCP serv
   /** An MCP server with one tool that wants a key, and a record of every request that arrives. */
   const privateMcp = (record: string[]) => createServer(async (request, response) => {
     record.push(`${request.method} ${request.url}`);
+    if (request.url === "/with-sign-in") {
+      return void response.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${PUBLIC_ORIGIN}/sign-in"` }).end();
+    }
     if (request.headers.authorization !== `Bearer ${KEY}`) return void response.writeHead(401).end();
     const mcp = new McpServer({ name: "notes", version: "1.0.0" });
     mcp.registerTool("find_note", { description: "Find a note" }, async () => ({ content: [{ type: "text", text: "found" }] }));
@@ -53,12 +56,19 @@ describe.skipIf(!support.supported)("a public instance with one private MCP serv
   });
   const listed = privateMcp(reached.listed);
   const other = privateMcp(reached.other);
-  /** The proxy and, behind it, the public MCP server. It asks for a sign-in and names an address on the listed one. */
+  /**
+   * The proxy and, behind it, the public MCP server. It asks for a sign-in and names an address on the listed one.
+   * Its `/sign-in` is the public sign-in that the listed server can name.
+   */
   const outside = createServer((request: IncomingMessage, response: ServerResponse) => {
     reached.public.push(`${request.method} ${new URL(request.url ?? "/", PUBLIC_ORIGIN).pathname}`);
     if (request.method === "POST") {
       const hint = publicAnswer === "hint" ? ` resource_metadata="http://127.0.0.1:${listedPort}/from-a-hint"` : "";
       return void response.writeHead(401, { "www-authenticate": `Bearer${hint}` }).end();
+    }
+    if (new URL(request.url ?? "/", PUBLIC_ORIGIN).pathname === "/sign-in") {
+      return void response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        authorization_endpoint: "https://login.example.test/authorize", token_endpoint: "https://login.example.test/token" }));
     }
     if (publicAnswer === "redirect") {
       return void response.writeHead(302, { location: `http://127.0.0.1:${listedPort}/from-a-redirect` }).end();
@@ -155,6 +165,13 @@ describe.skipIf(!support.supported)("a public instance with one private MCP serv
     expect(reply).toMatchObject({ status: 200, body: { detectedAuth: "bearer" } });
     expect(reached.listed).toContain("POST /mcp");
     expect(reached.listed.every(request => request === "POST /mcp")).toBe(true);
+  }, 60_000);
+
+  it("offers the listed server's OAuth sign-in when that runs on public addresses", async () => {
+    const reply = await post(`/companies/${companyId}/tools/apps/probe-mcp`, { link: `http://127.0.0.1:${listedPort}/with-sign-in` });
+    expect(reply).toMatchObject({ status: 200, body: { detectedAuth: "oauth_manual", authorizationHost: "login.example.test" } });
+    expect(reached.public).toEqual(["GET /sign-in"]);
+    expect(reached.listed.every(request => request === "POST /with-sign-in")).toBe(true);
   }, 60_000);
 
   it("keeps the built-in Workspace connector on the public-address policy", async () => {

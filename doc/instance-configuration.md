@@ -41,9 +41,10 @@ hostname, and optional port, matched exactly. Link-local destinations remain
 denied. Only the server's environment can set it. No connection, company
 setting, or agent can add an origin. Without the variable, nothing changes.
 
-The list counts only for a connection's own address. Sign-in lookups and
-redirects never use it, so a server on the list can ask for a key, but not for
-an OAuth sign-in.
+The list counts only for a connection's own address. Sign-in lookups, redirects,
+and the built-in Google Workspace connector never use it. A server on the list
+can ask for a key. It can also ask for an OAuth sign-in, but only one that runs
+on public addresses, not on the private server itself.
 
 ## HTTP Adapter Private Endpoints
 
