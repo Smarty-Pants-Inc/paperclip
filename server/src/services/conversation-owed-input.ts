@@ -258,8 +258,8 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
   const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
   const commentId = candidates.find(id => commentIds.includes(id));
-  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId,
-    commentIds: all ? commentIds : [commentId] } : null;
+  // All of them, also what a card's answer carried into this turn beside its own message: nothing else owns those.
+  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds } : null;
 }
 
 /** A continuation can lose its input IDs during setup. Inherit only from

@@ -96,7 +96,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     deps.isRunAdmissionClosed = () => true; // Hold provider dispatch, not admission or recovery.
     deps.releaseIssueExecutionAndPromote.mockImplementation((source, input) => release(other, source.id, input));
     const queue = createHeartbeatQueue(other, deps);
-    return { companyId, agentId, issueId, runId, names, joins, savesIn: saves, release, saves: (...answers: string[][]) => saves(runId, ...answers), ownEnd: () => release(db, runId),
+    return { companyId, agentId, issueId, runId, names, say, joins, savesIn: saves, release, saves: (...answers: string[][]) => saves(runId, ...answers), ownEnd: () => release(db, runId),
       pass: () => queue.resumeDeferredExecutionReceipts({ companyId, onError: err => { throw err; } }),
       queue,
       async send() {
@@ -358,9 +358,11 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     ["an answer only for those that joined: the opening is asked again", "steers", ["beans", "roses"]],
     ["the person changed the opening since: it is asked again", "edited", ["beans", "roses"]],
     ["no answer at all: everything is asked again", "none", ["beans", "peas", "leeks", "roses"]],
+    ["no answer at all, and one he wrote right after the opening still waits", "early waiter", ["beans", "peas", "leeks", "mint", "roses"]],
   ])("the opening was given back as well, and the answer was saved late: %s", async (_name, kind, expected) => {
     const turn = await turnEnded("succeeded", { openingUnanswered: true });
     const { runId, companyId, agentId, issueId, names } = turn;
+    if (kind === "early waiter") await turn.say("mint", 10, "deferred_issue_execution");
     // Pi took the opening, then the two that joined; each of them asked for one answer with the opening.
     await db.insert(heartbeatRunEvents).values([
       { companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } },
@@ -376,12 +378,12 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     const released = Object.keys((await turn.result()).steeredWakeReleases as object).map(id => names.get(id)).sort();
     expect(released).toEqual(["beans", "leeks", "peas"]);
     expect(await turn.done()).toEqual([]);
-    if (kind !== "none") await turn.saves(["peas", "leeks"]);
+    if (kind === "steers" || kind === "joint" || kind === "edited") await turn.saves(["peas", "leeks"]);
     if (kind === "edited") await db.insert(activityLog).values({ companyId, actorType: "user", actorId: "person", entityType: "issue", entityId: issueId,
       action: "issue.queued_comment_edited", details: { commentId: names.get("beans")! } });
     await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
     await turn.ownEnd(); await turn.pass();
-    expect((await turn.done()).sort(), "each once").toEqual([...expected].sort());
+    expect(await turn.done(), "each once, and none before one he wrote earlier").toEqual(expected);
   }, 60_000);
 
   it("don't start when they were given back too early and he has answered them since, unless the person changed one", async () => {

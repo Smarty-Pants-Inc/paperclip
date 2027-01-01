@@ -413,6 +413,9 @@ describe("next chat turn after an interrupted reply", () => {
       chatDelivery: { mode: "queue", runId: (await f.turn(0)).id } }).expect(201);
     f.labels.set(nova.body.id, "NOVA");
     await f.join(0, "BETA");
+    // The person puts NOVA first in the line, or the messages of the broken turn would go before it.
+    await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{_paperclipDispatchSlot}',
+      jsonb_build_array(0, ${agentWakeupRequests.id}::text))` }).where(eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + nova.body.id));
     (await f.turn(0)).finish("break");
     const front = await f.turn(1);
     await withdrawRetry(f);
@@ -450,6 +453,17 @@ describe("next chat turn after an interrupted reply", () => {
     await f.join(0, "LIME", false);
     (await f.turn(0)).finish("reply");
     expect(await f.drain()).toEqual([["ALPHA"], ["BETA"], ["LIME"]]);
+  }, 60_000);
+
+  it("brings the first message and those that joined back together when the reply ends without a word, in front of one he wrote since", async () => {
+    const f = await chat();
+    const nova = await f.web().post(f.route + "/comments").send({ body: "NOVA", clientRequestId: randomUUID(),
+      chatDelivery: { mode: "queue", runId: (await f.turn(0)).id } }).expect(201);
+    f.labels.set(nova.body.id, "NOVA");
+    await f.join(0, "BETA");
+    await f.join(0, "LIME");
+    (await f.turn(0)).finish("silent");
+    expect((await f.drain()).filter(opening => opening[0] !== "AUTO")).toEqual([["ALPHA"], ["ALPHA", "BETA", "LIME"], ["NOVA"]]);
   }, 60_000);
 
   it("does not put an inbound message on the shared request", async () => {
@@ -560,6 +574,8 @@ describe("next chat turn after an interrupted reply", () => {
         const turns = (await f.drain()).slice(2), later = turns.flat().filter(label => label !== "AUTO");
         // The messages that opened the turn together come back together, in the order they were sent.
         expect(turns.filter(opening => opening.includes("ALPHA") || opening.includes("BETA")).map(opening => opening.slice(0, 2))).toEqual([["ALPHA", "BETA"]]);
+        // So does what joined them, unless the turn's own question held it: the person's answer to that is newer.
+        if (action !== "question") expect(turns.filter(opening => opening.includes("LIME"))).toEqual([["ALPHA", "BETA", "LIME"]]);
         expect(later.sort()).toEqual(expected.sort());
       }, 150_000);
     }
@@ -624,12 +640,12 @@ describe("next chat turn after an interrupted reply", () => {
     // Stage the other possible admission order: dispatch has a queued run before
     // BETA gets its place back. Restore BETA's original slot before either claim.
     const wake = eq(agentWakeupRequests.idempotencyKey, "conversation-comment:" + id);
-    const [receipt] = await f.db.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(wake);
-    await f.db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() + 120_000) }).where(wake);
+    await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{_paperclipDispatchSlot}',
+      jsonb_build_array(extract(epoch from now() + interval '120 seconds')::numeric(20, 6), ${agentWakeupRequests.id}::text))` }).where(wake);
     (await f.turn(0)).finish("break");
     await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
     expect.soft((await f.runs()).some(r => r.status === "queued" && r.contextSnapshot?.nativeStatusRetry)).toBe(true);
-    await f.db.update(agentWakeupRequests).set({ requestedAt: receipt!.at }).where(wake);
+    await f.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - '_paperclipDispatchSlot'` }).where(wake);
     await free();
     const second = heartbeatService(createDb(fixture.current.temporary.connectionString), { nativeSessionBackendFactory: f.backend });
     await Promise.all([f.heartbeat, second].map(h => h.resumeQueuedRunsForAgent(f.companyId, f.agentId)));
