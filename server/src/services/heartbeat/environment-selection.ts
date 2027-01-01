@@ -560,6 +560,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       actor,
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
+      startingRunId: run.id,
     });
     if (!reopened.ok) throw new Error(reopened.message, { cause: reopened.cause });
     if (reopened.reopened) {

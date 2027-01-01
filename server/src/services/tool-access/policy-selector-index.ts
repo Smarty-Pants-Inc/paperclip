@@ -30,7 +30,7 @@ export type PolicySelectorContext = {
 type ExactKey = Exclude<keyof PolicySelectorContext, "toolName" | "upstreamToolName">;
 
 // Selector key pairs matched against one context value each.
-const EXACT_SELECTOR_KEYS: ReadonlyArray<readonly [ExactKey, string]> = [
+export const EXACT_SELECTOR_KEYS: ReadonlyArray<readonly [ExactKey, string]> = [
   ["actorType", "actorTypes"],
   ["agentId", "agentIds"],
   ["projectId", "projectIds"],

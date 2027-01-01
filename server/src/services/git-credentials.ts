@@ -17,6 +17,7 @@ import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
 import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
+import { shellGitHubRefused, shellGitHubRefusedForTask, type ShellGitHubTask } from "./tool-access/shell-github-mark.fork.js";
 
 /**
  * Server-side git credentials for managed project checkouts and execution-workspace base
@@ -285,6 +286,29 @@ export function createIssueGitRemoteAuthProvider(db: Db, companyId: string, issu
   };
 }
 
+/** Git without any key: not a company secret, not one of the server's environment, and not the login of its host either. */
+function anonymousGitInvocation(): GitAuthInvocation {
+  const anonymous = buildGitAuthInvocation({ token: "", source: "managed_connection", secretName: null });
+  return { ...anonymous, env: {
+    ...anonymous.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_AUTHOR_NAME: "", GIT_AUTHOR_EMAIL: "", GIT_COMMITTER_NAME: "", GIT_COMMITTER_EMAIL: "",
+  } };
+}
+
+/**
+ * Fork. The provider of a task's agent, for a folder that the task's next run finds. A marked block policy that fits the task, its
+ * agent or that run leaves git without any key here too. It is asked at each call, and nothing changes without the mark. The plain
+ * provider above does not ask. It is only for upkeep that puts nothing from GitHub into such a folder.
+ */
+export function createTaskFolderGitAuthProvider(db: Db, task: ShellGitHubTask, onRefused?: () => void): GitRemoteAuthProvider {
+  const provider = createIssueGitRemoteAuthProvider(db, task.companyId, task.issueId);
+  return async (remoteUrl: string) => {
+    if (!isSupportedGitHubRemoteUrl(remoteUrl) || !await shellGitHubRefusedForTask(db, task)) return provider(remoteUrl);
+    onRefused?.();
+    return anonymousGitInvocation();
+  };
+}
+
 export function createGitRemoteAuthProvider(
   db: Db,
   companyId: string,
@@ -351,9 +375,13 @@ export function createGitRemoteAuthProvider(
     if (!isSupportedGitHubRemoteUrl(remoteUrl)) return null;
     const repository = gitHubRepositoryHint(remoteUrl);
     if (db && context?.heartbeatRunId && context.agentId) {
-      const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns).where(and(
+      const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+        nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, contextSnapshot: heartbeatRuns.contextSnapshot, usageJson: heartbeatRuns.usageJson,
+      }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, context.heartbeatRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, context.agentId),
       ));
+      // A run without an identity record gets a key by the plain way below, which does not ask the mark.
+      if (run && !run.contextId && await shellGitHubRefused(db, run)) return anonymousGitInvocation();
       if (run?.contextId) {
         const {
           resolveGitHubOperationCredentials,
@@ -377,12 +405,8 @@ export function createGitRemoteAuthProvider(
           const credential = await resolveCredential(repository);
           return credential ? buildGitAuthInvocation(credential, repository) : null;
         }
-        const anonymous = buildGitAuthInvocation({ token: "", source: "managed_connection", secretName: null });
-        return { ...anonymous, env: {
-          ...anonymous.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
-          GIT_AUTHOR_NAME: "", GIT_AUTHOR_EMAIL: "", GIT_COMMITTER_NAME: "", GIT_COMMITTER_EMAIL: "",
-          ...result.env,
-        } };
+        const anonymous = anonymousGitInvocation();
+        return { ...anonymous, env: { ...anonymous.env, ...result.env } };
       }
     }
     const key = repository ?? "";

@@ -31,6 +31,7 @@ import {
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 import { secretService } from "./secrets.js";
 import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
+import { SHELL_GITHUB_REFUSED, shellGitHubRefused } from "./tool-access/shell-github-mark.fork.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
 
@@ -45,7 +46,7 @@ export type GitHubCredentialSummary = {
 };
 
 type GitHubCredentialRun = Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "agentId" | "nativeIssueId" | "contextSnapshot">;
+  "id" | "companyId" | "agentId" | "nativeIssueId" | "issueId" | "contextSnapshot" | "usageJson">;
 
 type LoadedRunTrustContext = {
   projectId: string | null;
@@ -228,7 +229,8 @@ export async function resolveGitHubWorkspacePrepareCredentials(
       allowAbsentFallback: true,
     });
   }
-  const prepareAllowed = trustContext
+  const blocked = await shellGitHubRefused(db, run);
+  const prepareAllowed = trustContext && !blocked
     ? await allowsLowTrustWorkspacePrepareCheckout(db, run, input.remoteUrl, trustContext)
     : false;
   if (!prepareAllowed) {
@@ -236,7 +238,7 @@ export async function resolveGitHubWorkspacePrepareCredentials(
       identityContextId: context.id,
       revision: context.revision,
       status: "unavailable" as const,
-      reason:
+      reason: blocked ? SHELL_GITHUB_REFUSED :
         "GitHub credentials are not available to low-trust or unverified executions; use authorized read-only tools.",
       env: {} as Record<string, string>,
     };
@@ -431,6 +433,8 @@ export async function resolveGitHubPullRequestProposalCredentials(
       reason: "Target repository is not configured on the authorized project.",
     };
   }
+
+  if (await shellGitHubRefused(db, run)) return { status: "unavailable", reason: SHELL_GITHUB_REFUSED };
 
   const trustKind = trustContext.trust.kind;
   const appCred = await resolveAuthorizedGitHubAppCredentials(
@@ -846,7 +850,11 @@ export async function resolveGitHubCompletionCredentials(
     eq(heartbeatRuns.nativeIssueId, input.issueId))).limit(1);
   if (!source) throw forbidden("GitHub completion requires the bound task run");
   const { run, context } = await captureRunCompletionIdentity(db, { ...input, agentId: source.agentId });
-  if (!run.activeIdentityContextId && !context) return { status: "absent" as const, env: {} as Record<string, string> };
+  if (!run.activeIdentityContextId && !context) {
+    // "absent" lets the caller take the company's own token.
+    if (await shellGitHubRefused(db, run)) return { status: "unavailable" as const, reason: SHELL_GITHUB_REFUSED, env: {} as Record<string, string> };
+    return { status: "absent" as const, env: {} as Record<string, string> };
+  }
   if (!context || context.companyId !== run.companyId || context.status !== "accepted") {
     throw forbidden("GitHub completion requires the run's accepted identity");
   }
@@ -876,11 +884,13 @@ async function resolveCapturedGitHubCredentials(
   // not authorization to export that person's (or a dedicated bot's) token.
   // Re-read every policy source for each operation, including a run's retained
   // boundary after task policy edits. Deny before touching the credential store.
-  const authorized = options?.authorized ?? (await allowsGitHubCredentialExport(db, run));
+  // A marked block policy refuses every caller, also one whose trust was checked before.
+  const blocked = await shellGitHubRefused(db, run);
+  const authorized = !blocked && (options?.authorized ?? (await allowsGitHubCredentialExport(db, run)));
   if (!authorized) {
     summary = {
       status: "unavailable",
-      reason:
+      reason: blocked ? SHELL_GITHUB_REFUSED :
         "GitHub credentials are not available to low-trust or unverified executions; use authorized read-only tools.",
     };
     if (saveSummary) await saveGitHubSummary(db, context, summary);

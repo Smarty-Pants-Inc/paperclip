@@ -1,4 +1,4 @@
-import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
+import { isPluginWorkspaceReplay, isProjectGitKeyRefused } from "./plugin-workspace-replay-context.js";
 import { withPluginActingUser, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1445,7 +1445,7 @@ export function createPluginWorkerHandle(
           const agentId = foreground ? readNonEmptyString(params.agentId) : null;
           if (Boolean(runId) !== Boolean(agentId)) return { companyId: directCompanyId };
           return { companyId: directCompanyId, projectGit: { projectId, workspaceId, operation: operation.kind,
-            ...(runId && agentId ? { runId, agentId } : {}) } };
+            ...(runId && agentId ? { runId, agentId } : {}), ...(operation.kind === "prepare" && isProjectGitKeyRefused() ? { refused: true as const } : {}) } };
         }
       }
       return { companyId: directCompanyId };

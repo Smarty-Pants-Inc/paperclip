@@ -22,6 +22,7 @@ import {
   resolveGitHubOperationCredentials,
   resolveGitHubWorkspacePrepareCredentials,
 } from "./github-operation-credentials.js";
+import { SHELL_GITHUB_REFUSED_FOR_TASK } from "./tool-access/shell-github-mark.fork.js";
 import { loadProjectRepositoryVisibility, normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
 import { recordProjectLifecycleEvent } from "./resource-lifecycle-events.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -291,6 +292,7 @@ export function projectGitAuthorizationService(db: Db) {
         runId?: string;
         agentId?: string;
         operation?: "prepare" | "inspect" | "remove";
+        refused?: true;
       },
     ) {
       if (
@@ -371,6 +373,7 @@ export function projectGitAuthorizationService(db: Db) {
         return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
       }
       if (!isPrivate) return null;
+      if (scope.refused) throw forbidden(SHELL_GITHUB_REFUSED_FOR_TASK);
       if (!row.gitAuthorizationGrantId)
         throw gitAuthorizationRequired("Authorize this project's GitHub connection before provisioning private repositories");
       const selected =

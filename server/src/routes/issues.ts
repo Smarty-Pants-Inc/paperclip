@@ -8597,7 +8597,7 @@ export function issueRoutes(
     res: Response,
     issue: { id: string; companyId: string; projectId?: string | null },
     workspace: Pick<ExecutionWorkspace, "id">,
-    options: { deferForOtherTask?: boolean } = {},
+    options: { deferForOtherTask?: boolean; nextAgentId?: string | null; nextProjectId?: string | null } = {},
   ): Promise<{
     outcome: "reopened" | "already-open" | "deferred";
     generation: number | null;
@@ -8624,6 +8624,9 @@ export function issueRoutes(
           },
           actor: { agentId: actor.agentId, actorType: actor.actorType },
           authorizationActor: req.actor,
+          // The request can also give the task to another agent or project. Whose key the folder may get depends on those too.
+          nextAgentId: options.nextAgentId,
+          nextProjectId: options.nextProjectId,
         },
       );
     if (result.ok) {
@@ -18758,7 +18761,8 @@ export function issueRoutes(
             res,
             existing,
             closedExecutionWorkspace,
-            { deferForOtherTask: true },
+            { deferForOtherTask: true, nextAgentId: updateFields.assigneeAgentId as string | null | undefined,
+              nextProjectId: updateFields.projectId as string | null | undefined },
           );
         if (reopenOutcome === null) {
           return;
@@ -20301,6 +20305,7 @@ export function issueRoutes(
             res,
             issue,
             closedExecutionWorkspace,
+            { nextAgentId: req.body.agentId },
           );
         if (reopenOutcome === null) {
           return;

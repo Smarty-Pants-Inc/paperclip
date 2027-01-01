@@ -30,7 +30,8 @@ import {
 } from "@paperclipai/plugin-sdk";
 import { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
+import { withoutProjectGitKey, withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
+import { shellGitHubRefusedForTask } from "./tool-access/shell-github-mark.fork.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
@@ -670,6 +671,13 @@ export async function preparePluginWorkspace(
   return prepared;
 }
 
+/** Fork. A replay has no run, so the provider gets the key of the person who authorized the project, unless a marked block policy fits the folder's task. */
+async function withProjectGitConsent<T>(db: Db, workspace: Workspace, work: () => Promise<T>): Promise<T> {
+  const refused = workspace.sourceIssueId !== null
+    && await shellGitHubRefusedForTask(db, { companyId: workspace.companyId, issueId: workspace.sourceIssueId });
+  return withoutProjectGitKey(refused, work);
+}
+
 /** Recover a lost prepare result even when the originating run has already stopped. */
 async function reconcilePluginWorkspaceReservation(
   db: Db,
@@ -705,15 +713,16 @@ async function reconcilePluginWorkspaceReservation(
     ...(workspace.metadata?.workspaceProviderFresh ? { fresh: workspace.metadata.workspaceProviderFresh as PluginFreshWorkspace } : {}),
   });
   if (operation.kind !== "prepare") throw conflict("Workspace preparation is unavailable");
-  const result = await withPluginWorkspaceReplay({
+  const replay = {
     pluginId: owner, companyId: workspace.companyId, projectId: workspace.projectId,
     projectWorkspaceId: operation.source.id, executionWorkspaceId: workspace.id,
-  }, () => callWorkspaceProvider(db, workers, {
+  };
+  const result = await withProjectGitConsent(db, workspace, () => withPluginWorkspaceReplay(replay, () => callWorkspaceProvider(db, workers, {
     workspace,
     pluginId: owner,
     ...readPreparationPlacement(workspace),
     operation,
-  }));
+  })));
   if (result.kind !== "prepared")
     throw conflict("Workspace reconciliation is incomplete");
   const { workspaceProviderPreparationPlacement: _placement, ...metadata } = workspace.metadata ?? {};
@@ -944,11 +953,11 @@ async function finishPendingRestoration(
     throw conflict("Workspace restoration intent is unavailable or stale");
   let result: Awaited<ReturnType<typeof callWorkspaceProvider>>;
   try {
-    result = await callWorkspaceProvider(db, workers, {
+    result = await withProjectGitConsent(db, workspace, () => callWorkspaceProvider(db, workers, {
       workspace,
       operation: operation.data,
       advanceGeneration: true,
-    });
+    }));
   } catch (error) {
     if (!isUnsupportedWorkspaceProviderOperation(error)) throw error;
     const [cleared] = await db.transaction(async (tx) => {
