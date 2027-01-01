@@ -60,7 +60,7 @@ async function startDoor(target: string) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return {
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    refuse(refusal: Pick<Refusal, "method" | "matches" | "missing"> & { once?: boolean }) {
+    refuse(refusal: Pick<Refusal, "method" | "matches" | "missing" | "body"> & { once?: boolean }) {
       let met!: () => void, count = 0;
       const reached = new Promise<void>(resolve => { met = resolve; });
       const entry = { once: false, ...refusal, met() { count++; met(); } };
@@ -493,16 +493,23 @@ it("keeps a good digest when the store reports a missing head once", async () =>
   expect(await reopenings(runId)).toEqual([]);
 }, 120_000);
 
+const isHead = (runId: string) => (key: string) => key.includes(`/${runId}/head.json`);
+/** The store refuses to close the log at the run's end. All its bytes are there, but it stays open and the run's row gets no size. */
+async function endsWithRefusedClose(runId: string, end: () => Promise<void>) {
+  const denied = door.refuse({ method: "PUT", matches: isHead(runId), body: '"closed":true', once: true });
+  await end();
+  expect(denied.count).toBe(1);
+  expect(objects.publications(runId).some(({ closed }) => closed)).toBe(false);
+  expect(await endOf(runId)).toEqual({ status: "succeeded", logBytes: null, logSha256: null });
+}
+
 it("finds the first late event after completing a diagnostic-only log", async () => {
   const run = await startRun();
   const controller = await run.controller();
   await controller.line("[paperclip-runner] diagnostic only\n");
   await objects.published(run.runId, ({ end }) => end > 0);
-  // Losing the digest read leaves the size unknown. The first page completes the log with no native events.
-  const denied = door.refuse({ method: "GET", matches: run.isSegment, once: true });
-  await controller.end("finish", true);
-  expect(denied.count).toBe(1);
-  expect((await endOf(run.runId)).logBytes).toBeNull();
+  // The first page completes the log with no native events.
+  await endsWithRefusedClose(run.runId, () => controller.end("finish", true));
   const first = await ended(run.runId);
   expect(first.events).toEqual([]);
   expect(first.row.logBytes).toBe(first.bytes);
@@ -589,15 +596,12 @@ it("can disable closed-log comparison without disabling completion or open-log r
   const writer = await open.controller({ env: off });
   await writer.emit(text("open"));
   await objects.published(open.runId, ({ end }) => end > 0);
-  door.refuse({ method: "GET", matches: open.isSegment, once: true });
-  await writer.end();
-  expect((await endOf(open.runId)).logBytes).toBeNull();
+  await endsWithRefusedClose(open.runId, () => writer.end());
   const recovered = await ended(open.runId, otherReader);
   expect(recovered.events).toEqual([1]);
   expect(recovered.row.logBytes).toBe(recovered.bytes);
 }, 120_000);
 
-const isHead = (runId: string) => (key: string) => key.includes(`/${runId}/head.json`);
 const headUrl = (runId: string) => `${objects.endpoint}/${BUCKET}/${objects.publications(runId).at(-1)!.key}`;
 /** A size in the run's row is that of the log in the store, closed. Without one, the next read completes the log. */
 async function sizeIsOfClosedLog(runId: string) {
