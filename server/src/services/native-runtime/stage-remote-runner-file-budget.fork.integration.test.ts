@@ -59,7 +59,12 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
       environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: manager }) });
     if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner)
       throw new Error("Expected a sandbox execution target");
-    const receipt = async () => JSON.parse(await readFile(join(remoteCwd, "transfer.json"), "utf8"));
+    const receipt = async () => {
+      const log = await readFile(join(remoteCwd, "transfers.jsonl"), "utf8");
+      const lines = log.trimEnd().split("\n");
+      expect(lines, "expected one worker transfer").toHaveLength(1);
+      return JSON.parse(lines[0]!);
+    };
     return { remoteCwd, target, runner: target.runner, receipt, run };
   }
 
@@ -85,7 +90,12 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
         await stage;
         expect((await stat(targetPath)).size).toBe(size * MiB);
       }
-      expect((await receipt()).minimumTimeoutMs).toBe(minimum);
+      const transfer = await receipt();
+      expect(transfer.direction).toBe("in");
+      expect(transfer.minimumTimeoutMs).toBe(minimum);
+      expect(transfer.operations).toEqual([expect.objectContaining({ files: [
+        expect.objectContaining({ sourcePath, targetPath, kind: "file", mode: 0o700 }),
+      ] })]);
       expect(clock.mock.calls.map(([, ms]) => ms)).toContain(rpc);
     } finally { clock.mockRestore(); }
   });
@@ -103,7 +113,7 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
   }
 
   it("keeps the Pi conversation and personal files but not tool stores or the launch route in a save", async () => {
-    const { runner, remoteCwd, run } = await sandbox({});
+    const { runner, remoteCwd, run, receipt } = await sandbox({});
     const execution = executionFor(run, remoteCwd, "pi_rpc");
     const home = `pi-sessions/${createHash("sha256").update(run.native.normalizedSessionId).digest("hex")}/pi-home`;
     const omitted = ["data/pnpm", ".rustup", ".cargo", "cache", "node-compile-cache", ".npm/_cacache",
@@ -120,6 +130,7 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
     const [directory] = resolveNativeHarnessPersistenceProfile(execution).directories;
     await syncRemoteRunnerDirectoryOut({ runner, sourcePath, targetPath, mode: 0o700,
       excludeEntries: directory!.excludeEntries });
+    expect((await receipt()).direction).toBe("out");
     for (const name of kept) expect(await readFile(join(targetPath, name), "utf8")).toBe(name);
     for (const name of omitted) await expect(stat(join(targetPath, name))).rejects.toMatchObject({ code: "ENOENT" });
     expect(directory).toEqual({ name: "runner", location: "runner", excludeEntries: omitted });
@@ -139,7 +150,8 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
       await expect(receipt()).rejects.toMatchObject({ code: "ENOENT" });
       return;
     }
-    const { operations, directoryMode } = await receipt();
+    const { operations, directoryMode, direction } = await receipt();
+    expect(direction).toBe("out");
     expect(directoryMode).toBe(0o700);
     expect(operations).toEqual([expect.objectContaining({ files: [
       expect.objectContaining({ sourcePath, kind: "file", mode: 0o600 }),

@@ -83,7 +83,14 @@ it.each(["ssh", "sandbox"])("%s version probe keeps explicit PATH and HOME", asy
 it("checks the SSH client on the controller PATH, not the guest PATH", async () => {
   const env = await adapterExecutionTargetSetupEnv(ssh, { PATH: join(root, "guest") }, local);
   await ensureAdapterExecutionTargetCommandResolvable("probe-cli", ssh, root, env);
-  expect(await probe(ssh, await adapterExecutionTargetSetupEnv(ssh, own, local))).toBe(output(own));
+  const withClient = await adapterExecutionTargetSetupEnv(ssh, own, local);
+  expect(await probe(ssh, withClient)).toBe(output(own));
+
+  // Only the guest PATH still has ssh. The controller can find probe-cli
+  // but must reject the missing client before it tries to launch anything.
+  vi.stubEnv("PATH", join(root, "guest"));
+  await expect(ensureAdapterExecutionTargetCommandResolvable("probe-cli", ssh, root, withClient))
+    .rejects.toThrow('Command not found in PATH: "ssh"');
 });
 
 it("keeps explicit identity bindings when a separate localEnv is supplied", async () => {
