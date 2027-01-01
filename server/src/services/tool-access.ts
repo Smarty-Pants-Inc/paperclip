@@ -35,6 +35,7 @@ import {
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
+import type { ConnectionRef } from "./tool-access/catalog/contracts.js";
 import { createMatchingReads, type MatchingRead } from "./tool-access/catalog/matching-read.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
 import { getToolConnectionReviewCounts } from "./tool-access/catalog/review-counts.js";
@@ -1145,8 +1146,8 @@ export function toolAccessService(
   const clientCredentials = createClientCredentialsService(db, {
     now, secrets, store: credentialStore, exchangeOAuthToken, getConnectionRow, fetchRemoteHttpUrl, assertOAuthEndpointUrl,
     assertRemoteConnectionEndpointsAllowed, ensureDefaultOrganizationGrant, nextAvailableConnectionName,
-    checkConnectionHealth: (connectionId, actor) => checkConnectionHealth(connectionId, actor),
-    refreshCatalog: (connectionId, actor, refreshOptions) => refreshCatalog(connectionId, actor, refreshOptions),
+    checkConnectionHealth: (connection, actor) => checkConnectionHealth(connection, actor),
+    refreshCatalog: (connection, actor, refreshOptions) => refreshCatalog(connection, actor, refreshOptions),
     probeServerWithToken: (connection, authorization, actor) => catalogDiscovery.remoteTools(
       connection, { ...projectedConnectionHeaders(connection), Authorization: authorization }, actor, undefined, [], { live: true },
     ),
@@ -3516,7 +3517,7 @@ export function toolAccessService(
       );
       let health: ToolConnectionHealthCheckResult;
       try {
-        health = await checkConnectionHealth(connectionRow.id, actor, {
+        health = await checkConnectionHealth(connectionRow, actor, {
           allowUnauthenticatedProbe: unauthenticatedPersonalProbe,
         });
       } catch (error) {
@@ -3634,18 +3635,18 @@ export function toolAccessService(
         enableAllByDefault: restoreDraftDefaults && !remoteMcpConnector,
         restoreDraftDefaults,
       };
-      const catalogConnectionId = connectionRow.id;
+      const catalogConnection = { id: connectionRow.id, companyId: connectionRow.companyId };
       // Keep the established public identity outside this transaction while
       // making catalog, defaults, and their audits one all-or-nothing step.
       const refresh: ToolCatalogRefreshResult = personalPublicSetupEstablished
         ? await db.transaction(async (tx): Promise<ToolCatalogRefreshResult> =>
             toolAccessService(tx as unknown as Db, options).refreshCatalog(
-              catalogConnectionId,
+              catalogConnection,
               actor,
               refreshOptions,
             ),
           )
-        : await refreshCatalog(catalogConnectionId, actor, refreshOptions);
+        : await refreshCatalog(catalogConnection, actor, refreshOptions);
       const [application] = await db
         .select()
         .from(toolApplications)
@@ -4660,8 +4661,8 @@ export function toolAccessService(
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
     });
-    const health = await checkConnectionHealth(updated.id, actor);
-    const refresh = await refreshCatalog(updated.id, actor, {
+    const health = await checkConnectionHealth(updated, actor);
+    const refresh = await refreshCatalog(updated, actor, {
       enableAllByDefault: true,
     });
     return { ...health, connection: refresh.connection };
@@ -5427,7 +5428,7 @@ export function toolAccessService(
         application.row.id,
         before.connection,
       );
-      const refresh = await refreshCatalog(connection.row.id, actor);
+      const refresh = await refreshCatalog(connection.row, actor);
       let catalog = refresh.catalog;
       const safeReadEntryIds = catalog
         .filter((entry) => entry.riskLevel === "read")
@@ -5512,7 +5513,7 @@ export function toolAccessService(
       const catalog =
         rows.catalog.length > 0
           ? rows.catalog.map(toCatalogEntry)
-          : (await refreshCatalog(rows.connection.id, actor)).catalog;
+          : (await refreshCatalog(rows.connection, actor)).catalog;
       const readEntry = catalog.find(
         (entry) => entry.riskLevel === "read" && entry.status === "active",
       );
@@ -6252,9 +6253,13 @@ export function toolAccessService(
 
     abandonFirstSignIn: firstSignInDrafts.abandonFirstSignIn,
 
-    checkHealth: checkConnectionHealth,
+    // Fork: every read of a check and a refresh names the company. A route passes
+    // the connection it authorized; a caller that has only an id gets it looked up here.
+    checkHealth: async (connection: string | ConnectionRef, actor?: ActorInfo, options?: Parameters<typeof checkConnectionHealth>[2]) =>
+      checkConnectionHealth(typeof connection === "string" ? await getConnectionRow(connection) : connection, actor, options),
 
-    refreshCatalog,
+    refreshCatalog: async (connection: string | ConnectionRef, actor?: ActorInfo, options?: Parameters<typeof refreshCatalog>[2]) =>
+      refreshCatalog(typeof connection === "string" ? await getConnectionRow(connection) : connection, actor, options),
 
     configureRailwaySsh: async (connectionId: string, companyId: string, input: ConfigureRailwaySsh, actor: ActorInfo): Promise<RailwaySshSetup | null> => {
       await actor.managementContext?.reauthorize();

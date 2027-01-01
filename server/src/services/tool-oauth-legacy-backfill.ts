@@ -359,7 +359,7 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
           credentialRefs: replaceOAuthAccessCredentialRef(connection.credentialRefs, accessRef),
           updatedAt: new Date(),
         })
-        .where(eq(toolConnections.id, connection.id));
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
       // A token secret another ref named at a path the backfill replaced keeps
       // its restriction.
       await restrictConnectionTokensLeftWithoutRef(tx, {

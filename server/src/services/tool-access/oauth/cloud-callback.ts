@@ -456,7 +456,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
     emitConnectionUpdated(connection, preCloudCallbackLifecycle, "oauth_callback");
     // Binding registration is saved above before Cloud I/O. The continuity
     // worker drains it after activation, including after a callback/server crash.
-    const refresh = await refreshCatalog(connection.id, input.actor, {
+    const refresh = await refreshCatalog(connection, input.actor, {
       enableAllByDefault: false,
       quarantineManagedOAuthDraft: shouldFinalizeManagedDefaults,
       skipDefaultProfileSync: true,

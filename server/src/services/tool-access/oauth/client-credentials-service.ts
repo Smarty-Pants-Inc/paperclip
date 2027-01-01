@@ -28,6 +28,7 @@ import { groupedActions } from "../catalog/action-summary.js";
 import type { createOrganizationGrantStore } from "../connections/organization-grant.js";
 import { toConnection } from "../connections/projection.js";
 import { connectionUid } from "../identifiers.js";
+import type { ConnectionRef } from "../catalog/contracts.js";
 import type { ActorInfo } from "../types.js";
 import type { createOAuthClientProtocol } from "./client.js";
 import {
@@ -69,8 +70,8 @@ type Dependencies = OAuthTransport & {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   assertRemoteConnectionEndpointsAllowed(config: Record<string, unknown>): Promise<unknown>;
   ensureDefaultOrganizationGrant: ReturnType<typeof createOrganizationGrantStore>;
-  checkConnectionHealth(connectionId: string, actor?: ActorInfo): Promise<ToolConnectionHealthCheckResult>;
-  refreshCatalog(connectionId: string, actor?: ActorInfo, options?: { enableAllByDefault?: boolean }): Promise<ToolCatalogRefreshResult>;
+  checkConnectionHealth(connection: ConnectionRef, actor?: ActorInfo): Promise<ToolConnectionHealthCheckResult>;
+  refreshCatalog(connection: ConnectionRef, actor?: ActorInfo, options?: { enableAllByDefault?: boolean }): Promise<ToolCatalogRefreshResult>;
   /** List the server's tools with exactly these credentials, never the stored ones. */
   probeServerWithToken(connection: typeof toolConnections.$inferSelect, authorization: string, actor?: ActorInfo): Promise<unknown>;
   nextAvailableConnectionName(requestedName: string, existingNames: readonly string[]): string;
@@ -690,7 +691,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       eq(connectionGrants.kind, "organization"),
       eq(connectionGrants.isDefault, true),
     ));
-    await deps.checkConnectionHealth(connection.id, actor);
+    await deps.checkConnectionHealth(connection, actor);
     const before = connection;
     connection = await db.transaction(async (tx) => {
       await notifyToolConnectionHealth(tx, before);
@@ -706,7 +707,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       return active!;
     });
     emitConnectionUpdated(connection, before, "gallery");
-    const refresh = await deps.refreshCatalog(connection.id, actor, { enableAllByDefault: false });
+    const refresh = await deps.refreshCatalog(connection, actor, { enableAllByDefault: false });
     const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, connection.applicationId));
     return {
       connectionId: refresh.connection.id,

@@ -464,7 +464,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       // left the connection draft/paused and its catalog empty, so the person
       // who had just consented landed on a false "Nothing to test" state.
       // Activate and discover with the just-issued token before returning.
-      const refresh = await refreshCatalog(connection.id, input.actor, {
+      const refresh = await refreshCatalog(connection, input.actor, {
         enableAllByDefault: shouldFinalizeDefaults,
         skipDefaultProfileSync: shouldFinalizeDefaults,
         credentialHeaders: { Authorization: `Bearer ${token.accessToken}` },
@@ -683,8 +683,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       "oauth_callback",
     );
 
-    await checkConnectionHealth(connection.id, input.actor);
-    const refresh = await refreshCatalog(connection.id, input.actor, {
+    await checkConnectionHealth(connection, input.actor);
+    const refresh = await refreshCatalog(connection, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
     });

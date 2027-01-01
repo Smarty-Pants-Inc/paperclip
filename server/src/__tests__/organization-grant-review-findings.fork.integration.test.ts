@@ -3021,6 +3021,72 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     });
   });
 
+  // A check and a refresh read the connection anew for each start, before a key
+  // goes out and for the app's skills. Each of these reads names the company.
+  describe("68: the reads of a check", () => {
+    // Notes the condition of every read of a connection in a check's own transaction.
+    const noting = (client: any, conditions: string[], noted = false): Db => new Proxy(client, {
+      get(target, property) {
+        if (property === "transaction") {
+          return (run: (tx: Db) => unknown, config?: { accessMode?: string }) =>
+            target.transaction((tx: Db) => run(config?.accessMode === "read only" ? noting(tx, conditions, true) : tx), config);
+        }
+        if (property === "select" && noted) {
+          return (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+            const query = target.select(fields).from(table);
+            if (table !== toolConnections) return query;
+            return { where: (condition: unknown) => {
+              const read = query.where(condition);
+              conditions.push(read.toSQL().sql.split(" where ")[1] ?? "");
+              return read;
+            } };
+          } });
+        }
+        const value = target[property];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    it.each(["health-check", "catalog/refresh"] as const)("(%s) each names the company, also after an edit made it start again", async (route) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const [first, second] = [await createSecretThroughRoute(db, company.id, synthetic()), await createSecretThroughRoute(db, company.id, synthetic())];
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url }, credentialRefs: [headerRef(first.id)], credentialSecretRefs: [secretRef(first.id)],
+        });
+        const conditions: string[] = [];
+        let edited = 0;
+        const gap: Gap = { reader: "check", copied: false, between: async () => {
+          edited = (await patchConnection(db, connection.id, { credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(second.id)] })).status;
+        } };
+        const checked = await request(toolAccessApp(readingAcross(noting(db, conditions), gap))).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+        expect({ status: checked.status, edited }).toEqual({ status: 200, edited: 200 });
+        // Two starts, and the look before the key goes out in each.
+        expect(conditions.length).toBeGreaterThanOrEqual(4);
+        expect(conditions.filter((condition) => !condition.includes('"tool_connections"."id" = ') || !condition.includes('"tool_connections"."company_id" = '))).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(["checkHealth", "refreshCatalog"] as const)("(%s) another company's connection isn't found, and its server receives nothing", async (step) => {
+      const [company, other] = [await createCompany(db), await createCompany(db)];
+      const remote = await startRecordingMcpServer();
+      try {
+        const secret = await createSecretThroughRoute(db, company.id, synthetic());
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url }, credentialRefs: [headerRef(secret.id)], credentialSecretRefs: [secretRef(secret.id)],
+        });
+        const before = { row: await connectionRow(db, connection.id), requests: remote.requestCount() };
+        await expect(toolAccessService(db)[step]({ id: connection.id, companyId: other.id })).rejects.toMatchObject({ status: 404 });
+        expect({ row: await connectionRow(db, connection.id), requests: remote.requestCount() }).toEqual(before);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
   // Taking a connection's key off empties its organization grant too: the next
   // call carries no key. The key was saved for the connection's address, so
   // the connection stays there. For another address the app is added again. The

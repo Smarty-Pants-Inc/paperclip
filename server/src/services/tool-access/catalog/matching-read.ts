@@ -4,6 +4,7 @@ import type { connectionGrants, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError } from "../../../errors.js";
 import type { ActorInfo } from "../types.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
+import type { ConnectionRef } from "./contracts.js";
 import type { ToolCatalogDiscovery } from "./discovery.js";
 
 type Connection = typeof toolConnections.$inferSelect;
@@ -75,7 +76,7 @@ export type MatchingRead = {
 };
 
 type Reads = {
-  getConnectionRow(idOrUid: string, companyId?: string, client?: Pick<Db, "select">): Promise<Connection>;
+  getConnectionRow(idOrUid: string, companyId: string, client?: Pick<Db, "select">): Promise<Connection>;
   readVaultGrant(connection: Connection, actor?: ActorInfo, client?: Pick<Db, "select">): Promise<Grant | null>;
   readSharedGrant(connection: Connection, client?: Pick<Db, "select">): Promise<Grant | null>;
 };
@@ -88,10 +89,10 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
   // snapshot holds both from before it or both from after it. The transaction
   // only reads these rows and is over before a secret is resolved, a token
   // refreshed or a server asked anything.
-  async function readTogether(connectionId: string, actor: ActorInfo | undefined, companyId?: string) {
+  async function readTogether(ref: ConnectionRef, actor: ActorInfo | undefined) {
     return db.transaction(async (tx) => {
       const client = tx as unknown as Db;
-      const connection = await getConnectionRow(connectionId, companyId, client);
+      const connection = await getConnectionRow(ref.id, ref.companyId, client);
       const select = async (caller: ActorInfo | undefined): Promise<Selection> => {
         try {
           return { grant: await readVaultGrant(connection, caller, client) };
@@ -111,12 +112,12 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
     connectionState(stored.connection), grantState(stored.sharedGrant), selectionState(stored.forCaller), selectionState(stored.forNoCaller),
   ];
 
-  async function open(connectionId: string, actor: ActorInfo | undefined): Promise<MatchingRead> {
-    const stored = await readTogether(connectionId, actor);
+  async function open(ref: ConnectionRef, actor: ActorInfo | undefined): Promise<MatchingRead> {
+    const stored = await readTogether(ref, actor);
     // Taken now: a check saves the protocol it negotiated on its own copy of the row.
     const state = stateOf(stored);
     const assertCurrent = async () => {
-      if (!isDeepStrictEqual(stateOf(await readTogether(stored.connection.id, actor, stored.connection.companyId)), state)) throw new ConnectionEditedDuringCheck();
+      if (!isDeepStrictEqual(stateOf(await readTogether(ref, actor)), state)) throw new ConnectionEditedDuringCheck();
     };
     return {
       connection: stored.connection,
@@ -160,16 +161,16 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
    * often that happens. A connection that changes every time is answered with a
    * conflict, and nothing is stored about it.
    */
-  return async function withMatchingRead<T>(connectionId: string, actor: ActorInfo | undefined, check: (connection: Connection, readers: MatchingReaders) => Promise<T>): Promise<T> {
+  return async function withMatchingRead<T>(ref: ConnectionRef, actor: ActorInfo | undefined, check: (connection: Connection, readers: MatchingReaders) => Promise<T>): Promise<T> {
     for (let starts = 0; starts < MOST_STARTS; starts += 1) {
-      const read = await open(connectionId, actor);
+      const read = await open(ref, actor);
       try {
         return await check(read.connection, bind(read));
       } catch (error) {
         if (!(error instanceof ConnectionEditedDuringCheck)) throw error;
       }
     }
-    throw conflict("This connection kept changing while it was being checked. Try again.", { code: "connection_credentials_changed", connectionId });
+    throw conflict("This connection kept changing while it was being checked. Try again.", { code: "connection_credentials_changed", connectionId: ref.id });
   };
 }
 

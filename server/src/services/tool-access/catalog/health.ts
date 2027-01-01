@@ -20,6 +20,7 @@ import type { ToolConnectionHealthCheckResult, ToolConnectionHealthStatus, ToolC
 import { HttpError, unprocessable } from "../../../errors.js";
 
 import type { ToolAccessAudit } from "../audit.js";
+import type { ConnectionRef } from "./contracts.js";
 import { ConnectionEditedDuringCheck, type MatchingReaders, type WithMatchingRead } from "./matching-read.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import { toConnection } from "../connections/projection.js";
@@ -191,11 +192,11 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, w
   }
 
   async function checkConnectionHealth(
-    connectionId: string,
+    ref: ConnectionRef,
     actor?: ActorInfo,
     options: { allowUnauthenticatedProbe?: boolean } = {},
   ): Promise<ToolConnectionHealthCheckResult> {
-    return withMatchingRead(connectionId, actor, (connection, readers) => checkMatchingRead(connection, readers, actor, options));
+    return withMatchingRead(ref, actor, (connection, readers) => checkMatchingRead(connection, readers, actor, options));
   }
 
   /** The check itself, on a connection and the grant that belongs with it. */
@@ -214,7 +215,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, w
         connectionId: connection.id,
         now,
       });
-      const current = repaired > 0 ? await getConnectionRow(connection.id) : connection;
+      const current = repaired > 0 ? await getConnectionRow(connection.id, connection.companyId) : connection;
       return { connection: toConnection(current), runtimeSlot: null };
     }
     await assertConnectorConnectionSetupEnabled(connection);
@@ -399,7 +400,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, w
     // Select only due IDs in SQL so each scheduler tick does not decode every
     // active connection's config and credential metadata.
     const due = await db
-      .select({ id: toolConnections.id })
+      .select({ id: toolConnections.id, companyId: toolConnections.companyId })
       .from(toolConnections)
       .innerJoin(toolApplications, and(
         eq(toolApplications.id, toolConnections.applicationId),
@@ -422,7 +423,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, w
     const failedConnectionIds: string[] = [];
     for (const connection of due) {
       try {
-        await checkConnectionHealth(connection.id, {
+        await checkConnectionHealth(connection, {
           actorType: "system",
           actorId: "tool_health_sweep",
         });

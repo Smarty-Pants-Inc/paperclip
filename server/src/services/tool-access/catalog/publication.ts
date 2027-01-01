@@ -39,6 +39,7 @@ import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import type { CatalogDefaultAccess } from "./default-access.js";
 import type { ConnectionHealth } from "./health.js";
 import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
+import type { ConnectionRef } from "./contracts.js";
 import { ConnectionEditedDuringCheck, type WithMatchingRead } from "./matching-read.js";
 import { assertIssuedForAddress } from "../../connection-address-current.js";
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
@@ -55,7 +56,7 @@ function asRecord(value: unknown): Record<string, unknown> {
 type PublicationDependencies = {
   now: () => Date;
   audit: ToolAccessAudit;
-  getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
+  getConnectionRow(idOrUid: string, companyId: string): Promise<typeof toolConnections.$inferSelect>;
   discoverTools: ToolCatalogDiscovery["discoverTools"];
   discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
   /** Fork: runs a refresh on a connection and the grant that belongs with it. Without it, discovery reads the grant itself. */
@@ -75,11 +76,11 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     headersHeldByGrant?: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
   };
   async function onMatchingRead<T>(
-    connectionId: string, actor: ActorInfo | undefined,
+    ref: ConnectionRef, actor: ActorInfo | undefined,
     refresh: (connection: typeof toolConnections.$inferSelect, readers: RefreshReaders) => Promise<T>,
   ): Promise<T> {
-    if (!withMatchingRead) return refresh(await getConnectionRow(connectionId), { discoverTools, discoverSkills });
-    return withMatchingRead(connectionId, actor, (connection, { credentials, discovery }) => refresh(connection, {
+    if (!withMatchingRead) return refresh(await getConnectionRow(ref.id, ref.companyId), { discoverTools, discoverSkills });
+    return withMatchingRead(ref, actor, (connection, { credentials, discovery }) => refresh(connection, {
       discoverTools: discovery.discoverTools, discoverSkills: discovery.discoverSkills, headersHeldByGrant: credentials.resolveCredentialHeadersHeldByGrant,
     }));
   }
@@ -91,7 +92,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
   async function refreshSkills(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
     if (!discoverSkills) return;
     try {
-      const listed = await onMatchingRead(connection.id, actor, async (current, readers) => readers.discoverSkills?.(current, actor));
+      const listed = await onMatchingRead(connection, actor, async (current, readers) => readers.discoverSkills?.(current, actor));
       if (!listed?.fresh) return;
       await mcpSkillsService(db).reconcileListing(connection, listed.entries, actor?.actorId
         ? { actorType: actor.actorType ?? "user", actorId: actor.actorId }
@@ -113,12 +114,12 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
   };
 
   async function refreshCatalog(
-    connectionId: string,
+    ref: ConnectionRef,
     actor?: ActorInfo,
     refreshOptions: RefreshOptions = {},
   ): Promise<ToolCatalogRefreshResult> {
     await actor?.managementContext?.reauthorize();
-    return onMatchingRead(connectionId, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
+    return onMatchingRead(ref, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
   }
 
   /** The refresh itself, on a connection and the grant that belongs with it. */

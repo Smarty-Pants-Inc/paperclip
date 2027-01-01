@@ -265,7 +265,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
       );
     const method = connectionMethodForConnection(galleryEntry, connection);
     const shouldFinalizeDefaults = preActivationLifecycle.status === "draft";
-    const refresh = await refreshCatalog(connection.id, input.actor, {
+    const refresh = await refreshCatalog(connection, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
       credentialHeaders: {
