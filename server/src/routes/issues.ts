@@ -5255,6 +5255,7 @@ export function issueRoutes(
       status: "cancelled",
       outcome: "cancelled",
       resolutionNote,
+      unlessRescued: true, // Fork: the change of the task stands; its next start waits until the files are saved.
     }, dbOrTx);
     if (!resolved) return activeRecoveryAction;
 

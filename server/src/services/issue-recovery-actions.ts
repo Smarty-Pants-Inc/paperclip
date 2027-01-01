@@ -5,7 +5,7 @@ import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notificati
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { and, desc, eq, inArray, isNull, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, isNotNull, not, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -88,12 +88,26 @@ export type ResolveIssueRecoveryActionInput = {
   outcome: IssueRecoveryActionOutcome;
   resolutionNote?: string | null;
   sourceTerminal?: boolean;
-  /** Fork: the caller decided by what it read earlier. If a rescue of the task's files has taken the hold over since, it stays the
-   * rescue's: nobody else would save the files or confirm the computer's stop. */
+  /** Fork: a hold that the rescue of the task's files has taken over, or is still going to, stays the rescue's (`heldByFileRescue`), whatever
+   * the caller read or decided before. Nobody else would save the files or confirm the computer's stop. */
   unlessRescued?: boolean;
 };
 
 export const SOURCE_TERMINAL_RESOLUTION = "source_terminal";
+
+/** Fork: a rescue is at work on this hold, or none has taken it up yet and the run's files were never saved. The second half has the terms under
+ * which the task's next start waits (unreconciledNativeExportPredicate) and the rescue adopts a hold (awaitingWorkspaceAdoption). */
+function heldByFileRescue() {
+  return sql`(coalesce(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence')
+    or (not (${issueRecoveryActions.evidence} ? 'systemRecovery')
+      and ${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')
+      and ${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction' is null
+      and exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
+        and ${heartbeatRuns.nativeIssueId} = ${issueRecoveryActions.sourceIssueId} and ${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'
+        and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
+        and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
+          or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'))))`;
+}
 
 /** A spent saved-work recovery is described from its current state. Text saved
  * by an older release could ask a person to inspect the run's environment. */
@@ -728,9 +742,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     if (input.fingerprint) {
       predicates.push(eq(issueRecoveryActions.fingerprint, input.fingerprint));
     }
-    if (input.unlessRescued) {
-      predicates.push(sql`coalesce(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}', '') not in ('scheduled', 'running', 'awaiting_evidence')`);
-    }
+    if (input.unlessRescued) predicates.push(not(heldByFileRescue()));
 
     const [candidate] = await dbOrTx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
       .where(and(...predicates)).limit(1);
