@@ -1,4 +1,4 @@
-import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { pullRequestSeedProductCondition, takenOutByHandCondition } from "./decision-queue-seed-rules.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -457,9 +457,19 @@ export function decisionQueueService(db: Db) {
             details: { key: seed.key },
           });
         }
+        // Read under the queue lock, so a removal that is just committing counts.
+        const takenOut = new Set(await txDb
+          .select({ sourceKind: decisionTriageEvents.sourceKind, sourceId: decisionTriageEvents.sourceId })
+          .from(decisionTriageEvents)
+          .where(and(
+            takenOutByHandCondition(companyId),
+            eq(decisionTriageEvents.queueId, queue.id),
+            sql`${decisionTriageEvents.sourceId} = any(${sql.param(matchingItems.map(item => item.sourceId))}::text[])`,
+          )).then((rows) => rows.map((row) => `${row.sourceKind}:${row.sourceId}`)));
+        const wantedItems = matchingItems.filter((item) => !takenOut.has(`${item.sourceKind}:${item.sourceId}`));
         let insertedAnyItem = false;
-        for (let offset = 0; offset < matchingItems.length; offset += 500) {
-          const inserted = await txDb.insert(decisionQueueItems).values(matchingItems.slice(offset, offset + 500).map(item => ({
+        for (let offset = 0; offset < wantedItems.length; offset += 500) {
+          const inserted = await txDb.insert(decisionQueueItems).values(wantedItems.slice(offset, offset + 500).map(item => ({
             companyId,
             queueId: queue.id,
             sourceKind: item.sourceKind,

@@ -9,6 +9,7 @@ import {
   decisionQueueItems,
   decisionQueues,
   decisionTriage,
+  decisionTriageEvents,
   documents,
   issueAttachments,
   issueComments,
@@ -32,7 +33,7 @@ import { firstApprovalIssueId } from "./approval-visibility.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
-import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
+import { pullRequestSeedProductCondition, takenOutByHandCondition } from "./decision-queue-seed-rules.js";
 import { DECISION_QUEUE_SEEDS, decisionQueueService } from "./decision-queues.js";
 import { automaticReadRecoveryCleanupCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS } from "./issue-participation-candidates.js";
@@ -538,7 +539,7 @@ export async function materializeAndReadQueueAndTriage(
   const existingMembership = new Set(
     initialQueueRows.map((row) => `${row.key}:${row.sourceKind}:${row.sourceId}`),
   );
-  const missingBySourceKey = new Map<string, AttentionItem>();
+  const missingByMembership = new Map<string, AttentionItem>();
 
   const collectMissingForSeed = (seedKey: string, matching: AttentionItem[]) => {
     if (matching.length === 0) return;
@@ -547,7 +548,7 @@ export async function materializeAndReadQueueAndTriage(
     for (const item of matching) {
       const membershipKey = `${seedKey}:${item.sourceKind}:${item.subject.id}`;
       if (!queue || !existingMembership.has(membershipKey)) {
-        missingBySourceKey.set(`${item.sourceKind}:${item.subject.id}`, item);
+        missingByMembership.set(membershipKey, item);
       }
     }
   };
@@ -570,11 +571,33 @@ export async function materializeAndReadQueueAndTriage(
   collectMissingForSeed("plans", planMatches);
   collectMissingForSeed("questions", questionMatches);
 
-  if (missingBySourceKey.size === 0) {
+  // A card taken out by hand is not missing. Without this, every read would
+  // go to the writer, and take its locks, for a card it then skips.
+  if (missingByMembership.size > 0) {
+    const takenOut = await readDb
+      .select({
+        key: decisionQueues.key,
+        sourceKind: decisionTriageEvents.sourceKind,
+        sourceId: decisionTriageEvents.sourceId,
+      })
+      .from(decisionTriageEvents)
+      .innerJoin(decisionQueues, eq(decisionTriageEvents.queueId, decisionQueues.id))
+      .where(and(
+        takenOutByHandCondition(companyId),
+        groupedSourcePredicate(
+          decisionTriageEvents.sourceKind,
+          decisionTriageEvents.sourceId,
+          [...missingByMembership.values()],
+        ),
+      ));
+    for (const row of takenOut) missingByMembership.delete(`${row.key}:${row.sourceKind}:${row.sourceId}`);
+  }
+
+  if (missingByMembership.size === 0) {
     return { queueRows: initialQueueRows, triageRows, materialized: false };
   }
 
-  await decisionQueueService(writeDb).materializeSeededQueues(companyId, [...missingBySourceKey.values()]);
+  await decisionQueueService(writeDb).materializeSeededQueues(companyId, [...new Set(missingByMembership.values())]);
   const refreshedQueueRows = await queryQueueMemberships(readDb, companyId, queuePredicate);
   return { queueRows: refreshedQueueRows, triageRows, materialized: true };
 }

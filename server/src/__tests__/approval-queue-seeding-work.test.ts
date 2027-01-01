@@ -408,10 +408,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await db.select().from(decisionTriageEvents).where(eq(decisionTriageEvents.action, "queue_item.seeded"))).toHaveLength(101);
   });
 
-  it("preserves the seed rule after manual removal of a still-matching item", async () => {
+  it("keeps a manually removed item out while it still matches", async () => {
     const approval = await pending(); await start(); await seeded(approval.id); await quiet();
     await decisionQueueService(db).removeItem({ ...mutation(), sourceKind: "approval", sourceId: approval.id });
-    await seeded(approval.id); await quiet(); expect(await memberships()).toHaveLength(1);
+    await quiet(); expect(await memberships()).toHaveLength(0);
   });
   it("pages past failed projections and revisits them after recovery", async () => {
     const target = await issue(); await product(target.id);
@@ -528,7 +528,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }
     const results = await complete!;
     expect(results.map(result => result.status), results.filter(result => result.status === "rejected").map(result => String(result.reason?.cause?.message ?? result.reason)).join("; ")).toEqual(["fulfilled", "fulfilled"]);
-    expect(await memberships()).toHaveLength(1);
+    expect(await memberships()).toHaveLength(0);
   });
 
 });

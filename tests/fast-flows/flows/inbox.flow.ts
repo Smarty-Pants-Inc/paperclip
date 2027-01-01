@@ -190,5 +190,6 @@ export default [
   { name: 'card: a new agent waits for a yes', covers: ['components/coordinator/CoordinatorNeedsYou.tsx', 'components/AttentionQueueRow.tsx'], roles: { owner: hire }, prepare: waitingHire },
   { name: 'queue: answer what waits', covers: QUEUE, sizes: ['computer'], roles: { owner: answerInQueue, operator: answerInQueue }, prepare: openedQueue },
   { name: 'queue: take a card out', covers: QUEUE, sizes: ['computer'], roles: { owner: exclude, operator: exclude }, prepare: closedQueue },
+  { name: 'queue: take a card out while it fills itself', covers: QUEUE, sizes: ['computer'], roles: { owner: exclude, operator: exclude }, prepare: openedQueue },
   { name: 'queue: no new cards by itself', covers: QUEUE, sizes: ['computer'], roles: { owner: seeding, operator: seeding }, prepare: openedQueue },
 ] satisfies PaperclipFlow[];
