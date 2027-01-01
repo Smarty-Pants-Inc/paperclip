@@ -3324,6 +3324,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const reviewClaim = await claimQueuedNativeReviewRun(reviewTx, {
                   run, claimedAt, claimValues,
                   agentNameKey: normalizeAgentNameKey(agent.name),
+                  takesPlace: place => takesPlace(slots, place),
                 });
                 if (localDispatch && reviewClaim) await confirmSharedAdmission(reviewTx);
                 confirmRunAdmissionStillOpen(reviewClaim, run.agentId);
