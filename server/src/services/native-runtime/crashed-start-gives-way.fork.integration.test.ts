@@ -87,8 +87,8 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   /** The model never answers this start's resume. Cut off: once the Runner has said so, no order of the server reaches
    * it any more, and its box stops with the Runner still up. */
-  async function fall(begin: () => Promise<unknown>, cutOff: boolean, live: () => string | undefined) {
-    await t.holdNextResume();
+  async function fall(begin: () => Promise<unknown>, cutOff: boolean, live: () => string | undefined, silentTo: "initialize" | "resume" = "resume") {
+    await (silentTo === "initialize" ? t.holdNextInitialize() : t.holdNextResume());
     // The Runner writes its answer down before it sends it.
     if (cutOff) t.provider.cutOff = () => {
       const path = live();
@@ -136,14 +136,19 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return (await t.drain()).at(-1)!;
   }
 
-  async function pressStop(runId?: string) {
+  /** The server as this person's browser asks it. */
+  function asPerson() {
     const app = express();
     app.use(express.json(), (req, _res, next) => {
       req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
       next();
     });
     app.use("/api", agentRoutes(t.db), errorHandler);
-    expect((await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({})).status).toBe(200);
+    return request(app);
+  }
+
+  async function pressStop(runId?: string) {
+    expect((await asPerson().post(`/api/heartbeat-runs/${runId}/cancel`).send({})).status).toBe(200);
   }
 
   /** The last start answered in the first turn's conversation and box, once. */
@@ -206,6 +211,55 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(t.boxes.size).toBe(1);
     expect(await readFile(good)).toEqual(saved);
     if (next === "Retry" && !cutOff) await onlyItsOwnCard(first.id);
+  }, 400_000);
+
+  /** What a person can read of a run: how it ended, its events and its whole log. */
+  async function recordOf(runId: string) {
+    const read = async (path: string) => {
+      const answer = await asPerson().get(`/api/heartbeat-runs/${runId}${path}`);
+      expect(answer.status, `${path} ${answer.text.slice(0, 300)}`).toBe(200);
+      return answer.body;
+    };
+    const { status, error } = await read("");
+    const events = (await read("/events?limit=1000") as { seq: number; eventType: string }[]).map(event => `${event.seq} ${event.eventType}`);
+    let log = "", offset: number | undefined = 0;
+    while (offset !== undefined) {
+      const part: { content: string; nextOffset?: number } = await read(`/log?offset=${offset}&limitBytes=200000`);
+      log += part.content;
+      offset = part.nextOffset;
+    }
+    return { status, error, events, log };
+  }
+
+  boxIt.each([["Pi did not answer its first word", "the server's own repeat"], ["Pi did not answer its first word", "her next message"],
+    ["each step of the move took eleven seconds", "the server's own repeat"]] as const)(
+    "the next start goes on with the saved conversation, and every record stays: %s, then %s", async (what, next) => {
+    const silentTo = what.startsWith("Pi") ? "initialize" as const : "resume" as const, first = await sleepingConversation();
+    let good: string | undefined, fallenState: string | undefined;
+    t.provider.beforeArchive = async (path, archived) => {
+      // The next start meets what the fallen one left, beside the state of the last good turn.
+      if (good && existsSync(path)) fallenState ??= await readFile(path, "utf8");
+      good ??= archived;
+    };
+    const fallen = await fall(() => t.say(WORDS), false, () => undefined, silentTo);
+    expect(fallen.resultJson).toMatchObject({ providerCrash: { failedStage: silentTo === "initialize" ? "initialize" : "thread_open" } });
+    const before = [await recordOf(first.id), await recordOf(fallen.id)], goodState = await readFile(good!, "utf8");
+    // A disk this slow answers each step of the move, but not within ten seconds.
+    if (silentTo === "resume") t.provider.needs = command => command.includes("authority-epochs/") ? 11_000 : 0;
+    if (next === "her next message") await t.say("And May.");
+    await expect.poll(async () => (await pass()).length, { timeout: 120_000 }).toBe(3);
+    const runs = await t.runs();
+    expect(runs.map(run => run.status), runs[2]?.error ?? "the next start").toEqual(["succeeded", "failed", "succeeded"]);
+    await expectSameConversation(first, silentTo === "initialize" ? 1 : 2);
+    if (next === "her next message") expect(await t.heard("And May.")).toBe(1);
+    expect(t.boxes.size).toBe(1);
+    // Nothing of the two runs before is gone or changed: neither their records nor the two states in the sandbox.
+    expect([await recordOf(first.id), await recordOf(fallen.id)]).toEqual(before);
+    for (const { log, events } of [...before, await recordOf(runs[2]!.id)]) expect([log.length > 0, events.length > 0]).toEqual([true, true]);
+    expect(await readFile(good!, "utf8")).toBe(goodState);
+    expect(JSON.parse(fallenState!)).toMatchObject({ runId: fallen.id });
+    const epochs = dirname(dirname(good!));
+    expect(await Promise.all((await readdir(epochs)).map(epoch => readFile(join(epochs, epoch, "runner-state.json"), "utf8")))).toContain(fallenState);
   }, 400_000);
 
   boxIt("a Retry that the person stops leaves the failed start's card, and the next answer takes it along", async () => {
@@ -676,7 +730,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
       const suspend = { commandId: randomUUID(), controllerSeq: 3, commandType: "runner.suspend", lifecycle: "suspended" };
       for (const changed of [{ normalizedSessionId: randomUUID() }, { environmentLeaseId: randomUUID() }, { runId: randomUUID() },
         { lifecycle: "running" }, { lastControllerCommandSeq: 2 }, { pendingTerminalDelivery: suspend }, { warmTransition: {} },
-        { outbox: [...parsed.outbox, { eventType: "session.resumed" }] }]) {
+        ...["session.resumed", "item.delta", "semantic_tool.input"].map(eventType => ({ outbox: [...parsed.outbox, { eventType }] }))]) {
         expect(await decide({ state: changed }), JSON.stringify(changed)).toBe(0);
       }
       const others: Record<string, string>[] = [{ issueId: randomUUID() }, { agentId: randomUUID() }, { companyId: randomUUID() }, { runId: first.id }];
@@ -690,7 +744,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
       });
     };
     await expect.poll(async () => (await pass()).length, { timeout: 120_000 }).toBe(3);
-    expect(checked).toBe(24);
+    expect(checked).toBe(26);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
   }, 400_000);
 });

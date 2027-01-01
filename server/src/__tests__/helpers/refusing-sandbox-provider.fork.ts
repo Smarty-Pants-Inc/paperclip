@@ -205,6 +205,11 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  // Silent from its first word on: nobody asks this process to open anything.
+  if (method === "initialize" && existsSync(shared + "/hold-next-initialize")) {
+    renameSync(shared + "/hold-next-initialize", shared + "/held");
+    return;
+  }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
     if (existsSync(shared + "/crash-next-resume")) {
@@ -936,6 +941,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeUnportableNameOnNextTurn: () => writeFile(join(shared, "unportable"), ""),
     /** What the model was told when its report was handed back. */
     refusals: async () => (await model()).filter(e => e.event === "refused"),
+    holdNextInitialize: () => writeFile(join(shared, "hold-next-initialize"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
