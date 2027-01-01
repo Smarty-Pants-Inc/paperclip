@@ -45,6 +45,8 @@ async function frontDoor(server: URL) {
 
 const composer = (page: Page) => page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
 const waiting = (page: Page) => page.getByRole("heading", { name: "We’ll be right back" });
+/** A chat opened by its address is drawn before the server has answered this. Another part of the app opens only after it. */
+const healthAnswer = (page: Page) => page.waitForResponse(answer => new URL(answer.url()).pathname === "/api/health" && answer.ok(), { timeout: 30_000 });
 const shot = async (page: Page, name: string) => { await page.screenshot({ path: test.info().outputPath(`${name}.png`) }); };
 
 test("an open chat outlives a restart of the server, with what the person wrote", async ({ page, request, baseURL }) => {
@@ -125,8 +127,10 @@ for (const reloaded of [false, true]) test(`a message sent while the server is a
 test("a part of the app that was never opened waits for the server too", async ({ page, request, baseURL }) => {
   const f = await setup(request), door = await frontDoor(new URL(baseURL!));
   try {
+    const health = healthAnswer(page);
     await page.goto(`${door.origin}/${f.company.issuePrefix}/chats/${f.agent.id}`);
     await expect(composer(page)).toBeVisible({ timeout: 30_000 });
+    await (await health).finished();
     await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
     door.leave();
     const target = `/${f.company.issuePrefix}/company/settings/instance/environments`;
@@ -144,8 +148,10 @@ test("a part of the app that was never opened waits for the server too", async (
 test("a part of the app that is still missing when the server is back ends in the error page", async ({ page, request, baseURL }) => {
   const f = await setup(request), door = await frontDoor(new URL(baseURL!));
   try {
+    const health = healthAnswer(page);
     await page.goto(`${door.origin}/${f.company.issuePrefix}/chats/${f.agent.id}`);
     await expect(composer(page)).toBeVisible({ timeout: 30_000 });
+    await (await health).finished();
     door.leave();
     await page.evaluate(path => { history.pushState(null, "", path); dispatchEvent(new PopStateEvent("popstate")); }, `/${f.company.issuePrefix}/company/settings/instance/environments`);
     await expect(waiting(page)).toBeVisible({ timeout: 10_000 });
