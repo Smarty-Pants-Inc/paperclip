@@ -19,10 +19,12 @@ const expectAccess = async (x: X, assigned: boolean, actions: string[]) => {
   expect(names.filter((name) => name === NAME.profile)).toEqual(assigned ? [NAME.profile] : []);
   expect(effective.allowedTools.map((t: any) => t.title ?? t.name).sort()).toEqual(actions);
 };
-const every = Object.values(ACTIONS).sort();
+// An agent that has the app has the one tool that comes with it. The others it gets from a profile, and only if it has the app.
+const every = Object.values(ACTIONS).sort(), withTheApp = [ACTIONS.read];
 
 // ---- profiles
 const make: Steps = async (x) => {
+  await expectAccess(x, false, withTheApp);
   await x.go('/apps/advanced/profiles/new');
   await x.step('a name', async () => { await x.main.getByRole('textbox', { name: NAME.name, exact: true }).fill(NAME.profile); await expect(button(x.main, NAME.next)).toBeEnabled(); });
   await x.step('its tools', async () => { await button(x.main, NAME.next).click(); await x.main.getByRole('checkbox', { name: NAME.allTools }).click(); await x.see('Allows 4 of 4 tools'); });
@@ -46,7 +48,7 @@ const takeAway: Steps = async (x) => {
   await open(x);
   await x.step('assigned', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); await expectAccess(x, true, every); });
   await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); await expectAccess(x, true, every); });
-  await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); await expectAccess(x, false, []); });
+  await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); await expectAccess(x, false, withTheApp); });
 };
 const remove: Steps = async (x) => {
   await open(x);
@@ -87,12 +89,14 @@ const gatewayRefused: Steps = async (x) => {
 };
 
 // ---- what the companies hold
-const app = async ({ maker, world }: Make) => connectApp(maker, world.company.id, { agents: [] });
-const profile = async (m: Make) => {
-  const { id } = await app(m), c = `/api/companies/${m.world.company.id}/tools/profiles`, made = await m.maker.post(c, { profileKey: 'readers', name: NAME.profile, status: 'active', defaultAction: 'deny', entries: [{ selectorType: 'connection', effect: 'include', connectionId: id }] });
+const app = async ({ maker, world }: Make, agents: string[] = []) => connectApp(maker, world.company.id, { agents, gives: agents.length ? withTheApp : undefined });
+const appGiven = async (m: Make) => app(m, [m.world.agent.id]);
+const profileOf = async (m: Make, id: string) => {
+  const c = `/api/companies/${m.world.company.id}/tools/profiles`, made = await m.maker.post(c, { profileKey: 'readers', name: NAME.profile, status: 'active', defaultAction: 'deny', entries: [{ selectorType: 'connection', effect: 'include', connectionId: id }] });
   await m.maker.post(`${c}/${made.id}/bind`, { targetType: 'agent', targetId: m.world.agent.id });
   return { profile: made.id };
 };
+const profile = async (m: Make) => profileOf(m, (await app(m)).id), profileGiven = async (m: Make) => profileOf(m, (await appGiven(m)).id);
 const gateway = async (m: Make) => {
   const { profile: profileId } = await profile(m), g = await m.maker.post(`/api/companies/${m.world.company.id}/tools/gateways`, { name: 'Print room', profileId });
   const t = await m.maker.post(`/api/tool-gateway/gateways/${g.id}/tokens`, { companyId: m.world.company.id, name: 'first', clientLabel: 'first', allowedActions: ['tools/list', 'tools/call'], expiresAt: '2099-01-01T00:00:00.000Z' });
@@ -101,10 +105,10 @@ const gateway = async (m: Make) => {
 
 const sizes = ['computer'], ONE = ['pages/tools/profiles/ProfileDetailRoute.tsx', 'pages/tools/profiles/ProfileDetail.tsx'], NEW = ['pages/tools/profiles/ProfileWizardRoute.tsx', 'pages/tools/profiles/ProfileWizard.tsx'], GATEWAY = ['pages/apps/gateways/GatewayDetail.tsx'];
 export default [
-  { name: 'profile: make one', covers: NEW, sizes, roles: { owner: make, operator: make }, prepare: app },
+  { name: 'profile: make one', covers: NEW, sizes, roles: { owner: make, operator: make }, prepare: appGiven },
   { name: 'profile: who may not make one', covers: NEW.slice(0, 1), sizes, roles: { viewer: makeRefused } },
   { name: 'profile: rename it', covers: ONE, sizes, roles: { owner: rename, operator: rename }, prepare: profile },
-  { name: 'profile: take it from an agent', covers: ONE, sizes, roles: { owner: takeAway, operator: takeAway }, prepare: profile },
+  { name: 'profile: take it from an agent', covers: ONE, sizes, roles: { owner: takeAway, operator: takeAway }, prepare: profileGiven },
   { name: 'profile: delete it', covers: ONE, sizes, roles: { owner: remove, operator: remove }, prepare: profile },
   { name: 'gateway: turn it off and on', covers: GATEWAY, sizes, roles: { owner: turnOff, operator: turnOff, viewer: gatewayRefused }, prepare: gateway },
   { name: 'gateway: make a token', covers: GATEWAY, sizes, roles: { owner: token, operator: token }, prepare: gateway },
