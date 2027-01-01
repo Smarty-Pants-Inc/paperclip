@@ -1,10 +1,11 @@
 // Fork: a provider that crashed while it opened a saved conversation. The server goes on in that conversation by itself, once the
 // files of the fallen run are saved, which can take minutes.
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
-import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldProviderCrashCondition } from "./native-terminal-hold.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
+import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemBeginsAnewCondition, systemHeldProviderCrashCondition } from "./native-terminal-hold.js";
 
 export const CRASH_START_OWED = CRASH_START_WAIT;
 export { CRASH_START_OWED_TEXT } from "./crash-start-waiting.fork.js";
@@ -29,7 +30,7 @@ export async function crashStartOwed(db: Db, input: { companyId: string; issueId
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.assigneeAgentId, input.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-      eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), or(systemHeldProviderCrashCondition(),
+      eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), or(systemHeldProviderCrashCondition(), systemBeginsAnewCondition(),
         // Recorded, but its run isn't written yet.
         and(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.kind, "active_run_watchdog"),
           eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
@@ -37,8 +38,8 @@ export async function crashStartOwed(db: Db, input: { companyId: string; issueId
           sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)))).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
   const runId = held?.evidence.runId;
   // On a task in review the server saves the fallen run's comment again (comment-after-crash.fork.ts). Until then others wait here too.
-  const inReview = held?.status === "in_review";
-  if (!held || typeof runId !== "string" || !held.evidence.crashSession || !crashDecisionCurrent(inReview ? { ...held, status: "in_progress" } : held, held.evidence)) return false;
+  const inReview = held?.status === "in_review", anew = held?.evidence.beginsAnew === true;
+  if (!held || typeof runId !== "string" || !(anew ? inReview : held.evidence.crashSession) || !crashDecisionCurrent(inReview ? { ...held, status: "in_progress" } : held, held.evidence)) return false;
   // On a task in review the comment can come back until a person is asked, so others wait as long: whoever went first would end that way, and nobody would hear it.
   const limit = inReview ? NATIVE_TERMINAL_HOLD_HANDOFF_MS : CRASH_START_LIMIT_MS;
   const [latest] = await db.select({ id: heartbeatRuns.id, late: sql<boolean>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) <= now() - ${limit} * interval '1 millisecond'`,
@@ -52,7 +53,8 @@ export async function crashStartOwed(db: Db, input: { companyId: string; issueId
     // The server has looked, and an approval is open: the comment does not come back then.
     if ((held.evidence.freshContinuationCheck as { reason?: unknown } | undefined)?.reason === "approval_pending") return false;
     const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId)));
-    if (!run || !await (await import("./comment-after-crash.fork.js")).commentsOfFallenOpening(db, run, input.issueId)) return false;
+    if (!run || !await (await import("./comment-after-crash.fork.js")).commentsOfFallenOpening(db, run, input.issueId, anew)) return false;
+    if (anew) return true;
   }
   // Loaded when it is asked: this file is read early, and that one reads much of the server.
   const { retrySessionDecision } = await import("./retry-keeps-session.js");
@@ -63,7 +65,7 @@ export async function crashStartOwed(db: Db, input: { companyId: string; issueId
 export async function crashStartStillToCome(db: Db, run: { id: string; companyId: string }): Promise<boolean> {
   const [fallen] = await db.select({ agentId: heartbeatRuns.agentId,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text)` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), inArray(heartbeatRuns.errorCode, [NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_CHECKPOINT_RESUME_REFUSED])));
   return !!fallen?.issueId && await crashStartOwed(db, { companyId: run.companyId, issueId: fallen.issueId, agentId: fallen.agentId });
 }
 

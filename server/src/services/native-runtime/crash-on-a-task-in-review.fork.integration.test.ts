@@ -2,13 +2,15 @@
 // comment, and after half an hour a card asked a person. Now it goes the ordinary way once more, in the saved conversation, and the task
 // stays in review the whole time. Real routes, queue, heartbeat, PostgreSQL, executor and Runner; see the helper for what is a stand-in.
 // CASE_RUNS: how often each case with two persons is played. They could end differently from run to run.
+import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { activityLog } from "@paperclipai/db";
+import { activityLog, issueRecoveryActions } from "@paperclipai/db";
 import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { commentComesBack } from "../../lib/queued-comment-context.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { asksAboutComment } from "./comment-after-crash.fork.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 
 const LIMIT = 900_000, minutes = (count: number) => new Date(Date.now() + count * 60_000);
@@ -30,9 +32,27 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     expect(await askedPersons(s), story).toEqual([]);
     await stayedInReview(s);
   }
-  /** The comment has a run of its own, which has not begun: the server starts none now. */
-  async function itsRunWaits(s: Scene) {
-    for (let look = 0; look < 20 && !(await s.nextRuns()).length; look++) {
+  /** The comment is saved again for the `time`-th time, and the server's own workers start its run, as they do in it. Nobody else looks for waiting requests. */
+  async function beginsByItself(s: Scene, time: number) {
+    const work = createDeliveryWorkCoordinator({ owner: s.db, canRun: () => true, onError: error => { throw error; } });
+    const workers = [s.heartbeat.registerDeferredReceiptWork(work, () => true), s.heartbeat.registerRunDispatchWork(work, () => true)];
+    try {
+      await Promise.all(workers.map(worker => worker.ready));
+      s.startsGo();
+      const savedAgain = async () => (await s.wakes()).filter(wake => commentComesBack(wake.payload)).length >= time;
+      for (let look = 0; look < 40 && !await savedAgain(); look++) {
+        await s.later(0.5);
+        for (const step of [s.steps.leases, s.steps.files, s.steps.settles]) if (!await savedAgain()) await step();
+      }
+      await expect.poll(async () => (await s.nextRuns()).length, { timeout: 15_000 }).toBe(time).catch(async error => { throw new Error(`${error.message} ${await s.story()}`); });
+    } finally {
+      await Promise.all(workers.map(worker => worker.stop()));
+      await work.stop();
+    }
+  }
+  /** The comment has a run of its own, which has not begun: the server starts none now. `earlier`: so many came after the crash before it. */
+  async function itsRunWaits(s: Scene, earlier = 0) {
+    for (let look = 0; look < 20 && (await s.nextRuns()).length <= earlier; look++) {
       s.holdsStarts();
       await s.steps.starts();
       await s.later(0.5);
@@ -106,6 +126,20 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     return { ...all, refused };
   }
 
+  /** The comment is heard once in the new conversation, then the second person's words in a run of their own, and nobody is asked. */
+  async function newOneFirstThenTheirs(s: Scene, comment: { id: string }, theirs: { id: string }) {
+    const [, answered, own, ...more] = await s.nextRuns(), [turn, otherTurn] = await s.newTurns(), story = await s.story();
+    expect([answered?.contextSnapshot?.wakeCommentIds, own?.contextSnapshot?.wakeCommentIds], story).toEqual([[comment.id], [theirs.id]]);
+    expect([answered?.status, own?.status], story).toEqual(["succeeded", "succeeded"]);
+    expect([s.inSaved(turn!), await s.heard(comment, WORDS), await s.heard(theirs, OTHER_WORDS), times(turn!.text, OTHER_WORDS)], story).toEqual([false, 1, 1, 0]);
+    expect(times(otherTurn!.text, OTHER_WORDS), story).toBeGreaterThan(0);
+    await s.actsOnlyFor(answered!, s.first);
+    await s.actsOnlyFor(own!, s.second);
+    for (const run of [answered!, own!, ...more]) await s.neverGoesOnFromTheFallen(run, run === answered);
+    expect(await askedPersons(s), story).toEqual([]);
+    return { answered: answered!, story };
+  }
+
   boxIt("the state file that the fallen start left in the way is put aside, and the saved conversation goes on", async () => {
     const { s, comment, left } = await fileInTheWay("agentsComment");
     await s.goesOn(20);
@@ -126,35 +160,169 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     expect(await left.stillThere(), "nothing was deleted").toEqual({ fallen: true, good: true });
   }, LIMIT);
 
-  boxIt.each([["an agent's", "agentsComment"], ["a person's", "latestRequest"]] as const)("a state file that can't be told apart: a person is asked as before, and the turn after Retry has the comment in its history: %s", async (_, as) => {
-    const { s, comment, left, refused } = await refusedAtTheFile(as);
-    await s.goesOn(60);
-    expect((await s.nextRuns()).map(run => run.id), await s.story()).toEqual([refused.id]);
-    expect([await s.heard(comment, WORDS), (await askedPersons(s)).length], await s.story()).toEqual([0, 1]);
-    expect((await s.retries(refused.id)).status, "Retry").toBeLessThan(300);
-    await s.goesOn(30);
-    const [, retried, ...more] = await s.nextRuns(), turns = await s.newTurns(), story = await s.story();
-    expect([retried?.status, more.length], story).toEqual(["succeeded", 0]);
-    // A Retry brings no message of its own. The comment is the last one in the history that its turn is given.
-    expect(turns.map(turn => turn.text.includes(comment.id) && times(turn.text, WORDS) > 0), "in one turn").toEqual([true]);
-    expect(await askedPersons(s), story).toEqual([]);
+  boxIt.each([["an agent's", "agentsComment"], ["a person's", "latestRequest"]] as const)("a state file that can't be told apart: a new conversation begins with the comment, and nobody is asked: %s", async (_, as) => {
+    const { s, comment, left, good } = await refusedAtTheFile(as);
+    expect(left.foundByNextStart()[0], "it was in the way, and no Runner was alive").toEqual({ inTheWay: true, runners: 0 });
+    await s.goesOn(80);
+    const [refused, answered, ...more] = await s.nextRuns(), [turn, ...turns] = await s.newTurns(), story = await s.story();
+    expect([refused!.status, answered?.status, more.length], story).toEqual(["failed", "succeeded", 0]);
+    expect([s.inSaved(turn!), turns.length, await s.heard(comment, WORDS)], story).toEqual([false, 0, 1]);
+    expect((await s.newOpens()).map(one => one.event), story).toEqual(["resume", "start"]);
+    expect(s.marked[as](turn!.text, comment.id), "still the same request").toBe(true);
+    await s.actsOnlyFor(answered!, s.first);
     expect(await left.stillThere(), "nothing was deleted").toEqual({ fallen: true, good: true });
+    expect(await s.savedConversation(), "the old conversation's save stands").toEqual(good);
+    expect(await askedPersons(s), story).toEqual([]);
+    await stayedInReview(s);
   }, LIMIT);
 
-  boxIt.each(again.flatMap(n => [[`after the crash (${n})`, true], [`after the refused run (${n})`, false]] as const))("a state file that can't be told apart: another person who writes %s still gets a run of their own", async (_, early) => {
-    let theirs: { id: string } | undefined;
-    const { s, comment, refused } = await refusedAtTheFile("latestRequest", {}, early ? async one => { theirs = await one.says(OTHER_WORDS, one.second); } : undefined);
-    theirs ??= await s.says(OTHER_WORDS, s.second);
+  // As a real server meets it most often: Pi's process ended, its Runner ended in order, and the next start reads that Runner's state while it is prepared.
+  boxIt.each([["an agent's", "agentsComment"], ["a person's", "latestRequest"]] as const)("a damaged state file after an ordinary crash: a new conversation begins with the comment, and nobody is asked: %s", async (_, as) => {
+    const s = await review(true); // A question is open, as the review itself is on a real server.
+    const comment = await s.crashes(() => as === "agentsComment" ? s.colleagueSays(WORDS) : s.says(WORDS)), good = await s.savedConversation();
+    const stillThere = await s.stage.damageStateOf!((await s.fallen()).id);
+    await s.goesOn(80);
+    const [refused, answered, ...more] = await s.nextRuns(), [turn, ...turns] = await s.newTurns(), story = await s.story();
+    expect([refused!.status, answered?.status, more.length], story).toEqual(["failed", "succeeded", 0]);
+    expect([s.inSaved(turn!), turns.length, await s.heard(comment, WORDS)], story).toEqual([false, 0, 1]);
+    expect((await s.newOpens()).map(one => one.event), story).toEqual(["resume", "start"]);
+    expect(s.marked[as](turn!.text, comment.id), "still the same request").toBe(true);
+    await s.actsOnlyFor(answered!, s.first);
+    expect(await stillThere(), "the file was not deleted").toBe(true);
+    expect(await s.savedConversation(), "the old conversation's save stands").toEqual(good);
+    expect(await askedPersons(s), story).toEqual([]);
+    await stayedInReview(s);
+  }, LIMIT);
+
+  // That is no damage: the file can be read. The server goes on by its ordinary rule, as it did before there was any way back, and the task leaves review for that time.
+  boxIt("a state file that can be read but names nobody is not taken for a damaged one", async () => {
+    const s = await review(true);
+    const comment = await s.crashes(() => s.says(WORDS));
+    const stillThere = await s.stage.damageStateOf!((await s.fallen()).id, text => { const { runId: _, ...rest } = JSON.parse(text) as Record<string, unknown>; return JSON.stringify(rest); });
+    await s.goesOn(40);
+    const runs = await s.nextRuns(), story = await s.story();
+    expect(runs.map(run => [run.status, run.errorCode, run.contextSnapshot?.wakeReason]), story).toEqual([["failed", "native_continuation_requires_reconciliation", "issue_commented"], ["succeeded", null, "issue_recovery_action_restored"]]);
+    expect([await s.heard(comment, WORDS), (await askedPersons(s)).length, await s.statuses()], story).toEqual([1, 0, ["blocked", "todo", "in_progress", "in_review"]]);
+    expect(await stillThere(), "the file was not deleted").toBe(true);
+  }, LIMIT);
+
+  // One record is open on a task at a time. When such a run is released, the card about its comment takes the place of that run's own record, and of no other.
+  boxIt("when that new conversation falls too, its card does not take the place of a record about something else", async () => {
+    const { s } = await refusedAtTheFile("latestRequest");
+    await s.stage.box!.holdNextStart();
+    await s.untilRun(2, "is there");
+    await expect.poll(async () => { s.drains(); return (await s.newOpens()).map(one => one.event); }, { timeout: 120_000 }).toEqual(["resume", "start"]);
+    s.stage.box!.crashPi();
+    await s.goesOn(5);
+    const fell = (await s.nextRuns())[1]!, open = async () => (await s.holds()).filter(hold => hold.status === "active"), [card, ...more] = await open();
+    expect([fell.status, card?.evidence.runId, more.length], await s.story()).toEqual(["failed", fell.id, 0]);
+    // As the release asks it, with something else open on the task, and with the record of this run's own files.
+    for (const evidence of [{ runId: randomUUID() }, { runId: fell.id, systemRecovery: { state: "running" } }]) {
+      await s.db.update(issueRecoveryActions).set({ cause: "workspace_validation_failed", fingerprint: "something-else", evidence }).where(eq(issueRecoveryActions.id, card!.id));
+      expect(await asksAboutComment(s.db, fell, s.issueId), "left to the ordinary way, which keeps that record").toBe(false);
+      expect((await open()).map(hold => [hold.id, hold.cause]), "it is still open").toEqual([[card!.id, "workspace_validation_failed"]]);
+    }
+    await s.db.update(issueRecoveryActions).set({ evidence: { runId: fell.id } }).where(eq(issueRecoveryActions.id, card!.id));
+    expect(await asksAboutComment(s.db, fell, s.issueId), "its own record gives way to the card").toBe(true);
+    expect((await open()).map(hold => [hold.cause, hold.ownerType, hold.evidence.runId])).toEqual([[CRASHED, "board", fell.id]]);
+  }, LIMIT);
+
+  boxIt("on a server where nothing else goes on, that new conversation begins by itself as soon as the comment is saved again", async () => {
+    const { s, comment } = await refusedAtTheFile("latestRequest");
+    await beginsByItself(s, 2);
+    await s.goesOn(1);
+    const [refused, answered, ...more] = await s.nextRuns(), [turn, ...turns] = await s.newTurns(), story = await s.story();
+    expect([refused!.status, answered?.status, more.length], story).toEqual(["failed", "succeeded", 0]);
+    expect([s.inSaved(turn!), turns.length, await s.heard(comment, WORDS)], story).toEqual([false, 0, 1]);
+    expect(await askedPersons(s), story).toEqual([]);
+    await stayedInReview(s);
+  }, LIMIT);
+
+  // At the limit an hour an agent's comment waits here too, and others wait for it only half an hour. By then a person is asked.
+  boxIt("that new conversation waits for the limit an hour, and a person is asked after half an hour", async () => {
+    const { s, comment, refused } = await refusedAtTheFile("agentsComment");
+    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+    await s.goesOn(12);
+    expect((await s.nextRuns()).map(run => run.id), await s.story()).toEqual([refused.id]);
+    expect((await s.holds()).map(hold => (hold.evidence.freshContinuationCheck as { kind?: string } | undefined)?.kind), await s.story()).toContain("backoff");
+    expect(await askedPersons(s), "not yet").toEqual([]);
+    await s.goesOn(20);
+    expect([(await askedPersons(s)).length, (await s.nextRuns()).length, await s.heard(comment, WORDS)], await s.story()).toEqual([1, 1, 0]);
     await s.goesOn(60);
-    const [first, own, ...more] = await s.nextRuns(), turns = await s.newTurns(), story = await s.story();
-    expect([first!.id, own?.status, more.length], story).toEqual([refused.id, "succeeded", 0]);
-    expect([turns.length, await s.heard(theirs, OTHER_WORDS), await s.heard(comment, WORDS)], story).toEqual([1, 1, 0]);
-    expect(own!.contextSnapshot?.wakeCommentIds, story).toEqual([theirs.id]);
-    await s.actsOnlyFor(own!, s.second);
-    await s.neverGoesOnFromTheFallen(own!);
-    // The first person was asked. When the server looks at its cards while the second person's turn works, it closes that card, as before.
-    expect((await s.holds()).filter(hold => hold.ownerType === "board").map(hold => hold.evidence.runId), story).toEqual([refused.id]);
-    expect((await askedPersons(s)).length, story).toBeLessThanOrEqual(1);
+    expect([(await askedPersons(s)).length, (await s.nextRuns()).length], await s.story()).toEqual([1, 1]);
+  }, LIMIT);
+
+  boxIt.each([["alone", false], ...again.map(n => [`while another person's message waits (${n})`, true] as const)] as const)("when that new conversation falls too, no further run brings the comment, and its card stays: %s", async (_, withOther) => {
+    const { s, comment } = await refusedAtTheFile("latestRequest");
+    const theirs = withOther ? await s.says(OTHER_WORDS, s.second) : null;
+    await s.stage.box!.holdNextStart();
+    await s.untilRun(2, "is there");
+    await expect.poll(async () => { s.drains(); return (await s.newOpens()).map(one => one.event); }, { timeout: 120_000 }).toEqual(["resume", "start"])
+      .catch(async error => { throw new Error(`the new conversation: ${await s.story()}`, { cause: error }); });
+    s.stage.box!.crashPi();
+    await s.goesOn(80);
+    const [refused, fell, ...more] = await s.nextRuns(), story = await s.story();
+    expect([refused!.status, fell?.status, more.map(run => run.status)], story).toEqual(["failed", "failed", theirs ? ["succeeded"] : []]);
+    expect(await s.heard(comment, WORDS), story).toBe(0);
+    expect(await askedPersons(s), story).toHaveLength(1);
+    expect((await s.holds()).filter(hold => hold.status === "active").map(hold => hold.evidence.runId), `the card is the fallen run's: ${story}`).toEqual([fell!.id]);
+    await stayedInReview(s);
+    if (theirs) {
+      expect(await s.heard(theirs, OTHER_WORDS), story).toBe(1);
+      await s.actsOnlyFor(more[0]!, s.second);
+    } else {
+      // The card's Retry works, as after any second crash.
+      expect((await s.retries(fell!.id)).status, "Retry").toBeLessThan(300);
+      await s.goesOn(20);
+      const [retried, ...others] = (await s.nextRuns()).slice(2), after = await s.story();
+      expect([retried?.status, others.length, await askedPersons(s)], after).toEqual(["succeeded", 0, []]);
+      expect(times((await s.newTurns())[0]!.text, WORDS), after).toBeGreaterThan(0);
+    }
+  }, LIMIT);
+
+  boxIt.each(again.flatMap(n => [[`right after the refused run (${n})`, false], [`when the comment waits again (${n})`, true]] as const))("another person who writes before that new conversation begins gets a run of their own, and a monitor waits too: %s", async (_, waits) => {
+    const { s, comment } = await refusedAtTheFile("latestRequest", monitor(minutes(30)));
+    if (waits) expect(await s.waitsAgain(comment), await s.story()).toBe(true);
+    const theirs = await s.says(OTHER_WORDS, s.second);
+    await s.stage.letsRunsStart(() => s.heartbeat.tickIssueMonitors(minutes(31)));
+    await s.goesOn(50);
+    const { answered, story } = await newOneFirstThenTheirs(s, comment, theirs);
+    const checks = await s.db.select().from(activityLog).where(and(eq(activityLog.entityId, s.issueId), eq(activityLog.action, "issue.monitor_triggered")));
+    expect(checks, `the monitor's check is not lost: ${story}`).toHaveLength(1);
+    expect(checks[0]!.createdAt.getTime()).toBeGreaterThanOrEqual(answered.startedAt!.getTime());
+  }, LIMIT);
+
+  // Neither the comment nor what another person writes to the paused agent gets lost. Minutes: how long the pause lasts.
+  boxIt.each([["right after the refused run", 25], ["when the comment waits again", 40], ["when its new run waits", 40]] as const)("the agent is paused %s, and that new conversation begins once it goes on (%i minutes)", async (when, length) => {
+    const { s, comment } = await refusedAtTheFile("latestRequest");
+    if (when !== "right after the refused run") expect(await s.waitsAgain(comment), await s.story()).toBe(true);
+    if (when === "when its new run waits") await itsRunWaits(s, 1);
+    expect((await s.nextRuns()).map(run => run.status), await s.story()).toEqual(when === "when its new run waits" ? ["failed", "queued"] : ["failed"]);
+    await s.pauses();
+    const theirs = await s.says(OTHER_WORDS, s.second);
+    await s.goesOn(length);
+    expect((await s.newTurns()).length, `nothing while the agent is paused: ${await s.story()}`).toBe(0);
+    await s.resumes();
+    await s.goesOn(20);
+    await newOneFirstThenTheirs(s, comment, theirs);
+    await stayedInReview(s);
+  }, LIMIT);
+
+  boxIt.each([["presses Stop", "right after the refused run"], ["presses Stop", "when the comment waits again"], ["sets the task to blocked", "right after the refused run"],
+    ["sets the task to blocked", "when the comment waits again"]] as const)("no new conversation begins after a person %s %s", async (what, when) => {
+    const { s, comment, refused } = await refusedAtTheFile("agentsComment");
+    if (when === "when the comment waits again") expect(await s.waitsAgain(comment), await s.story()).toBe(true);
+    if (what === "presses Stop") expect((await s.stops(refused.id)).status).toBeLessThan(300);
+    else await s.sets({ status: "blocked", unblockDescriptor: { owner: { userId: s.first.id }, action: "Close the month first." } });
+    await s.goesOn(60);
+    expect((await s.nextRuns()).filter(run => run.startedAt).map(run => run.id), await s.story()).toEqual([refused.id]);
+    expect((await s.newTurns()).length).toBe(0);
+    expect((await s.task()).status, await s.story()).toBe(what === "presses Stop" ? "in_review" : "blocked");
+    if (what === "presses Stop" || when === "right after the refused run") return;
+    // The comment is not lost: it is heard once the person opens the task again.
+    await s.sets({ status: "in_review" });
+    await s.goesOn(60);
+    expect(await s.heard(comment, WORDS), await s.story()).toBe(1);
   }, LIMIT);
 
   // An agent's comment goes on for the person for whom the task went on last, and that need not be the one who answers for the task.
@@ -201,22 +369,7 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
   boxIt.each([["an agent's", false], ["a person's", true]] as const)("on a server where nothing else goes on, its run begins by itself as soon as the comment is saved again: %s", async (_, byPerson) => {
     const s = await review();
     const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
-    // The server's own workers, as they run in it. From here on nobody looks for waiting requests, only they do.
-    const work = createDeliveryWorkCoordinator({ owner: s.db, canRun: () => true, onError: error => { throw error; } });
-    const workers = [s.heartbeat.registerDeferredReceiptWork(work, () => true), s.heartbeat.registerRunDispatchWork(work, () => true)];
-    try {
-      await Promise.all(workers.map(worker => worker.ready));
-      s.startsGo();
-      const savedAgain = async () => (await s.wakes()).some(wake => commentComesBack(wake.payload));
-      for (let look = 0; look < 40 && !await savedAgain(); look++) {
-        await s.later(0.5);
-        for (const step of [s.steps.leases, s.steps.files, s.steps.settles]) if (!await savedAgain()) await step();
-      }
-      await expect.poll(async () => (await s.nextRuns()).length, { timeout: 15_000 }).toBe(1).catch(async error => { throw new Error(`${error.message} ${await s.story()}`); });
-    } finally {
-      await Promise.all(workers.map(worker => worker.stop()));
-      await work.stop();
-    }
+    await beginsByItself(s, 1);
     await s.goesOn(1);
     await heardOnce(s, comment, byPerson ? "latestRequest" : "agentsComment");
     await stayedInReview(s);

@@ -4,12 +4,16 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, runIdentityContexts, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, runIdentityContexts, type Db } from "@paperclipai/db";
 import { COMMENT_AGAIN_KEY, CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
-import { fellOpeningConversation } from "./fallen-start.fork.js";
+import { crashStartStillToCome } from "./crash-start-owed.fork.js";
+import { fellOpeningConversation, providerWorkedFor } from "./fallen-start.fork.js";
+import { failedAtRunnerStageUpload } from "./kept-restart-source.fork.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { crashSourceStillSaved, firstPiCrashSession, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -21,15 +25,18 @@ export type CommentAgain = { wakeId: string; writer: Writer; ids: string[]; aske
 const GOES_FIRST_MS = 20 * 60_000;
 const WAITS_TEXT = "The saved conversation could not be opened. Your message is saved, and it is answered next.";
 export const BEHIND_TEXT = "An earlier message is answered first. Your message is saved, and it is answered after that.";
+const ASKS_TEXT = "The provider did not start, two times in a row, so nobody has answered the comment. No work began. Retry starts it again.";
 /** Of the first request, what its run was told beside the comment itself. */
 const TOLD = ["resumeIntent", "followUpRequested", "reviewPathLost", "reviewPathConsumedRef", "reviewPathInstruction"];
 
 /** The comments that this fallen run carried, by writer. Null when they can't all come back in this way: a turn had begun, it was the second crash
- * in a row, or the run also brought something that is no comment, for example a monitor's check. Then a person is asked about the whole run, and nothing gets lost in silence. */
-export async function commentsOfFallenOpening(tx: Db, run: Run, issueId: string): Promise<CommentAgain[] | null> {
+ * in a row, or the run also brought something that is no comment, for example a monitor's check. Then a person is asked about the whole run, and nothing gets lost in silence.
+ * `anew`: Pi was not even asked, and the hold of the run says so. */
+export async function commentsOfFallenOpening(tx: Db, run: Run, issueId: string, anew = false): Promise<CommentAgain[] | null> {
   const { companyId, agentId } = run, binding = { companyId, issueId, agentId, runId: run.id };
-  // It comes back once.
-  if (run.contextSnapshot?.[COMMENT_AGAIN_KEY] != null || !run.nativeSessionId || !await fellOpeningConversation(tx, { ...binding, normalizedSessionId: run.nativeSessionId })
+  // Each of the two ways back is open once: after the comment's first run, and, for a new conversation, after the one that had come back.
+  if ((run.contextSnapshot?.[COMMENT_AGAIN_KEY] != null) !== anew || anew && run.contextSnapshot?.forceFreshSession === true) return null;
+  if (anew ? await providerWorkedFor(tx, binding) : !run.nativeSessionId || !await fellOpeningConversation(tx, { ...binding, normalizedSessionId: run.nativeSessionId })
     || !await firstPiCrashSession(tx, binding)) return null;
   const wakes = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
     eq(agentWakeupRequests.runId, run.id), notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]))).orderBy(asc(agentWakeupRequests.requestedAt));
@@ -54,14 +61,14 @@ export async function commentsOfFallenOpening(tx: Db, run: Run, issueId: string)
   return again.size ? [...again.values()] : null;
 }
 
-/** Saves each writer's comments again as that writer's own request. The caller holds the task and records their ids on the hold. By that record it is
- * known that the fallen run gave them to nobody (crash-input-returned.fork.ts). The run itself stays as it ended. */
-export async function saveCommentsAgain(tx: Db, run: Run, issueId: string, holdId: string, again: CommentAgain[], now: Date): Promise<void> {
+/** Saves each writer's comments again as that writer's own request, for a new conversation if `anew`. The caller holds the task and records their ids on
+ * the hold. By that record it is known that the fallen run gave them to nobody (crash-input-returned.fork.ts). The run itself stays as it ended. */
+export async function saveCommentsAgain(tx: Db, run: Run, issueId: string, holdId: string, again: CommentAgain[], now: Date, anew = false): Promise<void> {
   const { companyId, agentId } = run, wait = { reason: "execution_recovery", recoveryActionId: holdId, message: WAITS_TEXT, expediteAt: now.getTime() };
   for (const { wakeId, writer, ids, asked, at } of again) {
     const told = Object.fromEntries(TOLD.flatMap(key => asked?.payload?.[key] === undefined ? [] : [[key, asked.payload[key]]]));
     const context = withQueuedCommentIdsInRunContext({ ...told, issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      leavesWaitingMessages: true, [COMMENT_AGAIN_KEY]: run.id }, ids);
+      leavesWaitingMessages: true, [COMMENT_AGAIN_KEY]: run.id, ...(anew ? { forceFreshSession: true } : {}) }, ids);
     await tx.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: asked?.source ?? "automation", triggerDetail: asked?.triggerDetail ?? "system", reason: "issue_commented",
       status: "deferred_issue_execution", requestedByActorType: writer.type, requestedByActorId: writer.id, requestedAt: asked?.requestedAt ?? at, updatedAt: now,
       idempotencyKey: `comment-after-crash:${run.id}:${ids[0]}`,
@@ -117,6 +124,27 @@ export async function takeCrashedConversation(tx: Db, run: Run, issueId: string)
   Object.assign(run, { contextSnapshot, retryOfRunId: crashedId, responsibleUserId: fallen.person });
 }
 
+/** The new conversation that was to answer such a comment fell too, before it had a turn. No further run brings the comment: a person is asked, as after
+ * any second crash, and the task stays in review. Who else has written still gets a run, and that settles nothing here. False when this is not such a
+ * run, or the server still goes on with it: for example when its Runner never got its files. The caller holds the task and releases the run. */
+export async function asksAboutComment(tx: Db, run: Pick<Run, "id" | "companyId" | "agentId" | "contextSnapshot" | "errorCode" | "error">, issueId: string): Promise<boolean> {
+  const { companyId, agentId } = run;
+  if (run.contextSnapshot?.[COMMENT_AGAIN_KEY] == null || run.contextSnapshot.forceFreshSession !== true || failedAtRunnerStageUpload(run)
+    || run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE /* its own hold asks */ || await providerWorkedFor(tx, { companyId, runId: run.id })) return false;
+  const [ended] = await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+    eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.nextAttemptAt)));
+  if (!ended) return false;
+  // A record about something else, or about this run's own files, stays open. The ordinary way keeps it, and asks a person too.
+  const [other] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+    eq(issueRecoveryActions.sourceIssueId, issueId), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    sql`(${issueRecoveryActions.evidence}->>'runId' is distinct from ${run.id} or ${issueRecoveryActions.evidence} ? 'systemRecovery')`)).limit(1);
+  if (other) return false;
+  await issueRecoveryActionService(tx).upsertSourceScoped({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: agentId,
+    cause: NATIVE_PROVIDER_CRASH_HOLD_CAUSE, fingerprint: `comment-after-crash:${run.id}`, evidence: { runId: run.id, originalFailureCode: run.errorCode },
+    nextAction: ASKS_TEXT, wakePolicy: null, supersedeOnIdentityChange: true });
+  return true;
+}
+
 /** Whether this hold asks a person about such a comment, which fell twice. Another person's run does not answer that. */
 export async function asksAboutFallenComment(db: Db, hold: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "cause" | "ownerType" | "evidence">): Promise<boolean> {
   if (hold.cause !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE || hold.ownerType !== "board") return false;
@@ -135,6 +163,13 @@ export async function commentGoesFirst(db: Db, task: { companyId: string; issueI
         and coalesce(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) ? said.id::text)`))
     .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(1);
   return first && first.wakeId !== requestId ? first.holdId : null;
+}
+
+/** The wait of a message that a fallen run gives back, while a comment of that run still has to come back or waits for its new run. */
+export async function waitsBehindCommentAgain(db: Db, run: Pick<Run, "id" | "companyId" | "agentId" | "errorCode">, issueId: string, requestId: string) {
+  if (run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && await crashStartStillToCome(db, run)) return { reason: CRASH_START_WAIT, message: BEHIND_TEXT };
+  const recoveryActionId = await commentGoesFirst(db, { companyId: run.companyId, issueId, agentId: run.agentId }, requestId);
+  return recoveryActionId ? { reason: "execution_recovery", recoveryActionId, message: BEHIND_TEXT } : null;
 }
 
 /** Whether this message stays out of a running turn: the turn answers a comment that came back, and the message is another person's. An agent's

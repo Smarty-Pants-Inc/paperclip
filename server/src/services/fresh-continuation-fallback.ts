@@ -1303,10 +1303,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       return isHumanGate(hold) || (saving ? !["complete", "exhausted"].includes(saving)
         : hold.cause !== "native_continuation_requires_reconciliation" || hold.evidence.runId !== run.id);
     });
-  const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || newWork });
+  // Fork: the server could not go on in the saved conversation for a comment that had come back. It comes back once more, for a new one.
+  const anewHold = issue.status === "in_review" ? ownedHolds.find(hold => hold.evidence.beginsAnew === true && hold.status === "active" && hold.ownerType === "system") : undefined;
+  const anew = anewHold !== undefined;
+  const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || newWork || anew });
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
   // A task in review waits for its reviewer. Fork: but a comment that nobody heard, because Pi crashed at the opening, goes the ordinary way once more.
-  const again = issue.status === "in_review" && !issue.conversationAgentId && crash && ownedHolds.includes(crash) ? await commentsOfFallenOpening(tx, run, issue.id) : null;
+  const again = issue.status === "in_review" && !issue.conversationAgentId && (anew || crash && ownedHolds.includes(crash)) ? await commentsOfFallenOpening(tx, run, issue.id, anew) : null;
   if (issue.status === "in_review" && !again) return { kind: "person_owned", reason: "in_review" };
   // A recorded operator reconciliation that already delivered a continuation
   // was handled above (successor_exists); any other human gate stays.
@@ -1655,7 +1658,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
   }
-  const ownerHold = crash ?? owned.find(hold => issue.status === "blocked" && holdOwnsBlockedStatus(hold, issue, run)) ?? owned.at(-1);
+  const ownerHold = crash ?? anewHold ?? owned.find(hold => issue.status === "blocked" && holdOwnsBlockedStatus(hold, issue, run)) ?? owned.at(-1);
 
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
@@ -1722,7 +1725,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
-  if (again) await saveCommentsAgain(tx, run, issue.id, primaryId, again, now);
+  if (again) await saveCommentsAgain(tx, run, issue.id, primaryId, again, now, anew);
   // Fork: only the successfully released, unchanged writer can return its
   // stopped box. Do not promote a fenced, replaced or unrecovered source.
   if (!spent && !otherAnswer && signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
@@ -1879,7 +1882,8 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId))).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
   // Fork: a comment on a task in review waits only until its paused agent goes on.
-  if (result.kind === "person_owned" && result.reason === "agent_not_available" && row?.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && row.status === "in_review")
+  if (result.kind === "person_owned" && result.reason === "agent_not_available" && row?.status === "in_review"
+      && (row.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE || row.evidence.beginsAnew === true))
     nextCheckAt = now.getTime() + EXACT_RECOVERY_RECHECK_MS;
   const prior = object(row?.evidence[FRESH_CONTINUATION_CHECK_KEY]);
   const same = prior.kind === result.kind;
