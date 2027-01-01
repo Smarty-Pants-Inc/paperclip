@@ -80,6 +80,7 @@ import { markIssueReadSchema } from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
+import { blockedMonitorHoldSql } from "../services/blocked-monitor.js";
 import { monitorPoliciesEqual, policiesDifferBesidesMonitor, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
@@ -11534,6 +11535,11 @@ export function issueRoutes(
           activeRecoveryAction,
         }))
       : Promise.resolve(null);
+    const monitorHoldPromise = issue.status === "blocked" && issue.monitorNextCheckAt
+      ? db.select({ hold: blockedMonitorHoldSql() }).from(issueRows)
+          .where(and(eq(issueRows.companyId, issue.companyId), eq(issueRows.id, issue.id)))
+          .then(rows => rows[0]?.hold ?? null)
+      : null;
     const executionBlockerPromise = revalidatePromise.then(() =>
       timing.time("execution_blocker", () =>
         getExecutionBlocker(db, issue.companyId, issue.id, activeRecoveryAction ? undefined : { lockedIssue: issue }),
@@ -11633,6 +11639,7 @@ export function issueRoutes(
       { readableIssueIdSet, readableProjectIdSet },
       executionBlocker,
       interruption,
+      monitorHold,
     ] = await Promise.all([
       timing.time("relation_recovery", () => relationRecoveryActionMap(req.actor, recoveryActionsSvc, issue.companyId, relations)),
       revalidatePromise,
@@ -11642,6 +11649,7 @@ export function issueRoutes(
       batchedVisibilityPromise,
       executionBlockerPromise,
       interruptionPromise,
+      monitorHoldPromise,
       recordAgentChildTaskRead(db, req, issue),
     ]);
     const stalledDependencies = rawStalledDependencies.filter((entry) =>
@@ -11694,6 +11702,7 @@ export function issueRoutes(
     );
     res.json({
       ...stripIssueClaimTokenHash(safeIssue),
+      ...(monitorHoldPromise ? { monitorHold } : {}),
       ...inboxArchiveFields,
       goalId: goal?.id ?? issue.goalId,
       ancestors,

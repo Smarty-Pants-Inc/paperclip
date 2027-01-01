@@ -634,6 +634,7 @@ export function createPostgresRunDispatchAdapter(
       && allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS));
     const monitorAdmitted = readiness && !readiness.isDependencyReady
       ? await verifyIssueMonitorWake(dbOrTx, {
+          runId: input.runId,
           companyId: input.companyId,
           issueId,
           agentId: input.agentId,
@@ -825,7 +826,7 @@ export function createPostgresRunDispatchAdapter(
     const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
       (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
         contextSnapshot: context, requestedByActorType: null })) ||
-      await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
+      await verifyIssueMonitorWake(dbOrTx, { runId: input.runId, companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
     )
       ? null : replacementReadiness;
     const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"

@@ -209,6 +209,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ? { kind: "promote", wakeId: savedId, agentId, payload }
       : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
+    // The primary receipt survives a queued comment changing the visible
+    // wake reason and a bounded retry getting a different primary receipt.
+    // Never copy this identity from caller-supplied context into a fresh turn.
+    if (reason === "issue_monitor_due" && contextSnapshot.source === "issue.monitor" &&
+        receipt.idempotencyKey === `issue-monitor:${issue.id}:${contextSnapshot.nextCheckAt}`) {
+      contextSnapshot.monitorWakeupRequestId = primary.id;
+    } else {
+      delete contextSnapshot.monitorWakeupRequestId;
+    }
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
