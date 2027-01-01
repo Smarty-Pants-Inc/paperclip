@@ -34,6 +34,8 @@ import { cn, formatCents } from "../lib/utils";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Bot, CircleDot, DollarSign, ShieldCheck, LayoutDashboard, PauseCircle } from "lucide-react";
 import { ActiveAgentsPanel } from "../components/ActiveAgentsPanel";
+import { FloatDashboardColumn } from "../float/dashboard-column";
+import { FloatPageTitle, FloatSectionTitle } from "../float/page-titles";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -557,7 +559,8 @@ function DashboardContent() {
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
   return (
-    <div className="space-y-6">
+    <FloatDashboardColumn className="space-y-6">
+      <FloatPageTitle>Dashboard</FloatPageTitle>
       {pausedBanner?.kind === "imported" ? (
         <InlineBanner
           tone="warning"
@@ -631,6 +634,7 @@ function DashboardContent() {
             </div>
           ) : null}
 
+          <FloatSectionTitle>Now</FloatSectionTitle>
           {/* Fork: equal rows from `sm` up only; on a phone the first tile's lines would stretch the second row. */}
           <div className={cn("grid sm:auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
             <MetricCard
@@ -686,6 +690,7 @@ function DashboardContent() {
             />
           </div>
 
+          <FloatSectionTitle>Last 14 days</FloatSectionTitle>
           <div className={cn("grid grid-cols-1 gap-4 sm:grid-cols-2", SHOW_TASK_PRIORITY_UI ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
             <ChartCard title="Run Activity" subtitle="Last 14 days">
               <RunActivityChart activity={data.runActivity} />
@@ -811,6 +816,6 @@ function DashboardContent() {
 
         </>
       )}
-    </div>
+    </FloatDashboardColumn>
   );
 }

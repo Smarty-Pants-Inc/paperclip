@@ -1,0 +1,14 @@
+/* The Dashboard in the Float look. */
+
+/* The column lets a long word break anywhere, which also splits the dates under today's charts. */
+html[data-ui-float] .fl-page.fl-dash { overflow-wrap: break-word; }
+
+/* The four numbers are one kind of card. With the menus short, the last one leads nowhere and is no link. */
+html[data-ui-float] .fl-dash div.grid[class~="xl:grid-cols-4"] > div.rounded-lg,
+html[data-ui-float] .fl-dash div.grid[class~="xl:grid-cols-4"] > a > div.rounded-lg {
+  border: 0;
+  border-radius: var(--float-r-group);
+  background: var(--float-card);
+  color: var(--card-foreground);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+}
