@@ -48,7 +48,7 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
       watch ??= setInterval(() => {
         if (!t.boxes.get(id)?.runners()) return;
         clearInterval(watch); watch = undefined; failed++;
-        t.boxes.get(id)!.halt();
+        t.boxes.get(id)!.crashRunner();
       }, 20);
       return false;
     };
