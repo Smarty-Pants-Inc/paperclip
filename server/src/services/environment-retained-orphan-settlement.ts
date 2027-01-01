@@ -230,11 +230,13 @@ function onlyForRetainedOrphans(
     // Except for failed and ephemeral leases, both warm paths require a moved task
     // and no remaining binding. Reject bound workspaces before opening lease metadata.
     // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
+    // Fork: ask for the binding through its index. A list of all bound workspaces that outgrows work_mem is read again
+    // for each lease. A sandbox stopped for its agent's home goes while its task is still bound to the workspace.
     sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
-      or (${environmentLeases.executionWorkspaceId} is not null and
-        (${environmentLeases.companyId}, ${environmentLeases.executionWorkspaceId}) not in
-          (select company_id, execution_workspace_id from issues
-           where company_id is not null and execution_workspace_id is not null))
+      or (${environmentLeases.executionWorkspaceId} is not null and not exists (select 1 from issues still_bound
+        where still_bound.company_id = ${environmentLeases.companyId}
+          and still_bound.execution_workspace_id = ${environmentLeases.executionWorkspaceId}))
+      or ${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'
       then not ${localAlwaysHeldSql()} and (case when ${candidate} then ${condition} else false end)
       else false end`,
   );

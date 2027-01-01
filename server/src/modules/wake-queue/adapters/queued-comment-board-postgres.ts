@@ -569,8 +569,9 @@ export async function findAutomaticSteeringHead(
     // A Stop projection never steers by itself. Its author's next eligible
     // Send can carry it, including in an Agent Chat.
     if (isPersonStopHeldAnswer(wake.payload)) continue;
-    if (steerAnswers && isInteractionWake(wake)) {
-      const id = queuedInteractionId(wake.payload);
+    // The message that an answer names is the one its card came from. A turn has read it: it never waits, and holds nobody up.
+    if (isInteractionWake(wake)) {
+      const id = steerAnswers ? queuedInteractionId(wake.payload) : null;
       if (id && !claimed.has(id) && !skip?.has(id)) {
         const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id, receiver);
         if (disposition === unresolvedAnswerReservation) return null;

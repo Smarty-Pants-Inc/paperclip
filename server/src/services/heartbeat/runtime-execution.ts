@@ -20,6 +20,7 @@ import { readNativeWorkspaceSyncReference } from "../native-runtime/native-works
 import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { saveWorkspaceAtTurnEnd } from "../native-runtime/turn-end-workspace-save.fork.js";
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
 import { assertNoPersonMessageWaits } from "../person-message-waits.fork.js";
@@ -1322,8 +1323,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             throw new Error("workspace_sync_out_unrecoverable");
           }
           await recordWorkspaceFinalize("succeeded", { owningService: "native_workspace_finalizer", storage: "remote" },
-            async () => { await saveRemoteWorkspace({ db, workspace: current, runId: run.id, lease,
-              target: executionTarget, assertOwned: ownership.assertHeld, ordinaryRunEnd: true }); });
+            async () => { await saveWorkspaceAtTurnEnd({ db, companyId: run.companyId, agentId: run.agentId, runId: run.id },
+              { workspace: current, lease, target: executionTarget, assertOwned: ownership.assertHeld, ordinaryRunEnd: true }); });
         }
         if (nativeWorkspaceSync) {
           const exported = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(

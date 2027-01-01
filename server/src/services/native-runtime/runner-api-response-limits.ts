@@ -68,7 +68,8 @@ function tryAcquireSlot(companyId: string): (() => void) | undefined {
     const remaining = activeByCompany.get(companyId)! - 1;
     if (remaining) activeByCompany.set(companyId, remaining);
     else activeByCompany.delete(companyId);
-    for (const waiter of waiters) {
+    // Fork: the result of a finished action goes before the reads, however many came earlier: a read can be sent again.
+    for (const waiter of [...waiters].sort((one, other) => Number(one.completedBytes === undefined) - Number(other.completedBytes === undefined))) {
       if (waiter.admit()) break;
     }
   };

@@ -173,13 +173,10 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect(putAside(box)).toHaveLength(1);
   }, 420_000);
 
-  boxIt.each(["the provider says nothing about a restart", "the sandbox last started before the turn", "the run itself woke the sandbox, says its provider", "the run itself woke the sandbox, says the sandbox", "files are missing after the restart",
-    "the provider does not say whether every file is there", "files are still loading after a restart that only the sandbox knows of", "another person writes",
-    "a history store is ahead of the save"])("begins a new conversation when %s", async how => {
-    // Pi would begin no turn there: the store holds what the cut turn did.
-    if (how.startsWith("a history store")) await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"00000000-0000-4000-8000-000000000001"}'::jsonb` })
-      .where(eq(environments.name, `Box ${t.issueId}`));
-    const { box, at } = await crash();
+  // No restart is on record there. But the Runner and its tools have left a receipt that they ended, and every file is there.
+  boxIt.each(["the provider says nothing about a restart", "the sandbox last started before the turn", "the run itself woke the sandbox, says its provider", "the run itself woke the sandbox, says the sandbox"])("goes on from the last saved turn when %s, because the old Runner is proved to have ended", async how => {
+    const { first, box, at } = await crash();
+    await expect.poll(() => box.runners(), { timeout: 30_000 }).toBe(0);
     if (how === "the provider says nothing about a restart") t.provider.lastReboot = () => undefined;
     if (how === "the sandbox last started before the turn") t.provider.lastReboot = () => new Date(at.getTime() - 3_600_000);
     if (how.startsWith("the run itself woke")) {
@@ -191,6 +188,25 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
       t.provider.lastReboot = () => how.endsWith("provider") ? woken : undefined;
       t.provider.upSince = () => woken;
     }
+    await t.say(WORDS);
+    const { more, last, opens, told, said, seen } = await next(240_000);
+    expect(more, seen).toBe(1);
+    expect(last.status, seen).toBe("succeeded");
+    expect(opens.filter(open => open.event === "start"), seen).toHaveLength(1);
+    expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+    expect(said.before, "it knows the saved turn").toBe(1);
+    expect(said.text).toContain(WORDS);
+    expect(said.text, "the words of the turn that was cut").toContain("Check April too.");
+    expect(told, seen).toHaveLength(1);
+  }, 420_000);
+
+  boxIt.each(["files are missing after the restart",
+    "the provider does not say whether every file is there", "files are still loading after a restart that only the sandbox knows of", "another person writes",
+    "a history store is ahead of the save"])("begins a new conversation when %s", async how => {
+    // Pi would begin no turn there: the store holds what the cut turn did.
+    if (how.startsWith("a history store")) await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"00000000-0000-4000-8000-000000000001"}'::jsonb` })
+      .where(eq(environments.name, `Box ${t.issueId}`));
+    const { box, at } = await crash();
     if (how === "files are missing after the restart") t.provider.files = () => "missing";
     if (how === "the provider does not say whether every file is there") t.provider.files = () => undefined;
     if (how.startsWith("files are still loading")) {

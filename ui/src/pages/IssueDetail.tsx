@@ -746,6 +746,8 @@ const FEEDBACK_TERMS_URL =
   import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() ||
   "https://paperclip.ing/tos";
 const ISSUE_COMMENT_AUTOLOAD_LIMIT = ISSUE_COMMENT_PAGE_SIZE * 3;
+/** Fork: how often an open page reads a run again while it says its files are being saved. */
+const RUN_SAVING_REREAD_MS = 10_000;
 const JUMP_TO_LATEST_MAX_COMMENT_PAGES = 10;
 function treeControlPreviewErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
@@ -1960,6 +1962,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
+    // Fork: a server that dies while it saves a turn's files tells nobody. Ask again while a run says it is saving.
+    refetchInterval: ({ state: { data } }) => (Array.isArray(data) ? data : data?.runs)?.some(run => run.execution?.saving)
+      ? RUN_SAVING_REREAD_MS : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   // Polling stops once the task leaves in_progress, so this window can keep a

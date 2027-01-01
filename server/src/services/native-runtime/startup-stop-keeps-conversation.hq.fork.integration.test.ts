@@ -195,11 +195,12 @@ child.on('exit', code => process.exit(code ?? 0));
   }
   type Task = Awaited<ReturnType<typeof task>>;
 
-  /** The run a message started after the stopped run: it continued the task from that run, as the person's message. */
+  /** The run a message started after the stopped run. Such a Stop leaves nothing to clear up, so it is an ordinary start. */
   function expectContinuationOf(next: typeof heartbeatRuns.$inferSelect, stoppedRunId: string) {
     expect(next.status, next.error ?? "the next run").toBe("succeeded");
-    expect(next.contextSnapshot).toMatchObject({ previousRunId: stoppedRunId,
-      explicitUserContinuation: { previousRunId: stoppedRunId, commentId: expect.any(String) } });
+    expect(next.id).not.toBe(stoppedRunId);
+    expect(next.contextSnapshot).toMatchObject({ wakeReason: "issue_commented" });
+    expect(next.contextSnapshot?.explicitUserContinuation).toBeUndefined();
   }
 
   async function expectNewConversation(t: Task, next: typeof heartbeatRuns.$inferSelect) {
@@ -253,14 +254,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.newSessionLine(next.id)).toBe(false);
   }, 180_000);
 
-  realProcessIt("(c) after a person's Stop while the run was starting, another person's next message still starts a new conversation", async () => {
-    const t = await task();
-    const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
-    await t.comment(t.blake, "Only April, please.");
-    const next = (await t.drain()).at(-1)!;
-    expectContinuationOf(next, stopped.id);
-    await expectNewConversation(t, next);
-  }, 180_000);
+  // (c), another person's next message: startup-stop-keeps-conversation.fork.integration.test.ts has it, with this line's rule.
 
   realProcessIt("(d) a Stop while the run was starting whose run journaled a Runner work command still starts a new conversation", async () => {
     const t = await task();

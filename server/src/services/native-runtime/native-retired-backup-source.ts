@@ -148,9 +148,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if ((await later).length) return false;
     if (!idleSource || claimedByAnother) return true;
     // A late event or a new target holder need not change the source lease. Check both in the replacement claim itself.
-    const replacement = lease.status === "pending_cleanup" && !reusableSandboxRetired(lease) && readReplaceBeforeReuseMarker(lease.metadata);
+    const replacement = lease.status === "pending_cleanup" && readReplaceBeforeReuseMarker(lease.metadata);
     const guard = replacement ? and(notExists(later),
-      unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId)) : undefined;
+      unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId, reusableSandboxRetired(lease))) : undefined;
     if (await supersedeIdleWarmSource(db, lease, input, guard)) return true;
     // Retry once only if a background cleanup settlement (e.g. pending_cleanup ->
     // released/expired or metadata update) raced the CAS on the first read.
@@ -275,7 +275,7 @@ async function idleWarmSourceRetiresBackup(
 // by an earlier controller. Only this admission's own pre-launch request is harmless.
 function unstartedReplacementTarget(db: Db, companyId: string, input: {
   currentRunId: string; targetProviderLeaseId?: string | null; currentLaunchRequestSeq?: number;
-}, predecessorRunId: string | null) {
+}, predecessorRunId: string | null, givenUp: boolean) {
   const { currentRunId, targetProviderLeaseId, currentLaunchRequestSeq } = input;
   if (!targetProviderLeaseId) return sql`false`;
   const otherHolder = db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
@@ -287,7 +287,8 @@ function unstartedReplacementTarget(db: Db, companyId: string, input: {
       ne(heartbeatRunEvents.seq, currentLaunchRequestSeq))));
   // Runtime selection can copy the stopped predecessor's identity back onto a retry.
   const unstarted = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), notExists(otherHolder), notExists(priorStart),
+    // A start before this one can have had the new box already, and have fallen there before its turn. The source is given up all the same.
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), givenUp ? undefined : notExists(otherHolder), notExists(priorStart),
     or(and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt)),
       predecessorRunId ? sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${predecessorRunId}` : undefined)));
   return exists(unstarted);

@@ -133,8 +133,10 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
   }
   if (readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })) return row;
   // Fork: the server wrote, as this start fell, that no Runner had been asked for. The computer's stop doesn't count: it comes
-  // after the end of the run or never, and that end and the next start must hear the same answer.
+  // after the end of the run or never, and that end and the next start must hear the same answer. But not when this start found
+  // out that the state of the conversation's last Runner is gone from the sandbox, or is another one's: the next one would fall there again.
   if (row.detail?.noRunnerAskedFor === true && row.detail.beforeFirstTurn === true) {
+    if (row.detail.runnerStateInSandbox === "gone" || row.error === "Plugin Runner checkpoint identity mismatch") return null;
     return ["native_session_interrupted", "native_continuation_requires_reconciliation"].includes(row.errorCode ?? "")
       && row.phase === "terminal_failure" && !row.journal && (row.attempt ?? 2) <= 1 && (row.generation ?? 2) <= 1
       && !await hasNativeExecutionStartEvidence(db, row) ? { ...row, keptOnce: true as const } : null;
@@ -501,6 +503,15 @@ export async function checkPreTurnOpening(db: Db, binding: Required<Source>, res
   delete context.preTurnRetrySession;
   context.forceFreshSession = true;
   return true;
+}
+
+/** Fork: the conversation was kept once, and its folder was given up since: something else may have written into it. The
+ * conversation can only be opened there, so this start begins a new one instead of refusing itself. */
+export async function keptOnceInAnotherFolder(db: Reader, companyId: string, pin: Record<string, unknown>, remoteCwd: string | null): Promise<boolean> {
+  if (pin.keptOnce !== true || typeof pin.lastRunId !== "string" || !isUuidLike(pin.lastRunId) || !remoteCwd) return false;
+  const [writer] = await db.select({ folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,workingDirectory}'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, pin.lastRunId)));
+  return !!writer?.folder?.startsWith("/") && writer.folder !== remoteCwd;
 }
 
 /** This restriction never supplies a session. Selection must already have rebound the same saved

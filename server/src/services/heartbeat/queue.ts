@@ -53,8 +53,7 @@ import { agentRowIsFree } from "./run-slot-admission.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
-import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
-import { isRolledBackVictim, retryTransientLockContention } from "../transient-lock-contention.js";
+import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy, readReservedRuns } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
@@ -974,7 +973,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   /** `claim` is the queued-to-running claim the caller made for this execution. */
   executeRun: (runId: string, runOptions?: { claim?: HeartbeatRun }) => Promise<void>;
   onClaimedRunPrefetch?: (run: typeof heartbeatRuns.$inferSelect, agent: typeof agents.$inferSelect) => void;
-  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
+  releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; strandedCommentRequestId?: string; settledRecoveryHoldId?: string; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
   /** Admits a saved task Retry (run-control). */
   resumeTaskRetry?: (companyId: string, requestId: string) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
@@ -1104,7 +1103,6 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
 const CONVERSATION_COMMENT_KEY_PREFIX = "conversation-comment:";
 const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
 const QUEUED_RUN_RESUME_AGENT_CONCURRENCY = 4;
-const WAKE_ADMISSION_ATTEMPTS = 5;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
@@ -4133,7 +4131,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
         }
       }
-      await releaseIssueExecutionAndPromote(latest, { suppressImmediateRecovery: true, resumeStrandedQueue: true }).then(() => {
+      await releaseIssueExecutionAndPromote(latest, { suppressImmediateRecovery: true, resumeStrandedQueue: true,
+        strandedCommentRequestId: latest.runtimeMode === "legacy" && latest.status === "cancelled" &&
+          wake.requestedByActorType === "user" && wake.payload?.mutation === "comment" ? wake.id : undefined,
+      }).then(() => {
         if (latest.runtimeMode === "native") releasedNativeSources.add(releaseSource);
       }).catch(err => {
         scope.onError?.(err);
@@ -5359,25 +5360,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }));
   }
 
-  /** Fork: saves a person's message whose wake found no way through as a waiting receipt, as the ownership pass does for a
-   * message without a wake, and hands it to the workers of such receipts. False when nothing is owed. */
-  async function saveUnheardMessage(agentId: string, opts: WakeupOptions, requestedAt: Date): Promise<boolean> {
-    const context = opts.contextSnapshot ?? {};
-    const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(opts.payload?.issueId);
-    const listed = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [context.wakeCommentId ?? opts.payload?.commentId];
-    const commentIds = listed.filter((id): id is string => typeof id === "string" && isUuidLike(id));
-    // A wake that comes from a receipt still has it, and a chat keeps its own list of messages.
-    if (opts.executionWaitRequestId || opts.queuedCommentRequestId || opts.queuedCommentInterruptId || opts.durableChatRequest) return false;
-    if (opts.requestedByActorType !== "user" || !issueId || !commentIds.length) return false;
-    const agent = await getAgent(agentId);
-    if (!agent) return false;
-    const saved = await retryTransientLockContention(() => saveUndeliveredUserComments(db, { companyId: agent.companyId, issueId, agentId, commentIds,
-      allowedStatuses: ["todo", "in_progress", "in_review", "blocked", "done"], requestedByActorId: opts.requestedByActorId,
-      requestedAt, executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."), reopenAgentClosedDone: true }));
-    if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: agent.companyId, trigger: "reconciler_backstop", issueId }));
-    return saved !== null;
-  }
-
   // Public wakeup entry point. Callers dispatch it fire-and-forget, so register
   // the promise in activeWakeupPromises before it starts its asynchronous
   // prologue. drainActiveRunExecutions can then await a wake that is still before
@@ -5390,17 +5372,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Until its wake and run commit, this admission exists only in this process.
     const unsaved = {};
     unsavedWakeAdmissions.add(unsaved);
-    // Fork: PostgreSQL can end the admission as the victim of a deadlock, for example against a write that settles the run a
-    // person has just stopped. It rolled back whole, so ask again from the caller's own input; what an attempt changed in
-    // memory is gone with it, but the wake keeps its time. A later step's error is never repeated: its wake is saved already.
-    const requestedAt = new Date();
-    const queued = retryTransientLockContention(() => enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined,
-      { requestedAt, saved: () => { unsavedWakeAdmissions.delete(unsaved); } }), WAKE_ADMISSION_ATTEMPTS, { shouldRetry: isRolledBackVictim })
-      .catch(async (error) => {
-        if (!isRolledBackVictim(error) || !await saveUnheardMessage(agentId, opts, requestedAt)) throw error;
-        logger.warn({ err: error, agentId }, "a person's message lost every try to wake its agent; it is saved and sent later");
-        return null;
-      });
+    const queued = enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined, { saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
     // Fork: another company's receipt is invisible to the link lookup but still occupies its id, even for a skipped wake.
     const promise = opts.durablePrimaryAgentLinkRequest ? queued.catch((error) => {
       if (isUniqueViolation(error, "agent_wakeup_requests_pkey")) {
@@ -5419,8 +5391,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { requestedAt?: Date; saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
-    const wakeRequestedAt = admission?.requestedAt ?? new Date();
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
     const contextSnapshot: Record<string, unknown> = {
@@ -6844,8 +6816,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return skippedWake("issue_execution_issue_not_found");
           }
 
-          // The route's decision can predate a cancellation, especially when admission lost a deadlock.
-          // Check the locked task on every attempt, before handing off or queuing the message.
+          // The route's decision can predate a cancellation. A note alone doesn't start a cancelled task; Resume does.
           if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return skippedWake("issue_cancelled");
 
           // Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them.
@@ -6856,10 +6827,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, fromAgentId: null, toAgentId: issue.assigneeAgentId });
             return { kind: "deferred" as const };
           }
+          // Fork: after a refusal the end of a blocker doesn't start the task, nor does the server's own repair of a review that nobody
+          // has. The task is held again, before the next rule saves other starts: nothing else would show the person that it waits for them.
+          const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;
+          if ((reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reviewPathLost) && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
+              (reviewPathLost ? ["in_review"] : ["blocked", "todo"]).includes(issue.status) && await refusedTaskAwaitsPerson(tx, issue)) {
+            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue, reviewPathLost ? "Nobody is reviewing this task" : undefined);
+            // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
+            // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
+            const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];
+            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: REFUSED_TEXT_STANDS_REASON, payload,
+              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+              idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
+              requestedAt: new Date(), finishedAt: new Date() });
+            return { kind: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
+          }
+
           // Fork: only a person continues a task the provider refused. Any other start waits here for that person's turn.
           // A recovery continuation keeps its own record and asks again.
           if (issue.assigneeAgentId === agentId && !durableRequest &&
-              reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && reason !== ISSUE_REVIEW_PATH_LOST_WAKE_REASON &&
               !await isPersonsStart(tx, issue, opts.requestedByActorType, opts.requestedByActorId, payload, reason, enrichedContextSnapshot.wakeReason) &&
               await refusedTaskAwaitsPerson(tx, issue)) {
             if (!issue.executionRunId && payload?.mutation === "interaction" && issue.status === "in_review") {
@@ -6882,22 +6868,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Fork: the hand-over's own start goes before the words that came with the task.
           if (source === "assignment" && issue.assigneeAgentId === agentId) {
             await wordsWaitBehindTheStart(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId });
-          }
-
-          // Fork: nor does the end of a blocker, or the server's own repair of a review that nobody has. The task is held again,
-          // because nothing else would show it.
-          const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;
-          if ((reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reviewPathLost) && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
-              (reviewPathLost ? ["in_review"] : ["blocked", "todo"]).includes(issue.status) && await refusedTaskAwaitsPerson(tx, issue)) {
-            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue, reviewPathLost ? "Nobody is reviewing this task" : undefined);
-            // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
-            // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
-            const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];
-            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: REFUSED_TEXT_STANDS_REASON, payload,
-              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
-              idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
-              requestedAt: new Date(), finishedAt: new Date() });
-            return { kind: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
           }
 
           // Completion can settle the conversation while admission is outside

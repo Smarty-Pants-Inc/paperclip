@@ -32,7 +32,7 @@ describe("a free place goes to the most important waiting task", () => {
     await own.execute(sql`create function test_gate() returns trigger language plpgsql as $$ begin
       perform pg_advisory_xact_lock(hashtextextended('test-gate:' || new.agent_id, 0)); return new; end $$`);
     await own.execute(sql`create trigger test_gate before update of runner_profile_json on heartbeat_runs for each row
-      when (new.status = 'queued') execute function test_gate()`);
+      when (old.status = 'queued') execute function test_gate()`);
     await own.$client.end();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await database?.cleanup(); });
@@ -118,7 +118,6 @@ describe("a free place goes to the most important waiting task", () => {
     await db.execute(sql`create trigger hold_claim before update of status on heartbeat_runs for each row
       when (old.status = 'queued' and new.status = 'running') execute function hold_claim()`);
     const entries = async () => (await db.execute<{ n: number }>(sql`select last_value::int as n from claim_entries`))[0]!.n;
-    const [session] = await writer.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
     const lateClaim = () => db.transaction(async tx => {
       await tx.execute(sql`set local lock_timeout = '500ms'`);
       await assertServerRunSlotFree(tx, { id: ids[1]!, agentId });
@@ -136,8 +135,9 @@ describe("a free place goes to the most important waiting task", () => {
           await expect.poll(async () => (await db.execute(sql`select pid from pg_stat_activity
             where ${blocker!.pid} = any(pg_blocking_pids(pid))`)).length, { timeout: 5_000 }).toBe(1);
           pause = createAgentLifecycle(writer).pauseAgent(agentId);
-          await expect.poll(async () => (await db.execute(sql`select 1 where cardinality(pg_blocking_pids(${session!.pid})) > 0`)).length,
-            { timeout: 5_000 }).toBe(1);
+          // A change of an agent runs on a connection of its own, so look for whoever waits at the gate.
+          await expect.poll(async () => (await db.execute(sql`select pid from pg_stat_activity where cardinality(pg_blocking_pids(pid)) > 0
+            and query like '%pg_advisory_xact_lock(hashtext(''paperclip:agent-start''%'`)).length, { timeout: 5_000 }).toBe(1);
           expect(await entries()).toBe(1);
           freeWhileWaiting = await agentRowIsFree(db, agentId);
         });
@@ -155,7 +155,7 @@ describe("a free place goes to the most important waiting task", () => {
       const state = async () => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
       expect((await state()).lifecycleHolds).toContain("manual");
       await expect(lateClaim()).rejects.toBeInstanceOf(AgentRowHeld);
-      // No host cancellation or onReady dispatch in this harness: only the queue's own one-second retry can start them.
+      // No host cancellation in this harness.
       const worker = configureAgentLifecycle(db, { requiredPluginIds: async () => [], runHost: async () => "complete", runPlugin: async () => "complete" });
       try {
         await worker.process(agentId);
@@ -163,6 +163,8 @@ describe("a free place goes to the most important waiting task", () => {
         await createAgentLifecycle(db).resumeAgent(agentId);
         await worker.process(agentId);
         expect((await state()).lifecycleState).toBe("ready");
+        // The queue's own second try can fall into the pause. Then a Resume asks again (onReady).
+        void s.queue.startNextQueuedRunForAgent(agentId);
         await expect.poll(() => s.started.length, { timeout: 5_000 }).toBe(13);
         await s.settle();
         expect([...s.started].sort()).toEqual([...ids, other.runId].sort());
@@ -641,9 +643,13 @@ describe("a free place goes to the most important waiting task", () => {
     "starts what a person asks for at once while %s, and only hers", async (why, count) => {
       const pool = createDb(database.connectionString, { maxConnections: 20 }), s = server(30, pool), stuck: Run[] = [];
       for (let n = 0; n < count; n++) stuck.push(await waits("critical"));
+      // Before the claim takes the server's lock. Behind it, a start that hangs holds up every other one, hers too.
+      let answer!: () => void;
+      const answered = new Promise<null>(resolve => { answer = () => resolve(null); });
+      if (why.startsWith("four")) s.deps.budgets.getInvocationBlock.mockImplementation(async (_company: string, agentId: string | null) =>
+        stuck.some(run => run.agentId === agentId) ? await answered : null);
       const letGo = await held(async tx => {
         if (why.startsWith("the line")) await tx.execute(sql`select 1 from issues where id in (${sql.join(stuck.map(run => sql`${run.issueId}`), sql`, `)}) for update`);
-        else for (const { agentId } of stuck) await tx.execute(gate(agentId));
       });
       const later = (ms: number) => new Promise(resolve => { setTimeout(resolve, ms); });
       try {
@@ -660,7 +666,7 @@ describe("a free place goes to the most important waiting task", () => {
         await later(500);
         expect(s.started).toEqual([hers.runId]);
         expect([...runSlotMemory(pool).given]).toEqual([hers.runId]);
-      } finally { await letGo(); await s.settle(); await pool.$client.end(); }
+      } finally { answer(); await letGo(); await s.settle(); await pool.$client.end(); }
     }, 120_000);
 
   it("comes back by itself to what a person asked for when somebody held her task for longer than the line waits", async () => {

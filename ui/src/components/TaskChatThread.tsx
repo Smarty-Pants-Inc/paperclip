@@ -5883,6 +5883,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  const statusLineReconnecting = Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected);
   const deliveryAgent = agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? "");
   const assigneeChatDelivery = agentChatDeliveryDefault(deliveryAgent);
   const assigneeNeedsExplicitSteer = agentChatDeliveryNeedsExplicitSteer(deliveryAgent);
@@ -6012,7 +6013,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? statusLineNoWordsYet ? undefined : nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? fallbackActivity),
       items: statusLineGoesOn ? [] : statusLineReplyItems,
       stopping: stoppingReply,
-      reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
+      reconnecting: statusLineReconnecting,
       // A run sent back to the queue names no step, not even one still held for reading.
       startupLabel: !statusLineGoesOn && !turnProgress && statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
     })}
@@ -6568,7 +6569,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A blocked task or a paused agent doesn't go on by itself either.
   const continuationOver = Boolean(composerPause) || issueStatus === "blocked" || agentMap?.get(continuationRun?.agentId ?? "")?.status === "paused" || (!!continuationRun && props.interruption?.observedRunId === continuationRun.runId &&
     (props.interruption.observedRunPersonStopped || isTerminalRunStatus(props.interruption.observedRunStatus ?? "")));
-  const statusLine = continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
+  // Fork: the turn is over and its files are being saved. No answer, given or awaited, ends that; only the server says when.
+  const savingLine = liveRun && liveExecution?.saving && !stoppingReply && !stopMarkerRunIds.has(liveRun.id) &&
+    !isTerminalRunStatus(terminalStatuses.get(liveRun.id) ?? liveRun.status) ? <TaskChatStatusLine
+      clockKey={`save:${liveRun.id}`}
+      startedAtMs={null}
+      agent={agentMap?.get(liveRun.agentId ?? linkedRunMetaById.get(liveRun.id)?.agentId ?? "")}
+      state={{ label: statusLineReconnecting ? "Reconnecting" : "Saving", working: true }}
+    /> : null;
+  const statusLine = savingLine ? savingLine : continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
     clockKey={continuationRun.runId} startedAtMs={null} agent={agentMap?.get(continuationRun.agentId)} agentName={continuationRun.agentName}
     state={{ label: continuationLabel, working: false }} wrap
   /> : (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (interruptWaiting ? <TaskChatStatusLine
@@ -7466,21 +7475,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const nextQueuedId = queuedMessageQueue?.entries[0]?.comment.id;
   const nextQueuedHasFiles = Boolean(nextQueuedId && attachments?.some(attachment => attachment.issueCommentId === nextQueuedId));
   const nextQueuedWithdrawn = queuedInterruptUnavailableReason(queuedMessageQueue?.entries[0]?.comment.chatDeliveryIntent);
+  const replyingRunId = statusLineRun?.id; // the reply the page shows at work
   const ownMessageActions = useMemo(() => {
     if (!offersOwnMessageActions || !queuedMessageQueue?.queueId || !queuedRowActions) return null;
     const { entries, targetRunId } = queuedMessageQueue;
+    const firstTurnIds = new Set(queuedMessageQueue.firstTurnCommentIds);
     const { busy, run } = queuedRowActions;
     return (item: TaskChatMessageItem) => {
       const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
       if (!entry || entry.comment.authorUserId !== currentUserId) return null;
-      // Only the next message in line can be delivered by hand. One with a file always needs a reply of its own.
-      const offered = item.id === nextQueuedId ? queuedRowActions.delivery(item.id) : null;
+      // Only the next message in line can be delivered by hand.
+      const isNext = item.id === nextQueuedId;
+      const offered = isNext ? queuedRowActions.delivery(item.id) : null;
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       const countdown = queuedRowActions.countdown(item.id);
       return {
         always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
-          onSend={() => run(item.id, "interrupt")} /> : undefined,
+          onSend={() => run(item.id, "interrupt")} />
+          // The server marks this message as held.
+          : entry.automaticHold === "next_run" && !entry.steeringPending && !firstTurnIds.has(item.id) &&
+            targetRunId && targetRunId === replyingRunId
+            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
@@ -7490,7 +7506,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
-    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
+    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId, replyingRunId]);
   // Fork: a message that this person's Stop gave back and no input box took (it was stopped on another device or the agent's page) still
   // stands in the thread like a sent one. One line says that it wasn't read, until a later start or the person's Retry takes it up.
   const notReadBeforeStop = useSameEntries(useMemo(() => new Set((linkedRuns ?? []).flatMap(stopped => {

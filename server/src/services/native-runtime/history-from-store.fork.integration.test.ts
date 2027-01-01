@@ -155,8 +155,7 @@ describe("a verified save after a cut", () => {
 
   it("opens the original save after a fallen step back and publishes the cut's sealed end once", async () => {
     const s = await scene("retry");
-    expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: s.openingIds,
-      retry: { failedRunId: s.openingIds[0], manifestSha256: "fixture" } });
+    expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: s.openingIds });
     await s.restore();
     await expect(s.restore()).rejects.toThrow("runner_harness_state_mismatch");
     expect(s.writer).toHaveBeenCalledOnce();
@@ -173,7 +172,7 @@ describe("a verified save after a cut", () => {
     await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{lastSavedTurn}',
       (${heartbeatRuns.runnerProfileJson}->'lastSavedTurn') || '{"sandbox":"unreachable","cutOff":true}'::jsonb)` }).where(eq(heartbeatRuns.id, failedRunId));
     const selected = await lastSavedTurn(db, { ...s.identity, currentRunId: s.identity.runId, newestRunId: s.lostRunId, cut: true });
-    expect(selected).toMatchObject({ savedRunId: s.pin.savedRunId, missingRunIds: [s.lostRunId], openingRunIds: [failedRunId], retry: { failedRunId } });
+    expect(selected).toMatchObject({ savedRunId: s.pin.savedRunId, missingRunIds: [s.lostRunId], openingRunIds: [failedRunId] });
   });
 
   it.each(["tool only", "opening", "late steering"])("keeps the cut request once across the save and the handoff: %s", async kind => {
