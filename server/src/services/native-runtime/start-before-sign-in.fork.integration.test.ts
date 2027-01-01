@@ -2,7 +2,7 @@
 // signed in. That says nothing about the saved conversation: the run is tried again and goes on in the same one.
 // Real queue, PostgreSQL, executor and Runner; the sandbox provider is a stand-in at its plug-in's RPC edge.
 import { spawnSync } from "node:child_process";
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { eq } from "drizzle-orm";
@@ -153,7 +153,8 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     let uploads = fault.startsWith("seven") ? 7 : 0, reads = 2, once = true;
     t.provider.refuse = transfer => transfer.to.endsWith("runtime-context.json") && uploads > 0 ? uploads-- > 0
       : fault.startsWith("seven") && uploads === 0 && reads > 0 && transfer.from.endsWith("/codex-provider-state.json") ? (once = --reads > 0, true) : refuse(transfer);
-    if (fault.startsWith("seven")) t.provider.stop = () => delay(1_500);
+    // It has to outlast the server's next look at the failed start.
+    if (fault.startsWith("seven")) t.provider.stop = () => delay(1_500); // test-budget:allow-sleep: a stop that takes longer than one pass of the server
     if (fault.startsWith("the server")) t.provider.handedOut = async copy => { if (once && copy.endsWith("provider-state.json")) { once = false; await chmod(copy, 0); } };
     if (fault.startsWith("the sandbox")) t.provider.answersCommand = args => once && args[0] === "-c" && /^test -f .*codex-provider-state\.json/s.test(args[1] ?? "") ? (once = false, { exitCode: 1 }) : undefined;
     await t.say(WORDS); await t.drain();
@@ -164,6 +165,22 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 600_000);
+
+  boxIt("the conversation goes on at the same start when a file comes back while the server looks for it", async () => {
+    const first = await finishedTurn("model"), files = [...t.boxes.values()][0]!.outside("/box");
+    const file = join(files, (await readdir(files, { recursive: true })).find(name => name.endsWith("/runner/codex-provider-state.json"))!);
+    let looks = 0;
+    await rename(file, `${file}.hidden`);
+    t.provider.around = async (args, run) => {
+      if (args[0] === "-e" && args[1]!.includes("near===runner") && args.at(-1)!.endsWith("/codex-provider-state.json") && ++looks === 2) await rename(`${file}.hidden`, file);
+      return run();
+    };
+    const runs = await untilHeard(WORDS);
+    expect(looks, "looks for the file").toBe(2);
+    expect(runs.map(r => [r.status, r.nativeSessionId])).toEqual([["succeeded", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
 
   // Nobody may wait for ever: what can't be opened any more gives way to a new conversation.
   boxIt.each([["nothing", "the sandbox has lost its file"], ["model", "the sandbox has lost its file"], ["nothing", "every read is refused"], ["model", "every read is refused"]] as const)(

@@ -29147,9 +29147,15 @@ async function createRunnerdBackendWithinSessionClaim(
                           !(await claimUntouchedRemoteSession())) {
                         await logMissingHarnessState();
                         // Fork: a sandbox that no longer has them says the same at each start. One that only hides them for a while doesn't.
-                        const gone = state.incompleteReason === "unavailable" && !state.readTimedOut && !!remoteCommandRunner && (await Promise.all(
-                          ["runner-state.json", runnerProviderStateFilename(input.execution)].map(file => staysGone({ runner: remoteCommandRunner, statePath: posix.join(remoteStateDirectory!, file) })))).includes(true);
-                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}${gone ? `: ${CONVERSATION_FILES_GONE}` : ""}`);
+                        const looksAgain = state.incompleteReason === "unavailable" && !state.readTimedOut && !!remoteCommandRunner;
+                        const gone = looksAgain && (await Promise.all(
+                          ["runner-state.json", runnerProviderStateFilename(input.execution)].map(file => staysGone({ runner: remoteCommandRunner!, statePath: posix.join(remoteStateDirectory!, file) })))).includes(true);
+                        // What came back during that look is read after all.
+                        if (looksAgain && !gone) state = await inspectResumed();
+                        if (!state.complete || !state.runnerState || !state.providerSessionIdentity) {
+                          throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}${gone ? `: ${CONVERSATION_FILES_GONE}` : ""}`);
+                        }
+                        await recordInPlaceHarnessReuse(state.providerSessionIdentity, reuseStartedAtMs);
                       }
                     } else {
                       await recordInPlaceHarnessReuse(
