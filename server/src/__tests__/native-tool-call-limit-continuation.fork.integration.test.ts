@@ -754,6 +754,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const ids = order === "quiet" ? [] : [await routes.agentComment(issueId, true)];
     if (!ids.length) expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({
       companyId, runId: second.id, now: second.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
+    // The last message's own start can still be on its way. It may find the slot free, so the stand-in agent is there first.
+    await task.processWorker();
     await free();
     await runSaved(task, ids);
     expect((await runs()).find(row => row.id === second.id)).toMatchObject(ids.length
@@ -1312,6 +1314,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         const original = (await wakes()).find(w => w.payload?.commentId === first ||
           (w.payload?._paperclipWakeContext as { wakeCommentId?: string })?.wakeCommentId === first ||
           (route === "chat" && w.idempotencyKey?.startsWith("chat-inbound:")));
+        // The last message's own start can still be on its way. It may find the slot free, so the stand-in agent is there first.
+        await task.processWorker();
         await free();
         await runSaved(task, wanted);
         if (order === "scheduled" || order === "queued") {
