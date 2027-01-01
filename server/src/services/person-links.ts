@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS } from "@paperclipai/shared";
 import {
@@ -156,7 +156,7 @@ async function occupied(db: Db, userId: string, peer: string, otherId: string) {
 }
 
 export function myCompanies(db: Db, userId: string) {
-  return db.select({ id: companyTable.id, name: companyTable.name }).from(companyTable)
+  return db.select({ id: companyTable.id, name: companyTable.name, prefix: companyTable.issuePrefix }).from(companyTable)
     .innerJoin(companyMemberships, eq(companyMemberships.companyId, companyTable.id))
     .where(and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId),
       eq(companyMemberships.status, "active"))).orderBy(asc(companyTable.name), asc(companyTable.id));
@@ -480,6 +480,21 @@ export async function notices(db: Db, person: Person) {
   const rows = await db.select().from(links).where(and(eq(links.userId, person.account.id), inArray(links.state, active)));
   const changed = await db.select({ peer: personLinkPins.peer }).from(personLinkPins)
     .where(sql`${personLinkPins.changedAt} is not null`);
+  // Only the browser takes the codes for the companies from one server to the other. So a linked account says for each
+  // company whether that link stands too: the half is here, hasn't ended, and the other server has answered on it. The ID
+  // kept with the selection doesn't show that, because a half whose answer never came is taken away again.
+  const chosen = rows.flatMap(row => row.selection.map(c => c.local));
+  const halves = !chosen.length ? [] : await db.select({
+    local: primaryAgentLinks.companyId, peer: primaryAgentLinks.peerServer, remote: primaryAgentLinks.peerCompanyId, other: primaryAgentLinks.peerUserId,
+  }).from(primaryAgentLinks).where(and(inArray(primaryAgentLinks.companyId, chosen), eq(primaryAgentLinks.userId, person.account.id),
+    isNull(primaryAgentLinks.endedReason), or(isNotNull(primaryAgentLinks.peerGeneration), gt(primaryAgentLinks.confirmCount, 0))));
+  const shown = (row: Row) => ({
+    ...view(row),
+    // The sign-in that took part can still bring them together while the round lasts (companyPress checks it again).
+    canFinish: row.state === "linked" && !expired(row) && row.sessionId === person.id,
+    companies: row.selection.map(({ local, remote }) => ({ local, remote,
+      linked: halves.some(h => h.local === local && h.remote === remote && h.peer === row.peer && h.other === row.otherId) })),
+  });
   return rows.map(row => !approved(db, row.peer) ? { id: row.id, state: "unavailable" }
-    : changed.some(p => p.peer === row.peer) ? { ...view(row), state: "key_changed" } : view(row));
+    : changed.some(p => p.peer === row.peer) ? { ...shown(row), state: "key_changed" } : shown(row));
 }

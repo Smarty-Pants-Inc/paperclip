@@ -1,3 +1,5 @@
+import type { Company } from "@/api/person-links";
+
 const longest = 100;
 
 /**
@@ -13,6 +15,15 @@ export function foreignText(text: unknown) {
     .trim()];
   return characters.length > longest ? characters.slice(0, longest).join("") + "…" : characters.join("");
 }
+
+/**
+ * The companies of one server, each with its prefix only where another one reads the same. The server they are on decides
+ * that from the whole list, so the mark also stays when just one of the two is taken to the other server.
+ */
+export const marked = (companies: Company[]): Company[] => companies.map(({ id, name, prefix }) => ({
+  id, name, ...(companies.some(other => other.id !== id && foreignText(other.name) === foreignText(name)) && { prefix }),
+}));
+export const companyMark = ({ prefix }: Company) => prefix ? " (" + foreignText(prefix) + ")" : "";
 
 /** The class for a line with such a text: when it wraps, what follows is set in, so it never looks like a line of its own. */
 export const wrapped = "break-words pl-5 -indent-5";

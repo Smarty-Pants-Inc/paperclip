@@ -2686,7 +2686,7 @@ const personLinkNote = "Link my accounts, for the person signed in, in a browser
 registry.registerPath({
   method: "get", path: "/api/person-links", tags: ["primary-agent-links"],
   summary: "My linked accounts on other servers",
-  description: `${personLinkNote} The person's account and companies here, whether this sign-in is recent enough to confirm a link (fresh), whether links are on (enabled), and their linked accounts and open steps. legacy lists links that were made without linking the accounts.`,
+  description: `${personLinkNote} The person's account and companies here, whether this sign-in is recent enough to confirm a link (fresh), whether links are on (enabled), and their linked accounts and open steps. For a linked account, companies says of each company that was chosen whether its link stands too (linked), and canFinish whether this sign-in can still link the others in this round. legacy lists links that were made without linking the accounts.`,
   responses: { 200: r.ok(), 403: r.forbidden, 503: r.serverError },
 });
 

@@ -59,6 +59,8 @@ chooses the login. Up to 64 company combinations can be selected per round.
 If there are more, the first 64 start checked. The page marks the ones left
 out. Uncheck one before adding another.
 Only the browser carries company names for display; servers exchange IDs.
+If two of your companies on one server have the same name, the page adds the
+prefix of their task numbers, and the browser carries it along with the name.
 A name from another server stays on its own line: blanks become one space and
 it ends after 100 characters. Why a company was not linked is said in this
 page's own words; the other server gives only a code.
@@ -71,6 +73,12 @@ session dismisses it. Only a digest of the changing session ID is kept in
 the notice audit. Waiting is not
 permission to send messages. The starting server decides. If an answer goes
 missing the servers ask about that same link ID; a timeout is not a refusal.
+The page on which you pressed **Link** looks again every three seconds. When
+both servers have confirmed, it goes on and links the companies you left
+checked. If you closed it, open the page again in the same browser: the list
+names the companies that are not linked yet, on both servers, and **Finish
+linking the companies** links them until the round's 15 minutes are over. After
+that, or in another session, press **Unlink** and link the accounts again.
 When the deadline passes, you can unlink even if the other side still has
 not answered. **Unlink** accepts your existing session without a password.
 It takes effect locally immediately. Failed deliveries retry after 30 seconds,

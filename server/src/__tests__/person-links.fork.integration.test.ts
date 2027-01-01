@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import pino from "pino";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { makeRequest } from "./helpers/person-link-requests.js";
+import { makeRequest, offline } from "./helpers/person-link-requests.js";
 import { and, eq, sql } from "drizzle-orm";
 import { agentApiKeys, agents, authSessions, authUsers, boardApiKeys, heartbeatRuns, companyWorkloadIdentityKeys, issueComments, issues, primaryAgentLinkAuditEvents, primaryAgentLinkMessages, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles, personLinkAudit, personLinks, personLinkPins, personLinkSigningKeys, primaryAgentAccountLinks, primaryAgentLinks, primaryAgentLinkSigningKeys, startEmbeddedPostgresTestDatabase, userCompanyPreferences } from "@paperclipai/db";
 import { createApp } from "../app.js";
@@ -88,7 +88,7 @@ beforeAll(async () => {
     const { provePersonLinks } = await import("./helpers/person-links-browser.js");
     await provePersonLinks([first, second], process.env.PERSON_LINK_BROWSER);
   }
-}, 360_000);
+}, process.env.PERSON_LINK_BROWSER ? 900_000 : 360_000);
 afterAll(async () => {
   await second?.close();
   await first?.close();
@@ -653,13 +653,6 @@ async function outgoing(person: Browser) {
     eq(primaryAgentLinkMessages.linkId,half!.id),eq(primaryAgentLinkMessages.direction,"outbound")));
   return rows.map(r => r.state);
 }
-async function offline(site: Site, work: () => Promise<void>) {
-  const url = new URL(site.origin);
-  await new Promise<void>(resolve => site.http.close(() => resolve()));
-  try { await work(); }
-  finally { await new Promise<void>(resolve => site.http.listen(Number(url.port),url.hostname,resolve)); }
-}
-
 it("P7: a legacy person-made link carries one message and offers Stop, never Unlink", async () => {
   const a = await login(first), b = await login(second);
   const left = await company(a), right = await company(b);
@@ -2279,3 +2272,67 @@ it("P43: a new sign-in needs the step's cookie for the later press, and a compan
   for (const [key,value] of pressed) b.jar.set(key,value);
   await b.call("person-links/claim",{ id:press.id, ...choice },201);
 },60_000);
+
+/** What the page's list says about the one account link: may this sign-in finish it, and does the link of its companies stand? */
+async function standing(person: Browser, cookie?: string) {
+  const response = cookie && await fetch(person.site.origin + "/api/person-links",{ headers:{ cookie } });
+  const { links:[link] } = response ? await response.json() : await person.call("person-links");
+  return [link.state,link.canFinish,link.companies.map((c: { linked: boolean }) => c.linked)];
+}
+
+it("P45: an account link that was confirmed late says which companies are left, and either server can link them", async () => {
+  for (const claimsOnTheLater of [true,false]) {
+    const a = await login(first), b = await login(second);
+    const left = (await company(a)).companyId, right = (await company(b)).companyId;
+    const press = await waiting(a,b,[left]);
+    press.companies.push({ local:right,remote:left });
+    await offline(first,async () => {
+      expect((await b.call("person-links/confirm",press)).state).toBe("waiting");
+    });
+    expect((await standing(b))[1]).toBe(false);
+    await expect.poll(async () => [(await stored(first,press.id)).state,(await stored(second,press.id)).state],
+      { timeout:60_000 }).toEqual(["linked","linked"]);
+    for (const person of [a,b]) {
+      expect(await standing(person)).toEqual(["linked",true,[false]]);
+      const again = await fetch(person.site.origin + "/api/auth/sign-in/email",{ method:"POST",
+        headers:{ origin:person.site.origin,"content-type":"application/json" },body:JSON.stringify({ email:person.user.email,password:person.password }) });
+      const other = again.headers.getSetCookie().map(line => line.split(";")[0]).join("; ");
+      expect(await standing(person,other)).toEqual(["linked",false,[false]]);
+    }
+    const [gives,uses] = claimsOnTheLater ? [b,a] : [a,b];
+    const [here,there] = claimsOnTheLater ? [right,left] : [left,right];
+    const { claimToken } = await gives.call("person-links/claim",{ id:press.id,local:here,remote:there },201);
+    await uses.call("person-links/redeem",{ id:press.id,local:there,remote:here,claimToken },201);
+    for (const person of [a,b]) {
+      expect(await standing(person)).toEqual(["linked",true,[true]]);
+      const [half] = await halves(person);
+      expect(half!.confirmedGeneration).toBe(half!.stopGeneration);
+    }
+    expect((await (await sender(a))("After a late answer")).state).toBe("delivered");
+    expect(await thread(b,"After a late answer")).toBe(1);
+  }
+},180_000);
+
+it("P45: a company link whose answer never came, or that ended, doesn't count; a stopped one does; after the round only Unlink helps", async () => {
+  const a = await login(first), b = await login(second);
+  const left = (await company(a)).companyId, right = (await company(b)).companyId;
+  const proof = await authorize(a,b,left,right);
+  await offline(second,async () => { await a.call("person-links/redeem",proof,502); });
+  // The ID of the half that was taken away again is still in the selection.
+  expect([(await halves(a)).length,!!(await stored(first,proof.id)).selection[0]!.linkId]).toEqual([0,true]);
+  expect(await standing(a)).toEqual(["linked",true,[false]]);
+  const { claimToken } = await b.call("person-links/claim",{ id:proof.id,local:right,remote:left },201);
+  await a.call("person-links/redeem",{ ...proof,claimToken },201);
+  expect([await standing(a),await standing(b)]).toEqual([["linked",true,[true]],["linked",true,[true]]]);
+  const [half] = await halves(a);
+  await a.call("companies/" + left + "/primary-agent-links/me/" + half!.id + "/stop",{});
+  expect(await standing(a)).toEqual(["linked",true,[true]]);
+  await first.db.update(primaryAgentLinks).set({ endedAt:new Date(),endedReason:"primary_agent_replaced" }).where(eq(primaryAgentLinks.id,half!.id));
+  expect(await standing(a)).toEqual(["linked",true,[false]]);
+  await expire(first,proof.id);
+  expect(await standing(a)).toEqual(["linked",false,[false]]);
+  await a.call("person-links/claim",{ id:proof.id,local:left,remote:right },403);
+  await unlink(a,b,proof.id);
+  await a.call("person-links/redeem",await authorize(a,b,left,right),200);
+  expect(await standing(a)).toEqual(["linked",true,[true]]);
+},120_000);

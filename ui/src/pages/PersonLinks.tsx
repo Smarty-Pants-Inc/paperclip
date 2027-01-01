@@ -3,7 +3,7 @@ import { authApi } from "@/api/auth";
 import { codeOf, linkRequest, reasonFor, type Account, type AccountLink, type Choice, type Company, type LinkPage } from "@/api/person-links";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { foreignText, wrapped } from "@/lib/person-link-text";
+import { companyMark, foreignText, marked, wrapped } from "@/lib/person-link-text";
 
 type Visit = { id: string; challenge: string };
 type Preview = { id: string; peer: string; other: Account; companies: Company[]; deadline: string };
@@ -22,6 +22,16 @@ function go(peer: string, next: Hop) {
   location.replace(peer + "/link-accounts#" + encodeURIComponent(JSON.stringify(next)));
 }
 
+const labelOf = (id: string, companies: Company[]) => {
+  const company = companies.find(c => c.id === id);
+  return company ? company.name + companyMark(company) : id;
+};
+/** A company on the other server. Only the browser brings its name, so a later visit has just the ID. */
+const foreignLabel = (id: string, companies: Company[]) => {
+  const company = companies.find(c => c.id === id);
+  return company ? foreignText(company.name) + companyMark(company) : foreignText(id);
+};
+
 const identity = (server: string, user: Account) => (
   <div className="rounded-lg border p-3">
     <div className={wrapped}><strong><bdi>{foreignText(user.name)}</bdi></strong> · <bdi>{foreignText(user.email)}</bdi></div>
@@ -36,6 +46,8 @@ const resultNames = {
 };
 
 const limit = 64;
+/** How long the page waits before it looks again whether the other server has answered. */
+const lookAgainMs = 3_000;
 
 export default function PersonLinks() {
   const [page, setPage] = useState<LinkPage>();
@@ -51,19 +63,68 @@ export default function PersonLinks() {
   const [count, setCount] = useState<number>();
   const selected = count ?? Math.min(total, limit);
   const [now, setNow] = useState(Date.now);
+  // The link whose press got no answer yet. This page goes on with it as soon as the servers have settled it.
+  const pressed = useRef<string>(undefined);
+  const [looks, setLooks] = useState(0);
+  /** The other server's companies of this round, while the page is open. */
+  const [known, setKnown] = useState<Company[]>([]);
   const waiting = page?.links.filter(link => link.state === "waiting" && !link.canUnlink) ?? [];
-  const nextDeadline = Math.min(...waiting.map(link => Date.parse(link.deadline)).filter(time => time > now));
+  /** The companies he chose whose link doesn't stand, though the accounts are linked. One that he has left since doesn't count. */
+  const left = (link: AccountLink) => link.state !== "linked" ? [] : link.companies.filter(({ local, linked }) => !linked && page?.companies.some(c => c.id === local));
+  const unfinished = page?.links.filter(link => link.canFinish && left(link).length) ?? [];
+  const nextDeadline = Math.min(...[...waiting, ...unfinished].map(link => Date.parse(link.deadline)).filter(time => time > now));
   useEffect(() => {
     if (!Number.isFinite(nextDeadline)) return;
     const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, nextDeadline - Date.now()));
     return () => window.clearTimeout(timer);
   }, [nextDeadline]);
+  const stillWaiting = waiting.some(link => Date.parse(link.deadline) > now);
+  useEffect(() => {
+    if (busy || !stillWaiting) return;
+    const timer = window.setTimeout(() => void lookAgain().catch(() => undefined).finally(() => setLooks(n => n + 1)), lookAgainMs);
+    return () => window.clearTimeout(timer);
+  }, [busy, stillWaiting, looks]);
   const canUndo = (link: AccountLink) => link.state !== "waiting" || link.canUnlink || Date.parse(link.deadline) <= now;
 
   async function load() {
-    const data = await linkRequest<LinkPage>();
+    const found = await linkRequest<LinkPage>(), data = { ...found, companies: marked(found.companies) };
     setPage(data);
     return data;
+  }
+
+  function waitFor(id: string) {
+    pressed.current = id;
+    setMessage("Waiting for confirmation. This page goes on by itself.");
+  }
+
+  /** The servers settle a waiting link by themselves. Then the companies of that press are linked too, as after an answer at once. */
+  async function lookAgain() {
+    const data = await load(), link = data.links.find(l => l.id === pressed.current);
+    if (link?.state === "waiting") return;
+    if (!data.links.some(l => l.state === "waiting")) setMessage(pressed.current && !link ? resultNames.failed : "");
+    pressed.current = undefined;
+    if (link?.state === "linked" && link.canFinish && link.companies.some(c => !c.linked)) await finish(link, data.companies);
+  }
+
+  /** Makes the codes for the companies that aren't linked yet, and takes them to the other server, which uses them. */
+  async function bring(link: AccountLink, companies: Company[]) {
+    const tickets: Ticket[] = [];
+    for (const { local, remote, linked } of link.companies) {
+      if (linked) continue;
+      try {
+        const code = await linkRequest<{ claimToken: string }>("claim", { id: link.id, local, remote });
+        tickets.push({ local, remote, claimToken: code.claimToken });
+      } catch (error) {
+        tickets.push({ local, remote, reason: codeOf(error) });
+      }
+    }
+    setMessage("Continuing to " + link.peer + "…");
+    go(link.peer!, { step: "return", id: link.id, tickets, labels: companies.filter(c => tickets.some(t => t.local === c.id)) });
+  }
+
+  async function finish(link: AccountLink, companies: Company[]) {
+    setBusy(true);
+    try { await bring(link, companies); } catch { setMessage("Could not link these companies. Check your sign-in and try again."); } finally { setBusy(false); }
   }
 
   async function arrive() {
@@ -90,15 +151,20 @@ export default function PersonLinks() {
       setPreview({ id, other: data.other, peer: data.peer, companies, deadline });
     } else if (hop.step === "return") {
       const link = local.links.find(l => l.id === hop.id);
+      setKnown([hop.labels].flat().filter(Boolean));
+      if (link?.state === "waiting") return waitFor(link.id);
       if (!link || link.state !== "linked") {
         setMessage(link ? resultNames[link.state] : "Result unavailable — check on a server of this link.");
         return;
       }
       const rows: string[] = [];
-      for (const { local: here, remote } of link.companies) {
-        const label = (local.companies.find(c => c.id === here)?.name ?? here) + " ↔ " +
-          foreignText(hop.labels.find(c => c.id === remote)?.name ?? remote);
+      for (const { local: here, remote, linked } of link.companies) {
+        const label = labelOf(here, local.companies) + " ↔ " + foreignLabel(remote, hop.labels);
         const ticket = hop.tickets.find(c => c.local === remote && c.remote === here);
+        if (linked && !ticket) {
+          rows.push(label + ": Linked");
+          continue;
+        }
         if (!ticket?.claimToken) {
           rows.push(label + ": " + (reasonFor(ticket?.reason) ?? "Not linked."));
           continue;
@@ -147,29 +213,20 @@ export default function PersonLinks() {
         go(peer, { step: "visit", peer: location.origin, round: result.round, deadline: result.deadline });
         return;
       }
-      const { id, other, peer } = preview;
+      const { id, other } = preview;
       if (!form.has("account")) return await cancel();
       const companies = form.getAll("company").map(value => JSON.parse(String(value)) as Choice);
       const result = await linkRequest<AccountLink>("confirm", { id, account, other: other.id, companies });
       if (result.state !== "linked") {
-        setMessage(result.reason ?? resultNames[result.state]);
+        setKnown(preview.companies);
+        if (result.state === "waiting") waitFor(id);
+        else setMessage(result.reason ?? resultNames[result.state]);
         setPreview(undefined);
         setCount(undefined);
         await load();
         return;
       }
-      const tickets: Ticket[] = [];
-      for (const { local, remote } of result.companies) {
-        try {
-          const code = await linkRequest<{ claimToken: string }>("claim", { id, local, remote });
-          tickets.push({ local, remote, claimToken: code.claimToken });
-        } catch (error) {
-          tickets.push({ local, remote, reason: codeOf(error) });
-        }
-      }
-      const labels = page.companies.filter(c => tickets.some(t => t.local === c.id));
-      setMessage("Returning to " + peer + "…");
-      go(peer, { step: "return", id, tickets, labels });
+      await bring(result, page.companies);
     } catch {
       setMessage("Could not establish this link. Check your sign-in, the address and whether both servers allow links.");
     } finally { setBusy(false); }
@@ -228,10 +285,10 @@ export default function PersonLinks() {
               </p>}
               {page.companies.map((c, i) => preview ? preview.companies.map((remote, j) => (
                 <label key={c.id + remote.id} className={"block " + wrapped}>
-                  <input type="checkbox" name="company" value={JSON.stringify({ local: c.id, remote: remote.id })} defaultChecked={i * preview.companies.length + j < limit} className="peer" /> {c.name} ↔ <bdi>{foreignText(remote.name)}</bdi>
+                  <input type="checkbox" name="company" value={JSON.stringify({ local: c.id, remote: remote.id })} defaultChecked={i * preview.companies.length + j < limit} className="peer" /> {labelOf(c.id, page.companies)} ↔ <bdi>{foreignLabel(remote.id, preview.companies)}</bdi>
                   <span className="text-muted-foreground peer-checked:hidden"> (left out)</span>
                 </label>
-              )) : <label key={c.id} className="block"><input type="checkbox" name="company" value={c.id} defaultChecked={i < limit} className="peer" /> {c.name}
+              )) : <label key={c.id} className="block"><input type="checkbox" name="company" value={c.id} defaultChecked={i < limit} className="peer" /> {labelOf(c.id, page.companies)}
                 <span className="text-muted-foreground peer-checked:hidden"> (left out)</span></label>)}
               <p className="text-sm text-muted-foreground">With no companies selected, only your accounts are linked.</p>
             </fieldset>
@@ -251,8 +308,16 @@ export default function PersonLinks() {
           {page.links.map(link => <div className="space-y-2" key={link.id}>
             <p>{resultNames[link.state]}</p>
             {link.peer && link.other && identity(link.peer, link.other)}
+            {left(link).length > 0 && <div className="space-y-2">
+              <p>These companies aren’t linked:</p>
+              {left(link).map(({ local, remote }) => <p key={local + remote} className={wrapped}>{labelOf(local, page.companies)} ↔ <bdi>{foreignLabel(remote, known)}</bdi></p>)}
+              {link.canFinish && Date.parse(link.deadline) > now
+                ? <Button disabled={busy} onClick={() => void finish(link, page.companies)}>Finish linking the companies</Button>
+                : <p>To link them, press Unlink. Then link the accounts again.</p>}
+            </div>}
             {!canUndo(link) ? (
               <Button variant="outline" disabled={busy} onClick={async () => {
+                pressed.current = undefined;
                 await linkRequest("cancel", { id: link.id });
                 setMessage("Waiting for the deciding server. A confirmed link stays linked.");
                 await load();

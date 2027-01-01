@@ -2,11 +2,12 @@ import { chromium, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
+import { offline } from "./person-link-requests.js";
 import { agents, authSessions, authUsers, companies, companyMemberships, personLinks, primaryAgentLinks, userCompanyPreferences, type Db } from "@paperclipai/db";
 
 // Run on the two disposable authenticated servers of the integration fixture
 // with PERSON_LINK_BROWSER=<video directory>, after building the static UI.
-type Server = { origin: string; db: Db };
+type Server = { origin: string; db: Db; http: import("node:http").Server };
 async function member(page: Page, server: Server, label: string, old: boolean, count = 2) {
   const password = randomUUID();
   const email = randomUUID() + "@example.test";
@@ -144,6 +145,106 @@ async function proveReasons(page: Page, sites: [Server, Server]) {
   }
 }
 
+const companyLinks = async ({ db }: Server, userId: string) => (await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, userId))).filter(half => !half.endedReason).length;
+
+/** The other server can't be reached at the press. The accounts are linked a little later, and so are the companies. */
+async function proveLate(page: Page, sites: [Server, Server]) {
+  const open = (server: Server) => page.goto(server.origin + "/link-accounts");
+  const late = async (stays: boolean) => {
+    const { a, b, press } = await twoAccounts(page, sites), link = await press();
+    await offline(sites[0], async () => {
+      await link.click();
+      await page.getByText("Waiting for confirmation. This page goes on by itself.").waitFor();
+      if (!stays) await page.goto("about:blank");
+    });
+    const settled = async () => (await Promise.all(sites.map(site => site.db.select().from(personLinks)))).every((rows, n) =>
+      rows.find(row => row.userId === [a, b][n]!.userId)?.state === "linked");
+    if (!stays) for (const end = Date.now() + 60_000; !await settled();) {
+      assert.ok(Date.now() < end, "The servers settle the link by themselves");
+      await page.waitForTimeout(500);
+    }
+    return { a, b, links: () => Promise.all([companyLinks(sites[0], a.userId), companyLinks(sites[1], b.userId)]) };
+  };
+  const left = page.getByText("These companies aren’t linked:"), finish = page.getByRole("button", { name: "Finish linking the companies" });
+  const linked = page.locator("main > p").filter({ hasText: /: Linked$/ });
+
+  // He leaves the page open: it goes on by itself.
+  const stayed = await late(true);
+  await linked.waitFor({ timeout: 60_000 });
+  assert.equal(new URL(page.url()).origin, sites[0].origin);
+  assert.deepEqual(await linked.allInnerTexts(), ["Aster Company 1 ↔ Birch Company 1: Linked"]);
+  assert.deepEqual([await left.count(), await stayed.links()], [0, [1, 1]]);
+
+  // He closed it: the list on either server says what is missing, and one press there links it.
+  for (const [from, to, own, other] of [[sites[1], sites[0], "Birch", "Aster"], [sites[0], sites[1], "Aster", "Birch"]] as const) {
+    const closed = await late(false);
+    assert.deepEqual(await closed.links(), [0, 0]);
+    await open(from);
+    await left.waitFor();
+    await page.getByText(own + " Company 1 ↔ ").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await finish.click();
+    await linked.waitFor();
+    assert.equal(new URL(page.url()).origin, to.origin);
+    assert.deepEqual(await linked.allInnerTexts(), [other + " Company 1 ↔ " + own + " Company 1: Linked"]);
+    assert.deepEqual(await closed.links(), [1, 1]);
+    for (const site of sites) {
+      await open(site);
+      await page.getByRole("button", { name: "Unlink", exact: true }).waitFor();
+      assert.equal(await left.count(), 0);
+    }
+  }
+
+  // After the 15 minutes: no button, but the way that is left, and it works.
+  const over = await late(false);
+  for (const [n, site] of sites.entries()) await site.db.update(personLinks).set({ deadline: new Date(Date.now() - 1_000) }).where(eq(personLinks.userId, [over.a, over.b][n]!.userId));
+  await open(sites[1]);
+  await page.getByText("To link them, press Unlink. Then link the accounts again.").waitFor();
+  assert.equal(await finish.count(), 0);
+  await page.getByRole("button", { name: "Unlink", exact: true }).click();
+  await page.getByText(/Unlinked here/).waitFor();
+  for (const end = Date.now() + 60_000; (await sites[0].db.select().from(personLinks).where(eq(personLinks.userId, over.a.userId)))[0]!.state !== "ended";) {
+    assert.ok(Date.now() < end, "Unlink arrives");
+    await page.waitForTimeout(500);
+  }
+  await open(sites[0]);
+  await page.getByLabel("Other server address").fill(sites[1].origin);
+  const again = page.getByRole("button", { name: "Link", exact: true });
+  await again.click();
+  await page.getByText("Link these two accounts").waitFor();
+  await again.click();
+  await linked.waitFor();
+  assert.deepEqual(await over.links(), [1, 1]);
+}
+
+/** Companies with the same name can be told apart, on both pages and in the result, also when he takes only one of them. */
+async function proveSameNames(page: Page, sites: [Server, Server]) {
+  const people = [await member(page, sites[0], "Aster", false, 3), await member(page, sites[1], "Birch", false, 2)];
+  const mark = async (server: Server, userId: string, names: string[], start: string) => {
+    const mine = await server.db.select({ id: companyMemberships.companyId }).from(companyMemberships).where(eq(companyMemberships.principalId, userId));
+    for (const [n, { id }] of mine.entries()) await server.db.update(companies).set({ name: names[n]!, issuePrefix: start + n }).where(eq(companies.id, id));
+  };
+  const run = randomUUID().slice(0, 8).toUpperCase();
+  await mark(sites[0], people[0]!.userId, ["Example", "Example ", "Other"], "A" + run);
+  await mark(sites[1], people[1]!.userId, ["Same", "Same"], "B" + run);
+  await page.goto(sites[0].origin + "/link-accounts");
+  const line = (text: string) => text.replace("(left out)", "").replace(/\s+/g, " ").trim();
+  const lines = async () => (await page.locator("fieldset label").allInnerTexts()).map(line).sort();
+  await page.getByLabel("Other server address").fill(sites[1].origin);
+  assert.deepEqual(await lines(), [`Example (A${run}0)`, `Example (A${run}1)`, "Other"]);
+  await page.locator("fieldset label").filter({ hasText: `(A${run}1)` }).getByRole("checkbox").uncheck();
+  const link = page.getByRole("button", { name: "Link", exact: true });
+  await link.click();
+  await page.getByText("Link these two accounts").waitFor();
+  assert.deepEqual(await lines(), [`Same (B${run}0) ↔ Example (A${run}0)`, `Same (B${run}0) ↔ Other`, `Same (B${run}1) ↔ Example (A${run}0)`, `Same (B${run}1) ↔ Other`]);
+  await page.locator("fieldset label").filter({ hasText: `(B${run}1)` }).first().getByRole("checkbox").uncheck();
+  await page.locator("fieldset label").filter({ hasText: `(B${run}1)` }).last().getByRole("checkbox").uncheck();
+  await link.click();
+  const results = page.locator("main > p").filter({ hasText: " ↔ " });
+  await results.nth(1).waitFor();
+  assert.deepEqual((await results.allInnerTexts()).map(line).sort(), [`Example (A${run}0) ↔ Same (B${run}0): Linked`, `Other ↔ Same (B${run}0): Linked`]);
+}
+
 export async function provePersonLinks(sites: [Server,Server], dir: string) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
   try {
@@ -211,6 +312,15 @@ export async function provePersonLinks(sites: [Server,Server], dir: string) {
       await unlink.click();
       await page.getByText(/Unlinked here/).waitFor();
     } finally { await personal.close(); }
+    for (const device of [{ viewport: { width: 1120, height: 900 } }, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }]) {
+      for (const prove of [proveLate, proveSameNames]) {
+        const context = await browser.newContext({ recordVideo: { dir }, ...device });
+        try {
+          await prove(await context.newPage(), sites);
+          console.info("PASS person-links/browser", prove.name, device.viewport.width);
+        } finally { await context.close(); }
+      }
+    }
     for (const scenario of ["fresh", "old", "untick"] as const) {
       const old = scenario === "old";
       const [left,right] = old ? [sites[1],sites[0]] : sites;

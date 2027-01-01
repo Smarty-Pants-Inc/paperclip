@@ -26,3 +26,11 @@ export async function makeRequest(from: Site, to: Site, request: Record<string, 
     return { status:answer.status, state:data.state, fields:Object.keys(data).sort() };
   };
 }
+
+/** Nobody reaches this server while the work runs, neither the other server nor a browser. */
+export async function offline(site: { origin: string; http: import("node:http").Server }, work: () => Promise<void>) {
+  const url = new URL(site.origin);
+  await new Promise<void>(resolve => site.http.close(() => resolve()));
+  try { await work(); }
+  finally { await new Promise<void>(resolve => site.http.listen(Number(url.port),url.hostname,resolve)); }
+}

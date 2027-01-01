@@ -1,7 +1,8 @@
 import { ApiError } from "./api-error";
 
 export type Account = { id: string; name: string; email: string };
-export type Company = { id: string; name: string };
+/** `prefix` is the one of its task numbers. The page shows it where another company of the same server reads the same. */
+export type Company = { id: string; name: string; prefix?: string };
 export type Choice = { local: string; remote: string };
 export type AccountLink = {
   id: string;
@@ -10,8 +11,11 @@ export type AccountLink = {
   peer?: string;
   reason?: string;
   canUnlink: boolean;
+  /** Only in the page's list: this sign-in can still link the companies that are left. */
+  canFinish?: boolean;
   deadline: string;
-  companies: (Choice & { linkId?: string })[];
+  /** `linked` only in the page's list: the link of these two companies stands as well. */
+  companies: (Choice & { linked?: boolean })[];
 };
 export type LinkPage = {
   account: Account;
