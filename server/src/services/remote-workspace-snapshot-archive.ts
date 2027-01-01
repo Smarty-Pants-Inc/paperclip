@@ -67,6 +67,8 @@ export async function workspaceArchive(input: {
    */
   checkedGit?: { states: string[]; packs: string[] };
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number;
+  /** Check only: false when a repository gave no answer whether an object is missing. */
+  everyRepositoryAsked?: boolean;
   /** Set when the capture checked every Git repository it saved: the repositories and packs that passed, by content. */
   gitCheck?: { schema: "paperclip.workspace-git-check.v1"; states: string[]; packs: string[] };
   /** How much of that check had to run: repositories saved, histories connected, packs verified. */
@@ -172,7 +174,7 @@ export async function workspaceArchive(input: {
   // The commit-graph and the multi-pack-index are optional caches over the object store (git-config core.commitGraph,
   // core.multiPackIndex): ignoring them changes no object, ref or index, and a stale or damaged one cannot refuse a save
   // or make the check disagree with capture, whose copy holds neither cache.
-  const git = (cwd: string, args: string[], stdin?: string, output?: { stdout: string; stderr: string }) => new Promise<string>((resolve, reject) => {
+  const git = (cwd: string, args: string[], stdin?: string, output?: { stdout: string; stderr: string }, environment?: NodeJS.ProcessEnv) => new Promise<string>((resolve, reject) => {
     check();
     const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.threads=1", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
       signal: input.signal, timeout: gitTimeoutMs(), maxBuffer: 64 * 1024 * 1024,
@@ -180,7 +182,7 @@ export async function workspaceArchive(input: {
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
         GIT_AUTHOR_NAME: "Paperclip", GIT_COMMITTER_NAME: "Paperclip", GIT_AUTHOR_EMAIL: "workspace@paperclip.invalid", GIT_COMMITTER_EMAIL: "workspace@paperclip.invalid",
-        GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
+        GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1", ...environment },
     }, (error, stdout, stderr) => {
       if (output) Object.assign(output, { stdout, stderr });
       if (error && stdin === undefined) repeats.set(error, () => git(cwd, args));
@@ -541,6 +543,18 @@ export async function workspaceArchive(input: {
     // command, it reports what is missing beyond that: an object this repository really lost.
     if (await missesObjects() && await missesObjects("-c", "remote.paperclip-save.promisor=true")) fail("git_object_missing");
   };
+  // What the finish asks before the save: whether an object is missing that capture's copy of this folder needs. It starts
+  // at every ref and at this worktree's own HEAD and index. git fsck reads every linked worktree's, in the workspace or not,
+  // and capture copies neither those nor a graft, and its fsck reads no replacement: none of them may add or hide a missing
+  // object here. What a fetch in part never had is not missing, as above, and Git need not list all of that first, which
+  // takes fsck 12 s in a partial Paperclip clone. Only Git's own words for an object it cannot read are a yes; any other
+  // failure is no answer.
+  const copyWillMissObjects = (repo: string) => git(repo, ["--no-replace-objects", "-c", "remote.paperclip-save.promisor=true", "rev-list",
+    "--exclude-promisor-objects", "--objects", "--quiet", "--single-worktree", "--all", "--indexed-objects"], undefined, undefined, { GIT_GRAFT_FILE: os.devNull })
+    .then(() => false, (error: Error) => {
+      if (/^fatal: (?:missing (?:commit|tree|blob|tag) object |bad (?:tree )?object |failed to traverse parents of commit )/imu.test(error.message)) return true;
+      throw error;
+    });
   // Raise this version, here and in remote-workspace-git-check.ts, whenever verifyGitObjects checks something else or
   // the digests below cover something else. It is part of every digest, so an earlier record then matches nothing.
   const gitCheckSchema = "paperclip.workspace-git-check.v1" as const;
@@ -868,7 +882,8 @@ export async function workspaceArchive(input: {
     // Capture's walk (names, entry types, Git links and roots), then each
     // repository's settings, unfinished Git operation and object store, in
     // capture's order. A refusal also carries its repository's path in the
-    // workspace and, for an unfinished operation, which one.
+    // workspace and, for an unfinished operation, which one. Only then the slow
+    // question, whether an object is missing, so that it cannot cost a refusal above.
     if (!input.cwd) fail("source_missing");
     const sourceEntry = await fs.lstat(input.cwd!);
     if (!sourceEntry.isDirectory() || sourceEntry.isSymbolicLink()) fail("source_invalid");
@@ -884,7 +899,6 @@ export async function workspaceArchive(input: {
         const offline = await gitStateHash(repo, "shallow") !== null
           || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
         if (offline) await gitObjectFiles(repo);
-        await verifyGitConnectivity(repo);
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
         let operation: string | null = null, linkedWorktree = false;
@@ -902,7 +916,23 @@ export async function workspaceArchive(input: {
         throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
       }
     }
-    return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
+    // The smallest object store first: a large history can use up the time (about 4 s for a full Paperclip clone), and a
+    // small broken repository must be heard before it. What has not answered by then is left to the save.
+    const expired = () => deadline !== undefined && Date.now() >= deadline;
+    const sized: Array<{ repo: string; kilobytes: number }> = [];
+    let everyRepositoryAsked = true;
+    for (const relative of repositoryOrder) {
+      if (expired()) { everyRepositoryAsked = false; break; }
+      const repo = path.join(root, relative), counted = await git(repo, ["count-objects", "-v"]).catch(() => "");
+      sized.push({ repo, kilobytes: [...counted.matchAll(/^size(?:-pack)?: (\d+)$/gmu)].reduce((sum, match) => sum + Number(match[1]), 0) });
+    }
+    for (const { repo } of sized.sort((a, b) => a.kilobytes - b.kilobytes)) {
+      if (expired()) { everyRepositoryAsked = false; break; }
+      const missing = await copyWillMissObjects(repo).catch(() => null);
+      if (missing === null) everyRepositoryAsked = false;
+      if (missing) throw Object.assign(new Error("remote_workspace_archive_git_object_missing"), { repository: repositoryField(repo) });
+    }
+    return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length, everyRepositoryAsked };
   }
   if (input.kind === "capture") {
     if (!input.cwd) fail("source_missing");
@@ -1564,11 +1594,12 @@ export type RemoteWorkspaceSaveCheck = {
 
 /**
  * Runs in the sandbox: capture's refusal rules on one directory, without
- * writing. Prints `{"ok":true}` or the refusal, its repository and operation.
+ * writing. Prints `{"ok":true}`, with `"everyRepositoryAsked":false` when a
+ * repository gave no answer in time, or the refusal, its repository and operation.
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(result=>process.stdout.write(JSON.stringify(result.everyRepositoryAsked === false ? {ok:true,everyRepositoryAsked:false} : {ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
 }
 
 /**
