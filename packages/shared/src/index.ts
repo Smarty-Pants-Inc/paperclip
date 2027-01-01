@@ -412,6 +412,7 @@ export { appDefinitionSchema, appDefinitionsSchema, connectionMethodDefSchema, r
 export { PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS, PLUGIN_CONNECTOR_TOOL_TIMEOUT_MAX_MS, PLUGIN_CONNECTOR_TOOL_TIMEOUT_MIN_MS } from "./types/app-definition.js";
 export * from "./types/chat-channels.js";
 export * from "./types/chat-github.js";
+export * from "./types/routine-starts.js";
 export * from "./validators/chat-github.js";
 export * from "./validators/chat-channels.js";
 export {

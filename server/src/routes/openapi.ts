@@ -1610,6 +1610,9 @@ const agyBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  // The page of what starts by itself is a person's (assertBoard in routes/routine-starts.ts).
+  "GET /api/companies/{companyId}/routine-starts",
+  "GET /api/companies/{companyId}/routine-starts/{startId}/activity",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
@@ -6434,6 +6437,35 @@ registry.registerPath({
     body: jsonBody(updateRoutineSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+const routineStartTimeZone = z.string().optional().describe("IANA time zone of the calendar days. Without it: the person's saved time zone, else UTC.");
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/routine-starts",
+  tags: ["routines"],
+  summary: "List everything that starts by itself",
+  description: "Each routine that is not archived, and each GitHub review connection whose rules start work by themselves. Each start has its switch, its last result and the counts of the last seven days. An event whose task this person can't open is left out of all of them.",
+  request: { params: z.object({ companyId: z.string() }), query: z.object({ timeZone: routineStartTimeZone }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/routine-starts/{startId}/activity",
+  tags: ["routines"],
+  summary: "List what came in at one start on one day",
+  request: {
+    params: z.object({ companyId: z.string(), startId: z.string().describe("The start's `id`: a routine trigger or a GitHub connection's endpoint.") }),
+    query: z.object({
+      day: z.string().optional().describe("One of the last seven days, `YYYY-MM-DD`. Without it: today."),
+      timeZone: routineStartTimeZone,
+      cursor: z.string().optional().describe("`nextCursor` of the page before."),
+      limit: z.coerce.number().int().optional().describe("1 to 200, 50 without it."),
+    }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 
 registry.registerPath({

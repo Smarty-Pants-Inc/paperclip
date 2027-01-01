@@ -343,6 +343,45 @@ GET /api/routines/{routineId}/runs?limit=50
 
 Returns recent run history for the routine. Defaults to 50 most recent runs.
 
+## What Starts by Itself
+
+```
+GET /api/companies/{companyId}/routine-starts?timeZone=America/New_York
+```
+
+One list for a page: every routine that is not archived, and every GitHub review connection whose rules start work by themselves. For people only; an agent gets `403`. It only reads what routines, webhooks and GitHub connections already record.
+
+Each row has its `agent`, its `status`, `canChange` for this person, and `starts`. A routine that runs only when somebody starts it has none. Each start has:
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | `event` (a webhook, or a GitHub connection) or `time` (a schedule) |
+| `sender` | Who sends the event: the webhook's label, or `GitHub` or `Fireflies` by its signing mode. `null` when nothing names the sender |
+| `schedule` | For a time: `cronExpression`, `timezone` and `nextRunAt` |
+| `github` | For a GitHub connection: the `events` that its rules take, and the `repositories` |
+| `enabled` | This start's own switch. A paused routine starts nothing, whatever its starts say |
+| `last` | The latest result and its time. For a GitHub connection, within the seven days |
+| `days` | Today and the six days before, the oldest first, with a count for each result. `counts` is `null` for a day before the start was set up |
+
+| Result | Meaning |
+|--------|---------|
+| `new_task` | It made a task, whatever became of that task later |
+| `added` | It joined a task that was already open |
+| `skipped` | Nothing was started on purpose, for example because one was already running or the project was paused |
+| `could_not_start` | It should have made a task and could not |
+| `rejected` | The key or signature was wrong. GitHub connections do not record these |
+
+```
+GET /api/companies/{companyId}/routine-starts/{startId}/activity?day=2026-12-31&timeZone=America/New_York
+```
+
+What came in at one start on one of the seven days, the newest first: `result`, `reason` and `task` for each. Rejected attempts come as one count with the first and the last time, because their contents are not kept. `limit` is 50 by default and at most 200; pass `nextCursor` as `cursor` for the next page.
+
+- **Tasks that a person cannot open** are left out of the items, the counts and `last`. So is an event whose task has been deleted.
+- **Days** are calendar days in `timeZone`. Without it, the person's saved time zone counts, else UTC. An unknown time zone returns `422`.
+- **Not listed, because nothing tells them apart today:** events that arrive while a webhook is off (the sender gets `409`), and events with the right key that are refused before a run exists, for example with `422` for a missing variable.
+- **Not listed, because nothing starts by itself there:** test events, manual runs, mentions on GitHub, and GitHub events that the connection's rules do not take.
+
 ## Agent Access Rules
 
 Agents can read all routines in their company but can only create and manage routines assigned to themselves:
