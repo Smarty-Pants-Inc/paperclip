@@ -21,6 +21,9 @@ const QUIET_MS = 5 * 60_000;
 const STEADY_MS = 30 * 60_000;
 const LATEST_MS = 5 * 60_000;
 const PAUSE_MS = 3_000;
+/** After a page that took so long, the next one waits this many times as long, up to a limit: whoever opens and leaves pages again and again keeps nobody else waiting. */
+const REST = 3;
+const REST_MAX_MS = 5_000;
 /** After a failure: again after this long. */
 const AGAIN_MS = 30_000;
 
@@ -38,6 +41,8 @@ export class Finisher {
   /** Connections that broke after their person had typed, or perhaps had, by document. */
   private readonly lost = new Map<string, Set<{ userId: string }>>();
   private readonly turns = new Map<string, Promise<Outcome>>();
+  /** Until the next page may be made a version of, if nobody waits for it. */
+  private line: Promise<unknown> = Promise.resolve();
   private over = false;
 
   /**
@@ -86,7 +91,7 @@ export class Finisher {
   /** Everything, now. */
   async all() {
     await this.catchUp();
-    await Promise.all([...this.unfinished.keys()].map((id) => this.finish(id)));
+    await Promise.all([...this.unfinished.keys()].map((id) => this.finishAtOnce(id)));
   }
 
   end() {
@@ -107,15 +112,26 @@ export class Finisher {
     u.timer.unref();
   }
 
-  /** Makes a version of what is saved once `before` is done. One after the other for each document. */
-  finish(documentId: string, before = () => this.settled(documentId)): Promise<Outcome> {
-    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(() => this.finishNow(documentId, before));
+  /** Makes a version of what is saved now, when its turn comes: nobody waits for it. */
+  finish(documentId: string): Promise<Outcome> {
+    let took = 0;
+    const mine = this.line.then(() => {
+      const since = performance.now();
+      return this.finishAtOnce(documentId).finally(() => (took = performance.now() - since));
+    });
+    this.line = mine.catch(() => undefined).then(() => new Promise((go) => setTimeout(go, Math.min(REST_MAX_MS, REST * took)).unref()));
+    return mine;
+  }
+
+  /** The same for somebody who waits for it, of what is saved once `before` is done. One after the other for each document. */
+  finishAtOnce(documentId: string, before = () => this.settled(documentId)): Promise<Outcome> {
+    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(() => this.make(documentId, before));
     this.turns.set(documentId, mine);
     void mine.then(() => this.turns.get(documentId) === mine && this.turns.delete(documentId));
     return mine;
   }
 
-  private async finishNow(documentId: string, before: () => Promise<void>): Promise<Outcome> {
+  private async make(documentId: string, before: () => Promise<void>): Promise<Outcome> {
     const u = this.unfinished.get(documentId);
     if (u?.timer) clearTimeout(u.timer);
     this.unfinished.delete(documentId);
