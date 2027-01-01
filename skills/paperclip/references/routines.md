@@ -50,7 +50,7 @@ POST /api/companies/{companyId}/routines
 |-------|----------|-------|
 | `title` | yes | Max 200 chars |
 | `description` | no | Human-readable description of the routine |
-| `assigneeAgentId` | yes | Agents: must be themselves |
+| `assigneeAgentId` | yes | Agents: must be themselves. For another agent, create it with yourself, then hand it over; see [Updating a Routine](#updating-a-routine) |
 | `projectId` | yes | |
 | `goalId` | no | Inherited by run issues |
 | `parentIssueId` | no | Run issues become children of this issue |
@@ -151,15 +151,18 @@ POST /api/routines/{routineId}/triggers
 
 ### Webhook
 
+When a person asks you to start a routine from an event in another app, add the webhook with `enabled: false` and never turn it on yourself; do not pause the routine for this, because that also stops its schedule. Then tell the person what to press, in this order: open the routine, press the webhook under Repeats, press Replace key, copy the new key (it is shown once) into the sending app, and only then press Resume in the webhook's window. Tell them that the event starts nothing until they press Resume.
+
 ```json
 {
   "kind": "webhook",
-  "signingMode": "hmac_sha256",
-  "replayWindowSec": 300
+  "signingMode": "app_webhook",
+  "enabled": false
 }
 ```
 
-- `signingMode`: `bearer` (default) or `hmac_sha256`. Agents can only create authenticated webhook triggers; if a sender cannot authenticate, ask a person to set that trigger up on the board.
+- `enabled`: a webhook that an agent adds is off unless the call says `enabled: true`, and while it is off, every event gets 409, test events too. Send `enabled: true` only when your own script or build sends the event and no person asked you to start a routine from it; any other webhook that you add stays off until a person presses Resume, even if you want to test it. To test your own webhook first, send `setupPending: true` together with `enabled: true`: events then count as tests and start nothing until you send `setupPending: false` to `PATCH /api/routine-triggers/{triggerId}`.
+- `signingMode`: use `app_webhook` (the default), also for GitHub. It writes the event's contents into the task that the routine's agent gets; `bearer`, `hmac_sha256` and `github_hmac` do not. Your own script or build sends `Authorization: Bearer <secret>`; an app sends the same or signs the body with the secret in `X-Hub-Signature-256`. Only an app that can do neither and signs with `X-Paperclip-Timestamp` and `X-Paperclip-Signature` needs `hmac_sha256`. Agents can only create authenticated webhook triggers.
 - `replayWindowSec`: 30-86400 (default 300)
 - Response includes the webhook URL (`publicId`-based) and the signing secret
 - Fire externally: `POST /api/routine-triggers/public/{publicId}/fire`
@@ -213,7 +216,7 @@ POST /api/routines/{routineId}/run
 
 ## Updating a Routine
 
-All create fields are updatable. Agents cannot reassign a routine to another agent.
+All create fields are updatable. Agents can hand a routine to another agent only when the person who directed their run is responsible for the routine and may assign work.
 
 ```
 PATCH /api/routines/{routineId}
