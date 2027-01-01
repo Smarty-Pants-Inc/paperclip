@@ -116,69 +116,68 @@ test("only additions count, and a mock in a comment or a string is none", () => 
   assert.equal(result.summary, "RESULT added=10 passed=5 named=1 refused=4");
 });
 
-test("a part counts only when the factory starts from the module it replaces", () => {
+test("a module of ours may be changed in one written form only, which keeps the original", () => {
   const { commit, check } = repository();
-  const file = (name) => "server/src/__tests__/" + name + ".integration.test.ts";
-  const mock = (name, body, param = "") => real + `vi.mock("${name}", async (${param}) => { ${body} });`;
-  const issues = "../services/issues.js";
-  const spread = (name) => `const actual = await vi.importActual("${name}"); return { ...actual, list: () => [] };`;
-  const refused = {
-    "other-own-module": mock(issues, spread("../services/other.js")),
-    "outside-module": mock(issues, spread("node:path")),
-    "other-with-type": mock(issues, spread("../services/other.js").replace("Actual(", 'Actual<typeof import("./x")>(')),
-    "alias-other": mock("@/lib/router", spread("react-router-dom")),
-    "package-other": mock("@paperclipai/db", spread(issues)),
-    "package-entry": mock("@paperclipai/db", spread("@paperclipai/db/client")),
-    // A helper from a sibling file of the same package keeps nothing of the module, however it is spelled.
-    "package-sibling": mock("@paperclipai/db/client", spread("@paperclipai/db/hints")),
-    "package-sibling-path": mock("@paperclipai/db/client", spread("../../../packages/database/src/hints.js")),
-    "package-root-sibling": mock("@paperclipai/db", spread("../../../packages/database/src/client.js")),
-    "path-sibling-package": mock("../../../packages/database/src/client.js", spread("@paperclipai/db/hints")),
-    "package-copy-sibling": mock("@paperclipai/runner", spread("../vendor/runner/hints.js")),
-    // The original is loaded and thrown away.
-    "bare-original": mock(issues, "await orig(); return { list: () => [] };", "orig"),
-    "bare-original-line": mock(issues, "\n await orig()\n return { list: () => [] }\n", "orig"),
-    "bare-actual": mock(issues, `await vi.importActual("${issues}"); return {};`),
-    "unread-original": mock(issues, "const actual = await orig(); return { list: () => [] };", "orig"),
-    "other-beside-bare": mock(issues, `await orig(); ${spread("node:path")}`, "orig"),
-  };
+  const mock = (factory, name = "./store.js") => `vi.mock("${name}", ${factory});`;
   const named = {
-    same: mock(issues, spread(issues)),
-    "same-with-type": mock(issues, spread(issues).replace("Actual(", `Actual<typeof import("${issues}")>(`)),
-    "same-beside-other": mock(issues, `await vi.importActual("node:path"); ${spread(issues)}`),
-    "no-extension": mock(issues, spread("../services/issues")),
-    "other-way-there": mock(issues, spread("../../src/services/issues.ts")),
-    "folder-index": mock("../services", spread("../services/index.js")),
-    "alias-for-path": mock("@/services/issues", spread(issues)),
-    "path-for-alias": mock(issues, spread("@/services/issues.js")),
-    "package-for-path": mock("@paperclipai/db", spread("../../../packages/database/src/index.js")),
-    "package-built": mock("@paperclipai/db", spread("../../../packages/database/dist/index.js")),
-    "package-client-path": mock("@paperclipai/db/client", spread("../../../packages/database/src/client.js")),
-    "path-client-package": mock("../../../packages/database/src/client.js", spread("@paperclipai/db/client")),
-    "package-export-path": mock("@paperclipai/db/testing", spread("../../../packages/database/src/fixtures/start.js")),
-    "package-for-copy": mock("@paperclipai/runner", spread("../vendor/runner/index.js")),
-    "name-in-variable": mock(issues, spread(issues).replace(`"${issues}"`, "name")),
-    "original-returned": mock(issues, "return await orig();", "orig"),
-    "original-then": mock(issues, "await orig().then((m) => { kept = m; }); return kept;", "orig"),
-    "original-assigned": mock(issues, "let m; m = await orig(); return { ...m };", "orig"),
-    "original-twice": mock(issues, "await orig(); const m = await orig(); return { ...m };", "orig"),
-    "original-short": real + `vi.mock("${issues}", (orig) => orig());`,
-    "original-in-template": mock(issues, "return { text: `${await orig()}` };", "orig"),
+    "original-first": "async (importOriginal) => { const original = await importOriginal(); return { ...original, now: () => 0 }; }",
+    "original-last": "async (load) => { const real = await load(); const now = () => 0; return { now, ...real }; }",
+    "at-once": "async (importOriginal) => ({ ...(await importOriginal()), now: () => 0 })",
+    "at-once-in-a-body": "async (importOriginal) => { return { ...(await importOriginal()), now: () => 0 }; }",
+    "with-a-type": 'async (load: any) => { const real = await load<typeof import("./store.js")>(); return { ...(real as any) } as any; }',
+    "as-a-function": "async function (load) { const real = await load(); return { ...real }; }",
+    "by-its-name": 'async () => ({ ...(await vi.importActual("./store.js")), now: () => 0 })',
+    "by-its-name-with-a-type": 'async () => { const real = await vi.importActual<typeof import("./store.js")>("./store.js"); return { ...real }; }',
+    "a-return-inside": "async (load) => { const real = await load(); return { ...real, now() { return 0; } }; }",
+    "two-originals": 'async (load) => { const real = await load(); const other = await vi.importActual("./other.js"); return { ...real, ...other }; }',
+    spy: "{ spy: true }",
+    "spy-quoted": '{ "spy": true as const }',
   };
-  const files = Object.entries({ ...refused, ...named }).map(([name, source]) => [file(name), source]);
-  const head = commit("mocks", {
-    "package.json": '{ "name": "root" }',
-    "server/package.json": '{ "name": "@paperclipai/server" }',
-    "packages/database/package.json": JSON.stringify({
-      name: "@paperclipai/db",
-      exports: { ".": "./src/index.ts", "./testing": { import: "./src/fixtures/start.ts" }, "./*": "./src/*.ts" },
-    }),
-    ...Object.fromEntries(files),
-  });
-  const expected = {};
-  for (const name of Object.keys(refused)) expected[file(name)] = "REFUSED replaces-own-module";
+  const refused = {
+    nothing: "undefined",
+    "no-spy": "{ spy: false }",
+    "spy-and-more": "{ spy: true, now: 0 }",
+    object: "{ now: () => 0 }",
+    fake: "() => ({ now: () => 0 })",
+    // It loads another module. Under another name it may be the same one, but this form has no need of that.
+    "other-module": 'async () => ({ ...(await vi.importActual("./other.js")) })',
+    "outside-module": 'async () => ({ ...(await vi.importActual("node:path")) })',
+    "other-name": 'async () => ({ ...(await vi.importActual("./store")) })',
+    "computed-name": "async () => ({ ...(await vi.importActual(name)) })",
+    // It loads the original and keeps nothing of it, or only looks as if.
+    thrown: "async (load) => { await load(); return { now: () => 0 }; }",
+    unread: "async (load) => { const real = await load(); return { now: () => 0 }; }",
+    logged: "async (load) => { const real = await load(); console.log({ ...real }); return { now: () => 0 }; }",
+    "one-name": "async (load) => { const real = await load(); return { now: real.now }; }",
+    promise: "(load) => ({ ...load(), now: () => 0 })",
+    "sometimes": "async (load) => { const real = await load(); if (fake) return {}; return { ...real }; }",
+    "another-of-that-name": "async (load) => { const real = await load(); return (() => { const real = {}; return { ...real }; })(); }",
+    "name-taken-over": "async (load) => { load = () => ({}); return { ...(await load()) }; }",
+    "variable": "async (load) => { let real = await load(); real = {}; return { ...real }; }",
+    // Good or bad, it isn't the written form.
+    renamed: 'async () => { const { importActual: load } = vi; return { ...(await load("./store.js")) }; }',
+    assigned: "async (load) => Object.assign({}, await load(), { now: () => 0 })",
+    whole: "(load) => load()",
+    "from-elsewhere": "keepTheOriginal",
+    made: "makeMock()",
+  };
+  const file = (name) => `src/${name}.integration.test.ts`;
+  const files = Object.entries({ ...named, ...refused }).map(([name, factory]) => [file(name), mock(factory) + "\n" + real]);
+  // What another test does with a name changes nothing here.
+  files.push([
+    file("same-name-elsewhere"),
+    `${real}it("a", async () => { const { importActual: load } = vi; await load("./store.js"); });
+it("b", () => { const load = () => JSON.parse("{}"); vi.doMock("./store.js", () => ({ save: () => load().result })); });`,
+  ]);
+  const result = check(commit("mocks", Object.fromEntries(files)));
+  const expected = { [file("same-name-elsewhere")]: "REFUSED replaces-own-module,unread-mock" };
   for (const name of Object.keys(named)) expected[file(name)] = "NAMED partial";
-  assert.deepEqual(check(head).files, expected);
+  for (const name of Object.keys(refused)) expected[file(name)] = "REFUSED replaces-own-module";
+  expected[file("renamed")] += ",unread-mock";
+  assert.deepEqual(result.files, expected);
+  // The form that the message shows is one that passes.
+  const shown = /in this form: (.+)$/m.exec(result.output)[1];
+  assert.deepEqual(check(commit("as shown", { [file("shown")]: shown + "\n" + real })).files[file("shown")], "NAMED partial");
 });
 
 test("text on a page is no code: brackets, quotes and tags in it change no verdict", () => {
@@ -203,7 +202,7 @@ vi.mock("@/lib/router", async (importOriginal) => {
   };
   const files = {
     "example.integration.test.tsx": real + 'const example = <code>vi.mock("./store")</code>;',
-    "real-part.integration.test.tsx": real + 'vi.mock("./x", async (load) => { const Real = await load(); return { Page: () => <Real.Page /> }; });',
+    "real-part.integration.test.tsx": real + 'vi.mock("./x", async (load) => { const Real = await load(); return { ...Real, Page: () => <Real.Page /> }; });',
   };
   const expected = { "example.integration.test.tsx": "PASS ok", "real-part.integration.test.tsx": "NAMED partial" };
   for (const [name, child] of Object.entries(children)) {
@@ -215,38 +214,34 @@ vi.mock("@/lib/router", async (importOriginal) => {
   assert.deepEqual(check(commit("pages", files)).files, expected);
 });
 
-test("a mock is read however it is written, and named when it can't be read", () => {
+test("a mock is seen however it is called, and named when only a run would tell", () => {
   const { commit, check } = repository();
   const cases = {
-    // The whole module goes.
     automock: ["REFUSED replaces-own-module", 'vi.mock("./store");'],
-    "no-spy": ["REFUSED replaces-own-module", 'vi.mock("./store", { spy: false });'],
     "own-folder": ["REFUSED replaces-own-module", 'vi.mock(".", () => ({}));'],
+    "own-package": ["REFUSED replaces-own-module", 'vi.mock("@paperclipai/db", () => ({}));'],
     renamed: ["REFUSED replaces-own-module", 'import { vi as v } from "vitest";\nv.mock("./store", () => ({}));'],
+    "whole-vitest": ["REFUSED replaces-own-module,unread-mock", 'import * as v from "vitest";\nv.vi.mock("./store", () => ({}));'],
     brackets: ["REFUSED replaces-own-module", 'vi["mock"]("./store", () => ({}));'],
-    chained: ["REFUSED replaces-own-module", 'vi.mock("node:os").mock("./store", () => ({}));'],
-    "typed-name": ["REFUSED replaces-own-module", 'vi.mock("./store" as const, async () => ({ ...(await vi.importActual("node:path" as const)) }));'],
-    "typed-and-unread": ["REFUSED replaces-own-module", 'vi.mock("./store", async (load) => { const actual: typeof import("./store") = await load(); return {}; });'],
-    "named-factory": ["REFUSED replaces-own-module", 'function fake() { return {}; }\nvi.mock("./store", fake);'],
-    // The real module stays.
-    spy: ["NAMED partial", 'vi.mock("./store", { spy: true });'],
-    "spy-quoted": ["NAMED partial", 'vi.mock("./store", { "spy": true });'],
-    "spy-typed": ["NAMED partial", 'vi.mock("./store", { spy: true as const });'],
-    "named-partial": ["NAMED partial", 'const keep = async (load) => ({ ...(await load()), a: 1 });\nvi.mock("./store", keep);'],
-    renamed_actual: ["NAMED partial", 'vi.doMock("./store", async () => { const { importActual: real } = vi; return { ...(await real<typeof import("./store")>("./store")), now: () => 0 }; });'],
-    renamed_actual_other: ["REFUSED replaces-own-module", 'vi.doMock("./store", async () => { const { importActual: real } = vi; return { ...(await real("./other")), now: () => 0 }; });'],
-    taken_actual: ["NAMED partial", 'const real = vi.importActual.bind(vi);\nvi.mock("./store", async () => ({ ...(await real("./store")), now: () => 0 }));'],
-    taken_mock: ["REFUSED replaces-own-module", 'const { doMock: swap } = vi;\nswap("./store", () => ({}));'],
-    destructured: ["NAMED partial", 'const { importActual } = vi;\nvi.mock("./store", async () => ({ ...(await importActual("./store")), a: 1 }));'],
-    bracketed: ["NAMED partial", 'vi.mock("./store", (async (load) => ({ ...(await load()), a: 1 })) as any);'],
-    "passed-on": ["NAMED partial", 'vi.mock("./store", (load) => withClock(load));'],
+    optional: ["REFUSED replaces-own-module", 'vi?.mock?.("./store", () => ({}));'],
+    chained: ["REFUSED replaces-own-module,unread-mock", 'vi.mock("node:os").mock("./store", () => ({}));'],
+    typed: ["REFUSED replaces-own-module", '(vi as any).mock("./store" as const, () => ({}));'],
+    assigned: ["REFUSED replaces-own-module,unread-mock", 'const other = vi;\nother.mock("./store", () => ({}));'],
     // Only a run would tell.
-    "imported-factory": ["NAMED unread-mock", 'import { fake } from "./fakes";\nvi.mock("./store", fake);'],
-    "made-factory": ["NAMED unread-mock", 'vi.mock("./store", makeFake());'],
     "computed-name": ["NAMED unread-mock", "vi.mock(`./${name}`, () => ({}));"],
+    "computed-method": ["NAMED unread-mock", 'vi["do" + "Mock"]("./store", () => ({}));'],
+    "taken-apart": ["NAMED unread-mock", 'const { doMock: swap } = vi;\nswap("./store", () => ({}));'],
+    "taken-out": ["NAMED unread-mock", 'const swap = vi.doMock;\nswap("./store", () => ({}));'],
+    bound: ["NAMED unread-mock", 'const swap = vi.doMock.bind(vi);\nswap("./store", () => ({}));'],
+    "handed-on": ["NAMED unread-mock", 'import { vi as v } from "vitest";\nfakeStore(v);'],
+    "handed-on-in-an-object": ["NAMED unread-mock", "fakeStore({ vi });"],
+    "chained-name": ["NAMED unread-mock", 'vi.mock("node:os").mock(name, () => ({}));'],
     broken: ["NAMED syntax-error", 'vi.mock("./store", () => ({);'],
-    // Another API with the same word.
-    other: ["PASS ok", 'server.mock("./store", () => ({}));'],
+    // No mock of a module of ours.
+    outside: ["PASS ok", 'vi.mock("node:http", () => ({}));\nvi.useFakeTimers();\nconst f = vi.fn();\nf.mock.calls.at(0);'],
+    "another-api": ["PASS ok", "server.mock(route, () => ({}));"],
+    "another-vitest": ["PASS ok", 'const vitest = "node_modules/vitest/vitest.mjs";\nrun(vitest);'],
+    "a-type": ["PASS ok", 'let kept: typeof vi;\nimport type { vi as V } from "vitest";'],
   };
   const file = (name) => `src/${name}.integration.test.ts`;
   const head = commit("spellings", Object.fromEntries(Object.entries(cases).map(([name, [, source]]) => [file(name), source + "\n" + real])));
@@ -314,11 +309,8 @@ test("a git that fails after it has printed stops the check, whatever it was ask
   git("branch", "upstream");
   const path = "src/needs.integration.test.ts";
   const head = commit("change", {
-    "package.json": '{ "name": "root" }',
-    // Reads a package's name and both Runner lists.
-    [path]:
-      `if (boxSupported) spawn("${marked}");\n` +
-      'vi.mock("@paperclipai/db", async () => ({ ...await vi.importActual("./store.js") }));',
+    // Reads both Runner lists.
+    [path]: `if (boxSupported) spawn("${marked}");\n`,
   });
   // The real git answers first. Then the stand-in adds a marked line on both outputs and fails.
   const bin = mkdtempSync(join(tmpdir(), "fork-integration-tests-git-"));
@@ -344,8 +336,8 @@ exec git "$@"
     log: ["log --diff-filter=A", "log -1"],
     "merge-base": ["merge-base --is-ancestor"],
     "rev-parse": ["rev-parse " + head],
-    "ls-tree": [path, nativeList, stableList, "package.json"].map((file) => `ls-tree ${head} -- ${file}`),
-    show: [path, nativeList, stableList, "package.json"].map((file) => `show ${head}:${file}`),
+    "ls-tree": [path, nativeList, stableList].map((file) => `ls-tree ${head} -- ${file}`),
+    show: [path, nativeList, stableList].map((file) => `show ${head}:${file}`),
   };
   for (const [command, places] of Object.entries(questions))
     for (const FAIL_AT of places)
@@ -356,13 +348,6 @@ exec git "$@"
           FAIL_AT,
           FAIL_WITH,
         });
-});
-
-test("an error that quotes the test is not shown either", () => {
-  const { commit, stops } = repository();
-  // Node quotes an argument with a null byte.
-  const nul = `vi.mock("@paperclipai/db", async () => ({ ...await vi.importActual("./${marked}\\0") }));`;
-  stops(commit("null byte", { "a.integration.test.ts": nul }), "the check failed (ERR_INVALID_ARG_VALUE)");
 });
 
 test("upstream additions and exact copies at the same path pass, including historical versions", () => {

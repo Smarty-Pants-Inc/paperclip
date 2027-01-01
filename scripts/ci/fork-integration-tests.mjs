@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 // A new integration test runs the fork's real parts. This check reads only the JS/TS integration tests that a pull
-// request adds, and refuses two kinds: one that puts a stand-in in place of a module of ours, and one that needs the
-// native Runner but is on neither list that gives it one, because it would be skipped without a word.
+// request adds, and refuses two kinds: one that mocks a module of ours without keeping the original, and one that needs
+// the native Runner but is on neither list that gives it one, because it would be skipped without a word.
 //
 // node scripts/ci/fork-integration-tests.mjs --base <merge base> --head <sha> [--upstream-ref <ref>]
 // Needs a checkout with full history and the package oxc-parser. Prints one line for each added test, and exits
 // with 1 when one is refused. The workflow runs the copy on the base's tip.
 import { spawnSync } from "node:child_process";
-import { posix } from "node:path";
 import { parseArgs } from "node:util";
 import { parseSync } from "oxc-parser";
 
@@ -58,6 +57,11 @@ const bare = (node) => {
   while (TYPE_ONLY.has(node?.type)) node = node.expression;
   return node;
 };
+// What holds the node, past the same things.
+function holder(file, node) {
+  node = file.parents.get(node);
+  return TYPE_ONLY.has(node.type) ? holder(file, node) : node;
+}
 // What a plain string says. Undefined for anything that is only known when the test runs.
 function string(node) {
   node = bare(node);
@@ -67,12 +71,6 @@ function string(node) {
 }
 const property = (node) =>
   node?.type === "MemberExpression" && (node.computed ? string(node.property) : node.property.name);
-// The name a call hangs on: vi in vi.mock(...), and in vi.mock(...).mock(...).
-function calledOn(node) {
-  node = bare(node.object);
-  while (node?.type === "CallExpression") node = bare(bare(node.callee).object);
-  return node?.name;
-}
 const isFunction = (node) => node?.type === "ArrowFunctionExpression" || /^Function/.test(node?.type);
 
 // The places that read the name, not those where it only labels a property or a type.
@@ -87,161 +85,76 @@ function readers({ nodes, parents }, name, inside) {
   });
 }
 
-// ---- Stand-ins for our own modules ----
+// ---- Mocks of our own modules ----
 
-const stem = (path) =>
-  path
-    .replace(/\/+$/, "")
-    .replace(/\.[cm]?[jt]sx?$/, "")
-    .replace(/(?:^|\/)index$/, "");
-// The nearest package around a place: its name, its folder and what it exports.
-const packages = new Map();
-function packageOf(dir) {
-  if (!packages.has(dir)) {
-    const file = posix.join(dir, "package.json");
-    // A path can lead out of the repository. Git has no answer there, only an error.
-    const source = file.startsWith("../") ? "" : show(file);
-    let found;
-    try {
-      const { name, exports } = JSON.parse(source || "{}");
-      if (name) found = { name, dir, exports };
-    } catch {
-      // A broken package.json names no package.
-    }
-    const up = posix.dirname(dir);
-    packages.set(dir, found ?? (up === dir ? undefined : packageOf(up)));
-  }
-  return packages.get(dir);
-}
-// The files that a package gives out under "@scope/name/<subpath>", under any condition.
-function exported(exports, subpath) {
-  const files = (value) => (typeof value === "string" ? [value] : value ? Object.values(value).flatMap(files) : []);
-  const key = subpath ? "./" + subpath : ".";
-  const map = exports && Object.keys(exports).some((name) => name.startsWith(".")) && typeof exports === "object" ? exports : { ".": exports };
-  if (key in map) return files(map[key]);
-  for (const pattern of Object.keys(map)) {
-    const [start, end] = pattern.split("*");
-    if (end === undefined || !key.startsWith(start) || !key.endsWith(end)) continue;
-    const star = key.slice(start.length, key.length - end.length);
-    return files(map[pattern]).map((file) => file.replaceAll("*", star));
-  }
-  return [];
-}
+// The one way to change a part of a module of ours and keep the rest, as in Vitest's documentation. Code can say it in
+// endless other ways, and some only look like it. So the check knows this one, and refuses the others with this example.
+const KEEP_THE_ORIGINAL =
+  "vi.mock(\"./x\", async (importOriginal) => { const original = await importOriginal(); return { ...original, now: () => 0 }; })";
 
-// Can two names in this test stand for one module? In doubt yes: the review then looks at a named file,
-// but a good test is never refused for its spelling.
-function maybeSame(test, one, other) {
-  const place = (name) => {
-    const plain = name.replace(/\?.*$/, "");
-    if (/^\.{1,2}(?:\/|$)/.test(plain)) return { kind: "path", at: stem(posix.join(posix.dirname(test), plain)) };
-    if (/^(?:@|file:\/)?\//.test(plain)) return { kind: "alias", at: stem(plain.replace(/^[^/]*\/+/, "")) };
-    return { kind: "package", at: stem(plain) };
-  };
-  const [a, b] = [place(one), place(other)].sort((x, y) => x.kind.localeCompare(y.kind)); // alias, package, path
-  if (a.at === b.at) return true;
-  // What "@/" stands for is configured elsewhere, so compare the part after it.
-  if (a.kind === "alias") return !a.at || ("/" + b.at).endsWith("/" + a.at) || ("/" + a.at).endsWith("/" + b.at);
-  if (a.kind === b.kind) return false;
-  // A package against a path: the same only if the path leads to what the package gives out under that very name,
-  // in the package itself or in a copy of it. Another file of the package is another module.
-  const name = /^(?:@[^/]+\/)?[^/]+/.exec(a.at)?.[0] ?? "";
-  const subpath = a.at.slice(name.length + 1);
-  const around = packageOf(b.at);
-  const folders = b.at.split("/");
-  const copy = name.startsWith("@paperclipai/") ? folders.lastIndexOf(name.slice("@paperclipai/".length)) : -1;
-  if (around?.name !== name && copy < 0) return false;
-  const inside = around?.name === name ? posix.relative(around.dir, b.at) : folders.slice(copy + 1).join("/");
-  // Source and build hold the same module.
-  const module = (file) => stem(posix.normalize(file)).replace(/^(?:src|dist)(?:\/|$)/, "");
-  const given = around?.name === name ? exported(around.exports, subpath) : [];
-  return [subpath, ...given.map(module)].includes(module(inside).replace(/^\.$/, ""));
-}
-
-// Is the value thrown away? Only two plain forms count, the bare statement and a constant that nothing reads.
-function thrownAway(file, node, factory) {
-  let parent = file.parents.get(node);
-  while (TYPE_ONLY.has(parent.type) || parent.type === "AwaitExpression" || parent.operator === "void") {
-    node = parent;
-    parent = file.parents.get(node);
-  }
-  if (parent.type === "ExpressionStatement") return true;
-  return parent.type === "VariableDeclarator" && parent.id.type === "Identifier" &&
-    readers(file, parent.id.name, factory).length === 1;
-}
-
-// What a mock puts in the module's place: "whole" when nothing of the real one is left, "partial" when the factory
-// loads the module it replaces and does something with it, "unread" when that can't be told from this file.
-function standIn(file, test, called, name, factory) {
-  factory = bare(factory);
-  if (factory?.type === "Identifier") {
-    const made = file.nodes.find((node) => node.id?.name === factory.name && (isFunction(node) || node.type === "VariableDeclarator"));
-    factory = made?.type === "VariableDeclarator" ? bare(made.init) : made;
-    if (!factory) return "unread";
-  }
-  if (!factory) return "whole";
-  if (factory.type === "ObjectExpression")
-    // With { spy: true } Vitest keeps the real module and only records its calls.
-    return factory.properties.some((p) => (p.key?.name ?? string(p.key)) === "spy" && bare(p.value)?.value === true) ? "partial" : "whole";
-  if (!isFunction(factory)) return "unread";
-
-  const loads = file.nodes.filter((node) => {
-    if (node.type !== "CallExpression" || node.start < factory.start || node.end > factory.end) return false;
-    if (called(node.callee) !== "importActual") return false;
-    const actual = string(node.arguments[0]);
-    return actual === undefined || maybeSame(test, name, actual);
-  });
+// Does the factory, written in the call itself, spread the original module into the one object that it returns?
+function keepsOriginal(file, name, factory) {
+  if (!isFunction(factory)) return false;
   const [parameter] = factory.params;
-  if (parameter?.type === "Identifier")
-    for (const node of readers(file, parameter.name, factory)) {
-      if (node === parameter) continue;
-      let used = node;
-      while (TYPE_ONLY.has(file.parents.get(used).type)) used = file.parents.get(used);
-      const parent = file.parents.get(used);
-      loads.push(parent.type === "CallExpression" && parent.callee === used ? parent : used);
-    }
-  return loads.some((load) => !thrownAway(file, load, factory)) ? "partial" : "whole";
+  // await importOriginal(), where nothing else in the factory has or reads that name,
+  // or await vi.importActual("./x") with the very name that is mocked.
+  const isOriginal = (node) => {
+    node = bare(node);
+    const call = node?.type === "AwaitExpression" ? bare(node.argument) : undefined;
+    if (call?.type !== "CallExpression") return false;
+    const callee = bare(call.callee);
+    if (callee.type === "Identifier")
+      return parameter?.type === "Identifier" && callee.name === parameter.name && readers(file, callee.name, factory).length === 2;
+    return property(callee) === "importActual" && bare(callee.object).name === "vi" && string(call.arguments[0]) === name;
+  };
+  let result = bare(factory.body);
+  const kept = new Set();
+  if (result.type === "BlockStatement") {
+    for (const statement of result.body)
+      if (statement.kind === "const")
+        for (const { id, init } of statement.declarations) if (id.type === "Identifier" && isOriginal(init)) kept.add(id.name);
+    // A constant of the factory and a return at its end, on the same level, mean the same thing by that name.
+    const within = (node) => node !== undefined && (node === factory || (!isFunction(node) && within(file.parents.get(node))));
+    const returns = file.nodes.filter((node) => node.type === "ReturnStatement" && within(node));
+    if (returns.length !== 1 || returns[0] !== result.body.at(-1)) return false;
+    result = bare(returns[0].argument);
+  }
+  return result?.type === "ObjectExpression" && result.properties.some(
+    ({ type, argument }) => type === "SpreadElement" && (isOriginal(argument) || kept.has(bare(argument).name)),
+  );
 }
 
-// Tells which of Vitest's functions a call means: vi.mock, v.mock after import { vi as v }, and load after
-// const { importActual: load } = vi or const load = vi.importActual.
-function vitestCalls(file) {
-  const vi = new Set(["vi", "vitest"]);
-  const taken = new Map();
-  const called = (node) => {
-    node = bare(node);
-    if (node?.type === "Identifier") return taken.get(node.name);
-    if (node?.type === "CallExpression") return property(bare(node.callee)) === "bind" ? called(bare(node.callee).object) : undefined;
-    return node?.type === "MemberExpression" && vi.has(calledOn(node)) ? property(node) : undefined;
-  };
-  for (const node of file.nodes)
-    if (node.type === "ImportSpecifier" && vi.has(node.imported.name) && file.parents.get(node).source.value === "vitest") vi.add(node.local.name);
-  const made = file.nodes.filter((node) => node.type === "VariableDeclarator" && node.init);
-  // One name can come from another, in any order, so go on until nothing is new.
-  for (let known; known !== vi.size + taken.size; ) {
-    known = vi.size + taken.size;
-    for (const { id, init } of made) {
-      const all = vi.has(bare(init).name);
-      if (id.type === "Identifier") {
-        if (all) vi.add(id.name);
-        else if (called(init)) taken.set(id.name, called(init));
-      } else if (all && id.type === "ObjectPattern")
-        for (const { type, key, computed, value } of id.properties) {
-          const local = value?.type === "AssignmentPattern" ? value.left : value;
-          if (type === "Property" && local.type === "Identifier") taken.set(local.name, computed ? string(key) : (key.name ?? string(key)));
-        }
+// With { spy: true } Vitest keeps the real module and only records its calls.
+const spies = (options) => options?.type === "ObjectExpression" && options.properties.length === 1 &&
+  (options.properties[0].key?.name ?? string(options.properties[0].key)) === "spy" && bare(options.properties[0].value)?.value === true;
+
+// "whole" when a mock of ours doesn't keep the original, "partial" when it does, "unread" when only a run would tell.
+function mocks(file) {
+  const found = new Set();
+  const isMock = (name) => name === "mock" || name === "doMock";
+  for (const node of file.nodes) {
+    const callee = node.type === "CallExpression" && bare(node.callee);
+    // Whatever it's called on: vi, another name for it, or what vi.mock(...) gave back.
+    const name = callee && isMock(property(callee)) ? string(node.arguments[0]) : undefined;
+    if (name !== undefined && OUR_MODULE.test(name)) {
+      const second = bare(node.arguments[1]);
+      found.add(spies(second) || keepsOriginal(file, name, second) ? "partial" : "whole");
     }
   }
-  return called;
-}
-
-function standIns(file, test) {
-  const called = vitestCalls(file);
-  const found = new Set();
-  for (const node of file.nodes) {
-    if (node.type !== "CallExpression" || !["mock", "doMock"].includes(called(node.callee))) continue;
-    const name = string(node.arguments[0]);
-    if (name === undefined) found.add("unread");
-    else if (OUR_MODULE.test(name)) found.add(standIn(file, test, called, name, node.arguments[1]));
+  // Every other use of vi has to be a plain vi.something. Handed on, taken apart or asked for a computed name, it can mock unseen.
+  const vi = new Set(["vi"]);
+  for (const node of file.nodes)
+    if (node.type === "ImportDeclaration" && node.source.value === "vitest")
+      for (const { type, imported, local } of node.specifiers)
+        if (type !== "ImportSpecifier" || ["vi", "vitest"].includes(imported.name ?? imported.value)) vi.add(local.name);
+  for (const node of readers(file, vi)) {
+    const member = holder(file, node);
+    const name = bare(member.object) === node ? property(member) : undefined;
+    if (!name || name === "vi" || name === "vitest") found.add("unread"); // also the vi of import * as vitest
+    if (!isMock(name)) continue;
+    const call = holder(file, member);
+    const plain = bare(call.callee) === member && holder(file, call).type === "ExpressionStatement";
+    if (!plain || string(call.arguments[0]) === undefined) found.add("unread");
   }
   return found;
 }
@@ -309,12 +222,13 @@ function runnerList(path) {
 // ---- The verdicts ----
 
 const REFUSED = {
-  "replaces-own-module": "Run the real module. A stand-in is for an outside service or the clock.",
+  "replaces-own-module":
+    "Run the real module. If only the way to an outside service or the clock changes, keep the rest, in this form: " + KEEP_THE_ORIGINAL,
   "needs-runner-but-unlisted": "Without the Runner this test is skipped. Add it to " + FORK_LIST + ".",
 };
 const NAMED = {
   partial: "This test changes part of a module of ours. The reviewer decides: only the way to an outside service or the clock may change.",
-  "unread-mock": "The check can't tell what this mock replaces. Look at it.",
+  "unread-mock": "The check can't tell what this test mocks: a computed name, or vi handed on or taken apart. Look at it.",
   "runner-list-unread": () =>
     "Could not read a Runner list in full: " +
     [FORK_LIST, STABLE_LIST.name + " in " + STABLE_LIST.file].filter((_, i) => !lists[i].whole).join(", ") +
@@ -331,13 +245,13 @@ function reasonsFor(path) {
   if (git("ls-tree", head, "--", path).startsWith("120000 ")) return ["link"];
   const file = read(path, git("show", head + ":" + path));
   if (file.broken) return ["syntax-error"];
-  const mocks = standIns(file, path);
+  const mocked = mocks(file);
   const list = readers(file, SKIPS_WITHOUT_RUNNER).length ? runnerList(path) : "not needed";
   const reasons = [
-    mocks.has("whole") && "replaces-own-module",
+    mocked.has("whole") && "replaces-own-module",
     list === "unlisted" && "needs-runner-but-unlisted",
-    mocks.has("partial") && "partial",
-    mocks.has("unread") && "unread-mock",
+    mocked.has("partial") && "partial",
+    mocked.has("unread") && "unread-mock",
     list === "unread" && "runner-list-unread",
     !SHOWS_SOMETHING_REAL.test(file.withoutComments) && "nothing-real",
   ].filter(Boolean);
