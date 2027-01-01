@@ -149,9 +149,11 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   const missing = verdict.unread.length + verdict.notRun.length;
   const fresh = verdict.own.length;
   const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
-  const description = restoreFailures.size ? 'Native runtime changed. Review the failed session restores by hand in the job summary.'
-    : state === 'success' ? 'No new failures. All required results are present.'
-    : `${fresh} new or changed failures, ${missing} missing or unverified results. Read the job summary.`;
+  // Older readers do not report open failures. Never infer zero or copy titles into a status.
+  const counts = `${fresh} OWN` + (Array.isArray(verdict.open) ? `, ${verdict.open.length} open on the line` : '');
+  const description = restoreFailures.size ? `${counts}. Native runtime changed. Review failed session restores by hand.`
+    : state === 'success' ? `${counts}. All required results are present.`
+    : `${counts}, ${missing} missing or unverified results. Read the job summary.`;
   return { state, description, verdict, report: [counter.report(verdict, description), ...notes].join('\n') };
 }
 
