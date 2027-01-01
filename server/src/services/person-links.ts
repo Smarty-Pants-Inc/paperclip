@@ -276,12 +276,10 @@ export async function confirm(db: Db, person: Person, cookie: string, id: string
 }
 
 // Ended steps are cleared after a day. If the answer to an Unlink was lost before that, the other server asks again, for
-// good if it only gets refusals. So it is told "ended", in the same words whether the step has ended, was never there or
-// belongs to another server. Only an open link with this ID for the asking server gets no such answer.
+// good if it only gets refusals. So it is told "ended", in the same words whether the step has ended, was never there,
+// belongs to another server, or the ID is of something else. `receive` calls this only if the asking server has no step
+// with this ID here.
 async function nothingToEnd(tx: Db, peer: string, id: string) {
-  const [half] = await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
-    .where(and(eq(primaryAgentLinks.id, id), eq(primaryAgentLinks.peerServer, peer), isNull(primaryAgentLinks.endedReason))).limit(1);
-  if (half) return null;
   const theirs = () => tx.select({ step: links.step }).from(links).where(eq(links.id, id));
   if ((await theirs()).length) {
     // One entry for each asking server and link, however often it asks. It names no person: with the owner's ID, "ended"

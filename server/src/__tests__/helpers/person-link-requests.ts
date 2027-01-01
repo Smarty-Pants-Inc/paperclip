@@ -17,13 +17,15 @@ export async function makeRequest(from: Site, to: Site, request: Record<string, 
     at:Date.now(), kid:key.kid, key, request,
   }));
   const signature = sign("sha256",bytes,{ key:signingKey, dsaEncoding:"ieee-p1363" });
-  return async (kind = String(request.kind)) => {
+  // With `whole`, the answer comes back word for word too: its status, the names of its headers and its text.
+  return async (kind = String(request.kind), whole = false) => {
     const answer = await fetch(to.origin + "/api/person-links/exchange/" + kind, {
       method:"POST", headers:{ "content-type":"application/json" },
       body:JSON.stringify({ message:bytes.toString("base64url"),signature:signature.toString("base64url") }),
     });
-    const data = await answer.json();
-    return { status:answer.status, state:data.state, fields:Object.keys(data).sort() };
+    const text = await answer.text(), data = JSON.parse(text);
+    return { status:answer.status, state:data.state, fields:Object.keys(data).sort(),
+      ...(whole && { words:[answer.status,[...answer.headers.keys()].join(),text].join(" ") }) };
   };
 }
 

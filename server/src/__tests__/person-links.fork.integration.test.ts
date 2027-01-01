@@ -11,7 +11,7 @@ import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { callersFor } from "./helpers/person-link-callers.js";
 import { agentLinksOf, loseAnswers, makeRequest, offline } from "./helpers/person-link-requests.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { agentApiKeys, agentWakeupRequests, agents, authSessions, authUsers, boardApiKeys, heartbeatRuns, companyWorkloadIdentityKeys, issueComments, issues, primaryAgentLinkAuditEvents, primaryAgentLinkMessages, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles, personLinkAudit, personLinks, personLinkPins, personLinkSigningKeys, primaryAgentAccountLinks, primaryAgentLinks, primaryAgentLinkSigningKeys, startEmbeddedPostgresTestDatabase, userCompanyPreferences } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { buildWorkspaceHandoffExchangeUrl, issueWorkspaceHandoffTicket } from "../auth/workspace-login-handoff.js";
@@ -644,7 +644,7 @@ async function sender(person: Browser) {
       body:JSON.stringify({ body, idempotencyKey:body.replaceAll(" ","-") }),
     });
     const answer = await result.json();
-    return { status:result.status, state:answer.state, code:answer.code, reason:answer.reason, messageId:answer.messageId };
+    return { status:result.status, state:answer.state, code:answer.code, reason:answer.reason, messageId:answer.messageId, replayed:answer.replayed };
   };
   return Object.assign(send, { list });
 }
@@ -2414,7 +2414,7 @@ it("P47: an Unlink whose answer was lost is settled, and gives its place back, a
 it("P47: a link that can't be ended now is never called ended, and the Unlink stays open until it is", async () => {
   const {a,b,id} = await linkedAccounts();
   const mine = async () => [(await linksOf(b)).map(link => [link.id,link.state]),(await halves(b)).map(h => h.endedReason)];
-  const before = await mine(), [half] = await halves(b);
+  const before = await mine();
   expect(before).toEqual([[[id,"linked"]],[null]]);
   // The other server's database refuses to end this one, as it would in any failure there.
   await second.db.execute(sql`create function keep_open() returns trigger language plpgsql as $$ begin raise exception 'kept open'; end $$`);
@@ -2422,8 +2422,6 @@ it("P47: a link that can't be ended now is never called ended, and the Unlink st
   try {
     await a.call("person-links/unlink",{ id });
     expect(await (await makeRequest(first,second,{ kind:"unlink",id }))()).toEqual({ status:403,state:undefined,fields:["error"] });
-    // The ID of an open company link isn't answered with "ended" either.
-    expect((await (await makeRequest(first,second,{ kind:"unlink",id:half!.id }))()).status).toBe(403);
     expect([await mine(),(await stored(first,id)).pending]).toEqual([before,"unlink"]);
   } finally {
     await second.db.execute(sql`drop trigger keep_open on person_links`);
@@ -2482,6 +2480,40 @@ it("P47: a listed server gets the same words for a link that ended, was never th
   }
 },120_000);
 
+it("P47: an Unlink with the ID of an open company link gets the words for an ID that was never there; the link stays open and works", async () => {
+  const {a,b,left,right} = await linkedAccounts();
+  // What the two persons see of it: the page, its notice, and the company's own list.
+  const seen = async () => Promise.all(([[a,left],[b,right]] as const).map(async ([who,companyId]) => ({
+    accounts:(await who.call("person-links")).links, notice:(await who.call("person-links/notices")).notice,
+    companies:(await who.call("companies/" + companyId + "/primary-agent-links/me")).links, rows:await halves(who) })));
+  const before = await seen();
+  expect(before.map(({ accounts,notice,companies,rows }) => [accounts.map((link:{ state:string; companies:{ linked:boolean }[] }) => [link.state,link.companies.map(one => one.linked)]),
+    notice.state,companies.length,companies[0].stoppedBy,rows.map(half => half.endedReason)])).toEqual(Array(2).fill([[["linked",[true]]],"linked",1,null,[null]]));
+  for (const [asking,asked] of [[a,b],[b,a]] as const) {
+    const { site } = asked, [half] = await halves(asked), gone = randomUUID();
+    expect(half!.peerServer).toBe(asking.site.origin);
+    const entries = () => site.db.select().from(personLinkAudit).where(or(inArray(personLinkAudit.id,[half!.id,gone]),
+      inArray(personLinkAudit.userId,[a.user.id,b.user.id]))).orderBy(personLinkAudit.event);
+    const noted = await entries();
+    const ask = async (id: string) => {
+      const call = await makeRequest(asking.site,site,{ kind:"unlink",id }), from = site.log.length;
+      const { words } = await call("unlink",true);
+      // One line in the request log for the call, and nothing there names the ID.
+      const lines = () => site.log.slice(from);
+      await expect.poll(() => lines().map(line => JSON.parse(line)).map(({ req,res }) => [req.method,req.url,res.statusCode])).toEqual([["POST","/api/person-links",200]]);
+      expect(lines().filter(line => line.includes(id))).toEqual([]);
+      return words!.replaceAll(id,"ID");
+    };
+    const open = await ask(half!.id), never = await ask(gone);
+    expect(open).toBe(never);
+    expect(open).toBe("200 " + open.split(" ")[1] + ' {"id":"ID","state":"ended"}');
+    expect(await entries()).toEqual(noted);
+  }
+  expect(await seen()).toEqual(before);
+  expect([(await (await sender(a))("Still open")).state,(await (await sender(b))("Here too")).state]).toEqual(["delivered","delivered"]);
+  expect([await thread(b,"Still open"),await thread(a,"Here too")]).toEqual([1,1]);
+},60_000);
+
 it("delivers a message once when the answer that made its link was lost after the hello, and the agent sends it again", async () => {
   const a = await login(first), b = await login(second);
   const left = (await company(a)).companyId, right = (await company(b)).companyId;
@@ -2506,7 +2538,7 @@ it("delivers a message once when the answer that made its link was lost after th
   }
   // The same run says it again, as an agent does that got no answer.
   const again = await send(words);
-  expect([again.status,again.state,again.messageId]).toEqual([200,"delivered",sent!.messageId]);
+  expect([again.status,again.state,again.messageId,again.replayed]).toEqual([200,"delivered",sent!.messageId,true]);
   expect(await thread(b,words)).toBe(1);
   const [there] = await halves(b);
   expect((await second.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId,there!.primaryAgentId!),
