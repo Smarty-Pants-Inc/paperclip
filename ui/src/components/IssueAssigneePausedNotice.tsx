@@ -23,6 +23,13 @@ export function IssueAssigneePausedNotice({
 }) {
   if (!agent || agent.status !== "paused" || isTerminalIssueDisposition(issueStatus)) return null;
 
+  if (agent.setupNotice?.state === "stopped") {
+    return <div data-testid="issue-assignee-setup-stopped" className="mb-3"><InlineBanner tone="warning" compact title={<><span className="font-medium">{agent.name}</span>’s setup check has stopped.</>}
+      actions={<Button size="sm" variant="outline" asChild><Link to={agentUrl(agent)}>Open agent</Link></Button>}>
+      Work stays queued. The agent’s page says why, and has Retry now.
+    </InlineBanner></div>;
+  }
+
   if (agentDisplayStatus(agent) === "verifying") {
     return <InlineBanner tone="info" compact title={<><Link className="underline" to={agentUrl(agent)}>{agent.name}</Link> is verifying.</>}>
       Work stays queued until verification finishes.

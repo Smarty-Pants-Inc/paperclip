@@ -629,6 +629,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       <span className="min-w-0 flex-1">Waiting for the agent to finish other work. Paperclip continues this task by itself.</span>
       {canRetry && <Button variant="outline" size="sm" className="shrink-0" disabled={retryWaiting} onClick={onRetry} data-testid="task-execution-move-forward">Move it forward now</Button>}
     </div>);
+  // The queued turn and the notice about the agent say already that its setup is going on.
+  if (!optimistic && presentation?.state === "working" && presentation.retryWait?.reason === "agent_setup_pending") return null;
   // A task that has not started yet names the admission hold it waits for.
   if (!optimistic && presentation?.state === "working" && presentation.retryWait) {
     const dependencies = presentation.retryWait.reason === "dependency_blocked" ? blockers ?? [] : [];

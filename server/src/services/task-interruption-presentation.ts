@@ -1,5 +1,6 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
+import { agentSetupNotice, taskAgentSetupWait } from "../lib/agent-setup-notice.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
@@ -182,7 +183,7 @@ type ProjectionState = {
   retryWait?: ProjectionWait;
   /** The pending queued message this run was interrupted for, if any. */
   interruptWait?: ProjectionWait;
-  agent?: Pick<typeof agents.$inferSelect, "status" | "pauseReason">;
+  agent?: Pick<typeof agents.$inferSelect, "status" | "pauseReason"> & Parameters<typeof agentSetupNotice>[0];
   projectAccessAllowed?: boolean;
   projectAccessProjectId?: string | null;
   workspaceSelectionAvailable?: boolean;
@@ -371,7 +372,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
       && isAcknowledgedNativeStop({ ...input.run, companyId: issue.companyId, nativeIssueId: issue.id })));
   if (owed && !stopped && !["done", "cancelled"].includes(issue.status)
       && presentation?.responsibility !== "user" && !input.paused && !input.approval && !input.question
-      && input.agent?.status !== "paused" && !input.project?.pausedAt && input.company?.status !== "paused") {
+      && (input.agent?.status !== "paused" || agentSetupNotice(input.agent) !== null) && !input.project?.pausedAt && input.company?.status !== "paused") {
     const owner = owed.deliveryOwner || Boolean(input.run?.nativeResumeAt) || input.run?.nativeFinalizationRetryPending === true;
     if (owner) {
       // The saved input already has a delivery receipt: never invite a duplicate Retry.
@@ -422,6 +423,10 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
 function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionState, now: number): TaskInterruptionPresentation | null {
   const { run, wait, action, agent, project, company } = input;
   const retryWait = input.retryWait ?? wait;
+  // An agent still being set up has status "paused" too, but nobody has to resume it.
+  const agentSetup = agentSetupNotice(agent);
+  const agentPaused = agent?.status === "paused" && !agentSetup;
+  const setupWait = agentSetup ? taskAgentSetupWait[agentSetup.state] : null;
   if (!run) {
     const admission = input.admissionWait;
     if (!admission || admission.status !== "skipped" || !Object.hasOwn(admissionWaitMessages, admission.reason ?? "")
@@ -432,9 +437,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     // accounting hold settles by itself. Admission records all of them as budget.blocked.
     const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval ? "approval"
       : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
-        ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction };
-    return { ...waiting, retryWait: { reason: admission.reason!, message: admissionWaitMessages[admission.reason!] } };
+        ? "budget" : input.paused || project?.pausedAt || agentPaused || company?.status === "paused" ? "resume"
+        : agentSetup?.state === "stopped" ? "agent_setup" : null;
+    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction,
+      ...(userAction === "agent_setup" ? { retryWait: setupWait! } : {}) };
+    return { ...waiting, retryWait: setupWait ?? { reason: admission.reason!, message: admissionWaitMessages[admission.reason!] } };
   }
   const system = readSystemRecovery(action?.evidence);
   const base: TaskInterruptionPresentation = { intentId: wait?.id ?? null, responsibility: "system",
@@ -486,7 +493,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     : !aiAuthRepaired && isAiAuthenticationBlocked(run) ? "reconnect"
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
       : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
-        ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
+        ? "budget" : input.paused || project?.pausedAt || agentPaused || company?.status === "paused" ? "resume"
+        : agentSetup?.state === "stopped" ? "agent_setup" : null;
   if (userAction === "choose_model" && run.rejectedModel) {
     const correctable = issue.conversationAgentId === run.agentId && run.agentId === issue.assigneeAgentId &&
       run.nativeIssueId === issue.id && run.piChatModelRetrySource && isPiChatStartupModelRejection(run, "pi_rpc", run.piChatTerminalAttempt);
@@ -504,7 +512,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction, rejectedModel: run.rejectedModel,
       ...(canRetryWithModel ? { canRetryWithModel: true } : {}) };
   }
-  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction };
+  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction,
+    ...(userAction === "agent_setup" ? { retryWait: setupWait! } : {}) };
+  if (setupWait && run.status === "queued") return { ...base, state: "working", retryWait: setupWait };
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
   if (input.ownerStopRequired) return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "confirm_owner_stop" };

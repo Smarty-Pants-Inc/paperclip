@@ -1,4 +1,5 @@
 import { nativeQuestionSourceCommentId } from "./native-question-source.js";
+import { agentSetupNotice } from "../../lib/agent-setup-notice.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { PERSON_AGNOSTIC_TOOLS, recordPersonScopedRead } from "../managed-ai-session-personal-use.js";
 import { authorizationDeniedDetails } from "../authorization.js";
@@ -139,6 +140,7 @@ import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { whileRunContinues } from "./waiting-result-runs.fork.js";
 import { enqueueWake } from "./status-decision-committer.js";
 import type { Db } from "@paperclipai/db";
+import type { AgentSetupNotice } from "@paperclipai/shared";
 import {
   authUsers,
   companyMemberships,
@@ -1873,7 +1875,8 @@ export class PaperclipRunnerToolAuthority {
         const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
         const rows = await this.db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
           role: agents.role, title: agents.title, status: agents.status, reportsTo: agents.reportsTo,
-          capabilities: agents.capabilities }).from(agents)
+          capabilities: agents.capabilities, pauseReason: agents.pauseReason, lifecycleState: agents.lifecycleState,
+          lifecycleHolds: agents.lifecycleHolds, lifecycleOperation: agents.lifecycleOperation }).from(agents)
           .where(and(eq(agents.companyId, this.binding.companyId), ne(agents.status, "terminated"),
             cursor ? sql`${agents.id} > ${cursor}::uuid` : undefined,
             query ? sql`(${agents.name} ilike ${pattern} or ${agents.title} ilike ${pattern})` : undefined))
@@ -1882,7 +1885,7 @@ export class PaperclipRunnerToolAuthority {
         const actors: ReturnType<typeof redactedActor>[] = [];
         let bytes = 0;
         for (const row of rows.slice(0, limit)) {
-          const actor = redactedActor(row);
+          const actor = redactedActor({ ...row, setupNotice: agentSetupNotice(row) });
           const size = Buffer.byteLength(JSON.stringify(actor)) + 1;
           if (actors.length > 0 && bytes + size > RUNNER_TOOL_RESULT_MAX_BYTES - 1_000) break;
           actors.push(actor);
@@ -5901,6 +5904,7 @@ function redactedActor(actor: {
   status: string;
   reportsTo?: string | null;
   capabilities?: string | null;
+  setupNotice?: AgentSetupNotice | null;
 }) {
   return {
     id: actor.id,
@@ -5908,7 +5912,9 @@ function redactedActor(actor: {
     name: actor.name,
     role: actor.role,
     title: actor.title ?? null,
-    status: actor.status,
+    // A new hire is not paused while it is being checked: an agent that reads "paused" asks a person to resume it.
+    status: actor.setupNotice ? actor.setupNotice.state === "stopped" ? "setup_stopped" : "setting_up" : actor.status,
+    ...(actor.setupNotice ? { setupNotice: actor.setupNotice.message } : {}),
     reportsTo: actor.reportsTo ?? null,
     capabilities: actor.capabilities ?? null,
   };

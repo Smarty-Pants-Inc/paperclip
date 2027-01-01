@@ -335,6 +335,7 @@ export type {
 export type {
   Agent,
   AgentAccessState,
+  AgentSetupNotice,
   AgentChainOfCommandEntry,
   AgentDetail,
   ClearAgentErrorResponse,
