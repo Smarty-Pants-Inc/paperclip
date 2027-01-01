@@ -576,6 +576,9 @@ account, and the key of a routine's webhook trigger. Refused are, with a code in
 
 - An AI account is reconnected with the key that the field holds. Another key is refused: change it in 1Password first.
 - `POST /api/routine-triggers/{id}/rotate-secret` and `POST /api/secrets/{id}/rotate` are refused.
+- Each use of the secret is a read of 1Password and counts against the company's hourly ceiling (see
+  [Budget](../deploy/secrets.md#1password-provider-link-only)). That includes each call to a routine's webhook, also one
+  with a wrong signature. Know how often a key is read before you switch it.
 
 ### See Who Reads It
 
