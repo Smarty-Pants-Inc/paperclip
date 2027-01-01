@@ -888,7 +888,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secret-proposals": {
     "section": "Secrets",
-    "description": "Propose a secret or agent binding for approval"
+    "description": "Propose a secret or agent binding for approval. A binding puts a card on the task and ends your turn until a person answers, so write what you still have to say first"
   },
   "GET /api/agents/me/secret-proposals": {
     "section": "Secrets",
@@ -904,7 +904,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secrets/{}/value": {
     "section": "Secrets",
-    "description": "Fetch one granted secret value; request body is empty"
+    "description": "Fetch one granted secret value; request body is empty. The path takes the `key` that GET /api/agents/me/secrets lists, not the binding's alias or config path; any other key answers 403"
   },
   "PATCH /api/issues/{}/kv-labels": {
     "section": "Issues (Tasks)",
