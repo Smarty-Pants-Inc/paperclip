@@ -1,4 +1,4 @@
-import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { isUuidLike, type LiveEvent } from "@paperclipai/shared";
 import { sql, type SQL } from "drizzle-orm";
 import { withoutHeldOutput } from "../redaction.js";
@@ -95,6 +95,7 @@ export function materializeLiveEvent(entry: RowEntry, rows: LiveEventSourceRows)
   if (!stored) return undefined;
   if (entry[0] === "a") {
     const payload = Object.fromEntries(Object.entries(activityFields).map(([key, column]) => [key, stored[column]]));
+    if (payload.details != null) payload.details = activityLog.details.mapFromDriverValue(payload.details);
     return { id, companyId, createdAt, type: "activity.logged", payload: { ...payload, issueId: entry[5] } };
   }
   if (((entry[5] & hasMessage) && stored.message == null) || ((entry[5] & hasPayload) && stored.payload == null)) return undefined;

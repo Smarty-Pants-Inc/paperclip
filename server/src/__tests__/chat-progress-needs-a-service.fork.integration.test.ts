@@ -5,9 +5,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { chatConversations, chatEndpoints, chatGitHubConfigurations, chatMessageLinks, chatPublications, createDb, heartbeatRunEvents, heartbeatRuns, subscribeDatabaseWork } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.js";
-import { loadNativeChatProgressScopes } from "../services/chat-native-progress.js";
+import { loadNativeChatProgressScopes, nativeProgressPageQuery } from "../services/chat-native-progress.js";
 import { nativeChatProgressWork } from "../services/chat-native-progress-work.js";
 import { chatChannelService } from "../services/chat-channels.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 
 // Fork: every step of every run asks whether an outside chat is owed some progress. A company without a chat service that
@@ -38,6 +39,18 @@ describe.skipIf(!support.supported)("progress for outside chats", () => {
     await db.insert(heartbeatRunEvents).values({ companyId: chat.companyId, agentId: chat.agentId, runId, seq: 1,
       eventType: "item.completed", createdAt: new Date(Date.now() - 60_000) });
   }
+  it("shows the planner the fixed publication states on a global progress read", async () => {
+    const chat = await fixtures.create();
+    await runAtWork(chat);
+    const page = nativeProgressPageQuery(db, { since: new Date(0), cursor: null, pageSize: 200 });
+    for (const state of ["pending", "retry", "streaming", "published", "failed"] as const) {
+      await db.update(chatPublications).set({ state }).where(eq(chatPublications.companyId, chat.companyId));
+      const matches = (await page).filter(row => row.issueId === chat.issueId);
+      expect(matches).toHaveLength(state === "failed" ? 0 : 1);
+      expect(page.toSQL().params).not.toContain(state);
+    }
+  });
+
   async function withoutService(chat: Chat) {
     await db.delete(chatMessageLinks).where(eq(chatMessageLinks.companyId, chat.companyId));
     await db.delete(chatPublications).where(eq(chatPublications.companyId, chat.companyId));
@@ -139,6 +152,52 @@ describe.skipIf(!support.supported)("progress for outside chats", () => {
     for (const server of servers) {
       expect(await server.load({ companyId: chat.companyId })).toMatchObject([{ issueId: chat.issueId }]);
       expect((await sent(() => server.check(entry(chat)))).searches).toBe(1);
+    }
+  });
+
+  it("revisits a skipped hint once at expiry even if the company hint was lost", async () => {
+    const chat = await fixtures.create();
+    await db.update(chatEndpoints).set({ publicationMode: "explicit" }).where(eq(chatEndpoints.id, chat.endpointId));
+    await runAtWork(chat);
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chat.issueId, source: "chat:slack",
+      wakeCommentId: chat.commentId, wakeCommentIds: [chat.commentId] } }).where(eq(heartbeatRuns.companyId, chat.companyId));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    const worker = nativeChatProgressWork(db).register(coordinator, () => true);
+    const idle = () => vi.waitFor(() => {
+      expect(worker.reconciliationSnapshot().reconciled).toBe(true);
+      expect(errors).toEqual([]);
+    }, { timeout: 10_000 });
+    try {
+      await worker.ready;
+      worker.invalidate(JSON.stringify({ companyId: chat.companyId }));
+      await idle();
+      // Change the row without publishing the company-wide notification.
+      await db.update(chatEndpoints).set({ publicationMode: "automatic" }).where(eq(chatEndpoints.id, chat.endpointId));
+      const hint = JSON.stringify({ companyId: chat.companyId, issueId: chat.issueId });
+      const skipped = await sent(async () => {
+        worker.invalidate(hint);
+        await idle();
+        worker.invalidate(hint);
+        await idle();
+      });
+      expect(skipped.searches).toBe(0);
+      const due = coordinator.nextWakeAt();
+      expect(due).not.toBeNull();
+      expect(due! - Date.now()).toBeGreaterThan(0);
+      expect(due! - Date.now()).toBeLessThanOrEqual(60_000);
+      const retried = await sent(async () => {
+        await vi.advanceTimersByTimeAsync(due! - Date.now());
+        await idle();
+      });
+      expect(retried.searches).toBe(1);
+      expect(coordinator.nextWakeAt()).toBeNull();
+      const rows = await db.select({ key: chatPublications.idempotencyKey }).from(chatPublications)
+        .where(eq(chatPublications.companyId, chat.companyId));
+      expect(rows.filter(row => row.key.includes(":native:"))).toHaveLength(1);
+    } finally {
+      await coordinator.stop();
     }
   });
 

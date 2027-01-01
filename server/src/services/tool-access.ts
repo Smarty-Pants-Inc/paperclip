@@ -19,6 +19,7 @@ import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionAwaitsFirstSignIn, connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
+import { reconnectKeepsAccess } from "./tool-access/profiles/taken-away-access.fork.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
 import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
@@ -107,7 +108,7 @@ import { validateInstanceConfig } from "./plugin-config-validator.js";
 
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 
-import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { defaultConnectionAgentInstructions, isMemoryConnectorId, paperclipPeerAgentInstructions, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
@@ -556,6 +557,27 @@ function isGoogleSheetsConnectionConfig(
     configValues?.sourceTemplateKey === GOOGLE_SHEETS_GALLERY_KEY ||
     configValues?.templateId === GOOGLE_SHEETS_TEMPLATE_ID
   );
+}
+
+// Config updates replace the whole object. Only an explicit choice by an instance
+// admin may change the memory marker; ordinary settings edits must carry it over.
+function memoryConnectionConfig(
+  config: Record<string, unknown>,
+  context?: ConnectionManagementContext,
+  previous?: Record<string, unknown>,
+): Record<string, unknown> {
+  const wasMarked = previous?.holdsMemory === true || isMemoryConnectorId(previous?.sourceTemplateKey);
+  if (config.holdsMemory === undefined) {
+    return wasMarked && !isMemoryConnectorId(config.sourceTemplateKey) ? { ...config, holdsMemory: true } : config;
+  }
+  if (typeof config.holdsMemory !== "boolean") throw badRequest("holdsMemory must be a boolean.");
+  if (config.holdsMemory !== wasMarked) {
+    const actor = context?.actor;
+    if (actor?.type !== "board" || actor.source === "mcp_oauth" || !(actor.source === "local_implicit" || actor.isInstanceAdmin)) {
+      throw forbidden("Only an instance admin can change whether a connection holds shared memory.");
+    }
+  }
+  return config;
 }
 
 function normalizeGoogleSheetsConnectionConfig(
@@ -2690,6 +2712,8 @@ export function toolAccessService(
             : {}),
         }
       : {};
+    // Fork: this setup renews a shared sign-in that ended. It replaces the config, so carry the mark that says so.
+    const renewsEndedSignIn = Boolean(retainedConnection && await reconnectKeepsAccess(db, retainedConnection));
     const retainedCustomMcpHasSavedProfile = Boolean(
       !galleryEntry
       && retainedConnection
@@ -2735,7 +2759,7 @@ export function toolAccessService(
           ...(remoteMcpConnector ? {
             mcpSessionRequired: true,
             mcpAuthMode: input.authMode ?? "auto",
-            mcpPreserveAccess: Boolean(retainedConnection && (retainedConnection.status === "active" || asRecord(retainedConnection.config).mcpPreserveAccess === true)),
+            mcpPreserveAccess: Boolean(retainedConnection && (retainedConnection.status === "active" || renewsEndedSignIn || asRecord(retainedConnection.config).mcpPreserveAccess === true)),
           } : {}),
           ...(galleryEntry.slug === "posthog" ? { safeDefault: true } : {}),
           ...(galleryEntry.plugin?.legacyTools ? { legacyPluginTools: true } : {}),
@@ -2818,6 +2842,9 @@ export function toolAccessService(
         clientCompanyId: companyId,
         ...(manualClientRedirectUri ? { clientRedirectUri: manualClientRedirectUri } : {}),
       };
+    }
+    if (renewsEndedSignIn) {
+      config.oauth = { ...asRecord(config.oauth), reauthorizationRequiredAt: now().toISOString() };
     }
     if (isGoogleSheetsRobotMethod) {
       const availability = googleSheetsRobotEmailFromEnv();
@@ -3160,6 +3187,7 @@ export function toolAccessService(
         const previous = revivedConnectionPrevious;
         [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
+          config = memoryConnectionConfig(config, actor?.managementContext, (locked ?? previous).config);
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
           return tx
           .update(toolConnections)
@@ -3898,7 +3926,8 @@ export function toolAccessService(
       const [profile] = await db.select().from(toolProfiles).where(and(
         eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
       )).limit(1);
-      if (profile || !preservesCustomMcpAccess) {
+      // Rules that are archived or gone aren't in force: the save that follows makes them anew, or it would save nothing.
+      if (connection.status === "draft" ? profile || !preservesCustomMcpAccess : profile?.status === "active") {
         if (!profile) throw conflict("The saved connection permissions could not be found");
         const config = { ...connection.config };
         delete config.mcpPreserveAccess;
@@ -5726,7 +5755,7 @@ export function toolAccessService(
       if (transport === "chat_sdk" || transport === "voice")
         throw unprocessable("Chat and voice connections cannot be created here");
       const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? {},
+        memoryConnectionConfig(input.config ?? input.transportConfig ?? {}, actor?.managementContext),
       );
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
@@ -5884,9 +5913,8 @@ export function toolAccessService(
         });
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
-      const config = normalizeGoogleSheetsConnectionConfig(
-        input.config ?? input.transportConfig ?? existing.config,
-      );
+      const requestedConfig = input.config ?? input.transportConfig;
+      const config = normalizeGoogleSheetsConnectionConfig(requestedConfig ?? existing.config);
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));
@@ -5917,9 +5945,9 @@ export function toolAccessService(
         stage: "company_only",
       });
       await managementContext?.reauthorize();
-      const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
+      const transportOverride = isGoogleSheetsConnectionConfig(config) ? undefined : input.transportConfig;
       const write = async (database: Db) => {
-        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig: transportOverride ?? config }, {
           supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
           kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
         });
@@ -5930,6 +5958,17 @@ export function toolAccessService(
           allowExistingToolConnectionReuse: true,
           db: database,
         });
+        // destinationsAfterSettingsChange holds the row lock. A replacement must use
+        // the marker now on that row, not the one read before waiting for the lock.
+        let savedConfig: Record<string, unknown> | undefined;
+        if (requestedConfig) {
+          const [current] = await database.select({
+            holdsMemory: sql<boolean>`${toolConnections.config}->'holdsMemory' = 'true'::jsonb`,
+            sourceTemplateKey: sql<string | null>`coalesce(${toolConnections.config}->>'sourceTemplateKey', ${toolConnections.transportConfig}->>'sourceTemplateKey')`,
+          }).from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
+          if (!current) throw notFound("Tool connection not found");
+          savedConfig = memoryConnectionConfig(config, managementContext, current);
+        }
         return database
           .update(toolConnections)
           .set({
@@ -5938,8 +5977,7 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            ...(savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }),
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,

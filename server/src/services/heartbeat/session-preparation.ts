@@ -12,6 +12,7 @@ import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, read
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { continuationOriginCommentIds } from "../execution-continuation.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -680,7 +681,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
-    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt, responsibleUserId: run.responsibleUserId,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       // A chat has no execution continuation to supply the exclusions.
@@ -689,6 +690,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
+    openingRun: { id: run.id, takenIn: () => continuationOriginCommentIds(context) },
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

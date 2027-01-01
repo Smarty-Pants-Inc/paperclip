@@ -133,9 +133,9 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
     expect(await t.runs(), "nothing starts meanwhile").toHaveLength(2);
     if (!stopped) expect(await t.holds()).toEqual([]);
   }
-  /** The next run answers these words, once, in the conversation that the first turn left. */
-  async function expectAnswer(words: string) {
-    await expect.poll(async () => (await t.runs()).slice(2).map(run => [run.status, run.errorCode]), { timeout: 60_000, interval: 250 }).toEqual([["succeeded", null]]);
+  /** The next run, or the one that waited, answers these words, once, in the conversation that the first turn left. */
+  async function expectAnswer(words: string, by: "the next run" | "the run that waited" = "the next run") {
+    await expect.poll(async () => (await t.runs()).slice(by === "the next run" ? 2 : 1).map(run => [run.status, run.errorCode]), { timeout: 60_000, interval: 250 }).toEqual([["succeeded", null]]);
     await t.heartbeat.drainActiveRunExecutions();
     expect(await t.heard(words), "the comment reaches the model once").toBe(1);
     const opens = await t.opens();
@@ -148,7 +148,6 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
 
   type Close = [string, () => Promise<unknown>];
   boxIt.each<Close>([
-    ["an agent cancels it", async () => { expect(await byManager({ status: "cancelled" })).toMatchObject({ status: 200 }); }],
     ["a person closes it on the board", async () => { expect(await change(person("session"), { status: "done" })).toMatchObject({ status: 200 }); }],
   ])("is answered once, in the same conversation, when a person opens the task again: %s", async (_how, close) => {
     const { second } = await commentWaits();
@@ -161,6 +160,17 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
     await expectFree(second, (await t.runs())[1]!.resultJson?.nativeCancellation != null);
     expect(await change(person("session"), { status: "todo" })).toMatchObject({ status: 200 });
     await expectAnswer(WORDS);
+  }, 300_000);
+
+  boxIt("is answered once, in the same conversation, although an agent wants to cancel the task before that", async () => {
+    const { second } = await commentWaits();
+    await startWorkers();
+    const before = await task();
+    expect(await byManager({ status: "cancelled" }), "a person's comment has not been heard yet")
+      .toMatchObject({ status: 409, body: { details: { code: "person_message_waits" } } });
+    expect(await task(), "nothing on the task has changed").toMatchObject({ status: before.status, executionRunId: second.id });
+    await recheck(second.id);
+    await expectAnswer(WORDS, "the run that waited");
   }, 300_000);
 
   /** The task refuses the waiting run until the bound of its wait, and the run ends as failed. */

@@ -1,7 +1,8 @@
 // Fork: the Pi driver's per-run tool-call cap. When a run reaches it, the pack's proxy refuses further tool calls and
 // the Runner records one provider notice whose category is this code on the run's turn. Paperclip then continues the task itself
 // on the same task session, as it does for the Runner's receipt limit, instead of leaving the agent to block the task
-// on its own limit. A bounded count of consecutive continuations; past it, the board gets a plain reason.
+// on its own limit. A bounded count of consecutive continuations; past it, the board gets a plain reason. A person's chat
+// and a person's own agent have no such bound.
 // Constants only: execution-recovery-attempt.ts imports this module. The Runner's notice is read with
 // verifiedTurnSignalSequence(db, run, turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE).
 

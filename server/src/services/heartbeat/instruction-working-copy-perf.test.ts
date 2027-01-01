@@ -204,6 +204,7 @@ describe("heartbeat instruction working copy performance", () => {
 
     const db = {
       transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
+      execute: async () => [],
       select: () => ({
         from: (table: unknown) => {
           if (table === agentInstructionWorkingCopies) {

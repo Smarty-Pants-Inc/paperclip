@@ -99,12 +99,25 @@ async function hasCurrentPublicationReceipt(db: Db, companyId: string, receipts:
   return false;
 }
 
+/** The task's own words. What somebody else wrote in a quoted or forwarded mail is no order of the person who sent it on. */
+function ownWords(objective: string): string {
+  const lines = objective.split(/\r?\n/u);
+  const forwarded = lines.findIndex((line, index) => {
+    const text = line.replace(/[*_]/gu, "").trim();
+    return /^(?:-{2,}\s*(?:forwarded message|original message|weitergeleitete nachricht|ursprüngliche nachricht)\s*-{2,}|begin forwarded message:|on\s.{5,200}\swrote:)$/iu.test(text)
+      // The head that some mail programs set above the older mail, without a line of dashes.
+      || (/^from:\s*\S/iu.test(text) && lines.slice(index + 1, index + 4).filter(next => /^[*_\s]*(?:sent|date|to|subject):/iu.test(next)).length > 1);
+  });
+  return (forwarded < 0 ? lines : lines.slice(0, forwarded)).filter(line => !/^\s*>/u.test(line)).join("\n");
+}
+
 /** Recognize explicit output requests, not incidental mentions of source files.
  * The current server-bound objective is authoritative; summaries cannot invent
  * an output requirement or erase a user's request for a file.
  */
 export function explicitlyRequestsFileOutput(objective: string): boolean {
-  return deliverableLabelNamesFile(objective) || explicitlyRequestsFileOutputBySentence(objective);
+  const own = ownWords(objective);
+  return deliverableLabelNamesFile(own) || explicitlyRequestsFileOutputBySentence(own);
 }
 
 function deliverableLabelNamesFile(objective: string): boolean {
@@ -260,6 +273,7 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
 
 /** An explicitly requested document on the task must be published there. */
 export function explicitlyRequestsTaskDocumentOutput(objective: string): boolean {
+  objective = ownWords(objective);
   // Keep comma-separated conditions with their imperative. This is a narrow
   // unconditional-output guard, not an interpreter of whether a condition held.
   return objective.split(/(?:[.!?](?:\s|$)|\n|;)/iu).some(statement => {

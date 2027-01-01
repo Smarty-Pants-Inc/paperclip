@@ -1,5 +1,6 @@
 // Fork: a start after a crash leaves out of its history what still waits for its own turn (native-runtime/crash-start-waiting.fork.ts).
 // It may name such a message only when it copied it from the start before. Any other gap still refuses the start.
+// What a Stop gave back is no gap: the next turn is told of it, with a note.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
@@ -27,12 +28,12 @@ describe.skipIf(!support.supported)("the history of a start that leaves waiting 
     await db.insert(issueComments).values({ ...comment, id: second, authorUserId: "board", body: "Are you there?" });
     const run = { companyId, agentId, nativeIssueId: issueId, runtimeMode: "native" as const, responsibleUserId: "board" };
     await db.insert(heartbeatRuns).values({ ...run, id: before, status: "failed", contextSnapshot: { issueId, wakeCommentIds: is.copied === false ? [] : [first] },
-      resultJson: is.returned ? { personStop: { userId: "colleague", returned: [first] } } : {} });
+      resultJson: is.returned ? { personStop: { userId: "colleague", requestedAt: new Date().toISOString(), returned: [first] } } : {} });
     if (is.waiting) await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
       requestedByActorType: "user", requestedByActorId: "colleague", payload: { issueId, commentId: first, _paperclipWakeContext: { issueId, wakeCommentIds: [first] } } });
     const context = { issueId, wakeReason: "issue_commented", retryOfRunId: before, commentId: second, wakeCommentIds: [first, second], leavesWaitingMessages: true,
       ...(is.takenBy ? { parkedInputTaken: { runId: is.takenBy === "this run" ? runId : before, commentIds: [first] } } : {}) };
-    await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "running", contextSnapshot: context });
+    await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "running", retryOfRunId: before, contextSnapshot: context });
     return buildExecutionContinuation({ db, companyId, issueId, agentId, runId, context, summary: null, exposeLowTrustRaw: false })
       .then(history => history.messages.map(message => message.body), (error: Error) => error.message);
   }
@@ -45,9 +46,11 @@ describe.skipIf(!support.supported)("the history of a start that leaves waiting 
     expect(await start({ waiting: true, copied: false, takenBy: "this run" })).toEqual(["Check April too.", "Are you there?"]);
   });
 
+  it.each([["", {}], [", with its request still open", { waiting: true }]] as const)("tells a message that a Stop gave back to its author with a note%s", async (_what, is) => {
+    expect(await start({ returned: true, ...is })).toEqual([expect.stringMatching(/^\[Its sender stopped this before it was read\. Don't do it .*\] Check April too\.$/), "Are you there?"]);
+  });
+
   it.each([
-    ["a Stop gave back to its author", { returned: true }],
-    ["a Stop gave back to its author, with its request still open", { returned: true, waiting: true }],
     ["is not on the task", { missing: true }],
     ["still waits and was not copied from the start before", { waiting: true, copied: false }],
     ["still waits and was taken by another run", { waiting: true, copied: false, takenBy: "another run" }],

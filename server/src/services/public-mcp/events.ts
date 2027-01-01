@@ -1,13 +1,14 @@
 import { authorizeDotCloudEvent, currentDotEventNamespace } from "./dot-cloud-event-authority.js";
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin,currentTenantEventOrigin,type CloudEventAuthority} from "./cloud-event-authority.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, type Db } from "@paperclipai/db";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../activity-log.js";
+import { activityColumns } from "../activity-issue-queries.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
@@ -61,6 +62,7 @@ const dotEventDefinition = {
 export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDispatch, options: { fetch?: EventFetch; now?: () => number; cloudOrigin?: string; enableDotPrototype?: boolean; enableDotRunner?: boolean; isBackgroundWorkEnabled?: () => boolean } = {}) {
   const fetcher = options.fetch ?? eventFetch;
   const queue = options.enableDotRunner ? DELIVERY_QUEUES.dotEvents : DELIVERY_QUEUES.mcpEvents;
+  const inQueue = options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId);
   let stopped = false;
   let more = false;
   let moreSources = false;
@@ -165,6 +167,8 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         || pendingCount(attempts) >= 32 || pendingCount(companyAttempts) >= 8 || pendingCount(grantAttempts) >= 2) {
         throw new McpEventError(-32602, "Subscription verification capacity reached. Retry later.");
       }
+      // A failed verification can leave just the admission, with no subsequent subscription hint.
+      if (!existing) await notifyDeliveryWork(tx, queue, id);
       const [lease] = await tx.insert(admissions).values({ subscriptionId: id, companyId: principal.grant.companyId, grantId: principal.grant.id,
         reservesSubscription: !existing, createdAt: new Date(now()), expiresAt: new Date(now() + 60_000) }).returning();
       return { existing, previous, verify, lease: lease! };
@@ -338,11 +342,12 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (!company) return;
     // No moving timestamp cursor: an activity transaction committing late cannot
     // fall behind a high-water mark. The unique receipt is the durable scan marker.
-    const rows = await db.select({ activity: activityLog }).from(activityLog)
+    const page = db.select(getTableColumns(activityLog)).from(activityLog)
       .leftJoin(deliveries, and(eq(deliveries.subscriptionId, s.id), eq(deliveries.activityId, activityLog.id)))
       .where(and(eq(activityLog.companyId, s.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, s.taskId),
         gte(activityLog.createdAt, s.startsAt), lt(activityLog.createdAt, s.expiresAt), isNull(deliveries.id)))
-      .orderBy(asc(activityLog.createdAt), asc(activityLog.id)).limit(100);
+      .orderBy(asc(activityLog.createdAt), asc(activityLog.id)).limit(100).as("activity_log");
+    const rows = await db.select({ activity: activityColumns }).from(page).orderBy(asc(page.createdAt), asc(page.id));
     if (rows.length === 100) moreSources = true;
     for (const { activity } of rows) {
       const details = activity.details ?? {};
@@ -366,7 +371,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
   async function deliverOne() {
     const claim = await db.transaction(async tx => {
-      const [row] = await tx.select().from(deliveries).where(and(isNull(deliveries.finishedAt), lte(deliveries.nextAttemptAt, new Date(now())), inArray(deliveries.subscriptionId, db.select({ id: subscriptions.id }).from(subscriptions).where(options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId)))))
+      const [row] = await tx.select().from(deliveries).where(and(isNull(deliveries.finishedAt), lte(deliveries.nextAttemptAt, new Date(now())), inArray(deliveries.subscriptionId, db.select({ id: subscriptions.id }).from(subscriptions).where(inQueue))))
         .orderBy(asc(deliveries.nextAttemptAt)).limit(1).for("update", { skipLocked: true });
       if (!row) return null;
       if (row.outcome === waitingForDotPickup) {
@@ -445,7 +450,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     await db.delete(subscriptions).where(lt(subscriptions.expiresAt, new Date(now() - 7 * 24 * hour)));
     if (scan) {
       const active = await db.select().from(subscriptions).where(and(isNull(subscriptions.stoppedAt), gt(subscriptions.expiresAt, new Date(now())),
-        options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId),
+        inQueue,
         scan.after ? gt(subscriptions.id, scan.after) : undefined,
         scan.ids ? or(
           inArray(subscriptions.id, scan.ids.filter(id => !id.includes(":"))),
@@ -467,6 +472,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   function start(coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">) {
     let requested = 0, completed = -1;
     let nextDeadline: number | null = null;
+    let emptyUntil = 0;
     let requestedIds: Set<string> | null = null;
     let scan: (Scan & { generation: number; failures: number }) | null = null;
     // Fork: hints can come from another server process, also an older one. One line per value, for the last hundred. The
@@ -487,12 +493,18 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       pausePassiveMaintenance: true,
       onStop: invalidate,
       onSettled: hints => {
+        // Dot also subscribes with binding:<id>. Only task and company hints are purely activity.
+        // After a gap, scan *all* subscriptions, not just the task that happened to wake us.
+        if (emptyUntil && now() < emptyUntil && hints?.size &&
+            [...hints].every(id => id.startsWith("task:") || id.startsWith("company:"))) return;
         invalidate();
         requested++;
-        if (!hints || hints.has("*")) requestedIds = null;
+        if (emptyUntil || !hints?.size || hints.has("*")) requestedIds = null;
         else if (requestedIds) for (const id of hints) if (readable(id)) requestedIds.add(id); // Fork: one bad id fails the read for all
+        emptyUntil = 0;
       },
       async run() {
+        if (ownerReconciled && (nextDeadline === null || nextDeadline > Date.now())) return;
         invalidate();
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         const generation = requested;
@@ -514,9 +526,13 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
         if (stopped || options.isBackgroundWorkEnabled?.() === false) return;
         nextDeadline = null;
         if (enabled) {
-          const [row] = await db.select({ nextAt: sql<Date | string | null>`min(${deliveries.nextAttemptAt})` })
+          // A targeted scan cannot prove emptiness. Every delivery references a subscription; admissions are shared.
+          const [row] = await db.select({
+            nextAt: sql<Date | string | null>`min(${deliveries.nextAttemptAt})`,
+            empty: sql<boolean>`not exists (select 1 from ${subscriptions} where ${inQueue}) and not exists (select 1 from ${admissions})`,
+          })
             .from(deliveries).innerJoin(subscriptions, eq(subscriptions.id, deliveries.subscriptionId))
-            .where(and(isNull(deliveries.finishedAt), options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId)));
+            .where(and(isNull(deliveries.finishedAt), inQueue));
           if (!row || row.nextAt === undefined) throw new Error("MCP event deadline query returned no result");
           if (row.nextAt !== null) {
             nextDeadline = new Date(row.nextAt).getTime();
@@ -528,6 +544,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
             else { completed = scan.generation; scan = null; }
           }
           if (more || scan || completed !== requested) nextDeadline = Date.now();
+          else if (row.empty && nextDeadline === null) emptyUntil = now() + 60_000;
         } else {
           completed = generation; scan = null;
           if (completed === requested) requestedIds = new Set();

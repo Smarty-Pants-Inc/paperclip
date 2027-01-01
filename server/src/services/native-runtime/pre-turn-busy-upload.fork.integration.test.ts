@@ -24,11 +24,13 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
+import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
+import { keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests, ensureFreshContinuation } from "../fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests, ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 /** What the person writes. Each case has words of its own: a late run of an earlier case must not count as this one's. */
@@ -38,7 +40,7 @@ const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, wait = { ...onlyCopyWait }, crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, wait = { ...onlyCopyWait }, usualStop = { ...keptPredecessorStop }, crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
   // While the newest answer is only in a sandbox, a start waits for it for minutes. Here for seconds.
   Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
   afterAll(() => { Object.assign(onlyCopyWait, wait); });
@@ -46,13 +48,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
   afterEach(async () => {
     warmIdleCloseRetryTiming.retryMs = idleRetryMs;
+    Object.assign(keptPredecessorStop, usualStop);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcessWork);
     await t?.close();
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   // In three parts: the files with ".part-2" and ".part-3" in their names play the other two thirds of these cases.
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 15);
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
@@ -717,6 +720,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
           .then(work => Promise.all(work ?? []))]);
         const now = new Date(Date.now() + minute * 60_000);
         await expect.poll(status, { timeout: 10_000 }).toBe("blocked");
+        // For a stop under way the server leaves this decision open for ten minutes by the real clock. Here they are over.
+        if (await committed()) await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - FRESH_CONTINUATION_PENDING_BOUND_MS - 1_000) })
+          .where(eq(heartbeatRuns.id, failed.id));
         await settleUnrecoverableExecutions(t.db, now);
         if (!await settled()) continue;
         expect(await status()).toBe("in_progress");
@@ -937,6 +943,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }, 120_000);
 
   boxIt.each([[false, "at once"], [true, "at once"], [false, "when its session is long gone"], [true, "when its session is long gone"]] as const)("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s, the next message comes %s", async (delayed, when) => {
+    // The start after it waits for that box's stop, up to seven and a half minutes, and only then asks for another one.
+    keptPredecessorStop.waitMs = 5_000;
     const first = await firstTurn();
     const [box] = t.boxes.keys();
     t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
@@ -948,18 +956,25 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
     const extra = `Once more, please, ${randomUUID()}.`;
-    // The idle close of its old session fails twice, and this server lets it go.
-    if (when !== "at once") await expect.poll(async () => {
-      const left = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
-      return left.closed + left.busy + left.failed;
-    }, { timeout: 30_000, interval: 1_000 }).toBe(0);
+    // The box is held five minutes for its conversation, which it can't give away either. Then it is stopped, and this server lets the old session go.
+    const holdOver = () => expect.poll(() => advanceStoredTime(t.db, WARM_CLOSE_HOLD_MS).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
+    if (when !== "at once") {
+      await holdOver();
+      await expect.poll(async () => {
+        await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        const left = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+        return left.closed + left.busy + left.failed;
+      }, { timeout: 30_000, interval: 1_000 }).toBe(0);
+    }
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
       .where(sql`${environmentLeases.issueId} = ${t.issueId} and ${environmentLeases.providerLeaseId} = ${box}`);
+    await holdOver();
     for (let i = 0; i < 8 && last.status !== "succeeded"; i++) last = await pass();
     expect(t.boxes.has(box!)).toBe(true);
-    expect(t.boxes.size).toBe(2);
+    expect(t.boxes.size, JSON.stringify([last.status, last.errorCode, last.error])).toBe(2);
     expect(last.status, last.error ?? "replacement").toBe("succeeded");
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);

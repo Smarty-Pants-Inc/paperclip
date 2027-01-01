@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import type { Db, heartbeatRuns } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "./adapters/postgres.js";
 import {
   createCancelStaleQueuedRun,
@@ -63,6 +63,11 @@ export { RunDispatchApplicationError } from "./application/types.js";
 
 export type { WorkspaceBusyWait } from "./domain/wake-context.js";
 export { wakeWorkspaceBusyWaitersInTx } from "./adapters/workspace-busy-wait.js";
+
+/** Use only inside the issue completion transaction, with the queued run locked. */
+export function cancelOnIssueCompletion(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  return createPostgresRunDispatchAdapter(tx).cancelOnIssueCompletion(run, issueId);
+}
 
 export type RunDispatchDeps = {
   /** Overrides the Postgres adapter; a test builds its module against a fake instead. */

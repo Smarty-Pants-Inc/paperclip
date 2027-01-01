@@ -20,7 +20,7 @@ export class PersistedExecutionWaitRefusal extends HttpError {
  * wait only for the run before them to close, and need nobody to repair anything. */
 export function unnamedExecutionWait(recoveryActionId: unknown) {
   return { reason: "execution_recovery", message: typeof recoveryActionId === "string" && recoveryActionId ? "Waiting for execution recovery. Your message is saved."
-    : "Your message is saved. Your agent takes it as soon as the reply before it is finished." };
+    : "Your message is saved. It goes with your agent's next turn." };
 }
 
 /** The wait text of a Pause-saved receipt that a recovery hold refused as older than the stopped run. */

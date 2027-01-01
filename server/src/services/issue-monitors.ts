@@ -22,8 +22,11 @@ export function monitorPoliciesEqual(
 
 /** Fork: whether two stored policies differ in anything but the monitor. A new, moved or removed timer alone does not count. */
 export function policiesDifferBesidesMonitor(left: unknown, right: unknown) {
-  const [before, after] = [left, right].map(policy => stripMonitorFromExecutionPolicy(normalizeIssueExecutionPolicy(policy)));
-  return !isDeepStrictEqual(before, after);
+  const before = normalizeIssueExecutionPolicy(left);
+  const after = normalizeIssueExecutionPolicy(right);
+  // Stripping the only monitor collapses a policy to null. Compare modes while both policies still exist.
+  if (before && after && before.mode !== after.mode) return true;
+  return !isDeepStrictEqual(stripMonitorFromExecutionPolicy(before), stripMonitorFromExecutionPolicy(after));
 }
 
 export function applyActorMonitorScheduledBy(
@@ -114,6 +117,7 @@ export function summarizeIssueMonitor(
       policy?.monitor?.scheduledBy ??
       state?.monitor?.scheduledBy ??
       null,
+    ...(policy?.monitor?.wakeWhen ? { wakeWhen: policy.monitor.wakeWhen } : {}),
     kind: policy?.monitor?.kind ?? state?.monitor?.kind ?? null,
     serviceName:
       policy?.monitor?.serviceName ?? state?.monitor?.serviceName ?? null,
@@ -133,13 +137,22 @@ export function summarizeIssueMonitor(
 export const setTaskMonitorSchema = z.object({
   taskId: z.string().uuid().optional(),
   idempotencyKey: z.string().trim().min(1).max(240),
-  monitor: issueExecutionMonitorPolicySchema.omit({ scheduledBy: true }).extend({
+  monitor: issueExecutionMonitorPolicySchema.omit({ scheduledBy: true, wakeBooking: true }).extend({
     notes: z.string().trim().min(1).max(500),
   }).strict().refine(monitor => monitor.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME, {
     message: "This serviceName is reserved for server-owned quota recovery; use a different service name for an ordinary task check",
     path: ["serviceName"],
   }).nullable(),
 }).strict();
+
+export function validateMonitorDates(monitor: z.infer<typeof setTaskMonitorSchema>["monitor"], now = new Date()) {
+  if (monitor && Date.parse(monitor.nextCheckAt) <= now.getTime()) {
+    throw unprocessable("Monitor nextCheckAt must be in the future");
+  }
+  if (monitor?.timeoutAt && Date.parse(monitor.timeoutAt) <= Date.parse(monitor.nextCheckAt)) {
+    throw unprocessable("Monitor timeoutAt must be later than nextCheckAt");
+  }
+}
 
 /** Caller holds the issue lock; merge only monitor state, never review policy. */
 export function prepareIssueMonitorUpdate(
@@ -148,12 +161,7 @@ export function prepareIssueMonitorUpdate(
   actor: AuthorizationActor,
   now = new Date(),
 ) {
-  if (monitor && Date.parse(monitor.nextCheckAt) <= now.getTime()) {
-    throw unprocessable("Monitor nextCheckAt must be in the future");
-  }
-  if (monitor?.timeoutAt && Date.parse(monitor.timeoutAt) <= Date.parse(monitor.nextCheckAt)) {
-    throw unprocessable("Monitor timeoutAt must be later than nextCheckAt");
-  }
+  validateMonitorDates(monitor, now);
   const previousPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy);
   const policy = applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy({
     ...previousPolicy, monitor,
@@ -180,7 +188,8 @@ export function scheduledIssueMonitorWait(
   if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
       !["in_progress", "in_review"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
   const monitor = normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor;
-  if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
+  if (!monitor || (monitor.wakeBooking && monitor.wakeBooking.agentId !== agentId) ||
+      monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
       Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
   return issue.monitorNextCheckAt.toISOString();
 }
