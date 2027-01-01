@@ -6,6 +6,7 @@ import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
+import { gatewayTaskChange, type GatewayTaskFields } from "./gateway-tasks.fork.js";
 import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
   AwsMcpCredentialError,
@@ -74,7 +75,7 @@ import { boundedMcpToolName, mayBeBoundedMcpToolName } from "./mcp-tool-names.js
 import { browserUseService } from "./browser-use.js";
 import { isBrowserUseConnection } from "./browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee-connection.js";
-import { HttpError } from "../errors.js";
+import { HttpError, notFound } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
@@ -1061,6 +1062,8 @@ interface NamedGatewayTokenInput {
   body: CreateToolMcpGatewayToken;
   actor?: { agentId?: string | null; userId?: string | null };
   managementContext?: ConnectionManagementContext;
+  /** Fork: whether the caller may open the tasks that the gateway names. */
+  mayOpenTasks?: (gateway: GatewayTaskFields) => Promise<boolean>;
 }
 
 function generateNamedGatewayToken(tokenId: string) {
@@ -11465,6 +11468,7 @@ export function createToolGatewayService(
         "MCP gateway not found",
         "gateway_not_found",
       );
+    if (input.mayOpenTasks && !(await input.mayOpenTasks(gateway))) throw notFound("Issue not found");
     if (input.actor?.agentId && !input.managementContext && input.body.subjectType !== "heartbeat_run") {
       throw new ToolGatewayHttpError(403, "Agent client tokens require delegated authority", "gateway_token_run_context_invalid");
     }
@@ -14130,6 +14134,8 @@ export function createToolGatewayService(
       gatewayId: string;
       body: UpdateToolMcpGateway;
       managementContext?: ConnectionManagementContext;
+      /** Fork: whether the caller may name the tasks this change sets and open those it takes away. Asked while the gateway is locked, on the change's own connection. */
+      mayChangeTasks?: (change: ReturnType<typeof gatewayTaskChange>, database: Db) => Promise<boolean>;
     }): Promise<ToolMcpGatewayWithTokens> {
       await input.managementContext?.reauthorize();
       const updated = await db.transaction(async tx => {
@@ -14149,6 +14155,7 @@ export function createToolGatewayService(
             "MCP gateway not found",
             "gateway_not_found",
           );
+        if (input.mayChangeTasks && !(await input.mayChangeTasks(gatewayTaskChange(existing, input.body), tx as unknown as Db))) throw notFound("Issue not found");
         const targets = [...new Set([existing.agentId, input.body.agentId].filter((id): id is string => Boolean(id)))];
         await assertAgentToolAssignmentInteractions(tx as unknown as Db,
           input.managementContext?.actor.type === "agent" ? input.managementContext.actor.agentId : null, input.companyId, targets);
@@ -14273,11 +14280,15 @@ export function createToolGatewayService(
       companyId: string;
       tokenId: string;
       userId: string;
+      /** Fork: whether the caller may open the tasks that the token's gateway names. */
+      mayOpenTasks?: (gateway: GatewayTaskFields) => Promise<boolean>;
     }): Promise<ToolMcpGatewayTokenCreated> {
-      const [existing] = await db.select().from(toolMcpGatewayTokens).where(and(
-        eq(toolMcpGatewayTokens.companyId, input.companyId),
-        eq(toolMcpGatewayTokens.id, input.tokenId),
-      )).limit(1);
+      const [found] = await db.select({ token: toolMcpGatewayTokens, gateway: toolMcpGateways }).from(toolMcpGatewayTokens)
+        .innerJoin(toolMcpGateways, eq(toolMcpGateways.id, toolMcpGatewayTokens.gatewayId)).where(and(
+          eq(toolMcpGatewayTokens.companyId, input.companyId),
+          eq(toolMcpGatewayTokens.id, input.tokenId),
+        )).limit(1);
+      const existing = found && (!input.mayOpenTasks || await input.mayOpenTasks(found.gateway)) ? found.token : undefined;
       if (!existing) throw new ToolGatewayHttpError(404, "MCP gateway token not found", "gateway_token_not_found");
       if (!existing.pendingReveal) throw new ToolGatewayHttpError(409, "This token's value was already shown once. Issue a new token to get a new value.", "gateway_token_already_revealed");
       if (existing.revokedAt) throw new ToolGatewayHttpError(409, "This token was revoked before its value was revealed.", "gateway_token_revoked");
@@ -17831,11 +17842,14 @@ export function createToolGatewayService(
         runId?: string | null;
       };
       agentScope?: { agentId: string; runId?: string | null } | null;
+      /** Fork: whether the caller may open the task that the session works on. A run always ends its own session. */
+      mayOpenTasks?: (taskIds: Array<string | null>) => Promise<boolean>;
     }) {
       const now = input.revokedAt ?? new Date();
-      const [existing] = await db
-        .select()
+      const [found] = await db
+        .select({ session: toolGatewaySessions, runIssueId: boundRunIssueIdSql() })
         .from(toolGatewaySessions)
+        .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, toolGatewaySessions.runId))
         .where(
           and(
             eq(toolGatewaySessions.companyId, input.companyId),
@@ -17843,7 +17857,9 @@ export function createToolGatewayService(
           ),
         )
         .limit(1);
-      if (!existing) {
+      const existing = found?.session;
+      const ownRun = !!input.agentScope?.runId && existing?.runId === input.agentScope.runId && existing.agentId === input.agentScope.agentId;
+      if (!existing || (input.mayOpenTasks && !ownRun && !(await input.mayOpenTasks([existing.issueId, found.runIssueId])))) {
         throw new ToolGatewayHttpError(
           404,
           "Tool gateway session not found",

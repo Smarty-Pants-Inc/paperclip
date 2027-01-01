@@ -314,7 +314,8 @@ export function connectionManagementService(db: Db) {
         const [issue] = await db.select().from(issues).where(and(eq(issues.id, resource.issueId), eq(issues.companyId, resource.companyId)));
         if (!issue || !(await canActorReadIssuePrivacy(db, actor, issue))) throw forbidden("Task is unavailable to this delegated principal");
         // Fork: what an app was asked in a run on a link thread is read only in a run on that thread, as its messages are. Left out means no.
-        if (CALL_READS.has(action) && !ownerRuleCoversTask(issue) && actor.linkThreadId !== issue.id) {
+        // A request always says which thread its run is on. It names no other one for any action, and hears the same as for a task that isn't there.
+        if ((CALL_READS.has(action) || actor.linkThreadId !== undefined) && !ownerRuleCoversTask(issue) && actor.linkThreadId !== issue.id) {
           throw forbidden("Task is unavailable to this delegated principal");
         }
         if (options.mutation ?? action !== "connections:read") {

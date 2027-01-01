@@ -11,6 +11,7 @@ import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess, getActorInf
 import { connectionManagementService, responsibleConnectionUser, type ConnectionManagementContext } from "../services/connection-management.js";
 import { createConcurrencyLimiter } from "../services/attention-summary-enrichment.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { closedTaskIds, gatewayTaskIds } from "../services/gateway-tasks.fork.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "../services/connection-management-policy.js";
 
 const contexts = new WeakMap<Request, ConnectionManagementContext>();
@@ -223,6 +224,8 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
       if (gatewayId) {
         const [gateway] = await db.select().from(toolMcpGateways).where(eq(toolMcpGateways.id, uuid(gatewayId)));
         bindCompany(gateway); profileId ??= gateway.profileId;
+        // Fork: a client token belongs to the tasks its gateway names. Who may not open one of them hears that there is no such token.
+        if (req.params.tokenId && (await closedTaskIds(db, req.actor, gateway.companyId, gatewayTaskIds(gateway))).size) throw notFound(inaccessibleMessage);
         resource.gatewayId = gateway.id;
         resource.projectId = Object.hasOwn(body, "projectId") ? text(body.projectId) : gateway.projectId;
         resource.issueId = Object.hasOwn(body, "issueId") ? text(body.issueId) : gateway.issueId;

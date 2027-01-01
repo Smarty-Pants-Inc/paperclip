@@ -18,8 +18,9 @@ import {
 } from "@paperclipai/shared/validators/tool-access";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo, resolveBoardFormalApprovalAuthority } from "./authz.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
+import { closedTaskIds, gatewaysFor, gatewayTaskIds, mayNameTasks, type GatewayTaskFields } from "../services/gateway-tasks.fork.js";
 import { isGitHubAccessErrorCode } from "../services/tool-access/github-access-errors.js";
-import { forbidden, HttpError } from "../errors.js";
+import { forbidden, HttpError, notFound } from "../errors.js";
 import { accessService } from "../services/index.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
@@ -452,6 +453,10 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
     throw forbidden(`Missing permission: ${permissionKey}`);
   }
 
+  /** Fork: whether none of these tasks is closed to the caller. One that is gone stops nobody. */
+  const mayOpen = async (req: Request, companyId: string, taskIds: Array<string | null | undefined>, database = db) =>
+    (await closedTaskIds(database, req.actor, companyId, taskIds)).size === 0;
+
   /** The person-facing Tokens page of a gateway, where token values are revealed. */
   async function gatewayTokensPath(companyId: string, gatewayId: string) {
     const [company] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).limit(1);
@@ -477,7 +482,8 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
   router.get("/companies/:companyId/tools/gateways", managementGuard("connections:gateway", "GET /companies/:companyId/tools/gateways"), async (req, res) => {
     try {
       await assertBoardPermission(req, (req.params.companyId as string), "tools:admin");
-      res.json({ gateways: await filterConnectionManagementRows(db, req, "connections:gateway", await toolGateway.listNamedGateways((req.params.companyId as string)), row => ({ gatewayId: row.id })) });
+      const gateways = await filterConnectionManagementRows(db, req, "connections:gateway", await toolGateway.listNamedGateways((req.params.companyId as string)), row => ({ gatewayId: row.id }));
+      res.json({ gateways: await gatewaysFor(db, req.actor, (req.params.companyId as string), gateways) });
     } catch (err) {
       sendGatewayError(res, err);
     }
@@ -491,6 +497,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         res.status(422).json({ error: "Invalid gateway payload", issues: parsed.error.issues });
         return;
       }
+      if (!(await mayNameTasks(db, req.actor, (req.params.companyId as string), gatewayTaskIds(parsed.data)))) throw notFound("Issue not found");
       const actor = getActorInfo(req);
       const gateway = await toolGateway.createNamedGateway({
         companyId: (req.params.companyId as string),
@@ -527,7 +534,9 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         return;
       }
       const { companyId: _companyId, ...body } = parsed.data as typeof parsed.data & { companyId?: string };
-      res.json(await toolGateway.updateNamedGateway({ companyId, gatewayId: (req.params.gatewayId as string), body, managementContext: connectionRequestContext(req) }));
+      const gateway = await toolGateway.updateNamedGateway({ companyId, gatewayId: (req.params.gatewayId as string), body, managementContext: connectionRequestContext(req),
+        mayChangeTasks: async ({ set, removed }, database) => await mayNameTasks(database, req.actor, companyId, set) && await mayOpen(req, companyId, removed, database) });
+      res.json((await gatewaysFor(db, req.actor, companyId, [gateway]))[0]);
     } catch (err) {
       sendGatewayError(res, err);
     }
@@ -554,6 +563,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         body: parsed.data,
         actor: { agentId: actor.agentId, userId: req.actor.type === "board" ? req.actor.userId : null },
         managementContext: connectionRequestContext(req),
+        mayOpenTasks: (gateway: GatewayTaskFields) => mayOpen(req, companyId, gatewayTaskIds(gateway)),
       };
       if (req.actor.type !== "agent") {
         res.status(201).json(await toolGateway.createNamedGatewayToken(input));
@@ -597,7 +607,8 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       }
       assertSupportSessionMayMintCredentials(req.actor);
       await assertBoardPermission(req, companyId, "tools:admin");
-      res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId }));
+      res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId,
+        mayOpenTasks: gateway => mayOpen(req, companyId, gatewayTaskIds(gateway)) }));
     } catch (err) {
       sendGatewayError(res, err);
     }
@@ -718,6 +729,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         agentScope: req.actor.type === "agent"
           ? { agentId: req.actor.agentId!, runId: req.actor.runId ?? null }
           : null,
+        mayOpenTasks: taskIds => mayOpen(req, companyId, taskIds),
       });
       res.json({
         sessionId: revoked.id,

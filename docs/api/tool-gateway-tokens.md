@@ -61,6 +61,16 @@ POST /api/tool-gateway/gateway-tokens/{tokenId}/revoke
 
 A person or an agent with delegated connection management can revoke a token. Clients that use it stop working at once.
 
+## Gateways That Name a Task
+
+A gateway can name a task in `issueId`, `approvalIssueId`, or `contextScopeId` with `contextScopeType: "issue"`. Its tokens then belong to that task:
+
+- The list of gateways shows the task and the tokens only to callers who can open the task. For others the task is `null` and `tokens` is empty.
+- Creating, revealing or revoking a token answers `404` for a caller who cannot open the task.
+- A caller can name only a task that they can open, and can take a task away only if they can open it. Otherwise the answer is the same as for a task that does not exist.
+
+Everything else about the gateway, such as its name or its status, stays open to every gateway manager.
+
 ## Create a Gateway
 
 ```
