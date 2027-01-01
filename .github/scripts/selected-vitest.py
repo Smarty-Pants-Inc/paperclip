@@ -138,6 +138,8 @@ def test():
         validate(sha)
         print("COUNT checkout " + sha, flush=True)
         child_env.update(GITHUB_ACTIONS="true", RUNNER_TEMP=os.environ["RUNNER_TEMP"], PAPERCLIP_VITEST_RETRY="0")
+        if "RUSTUP_TOOLCHAIN" in os.environ:
+            child_env["RUSTUP_TOOLCHAIN"] = os.environ["RUSTUP_TOOLCHAIN"]
     else:
         checkout()
     install()

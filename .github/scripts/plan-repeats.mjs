@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { reader } from './count-sign.mjs';
-import { planFiles, batches } from './count-repeat.mjs';
+import { planFiles, batches, repeatPrefix } from './count-repeat.mjs';
 
 const { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt,
   GITHUB_SHA: merge, HEAD_SHA: head, PR, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY } = process.env;
@@ -30,11 +30,15 @@ async function plan() {
   if (files.length !== pull.changed_files) return 'Missing pull request files.';
   const ownTests = files.map(f => f.filename).filter(counter.holdsTests);
   const records = await pages(`actions/runs/${run}/attempts/${attempt}/jobs`);
-  const failed = records.flatMap(p => p.jobs).filter(job => job.status === 'completed' &&
-    job.conclusion === 'failure' && job.name.startsWith('suite / '));
+  // A passing counterpart can explain a by-design red. Without its log
+  // the plan can disagree with the final count about the entire matrix.
+  const completed = records.flatMap(p => p.jobs).filter(job => job.status === 'completed' &&
+    ['success', 'failure'].includes(job.conclusion) && job.name.startsWith('suite / ') &&
+    !job.name.startsWith(repeatPrefix));
+  if (!completed.some(job => job.conclusion === 'failure')) return 'No failed jobs to repeat.';
   const jobs = [];
-  for (let i = 0; i < failed.length; i += 6) {
-    jobs.push(...await Promise.all(failed.slice(i, i + 6).map(async job => {
+  for (let i = 0; i < completed.length; i += 6) {
+    jobs.push(...await Promise.all(completed.slice(i, i + 6).map(async job => {
       if (String(job.run_id) !== run || String(job.run_attempt) !== attempt || job.head_sha !== head) {
         throw Error('Different run, attempt or head');
       }
@@ -47,7 +51,7 @@ async function plan() {
   const paths = planFiles(verdict.own);
   if (paths.length > 40) return 'Over 40 files. No repeats; investigate the count.';
   if (!paths.length) return 'No Vitest files to repeat.';
-  const matrix = { group: batches(paths), trial: [1, 2], target: [{ side: 'merge', sha: merge }, { side: 'base', sha: base }] };
+  const matrix = { group: batches(paths), target: [{ side: 'merge', sha: merge }, { side: 'base', sha: base }] };
   appendFileSync(GITHUB_OUTPUT, 'matrix=' + JSON.stringify(matrix) + '\n');
   return `Repeating ${paths.length} files twice at ${merge} and twice at ${base}. Reader: ${line}.`;
 }

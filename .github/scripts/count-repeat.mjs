@@ -11,9 +11,9 @@ export function planFiles(rows) {
 
 export function batches(files) {
   if (!files.length || files.length > 40) return [];
-  // Short batches keep a slow file from holding back all the other repeats.
-  const groups = Array.from({ length: Math.min(5, files.length) }, () => []);
-  files.forEach((file, i) => groups[i % groups.length].push(file));
+  // Three workers per revision, one wave. Each file skips one worker and
+  // runs once on each of the other two, in separate checkouts.
+  const groups = [0, 1, 2].map(skip => files.filter((_, i) => i % 3 !== skip)).filter(group => group.length);
   return groups.map((paths, i) => ({ id: i + 1, files: paths,
     rust: paths.some(path => /^(server|packages\/paperclip-runner)\//.test(path)) }));
 }
@@ -31,10 +31,13 @@ function signature(row, counter) {
 // Never automatically clear a Stop, lost delivery or duplicate execution.
 // Use the file and assertion too: parameterized titles can omit the subject.
 function manual(row, known) {
+  // The two-server continuation guard can report two runs without using
+  // the word "twice". Keep its no-replay suite with a person.
+  if (row.file === 'server/src/__tests__/resolved-no-provider-hold.fork.integration.test.ts') return true;
   const text = [row.file, row.title, ...row.errors.flatMap(e => [e.at, e.error])].join(' ');
   return row.reviewOnly || [...known.standing, ...(known.intermittent ?? []), ...(known.open ?? [])]
     .some(item => item.reviewOnly && item.title === row.title) ||
-    /stop|cancel|abort|interrupt|steer|messag|deliver|undelivered|lost (?:input|turn)|not (?:sent|received)|dropped (?:input|turn)|twice|double|duplicat|more than once|(?:exactly|only|at most) once|(?:another|second|two) (?:start|launch|run|execution|turn)|re-?execut/i.test(text);
+    /expect\(runs\)\.toHaveLength\(1\)|stop|cancel|abort|interrupt|steer|messag|deliver|undelivered|lost (?:input|turn)|not (?:sent|received)|dropped (?:input|turn)|twice|double|duplicat|more than once|(?:exactly|only|at most) once|(?:another|second|two) (?:start|launch|run|execution|turn)|re-?execut/i.test(text);
 }
 
 // The selected worker prefixes child output with "| ". The other lines here
@@ -97,17 +100,16 @@ function collect(jobs, files, commits, source) {
   if (jobs.some(j => j.status !== 'completed' || j.conclusion !== 'success' || !j.log || j.logError)) {
     throw Error('A repeat was interrupted or could not be read');
   }
-  const runs = new Map();
+  const runs = new Map(files.map(file => [file, []]));
   const groups = batches(files);
-  if (jobs.length !== 1 + 4 * groups.length) throw Error('Incomplete repeat matrix');
-  for (const group of groups) {
-    const results = [];
-    for (const side of ['merge', 'base']) for (const n of [1, 2]) {
-      const match = jobs.filter(j => j.name === repeatPrefix + `Vitest ${side} ${n} batch ${group.id}`);
+  if (jobs.length !== 1 + 2 * groups.length) throw Error('Incomplete repeat matrix');
+  for (const side of ['merge', 'base']) {
+    for (const group of groups) {
+      const match = jobs.filter(j => j.name === repeatPrefix + `Vitest ${side} batch ${group.id}`);
       if (match.length !== 1) throw Error('Missing or ambiguous repeat job');
-      results.push(evidence(match[0], commits[side], group.files, source));
+      const result = evidence(match[0], commits[side], group.files, source);
+      for (const file of group.files) runs.get(file).push(result.get(file));
     }
-    for (const file of group.files) runs.set(file, results.map(r => r.get(file)));
   }
   return runs;
 }
@@ -140,14 +142,14 @@ export function resolveRepeats(verdict, jobs, commits, source) {
     }
     const key = isTest(row) && signature(row, counter);
     const outcomes = results.get(row.file)?.map(run => outcome(row, run, counter));
-    if (!key || manual(row, known) || !outcomes?.every(Boolean)) {
+    if (!key || manual(row, known) || outcomes?.length !== 4 || !outcomes.every(Boolean)) {
       verdict.unread.push('Read by hand: ' + row.title);
       continue;
     }
     const [a, b, c, d] = outcomes;
     if (a === key && b === key && c === 'passed' && d === 'passed') verdict.own.push(row);
     else if (source.ownTests.includes(row.file)) verdict.unread.push('The change edits this test: ' + row.title);
-    else if (a === 'passed' && b === 'passed') notes.push('Chance (passed twice): ' + row.title);
+    else if (a === 'passed' && b === 'passed' && c === d) notes.push('Chance (passed twice): ' + row.title);
     else if (a === key && b === key && c === key && d === key) notes.push('Same error on the line: ' + row.title);
     else verdict.unread.push('Inconsistent repeats: ' + row.title);
   }

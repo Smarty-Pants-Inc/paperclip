@@ -100,16 +100,17 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   });
   const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
   const notes = [];
-  if (repeats) {
-    if (!pr || !Array.isArray(verdict.open) || !Array.isArray(verdict.verifiedSkippedJobIds)) {
-      verdict.unread.push('The reader could not verify the repeat context.');
-    } else {
-      notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits, { counter, known, dirs, ownTests }));
-    }
+  // This contract also applies on clean runs with no repeat jobs or skips.
+  if (!Array.isArray(verdict.open) || !Array.isArray(verdict.verifiedSkippedJobIds)) {
+    verdict.unread.push('The reader did not report open failures and verified skips.');
+  } else if (!pr) {
+    verdict.unread.push('Could not confirm the tested pull request.');
+  } else if (repeats) {
+    notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits, { counter, known, dirs, ownTests }));
   }
   // An API record proves that a job was skipped, not that skipping it was
   // allowed. Only the trusted reader can confirm that from this run's plan.
-  const verifiedSkips = new Set(verdict.verifiedSkippedJobIds ?? []);
+  const verifiedSkips = new Set(Array.isArray(verdict.verifiedSkippedJobIds) ? verdict.verifiedSkippedJobIds : []);
   for (const job of suite) {
     if (job.conclusion === 'skipped' && !verifiedSkips.has(job.id)) {
       verdict.unread.push(`${job.name}: the reader did not confirm this skip`);
@@ -134,7 +135,7 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
     verdict.unread.push('No test suite ran.');
   }
   if (files.some(file => [file.filename, file.previous_filename].some(path =>
-    /^\.github\/workflows\/(count-start|fix-line-ci|e2e-native)\.yml$/.test(path)))) {
+    /^\.github\/workflows\/(count-start|fix-line-ci|e2e-native|count-repeat)\.yml$/.test(path)))) {
     verdict.unread.push('The change edits the test workflow. Check what it ran.');
   }
   const failures = suite.filter(job => job.conclusion === 'failure');
