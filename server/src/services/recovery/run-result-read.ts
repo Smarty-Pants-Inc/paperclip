@@ -9,6 +9,7 @@ const recoveryResultKeys = [
   "workspaceProviderFailure", "connectionFailure",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
   "personStop", // Seam 0260: the turn-only Stop's mark (0233), read by isOperatorCancelledRun.
+  "pauseTurnStop", "treeHoldTurnStop", "pauseStop", // Fork: a Pause writes the same mark beside one of these. It is no Stop.
 ] as const;
 
 const pauseStopEvidence = sql`case when jsonb_typeof(${heartbeatRuns.resultJson}->'pauseStop') = 'object'

@@ -142,7 +142,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { askedSinceStop, runStopIsSettling, runWaitsForItsStopper } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically, isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isCompanyEmergencyStop, isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -1321,12 +1321,8 @@ function isOperatorCancelledRun(
     ].includes(latestRun.errorCode ?? "")
   )
     return true;
-  // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-  if (
-    latestRun?.agentId === currentAgentId &&
-    latestRun.status === "succeeded" &&
-    personStopOutcome(latestRun.resultJson) === "confirmed"
-  )
+  // Seam 0260: a person's Stop that ended the turn (0233) is the person's move too. Fork: also when the run failed afterwards.
+  if (latestRun?.agentId === currentAgentId && runWaitsForItsStopper(latestRun))
     return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
   if (latestRun.errorCode === "operator_interrupted") return true;
@@ -6010,9 +6006,17 @@ export function recoveryService(
         continue;
       }
       // Seam 0260: a person's Stop still settling (0233) is neither the person's move nor stranding yet; look again next pass.
-      if (executionRecoverySource?.agentId === agentId && executionRecoverySource.status === "succeeded" &&
-        personStopOutcome(executionRecoverySource.resultJson) === "pending") { result.skipped += 1; continue; }
-      if (isOperatorCancelledRun(executionRecoverySource, agentId)) {
+      // Fork: on a run that failed, only as long as the sweep of assigned work waits. A press whose server is gone must not strand the task.
+      if (executionRecoverySource?.agentId === agentId && runStopIsSettling(executionRecoverySource)) {
+        const until = executionRecoverySource.status === "succeeded" ? Infinity : (executionRecoverySource.finishedAt?.getTime() ?? 0) + SETTLING_MAX_MS;
+        if (Date.now() < until) {
+          if (until !== Infinity) opts?.onDeferredDeadline?.(until);
+          result.skipped += 1;
+          continue;
+        }
+      }
+      if (executionRecoverySource && isOperatorCancelledRun(executionRecoverySource, agentId)
+        && !await askedSinceStop(db, { companyId: issue.companyId, issueId: issue.id, run: executionRecoverySource })) {
         result.operatorCancelExempted += 1;
         continue;
       }

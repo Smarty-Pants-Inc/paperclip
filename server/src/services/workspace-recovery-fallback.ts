@@ -38,7 +38,7 @@ import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
-import { personStopHolds, tasksWithWaitingPersonRequest } from "./person-stop-result.js";
+import { askedSinceStop, runWaitsForItsStopper } from "./person-stop-result.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 
 /**
@@ -322,10 +322,10 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
 /** Fork: whether the task's Blocked status still comes from this run. Its interruption may have blocked the task and left the
  * run to this hold; the receipt of the block is then on the interruption's own hold. Where the run has a receipt it decides alone. Holds
  * from before the receipts go by the block's timing, which can't see a later note: a task that names who unblocks it is not the run's.
- * A run that a person stopped is left to its own hold alone: nothing else of it may start the task again by itself, unless a person's request waits. */
+ * A run that a person stopped is left to its own hold alone: nothing else of it may start the task again by itself, unless a person has asked for something since. */
 async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
   run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
-  if (personStopHolds(run.resultJson) && !(await tasksWithWaitingPersonRequest(tx, issue.companyId, [issue.id])).size)
+  if (runWaitsForItsStopper(run) && !await askedSinceStop(tx, { companyId: issue.companyId, issueId: issue.id, run }))
     return holdOwnsBlockedStatus(action, issue, run);
   const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
@@ -406,7 +406,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // with no continuation, and the task keeps its block; a person's message continues it.
     const supersededReview = run.status === "cancelled" && run.errorCode === "github_review_superseded";
     // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
-    const stopped = isStoppedOnRequest(run);
+    // Fork: so is a Stop that ended the turn only, and the run then failed without its files. What a person asked for after it starts as before.
+    const stoppedTurn = runWaitsForItsStopper(run) && !await askedSinceStop(tx, { companyId: input.companyId, issueId: issue.id, run });
+    const stopped = isStoppedOnRequest(run) || stoppedTurn;
     const heldForPerson = supersededReview || stopped;
     // Settling the files cannot turn a withdrawn cap attempt into a new
     // instruction, even when the legacy timing rule attributes the block to it.
@@ -449,7 +451,8 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // The block this hold owns stays for a superseded review. The settled hold no longer reads as a blocker, so the
     // task itself names the person's route (Paperclip's unblock descriptor, built as its status arbiter builds a board
     // route); a newer status decision keeps its own block and route.
-    if (ownsBlock && heldForPerson && issue.status === "blocked") {
+    // Fork: not for a failed run. Nothing takes that route off again when a chat goes on, and a later fall would still show it.
+    if (ownsBlock && heldForPerson && !stoppedTurn && issue.status === "blocked") {
       await tx.update(issues).set({ unblockDescriptor: { owner: "board", action: stopped ? STOPPED_RUN_MESSAGE_ROUTE : SUPERSEDED_REVIEW_MESSAGE_ROUTE }, updatedAt: now })
         .where(and(eq(issues.id, issue.id), eq(issues.status, "blocked"), eq(issues.statusVersion, issue.statusVersion)));
     }

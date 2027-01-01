@@ -1,7 +1,10 @@
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { personMessageWakeRequestSql } from "./person-own-wake.js";
+import { stopPress } from "./person-stop-clock.js";
+import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { TASK_HISTORY_READ_EVENT } from "./queued-comment-delivery.js";
 
 /** Seam 0233/0260: a turn-only Stop's outcome. Each press holds a claim in `pending` until it settles. A mark with no
@@ -25,18 +28,38 @@ export function personStopHolds(result: unknown): boolean {
   return afterResult !== true && interrupt?.state !== "no_turn";
 }
 
-/** Fork: the tasks among these where a person's request is saved and waits. It ends a Stop's hold on the task: a person wants it to go on.
- * Not in the task's first turn: no conversation is saved yet, so a start would look for the lost computer and fall, and their Retry after it.
- * Retry of the stopped turn itself begins anew. */
-export async function tasksWithWaitingPersonRequest(db: Pick<Db, "selectDistinct">, companyId: string, issueIds: string[]): Promise<Set<string>> {
-  if (!issueIds.length) return new Set();
-  const issueId = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const rows = await db.selectDistinct({ issueId }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-    eq(agentWakeupRequests.requestedByActorType, "user"), inArray(issueId, issueIds),
-    sql`exists (select 1 from ${heartbeatRuns} earlier where earlier.company_id = ${companyId} and earlier.status = 'succeeded'
-      and earlier.agent_id = ${agentWakeupRequests.agentId} and coalesce(earlier.native_issue_id, earlier.issue_id)::text = ${issueId})`));
-  return new Set(rows.map(row => row.issueId));
+/** Fork: a turn that a person stopped can still end its run as failed, as when its computer is lost before the files are saved. */
+const failedAfterTurn = ["failed", "timed_out", "interrupted"];
+
+/** The task waits for the person whose Stop ended this run's turn, whether the run then ended well or failed. A cancelled run has evidence of its own. */
+export function runWaitsForItsStopper(run: { status: string; resultJson?: unknown }): boolean {
+  return run.status === "succeeded" ? personStopOutcome(run.resultJson) === "confirmed"
+    : failedAfterTurn.includes(run.status) && personStopHolds(run.resultJson);
+}
+
+/** Fork: after the Stop that ended this failed run's turn a person has asked for something, and it still waits. Such a run releases nothing by
+ * itself, so then recovery goes on with the task and takes that along. What had waited before the press stays, a yes that they stopped, too: it
+ * comes with the next message. Not in the task's first turn: no conversation is saved yet, so a start would look for the lost computer and fall,
+ * and their Retry after it. Retry of the stopped turn itself begins anew. */
+export async function askedSinceStop(db: Pick<Db, "select">, input: { companyId: string; issueId: string; run: { status: string; resultJson?: unknown } }): Promise<boolean> {
+  const press = stopPress(input.run.resultJson as Record<string, unknown> | null);
+  if (!press || !Number.isFinite(Date.parse(press)) || !failedAfterTurn.includes(input.run.status) || !personStopHolds(input.run.resultJson)) return false;
+  const after = (at: SQLWrapper) => sql<boolean>`${at} > ${press}::timestamptz`;
+  const waiting = await db.select({ payload: agentWakeupRequests.payload, later: after(agentWakeupRequests.requestedAt) }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, personMessageWakeRequestSql,
+    sql`exists (select 1 from ${heartbeatRuns} earlier where earlier.company_id = ${input.companyId} and earlier.status = 'succeeded'
+      and earlier.agent_id = ${agentWakeupRequests.agentId} and coalesce(earlier.native_issue_id, earlier.issue_id)::text = ${input.issueId})`));
+  if (waiting.some(wake => wake.later)) return true;
+  // A later message can have joined one that waited already.
+  const ids = waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike);
+  return ids.length > 0 && (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
+    inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), after(issueComments.createdAt))).limit(1)).length > 0;
+}
+
+/** A press on this run is still being settled: it is neither the person's move nor work for recovery yet. */
+export function runStopIsSettling(run: { status: string; resultJson?: unknown }): boolean {
+  return (run.status === "succeeded" || failedAfterTurn.includes(run.status)) && personStopOutcome(run.resultJson) === "pending";
 }
 
 /** What `personStopHolds` reads, for a reader that doesn't take the whole result. */
