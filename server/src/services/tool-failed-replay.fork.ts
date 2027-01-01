@@ -86,12 +86,12 @@ export const FAILED_CALL_NOT_REPEATED = "failed_call_not_repeated";
  */
 export function failedCallNotRepeatedMessage(call: EarlierCall, today: { decision: string; explanation: string } | null = null): string | null {
   if (["authorized", "executing"].includes(call.status) && call.approvalState === "not_required" && call.resultSummary == null) {
-    return "This exact call was already sent in this run and has no result yet: it is still running, or it was cut off. It was NOT sent again, because it may go through. Look whether it did. If it did not, send it with changed arguments, for example one word more in its text.";
+    return "This exact call was already sent in this run and has no result yet: it is still running, or it was cut off. It was NOT sent again, because it may go through. Look whether it did. If it did not, send it with changed arguments, for example one word more in its text, and with a new key if you gave it one.";
   }
   if (refusedByOwnRule(call)) {
     const refused = `This call was refused by ${call.status === "denied" ? "a rule of Paperclip's own" : "Paperclip's own limit"} and was NOT sent.`;
     if (today?.decision === "require_approval") {
-      return `${refused} Now it needs an approval: ${today.explanation} Send it with changed arguments, for example one word more in its text; then the approval is asked for.`;
+      return `${refused} Now it needs an approval: ${today.explanation} Send it with changed arguments, for example one word more in its text, and with a new key if you gave it one; then the approval is asked for.`;
     }
     const why = call.status === "denied" && today?.decision === "rate_limited" ? `Now Paperclip's own limit refuses it: ${today.explanation}`
       : `The earlier error: ${call.errorMessage ?? "not recorded."}`;
@@ -99,11 +99,11 @@ export function failedCallNotRepeatedMessage(call: EarlierCall, today: { decisio
   }
   if (call.status === "rate_limited") {
     return `This exact call was refused in this run with "too many requests" and was NOT sent again. The earlier error: ${
-      call.errorMessage ?? "not recorded"} Wait as long as it says and look whether a part of it went through. Then send it with changed arguments, for example one word more in its text.`;
+      call.errorMessage ?? "not recorded"} Wait as long as it says and look whether a part of it went through. Then send it with changed arguments, for example one word more in its text, and with a new key if you gave it one.`;
   }
   if (!["failed", "timed_out"].includes(call.status)) return null;
   return `This exact call already failed in this run and was NOT sent again, because it may have gone through. The earlier error: ${
-    call.errorMessage ?? call.errorCode ?? "not recorded"} Look whether it went through. If it did not, send it with changed arguments, for example one word more in its text.`;
+    call.errorMessage ?? call.errorCode ?? "not recorded"} Look whether it went through. If it did not, send it with changed arguments, for example one word more in its text, and with a new key if you gave it one.`;
 }
 
 /**
