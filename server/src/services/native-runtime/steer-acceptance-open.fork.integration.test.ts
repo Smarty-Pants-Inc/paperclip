@@ -808,6 +808,21 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     return { db, go, untilHeld: () => expect.poll(() => state.waits, { timeout: 30_000 }).toBe(true) };
   }
 
+  /**
+   * From `begin` on, or once `when` is so, the sender of the queue's messages waits before its next transaction, so without any lock. Everybody
+   * else goes on. Don't hold it with a lock on a row: a write of the server can have that row and wait for the sender, and all three wait for good.
+   */
+  function holdSender(when?: () => Promise<boolean>) {
+    let go!: () => void;
+    const opened = new Promise<void>(resolve => { go = resolve; }), transaction = t.db.transaction.bind(t.db), state = { begun: false, waits: false };
+    t.db.transaction = (async (...work: Parameters<typeof transaction>) => {
+      const sends = new Error().stack?.includes("queued-comment-board-postgres");
+      if (sends && (state.begun || await when?.())) { state.waits = true; await opened; }
+      return transaction(...work);
+    }) as typeof t.db.transaction;
+    return { go, begin: () => { state.begun = true; }, untilHeld: () => expect.poll(() => state.waits, { timeout: 15_000 }).toBe(true) };
+  }
+
   const onRecord = async (run: { id: string }) => (await t.db.execute(sql`select 1 from heartbeat_runs where id = ${run.id}
       and (result_json->'nativeSteeringCommands' @> '[{"state":"pending","reserved":true}]' or result_json->'automaticSteeringSends' @> '[{"state":"pending"}]')
     union all select 1 from agent_wakeup_requests where payload->>'issueId' = ${t.issueId} and payload->'queuedSteeringReservations' <> '{}'::jsonb`)).length > 0;
@@ -818,7 +833,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       .not.toContain("Run log persistence is incomplete");
   }
 
-  const orders = (shared: boolean) => {
+  const orders = () => {
     boxIt("is taken once when a newer server gets the run while the older one still confirms it", async () => {
       const first = await t.otherServer(), run = await annasTurn(first.wakeup), answer = await holdAnswer();
       await writes(ben, WORDS, first.wakeup);
@@ -882,26 +897,21 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
         await hung.untilHeld();
         await giveUpPlace(t.db, earlier);
         // The later press makes its place, and hangs before it is on record: where servers share the work, the run's owner puts it there.
-        const makes = await holdWrites("run_identity_contexts", "new.status = 'pending'", "update"), pressed = page.press();
-        await expect.poll(makes.waiting, { timeout: 15_000 }).toBe(1);
-        const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-        await holder.execute(sql`begin`);
-        await holder.execute(shared ? sql`select 1 from native_run_finalizations where run_id = ${run.id} for update` : sql`lock table heartbeat_run_events in access exclusive mode`);
-        await makes.release();
+        const sender = holdSender(async () => (await steered())[0]?.[1] === "pending"), pressed = page.press();
         try {
-          await expect.poll(steered, { timeout: 15_000 }).toEqual([["Ben", "pending"]]);
+          await sender.untilHeld();
+          expect(await steered()).toEqual([["Ben", "pending"]]);
           expect(await onRecord(run), "nobody can see yet that it is being sent").toBe(false);
           hung.go();
           await givesUp;
           expect(await steered(), "the place is the later press's").toEqual([["Ben", "pending"]]);
-        } finally { await holder.execute(sql`commit`); await holder.$client.end(); }
-        await makes.end();
+        } finally { sender.go(); }
         expect(await pressed).toBe("steered");
         await becomesBens(run);
       } finally { await untilPressed(false); }
     }, 200_000);
   };
-  orders(false);
+  orders();
 
   boxIt("says of a read through the server's API too that it can be repeated, when its server left it behind", async () => {
     const other = await t.otherServer();
@@ -930,7 +940,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     });
     afterEach(async () => { if (boxSupported) await untilPressed(false); await leave?.(); vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", ""); });
 
-    orders(true);
+    orders();
 
     async function openSteerElsewhere() {
       const other = await t.otherServer();
@@ -1003,16 +1013,6 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       expect(await delivered(), "the model was asked once, and got nothing").toEqual({ steered: 1, opened: 0 });
     }, 200_000);
 
-    /** From `begin` on, the sender of the queue's messages waits before its next transaction, so without any lock. Everybody else goes on. */
-    function holdSender() {
-      let go!: () => void;
-      const opened = new Promise<void>(resolve => { go = resolve; }), transaction = t.db.transaction.bind(t.db), state = { begun: false, waits: false };
-      t.db.transaction = (async (...work: Parameters<typeof transaction>) => {
-        if (state.begun && new Error().stack?.includes("queued-comment-board-postgres")) { state.waits = true; await opened; }
-        return transaction(...work);
-      }) as typeof t.db.transaction;
-      return { go, begin: () => { state.begun = true; }, untilHeld: () => expect.poll(() => state.waits, { timeout: 15_000 }).toBe(true) };
-    }
     /** Ben writes while his stopped answer waits. His words go by themselves, or he presses Steer. */
     async function writesBesideAnswer(run: { id: string }, presses: boolean) {
       const message = await writes(ben, WORDS);
