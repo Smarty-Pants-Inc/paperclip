@@ -11,7 +11,7 @@ import { onlyOneDocument } from "./not-here";
 import { hue } from "./people";
 import { keepLineInView, preparePhone } from "./phone";
 import { backTo } from "./restore";
-import { type Around, type Here, type SaveState, Shell, type View } from "./shell";
+import { type Around, type Help, type Here, type SaveState, Shell, type View } from "./shell";
 import { liveAddress, type Smart, SmartRefusal, smartsApi } from "./smarts-api";
 import { LiveDocs, LivePeople, Pictures } from "./sources";
 
@@ -170,10 +170,14 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     offs.push(() => ws.forceStop());
     last.push(() => { ws.dispose(); ws.doc.destroy(); });
 
+    // What somebody typed and the service hasn't saved stays in this browser, until it has.
+    const words = new KeptWords(user.id, smart.id);
+    offs.push(() => void words.close());
     const synced$ = signal(false);
     ws.docSync.onStatusChange.subscribe(({ step }) => (synced$.value = step === DocEngineStep.Synced));
-    const save$ = computed<SaveState>(() =>
-      conn.full$.value ? "full" : !conn.open$.value ? "offline" : !conn.may$.value.write ? "reading" : conn.unsaved$.value > 0 || !synced$.value ? "saving" : "saved");
+    const sync$ = computed<SaveState>(() =>
+      conn.full$.value ? "full" : !conn.open$.value ? "offline" : !conn.may$.value.write ? "reading" : conn.unsaved$.value > 0 || !synced$.value || words.waits$.value ? "saving" : "saved");
+    const save$ = computed<SaveState>(() => (sync$.value === "saved" && (words.broken$.value || words.unread$.value) ? "partly" : sync$.value));
 
     await ws.docSync.waitForLoadedRootDoc();
     if (conn.may$.peek().write) await seedOnce(ws, conn, smart);
@@ -185,24 +189,21 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     last.push(() => { store.dispose(); doc.spaceDoc.destroy(); });
     if (closed || conn.isOver) return;
 
-    // What somebody typed and the service hasn't saved stays in this browser, from here until it has.
-    const words = new KeptWords(user.id, smart.id);
     const parts = new Map([[ws.doc.guid, ws.doc], [doc.spaceDoc.guid, doc.spaceDoc]]);
-    const putBack = async () => { for (const [part, data] of await words.left()) if (parts.has(part)) Y.applyUpdate(parts.get(part)!, data, "kept words"); };
-    // Who may only read just now can't send them. They are told, and the words go in once they may write again.
-    const mayWrite = conn.may$.peek().write;
-    if (mayWrite) await putBack();
-    const mustWait = !mayWrite && await words.isWaiting();
+    // Who may only read just now can't send what was left behind. It waits, and goes in once they may write again.
+    const recover = async () => {
+      if (!conn.may$.peek().write) return words.look();
+      await words.putBack(parts);
+      if (sync$.peek() === "saved") words.saved(); // the service had all of it already
+    };
+    await recover();
     for (const [part, ydoc] of parts) {
       const keep = (data: Uint8Array, _origin: unknown, _doc: Y.Doc, change: Y.Transaction) => { if (change.local) words.keep(part, data); };
       ydoc.on("update", keep);
       offs.push(() => ydoc.off("update", keep));
     }
-    offs.push(effect(() => { if (save$.value === "saved") words.saved(); }), () => void words.close());
-    if (mustWait) {
-      let still = true;
-      offs.push(effect(() => { if (still && conn.may$.value.write) { still = false; void putBack(); } }));
-    }
+    offs.push(effect(() => { if (sync$.value === "saved") words.saved(); }));
+    offs.push(effect(() => { if (conn.may$.value.write && words.waits$.value) void recover(); }));
 
     const together = (change: () => void) => source.together([...parts.values()], change);
     const comments = new Comments(ws.doc, store, user, together);
@@ -227,6 +228,23 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     };
     awareness.on("change", readPeople);
     readPeople();
+
+    /** Where somebody's words are while the service doesn't have them, for how long, and what they can do. */
+    const told$ = computed((): { say: string; help?: Help } | null => {
+      const until = words.until$.value, broken = words.broken$.value, state = save$.value, lasting = words.lasting$.value;
+      // A browser that hasn't agreed to keep it may forget it sooner, so no day is named then.
+      const day = (at: number) => (lasting ? ` until ${new Date(at).toLocaleDateString([], { month: "long", day: "numeric" })}` : "");
+      // First, and in every state but saved: the only copy is on this page.
+      if (until === "not" && state !== "saved" && state !== "partly") return { say: "What you typed isn’t saved, and this browser can’t keep it. Copy your text before you close this page." };
+      // More than one person's share. The service says so, and that it goes on, by itself.
+      if (conn.waits$.value && state === "saving") return { say: conn.waits$.value };
+      if (typeof until === "number" && state === "offline") return { say: `Only in this browser${day(until)}. It’s saved as soon as you’re connected again.${lasting ? "" : " Do that soon, or copy your text."}` };
+      if (typeof until === "number" && state === "reading") return { say: `What you typed here isn’t saved yet. It’s only in this browser${day(until)}, and goes in as soon as you may write here again.` };
+      if (words.unread$.value) return { say: "This browser couldn’t check whether something you typed here earlier still waits to be saved.", help: { again: recover } };
+      if (state === "partly" && broken) return { say: `Some of what you typed here earlier can’t be put back, because this browser has lost a piece of it. What’s left is only in this browser${day(broken.until)}:`, help: { left: broken.words } };
+      return null;
+    });
+    const unsaved$ = computed(() => told$.value?.say ?? null), help$ = computed(() => told$.value?.help ?? null);
 
     const title$ = signal("");
     const readTitle = () => (title$.value = String(store.root?.props.title ?? ""));
@@ -309,14 +327,16 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     const splitLater = () => { notNow.set(smart.id, lengthOf(doc.spaceDoc)); long$.value = null; };
 
     shell = new Shell(root, around, now);
-    const live = await shell.open({ user, editor, comments, people$, save$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore, long$, split: splitHere, splitLater });
+    const live = await shell.open({ user, editor, comments, people$, save$, unsaved$, help$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore, long$, split: splitHere, splitLater });
     if (closed) return;
     offs.push(effect(() => { if (conn.full$.value) shell.say(conn.full$.value, 60_000); }));
-    if (mustWait && !conn.may$.peek().write) shell.say("What you typed here last time isn’t saved yet. This browser keeps it for 30 days. It goes in as soon as you may write here again.", 60_000);
-    let waits = "";
+    // Not for a line that is gone for a moment, or a save that is on its way. Later a tap on the state says it again.
+    let telling = false;
     offs.push(effect(() => {
-      if (conn.waits$.value) shell.say(waits = conn.waits$.value, 60_000);
-      else shell.unsay(waits);
+      const told = unsaved$.value;
+      if (!told) { telling = false; return; }
+      const soon = setTimeout(() => { telling = true; void words.askToLast(); shell.say(told, help$.peek() ? 60_000 : 20_000); }, telling ? 0 : 2_000);
+      return () => { clearTimeout(soon); shell.unsay(told); };
     }));
     if (IS_MOBILE) offs.push(keepLineInView(live));
     // The editor picks a cursor colour of its own as it starts; ours comes after.
