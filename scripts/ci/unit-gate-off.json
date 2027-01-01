@@ -804,7 +804,6 @@
     "scripts/__tests__/build-standalone-concurrency.test.mjs",
     "scripts/__tests__/canary-startup-playwright.test.mjs",
     "scripts/__tests__/cursor-public-install-sandbox.test.mjs",
-    "scripts/__tests__/e2e-shard.test.mjs",
     "scripts/__tests__/e2e-update-migrations.test.mjs",
     "scripts/__tests__/ensure-plugin-build-deps.test.mjs",
     "scripts/__tests__/eval-schedule-monitor.test.mjs",
