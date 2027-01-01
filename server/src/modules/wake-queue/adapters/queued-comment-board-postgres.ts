@@ -416,17 +416,20 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
+  // Messages given back together open the reply with one wake-up: it names the last one and lists all that
+  // are left. Its key is the first one's, which can be gone since: discarded, or answered after all.
+  const inOpening = sql`${w.runId} = ${activeRun.id} and coalesce(${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${c.id}::text, false)`;
   const all = await executor.select({ id: c.id, at: c.createdAt, user: c.authorUserId, run: w.runId,
     filed: sql<boolean>`${w.status} = 'deferred_issue_execution' and exists (select 1 from ${issueAttachments}
       where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})`,
     changed: sql<boolean>`${c.updatedAt} <> ${c.createdAt} or ${c.chatDeliveryIntent} is not null
       or ${w.payload} ?| array['_paperclipDispatchSlot', 'queuedCommentInterrupt']`,
-    ordinary: sql<boolean>`${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text and ${c.authorType} = 'user'
+    ordinary: sql<boolean>`(${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text or (${inOpening})) and ${c.authorType} = 'user'
       and ${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${c.authorUserId}
       and (${w.runId} is not null or ${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' = jsonb_build_array(${c.id}))`,
     held: sql<boolean>`${w.status} = 'deferred_issue_execution' and ${c.createdAt} < ${activeRun.createdAt.toISOString()}::timestamptz`,
   }).from(w).leftJoin(c, and(eq(c.companyId, issue.companyId), eq(c.issueId, issue.id), isNull(c.deletedAt),
-    sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
+    sql`(${c.id}::text = ${w.payload}->>'commentId' or (${inOpening}))`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         and case when ${c.id} is not null then ${currentConversationCommentCondition()}
@@ -439,10 +442,10 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   if (counted.some(row => row.changed)) return counted.some(row => row.held) ? Infinity : created;
   const oneOwner = !!opening?.user && counted.every(row => row.ordinary && row.user === opening.user);
   // No message opened this reply, a monitor's wake-up did: the oldest waiting text goes in first, or a later one would pass it.
-  if (!activeRun.contextSnapshot?.wakeCommentId && !queuedCommentIdsFromRunContext(activeRun.contextSnapshot).length)
-    return oneOwner && opening!.at ? opening!.at.getTime() : created;
-  return oneOwner && opening!.at && opening!.run === activeRun.id && opening!.id === activeRun.contextSnapshot?.wakeCommentId &&
-    counted.every(row => row.run === activeRun.id || row.id !== opening!.id) ? opening!.at.getTime() : created;
+  const openedWith = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot)].filter(Boolean));
+  if (!openedWith.size) return oneOwner && opening!.at ? opening!.at.getTime() : created;
+  return oneOwner && opening!.at && opening!.run === activeRun.id && openedWith.has(opening!.id) &&
+    counted.every(row => row.run === activeRun.id || !openedWith.has(row.id)) ? opening!.at.getTime() : created;
 }
 
 // The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry

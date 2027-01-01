@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../../../lib/queued-comment-context.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "../../../services/chat-prose-beside-card.js";
-import { unansweredHandedInputs } from "../../../services/conversation-owed-input.js";
+import { runOpenedWith, unansweredHandedInputs } from "../../../services/conversation-owed-input.js";
 import { steeredReplyCoversSql } from "../../../services/steered-reply-coverage.js";
 import type { DeferredWakeCandidate } from "../application/ports.js";
 
@@ -35,7 +35,7 @@ async function openingAnsweredByItsTurn(tx: Db, companyId: string, issueId: stri
     join issues chat on chat.id = person.issue_id and chat.company_id = person.company_id and chat.conversation_agent_id = turn.agent_id
       and chat.status not in ('done', 'cancelled') and turn.context_snapshot->>'conversationSessionGeneration' = chat.conversation_session_generation::text
     where person.company_id = ${companyId}::uuid and person.issue_id = ${issueId}::uuid and person.deleted_at is null
-      and person.id in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)}) and turn.context_snapshot->>'wakeCommentId' = person.id::text
+      and person.id in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)}) and ${runOpenedWith(sql`person.id::text`, sql`turn`)}
       and not exists (select 1 from activity_log edited where edited.company_id = person.company_id and edited.entity_type = 'issue'
         and edited.entity_id = ${issueId}::text and edited.action = 'issue.queued_comment_edited'
         and edited.details->>'commentId' = person.id::text and edited.created_at > turn.started_at)`)];
