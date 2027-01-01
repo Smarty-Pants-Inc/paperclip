@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,19 +25,19 @@ function fixture(t) {
     execFileSync("git", ["fast-import", "--quiet"], { cwd: repo, input });
     return git("rev-parse", ref);
   }
-  function select(side, commits) {
+  function select(side, commits, env = {}) {
     const cwd = path.join(tmp, side);
     mkdirSync(cwd);
     const output = path.join(cwd, "output");
     execFileSync("python3", ["-I", path.resolve(".github/scripts/selected-vitest.py")], {
       cwd, stdio: ["ignore", "ignore", "inherit"], timeout: 600_000,
-      env: { ...process.env, SIDE: side, REQUEST: JSON.stringify({ ...commits, files: [file] }),
+      env: { ...process.env, ...env, SIDE: side, REQUEST: JSON.stringify({ ...commits, files: [file] }),
         GITHUB_SERVER_URL: pathToFileURL(tmp).href, GITHUB_REPOSITORY: "fixture", GITHUB_OUTPUT: output,
         START: String(Math.floor(Date.now() / 1000)), GITHUB_RUN_ATTEMPT: "1" },
     });
     return JSON.parse(readFileSync(output, "utf8").slice(side.length + 1));
   }
-  return { add, select, parent: git("rev-parse", "HEAD") };
+  return { add, select, tmp, parent: git("rev-parse", "HEAD") };
 }
 
 test("selecting a .ts file never runs its .tsx sibling on either commit", (t) => {
@@ -64,4 +64,25 @@ test("a commit that adds a package runs without a lockfile of its own", (t) => {
   const result = select("head", { sha });
   assert.match(result.status, /^Passed in \d+s; pnpm-lock\.yaml was stale and was resolved in place$/, `${result.status}\n${result.tail.slice(-1500)}`);
   assert.match(result.tail, /has the package/);
+});
+
+test("an install that fails once for another reason stays a failure", (t) => {
+  const { add, select, tmp, parent } = fixture(t);
+  const sha = add(file, 'import { it, expect } from "vitest"; it("selected file ran", () => expect(1).toBe(1));', parent);
+  // A network error on the first call only. Every later call reaches the real pnpm.
+  const bin = path.join(tmp, "bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "pnpm"), `#!/bin/sh
+if [ ! -e "${bin}/failed" ]; then
+  touch "${bin}/failed"
+  echo " ERR_PNPM_META_FETCH_FAIL  GET https://registry.npmjs.org/example: socket hang up"
+  exit 1
+fi
+PATH="\${PATH#*:}"
+exec pnpm "$@"
+`, { mode: 0o755 });
+
+  const result = select("head", { sha }, { PATH: bin + path.delimiter + process.env.PATH });
+  assert.match(result.tail, /ERR_PNPM_META_FETCH_FAIL/);
+  assert.match(result.status, /^Failed: pnpm install --frozen-lockfile in \d+s$/);
 });

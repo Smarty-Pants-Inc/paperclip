@@ -104,6 +104,10 @@ def install():
     # Only the refresh bot may commit pnpm-lock.yaml, so on a branch that adds a
     # package it is stale. Resolve it in place then, as the other CI lanes do.
     if run("pnpm", "install", "--frozen-lockfile"):
+        # Any other failure stays a failure. pnpm names a stale lockfile itself.
+        stale = ("ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH")
+        if not any(code in line for line in tail for code in stale):
+            raise RuntimeError("Failed: pnpm install --frozen-lockfile")
         require("pnpm", "install", "--resolution-only", "--ignore-scripts", "--no-frozen-lockfile")
         require("pnpm", "install", "--frozen-lockfile")
         notes.append("pnpm-lock.yaml was stale and was resolved in place")
