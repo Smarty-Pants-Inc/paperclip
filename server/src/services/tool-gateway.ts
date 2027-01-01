@@ -2038,6 +2038,8 @@ export function createToolGatewayService(
   const INVALID_CONTEXT_DENIAL_CODES = new Set([
     "deny_missing_agent",
     "deny_run_context_mismatch",
+    // A prior invocation from before a task moved cannot override this refusal.
+    "deny_private_thread_memory",
     "deny_company_boundary",
     "deny_missing_tool",
   ]);
@@ -13688,13 +13690,12 @@ export function createToolGatewayService(
 
   async function assertReviewedToolAccess(
     session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown,
-    admission: Parameters<typeof policyService.decide>[1],
+    admission: Parameters<typeof policyService.decide>[1] | null,
   ) {
-    const access = await policyService.decide(
-      policyInputForTool({ session, tool, parameters, consumeRateLimit: false }),
-      admission,
-    );
-    if (!access.allowed && access.decision !== "require_approval") {
+    if (admission === null && (!session.issueId || !tool.connectionId)) return;
+    const input = policyInputForTool({ session, tool, parameters, consumeRateLimit: false });
+    const access = admission === null ? await policyService.contextRefusal(input) : await policyService.decide(input, admission);
+    if (access && !access.allowed && access.decision !== "require_approval") {
       throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
     }
   }
@@ -16524,11 +16525,11 @@ export function createToolGatewayService(
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
-          if (input.runTarget || publication) {
+          if (input.runTarget || publication || (session.issueId && tool.connectionId)) {
             try {
-              await assertReviewedToolAccess(session, tool, effectiveParameters, {
+              await assertReviewedToolAccess(session, tool, effectiveParameters, input.runTarget || publication ? {
                 sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
-              });
+              } : null);
             } catch (error) {
               // This caller may not have the result after all: a held result stays for its run.
               if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held.value, replay.held.expiresAt);
@@ -16893,7 +16894,7 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
-        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, { admittedInvocationId: storedInvocation.id });
+        await assertReviewedToolAccess(session, tool, storedParameters, input.runTarget ? { admittedInvocationId: storedInvocation.id } : null);
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)

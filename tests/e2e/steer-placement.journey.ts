@@ -70,14 +70,15 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     await editor.press("Enter");
   };
   const conversation = () => page.request.get(`/api/companies/${company.id}/chats/${agent.id}`).then(json);
-  const expectSteered = async () => {
+  const expectSteered = async (runId?: string) => {
     const chat = await conversation();
     await expect.poll(async () => {
       const comments = await json(await page.request.get(`/api/issues/${chat.id}/comments`));
       const message = comments.find((entry: { body: string }) => entry.body.startsWith(text)); // The page appends a file's link.
       const events = await json(await page.request.get(`/api/issues/${chat.id}/activity`));
-      return events.some((event: { action: string; details: { commentId: string } }) =>
-        event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id);
+      return events.some((event: { action: string; details: { commentId: string; targetRunId: string } }) =>
+        event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id &&
+        (runId === undefined || event.details.targetRunId === runId));
     }, { timeout: 30_000 }).toBe(true);
     await expect(page.getByTestId("task-chat-history-content").getByText(text, { exact: true }).first()).toBeVisible();
   };
@@ -194,6 +195,46 @@ for (const order of orders) {
     }
   });
 }
+
+// The person answers a card while the reply runs, then writes. The answer waits for the agent's next turn; the message does not
+// wait behind it: it joins the reply, and stands in the chat from the first frame.
+test("a text sent after a card was answered joins the running reply", async ({ page }) => {
+  const chat = await openChat(page, { text });
+  const question = "Please review the plan.";
+  try {
+    writeFileSync(join(chat.dir, "texts.json"), JSON.stringify([question, text]));
+    await chat.send(question);
+    await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+    const { id } = await chat.conversation();
+    const runs = await json(await page.request.get(`/api/issues/${id}/live-runs`));
+    expect(runs).toMatchObject([{ id: expect.any(String) }]);
+    await json(await page.request.post(`/api/issues/${id}/interactions`, { data: {
+      kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+        id: "lunch", prompt: "Which lunch?", required: true, answerMode: "single_select", options: [{ id: "a", label: "Soup" }, { id: "b", label: "Salad" }],
+      }] } },
+    } }));
+    const card = page.getByTestId("task-chat-composer-takeover");
+    await card.getByText("Soup").click({ timeout: 20_000 });
+    await card.getByRole("button", { name: /submit|send|answer/i }).last().click();
+    const waiting = async () => (await json(await page.request.get(`/api/issues/${id}/queued-comments`))).entries;
+    await expect.poll(async () => (await waiting())[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
+    await chat.send(text);
+    await chat.expectSteered(runs[0].id);
+    expect(await placements(page)).toEqual({ text: ["feed"] });
+    await expect(page.getByTestId("task-chat-history-content").getByText("Checking the plan now.")).toHaveCount(1);
+    // The provider got the question with the start of that run, and then one steer: the person's words once, and nothing else
+    // but the note that Paperclip marks as its own.
+    const log = readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n").map(line => line.replace(/^\d+ /, ""));
+    expect(log.filter(line => line.includes(" brought: "))).toEqual([`turn/start brought: ${question}`, `turn/steer brought: ${text}`]);
+    const steer = "turn/steer input: ";
+    const steers = log.filter(line => line.startsWith(steer)).map(line => JSON.parse(line.slice(steer.length)));
+    expect(steers).toEqual([[{ type: "text", text: expect.any(String), text_elements: [] }]]);
+    expect(steers[0][0].text.replace(/\n\n\[Paperclip note, not from the person: [^\]]*\]$/, "")).toBe(text);
+  } finally {
+    await chat.stop();
+  }
+});
 
 test("a waiting message the person deletes is gone for the agent, and nothing else is", async ({ page }) => {
   const next = "Then list the open points.";
