@@ -410,6 +410,12 @@ export function pluginManagedRoutineService(
     const declaration = declarationFor(routineKey);
     const current = await get(routineKey, companyId);
     if (current.routine) {
+      const { projectId } = current.routine;
+      if (projectId && !(await options.readsProject(projectId, companyId))) {
+        // It stands in a project that the plugin may not read, so it stays exactly as its people left it.
+        const { missingRef } = await resolveProjectId(companyId, declaration);
+        return missingRef ? resolution(companyId, declaration, current.routine, "missing_refs", [missingRef]) : current;
+      }
       await upsertBinding(companyId, declaration, current.routine.id);
       await ensureDefaultTriggers(current.routine.id, declaration);
       return current;
