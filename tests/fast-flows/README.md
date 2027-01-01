@@ -40,6 +40,11 @@ machine creates its own administrator, signs out after setup and signs back in t
 no accounts or sessions. Only the number of worlds is carried forward between rounds of `try`. Each machine runs a few flows
 to warm up, and then the time is taken.
 
+The workflow reports once per ready head alongside Count start, or again with the `count-again` label (also on drafts).
+A new head stops the previous report. **Which flows to run** uses the base revision's rules and explains when only docs,
+CI or unrelated tests changed. Uncertain changes run everything. A pull request uses 50 workers. Each landing gets its
+own full run with 150 workers.
+
 ```sh
 node run.ts make /tmp/state --machines 150                      # prints RUN and the run's number
 node run.ts share /tmp/state /tmp/out --run ID --share 7

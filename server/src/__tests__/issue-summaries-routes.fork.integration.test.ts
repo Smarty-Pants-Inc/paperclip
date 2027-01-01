@@ -1,25 +1,11 @@
-// Fork-only guards (Smarty-Pants-Inc/paperclip). Re-homed from the fork's
-// issue-summaries-routes.test.ts when the upstream merge took upstream's file
-// byte for byte. Keep upstream's test file untouched.
-//
-// Guards: 314f446e P19-17 "Show agent-made tasks by default and reserve red
-// blocks for human action" and ca9129a8 "Match the omitted empty relation
-// descriptor in the blocked-sign parity check" (blocked-sign parity of
-// unblockDescriptor/displayStatus across every task glyph surface).
-// Frame (embedded Postgres harness, privacy env, fixture, app, url) is
-// upstream's file's; app() also mounts activityRoutes and attentionRoutes,
-// as the fork's app() did, for the run-activity/run-context/attention surfaces.
-import express from "express";
-import request from "supertest";
+import { boardHttp, issueApi } from "./helpers/authenticated-routes.fork.js";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   activityLog, agents, chatTaskHandoffs, heartbeatRuns, issueRelations, issues, issueThreadInteractions,
 } from "@paperclipai/db";
-import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
 import { attentionRoutes } from "../routes/attention.js";
-import { errorHandler } from "../middleware/index.js";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
+import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("bounded issue summaries (fork guards)", () => {
   const ctx = useEmbeddedPostgres("paperclip-issue-summaries-");
@@ -36,24 +22,15 @@ describeEmbeddedPostgres("bounded issue summaries (fork guards)", () => {
       { companyId: company.companyId, title: "First", description: "Do not serialize this".repeat(100), status: "todo" },
       { companyId: company.companyId, title: "Second", status: "done" },
     ]).returning();
-    return { ...company, actor: { ...company.actor, source: "session" as const }, rows };
-  }
-  function app(actor: BoardActor | Express.Request["actor"]) {
-    const result = express();
-    result.use(express.json());
-    result.use((req, _res, next) => { req.actor = actor as Express.Request["actor"]; next(); });
-    result.use("/api", issueRoutes(ctx.db, {} as never));
-    result.use("/api", activityRoutes(ctx.db));
-    result.use("/api", attentionRoutes(ctx.db));
-    result.use(errorHandler);
-    return result;
+    const http = await boardHttp(ctx.db, company.userId, issueApi(ctx.db), activityRoutes(ctx.db), attentionRoutes(ctx.db));
+    return { ...company, http, rows };
   }
   const url = (companyId: string) => `/api/companies/${companyId}/issues/summaries`;
 
   // Catch: all task glyph consumers must agree with the authorized detail route.
   it.each(["compact", "index", "rows", "summaries", "search", "attention", "chat-handoffs", "run-activity", "run-context", "blockedBy", "blocks"] as const)(
     "keeps blocked-sign parity on %s", async (surface) => {
-      const f = await fixture(), companyId = f.companyId, userId = f.actor.userId;
+      const f = await fixture(), companyId = f.companyId, userId = f.userId;
       const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Reader", role: "engineer", adapterType: "process" }).returning();
       const descriptor = { owner: { userId }, action: "Share the release decision" };
       const tasks = await ctx.db.insert(issues).values([
@@ -64,7 +41,7 @@ describeEmbeddedPostgres("bounded issue summaries (fork guards)", () => {
       await ctx.db.insert(issueThreadInteractions).values(tasks.map(task => ({ companyId, issueId: task.id,
         kind: "request_confirmation", addresseeUserId: userId, effectiveResolverPolicy: "human_only" as const,
         payload: { version: 1 as const, prompt: "Confirm the release" } })));
-      const http = request(app(f.actor)), path = `/api/companies/${companyId}`;
+      const http = f.http, path = `/api/companies/${companyId}`;
       const expected = new Map<string, { unblockDescriptor: unknown; displayStatus: string }>();
       for (const task of tasks) {
         const detail = (await http.get(`/api/issues/${task.id}`).query({ view: "core" }).expect(200)).body;
