@@ -404,6 +404,12 @@ const typeOffline = async (tab: Tab, words: string) => {
   await expect(tab.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
   await tab.keyboard.type(words);
 };
+/** The browser agrees to keep what the site stores, as it does for an app on the home screen. For as long as this tab is open. */
+const keepsForGood = async (tab: Page) => {
+  const browser = await tab.context().newCDPSession(tab);
+  const { targetInfo } = await browser.send("Target.getTargetInfo");
+  await browser.send("Browser.grantPermissions", { permissions: ["durableStorage"], browserContextId: targetInfo.browserContextId });
+};
 /** How many edits wait in this browser. */
 const waiting = (tab: Page) => tab.evaluate(() => new Promise<number>((resolve, reject) => {
   const opening = indexedDB.open("paperclip-smarts");
@@ -417,6 +423,7 @@ const waiting = (tab: Page) => tab.evaluate(() => new Promise<number>((resolve, 
 test("words typed without a connection on two days stay together until 30 days after the last of them, and their author is told", async ({ world, smart, open }) => {
   const now = Date.now(), ben = await open(world.ben);
   const context = ben.context();
+  await keepsForGood(ben);
   await openSmart(ben, smart);
   await typeOffline(ben, "Old.");
   await expect(ben.locator(".smarts .toast")).toContainText(`Only in this browser until ${await dayOf(ben, now + 30 * DAY)}`);
@@ -425,6 +432,7 @@ test("words typed without a connection on two days stay together until 30 days a
 
   // Four weeks later he opens it again, and the line is cut before anything gets to the server.
   const later = await openTab(context);
+  await keepsForGood(later);
   await later.clock.setSystemTime(now + 29 * DAY);
   later.hold("push");
   await openSmart(later, smart);
@@ -456,8 +464,10 @@ test("when the browser has lost a piece of the words it kept, the page says so a
   await expect.poll(() => written(ben)).toEqual(["First."]);
   await stored(ben);
   const lost = await waiting(ben);
-  await ben.keyboard.type(" Second.");
-  await expect.poll(() => written(ben)).toEqual(["First. Second."]);
+  // More than anybody would read in a notice. All of it is there to copy.
+  const second = `Second. ${"More text. ".repeat(32)}The end.`;
+  await ben.keyboard.insertText(` ${second}`);
+  await expect.poll(() => written(ben)).toEqual([`First. ${second}`]);
   await stored(ben);
   const all = await waiting(ben);
   await ben.close();
@@ -476,13 +486,70 @@ test("when the browser has lost a piece of the words it kept, the page says so a
   await openSmart(again, smart);
   const state = again.getByTestId("smart-save");
   await expect(state, "not “Saved”").toHaveAttribute("data-state", "partly", { timeout: 20_000 });
-  await expect(again.locator(".smarts .toast")).toContainText("“Second.”");
+  await expect(again.getByTestId("smart-left")).toHaveText(second);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await again.getByTestId("smart-copy-left").click();
+  await expect(again.locator(".smarts .toast")).toHaveText("Copied.");
+  expect(await again.evaluate(() => navigator.clipboard.readText())).toBe(second);
+  // Where the browser doesn't let the page copy, a tap on the state brings it back, and all of it is selected.
+  await state.click();
+  await again.evaluate(() => { navigator.clipboard.writeText = () => Promise.reject(new DOMException("No.", "NotAllowedError")); });
+  await again.getByTestId("smart-copy-left").click();
+  await expect.poll(() => again.evaluate(() => String(getSelection()))).toBe(second);
   await toEndOf(again, lines(again).last());
   await again.keyboard.type("Typed today.");
   await openSmart(ada, smart);
   await expect.poll(() => written(ada), { timeout: 20_000 }).toEqual(["Typed today."]);
   await expect(state).toHaveAttribute("data-state", "partly");
   await expect.poll(() => waiting(again), "what is left still waits").toBe(all - lost);
+});
+
+test("when the browser can't read what it kept, the page doesn't say “Saved”, and it can be read again", async ({ world, smart, open }) => {
+  const ben = await open(world.ben);
+  const context = ben.context();
+  await openSmart(ben, smart);
+  await typeOffline(ben, "On disk.");
+  await expect.poll(() => written(ben)).toEqual(["On disk."]);
+  await stored(ben);
+  const all = await waiting(ben);
+  await ben.close();
+
+  const again = await openTab(context);
+  await again.addInitScript(() => {
+    const index = IDBIndex.prototype, real = index.getAll;
+    const broken = window as unknown as { readsFail: boolean };
+    broken.readsFail = true;
+    index.getAll = function (...of) {
+      if (broken.readsFail && this.name === "owner") throw new DOMException("The disk didn’t answer.", "UnknownError");
+      return real.apply(this, of);
+    };
+  });
+  await openSmart(again, smart);
+  const state = again.getByTestId("smart-save"), notice = again.locator(".smarts .toast");
+  await expect(state, "not “Saved”").toHaveAttribute("data-state", "partly", { timeout: 20_000 });
+  await expect(notice).toContainText("couldn’t check whether something you typed here earlier still waits");
+  await again.getByTestId("smart-read-again").click();
+  await expect(notice, "it still can't, and says so again").toContainText("couldn’t check whether");
+  expect(await waiting(again), "nothing is forgotten").toBe(all);
+  await again.evaluate(() => { (window as unknown as { readsFail: boolean }).readsFail = false; });
+  await again.getByTestId("smart-read-again").click();
+  await expect.poll(() => written(again)).toEqual(["On disk."]);
+  await saved(again);
+  await expect.poll(() => waiting(again)).toBe(0);
+});
+
+test("when the browser takes no words while a save is on its way, their author is told to copy them", async ({ world, smart, open }) => {
+  const ben = await open(world.ben);
+  await openSmart(ben, smart);
+  await ben.evaluate(() => { IDBObjectStore.prototype.add = () => { throw new DOMException("The disk is full.", "QuotaExceededError"); }; });
+  const letGo = ben.hold("push");
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type("Not on disk.");
+  await expect(ben.locator(".smarts .toast")).toContainText("Copy your text before you close this page.");
+  await expect(ben.getByTestId("smart-save")).toHaveAttribute("data-state", "saving");
+  letGo();
+  await saved(ben);
+  await expect(ben.locator(".smarts .toast"), "it is safe now").toHaveCount(0);
 });
 
 test("when the browser takes no words, their author is told to copy them, and they are kept once it does again", async ({ world, smart, open }) => {
@@ -502,7 +569,7 @@ test("when the browser takes no words, their author is told to copy them, and th
     store.add = store.real;
   });
   await ben.keyboard.type(" Two.");
-  await expect(ben.locator(".smarts .toast")).toContainText("Only in this browser until");
+  await expect(ben.locator(".smarts .toast"), "this browser hasn’t agreed to keep it, so no day is named").toHaveText("Only in this browser. It’s saved as soon as you’re connected again. Do that soon, or copy your text.");
   await expect.poll(() => written(ben)).toEqual(["One. Two."]);
   await stored(ben);
   await ben.close();
