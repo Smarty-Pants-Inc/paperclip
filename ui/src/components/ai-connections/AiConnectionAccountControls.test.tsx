@@ -53,7 +53,7 @@ const googleSubscription: AiConnectionSummary = {
 };
 
 describe("AiConnectionAccountControls", () => {
-  it("renders the Use paid AI credits toggle defaulting ON for Google Antigravity subscriptions", () => {
+  it("renders the Use paid AI credits toggle defaulting OFF for Google Antigravity subscriptions", () => {
     const onTogglePaidCredits = vi.fn();
     const container = render(
       <AiConnectionAccountControls
@@ -69,11 +69,11 @@ describe("AiConnectionAccountControls", () => {
     );
     const toggle = container.querySelector('button[role="switch"][aria-label="Use paid AI credits"]') as HTMLButtonElement | null;
     expect(toggle).not.toBeNull();
-    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
     expect(toggle?.disabled).toBe(false);
 
     act(() => { toggle?.click(); });
-    expect(onTogglePaidCredits).toHaveBeenCalledWith(false);
+    expect(onTogglePaidCredits).toHaveBeenCalledWith(true);
   });
 
   it("omits the paid AI credits toggle for non-Google or API-key connections", () => {

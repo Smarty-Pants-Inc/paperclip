@@ -2885,11 +2885,11 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         method: "subscription",
         name: "Hosted Google Antigravity",
         accountLabel: "hosted.user@example.test",
-        usePaidCredits: true,
+        usePaidCredits: false,
       });
       expect(isAiConnectionCompatible({ provider: "google", method: "subscription" }, "antigravity_runtime")).toBe(true);
 
-      // 6b. Paid AI credits setting defaults on, can be toggled by owner, and rejects other users/viewers.
+      // 6b. Paid AI credits setting defaults off, can be toggled by owner, and rejects other users/viewers.
       const otherUser = `other-${randomUUID().slice(0, 8)}`;
       await db.insert(companyMemberships).values({ companyId, principalId: otherUser, principalType: "user", status: "active", membershipRole: "member" });
       const settingsUrl = `/api/companies/${companyId}/ai-connections/${saved.body.connectionId}/settings`;

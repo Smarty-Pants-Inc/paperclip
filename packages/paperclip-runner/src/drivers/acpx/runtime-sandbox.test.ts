@@ -310,7 +310,7 @@ describe("ACPX runtime sandbox", () => {
     expect(JSON.stringify(sandbox.persistedEnvironment)).not.toContain("bound-key");
   });
 
-  it("writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in", async () => {
+  it("writes useG1Credits=false by default and useG1Credits=true only when turned on for Antigravity Google sign-in", async () => {
     const fixture = await sandboxFixture("antigravity");
     const defaultSandbox = await prepareAcpxRuntimeSandbox({
       binding: fixture.binding,
@@ -321,11 +321,26 @@ describe("ACPX runtime sandbox", () => {
     });
     await defaultSandbox.initializeOwnedConfiguration?.();
     const defaultCliSettings = join(defaultSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
-    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
+    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: false });
     expect((await stat(defaultCliSettings)).mode & 0o777).toBe(0o600);
     const defaultConfig = join(defaultSandbox.agentHomeDirectory, "config/config.json");
-    expect(JSON.parse(await readFile(defaultConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
+    expect(JSON.parse(await readFile(defaultConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: false } });
     expect((await stat(defaultConfig)).mode & 0o777).toBe(0o600);
+
+    // Somebody turns them on: an explicit choice is kept.
+    const enabledSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({
+          refresh_token: "fixture-token",
+          paperclip: { usePaidCredits: true },
+        }),
+      },
+    });
+    await enabledSandbox.initializeOwnedConfiguration?.();
+    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
+    expect(JSON.parse(await readFile(defaultConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
 
     // Seed unrelated top-level and userSettings keys and verify they survive when toggling useAiCredits off.
     await writeFile(
@@ -360,7 +375,7 @@ describe("ACPX runtime sandbox", () => {
     await defaultSandbox.initializeOwnedConfiguration?.();
     expect((await lstat(disabledConfig)).isSymbolicLink()).toBe(false);
     expect(JSON.parse(await readFile(unrelatedTarget, "utf8"))).toEqual({ secret: "do-not-import" });
-    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
+    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: false } });
   });
 
   it.each(["claude-sonnet-5", "sonnet", "custom-deployment-id"])(

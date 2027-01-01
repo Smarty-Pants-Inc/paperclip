@@ -43,6 +43,13 @@ vi.mock("./acpx-qualification.js", async importOriginal => {
   };
 });
 
+// A start first asks the database for saves that lie in the file store. The stand-in database here has none;
+// checkpoint-restore.fork.integration.test.ts runs that step against a real one.
+vi.mock("./checkpoint-restore.fork.js", async importOriginal => ({
+  ...await importOriginal<typeof import("./checkpoint-restore.fork.js")>(),
+  restoreSession: vi.fn(async () => undefined),
+}));
+
 vi.mock("./native-runner-file-handoff.js", () => ({
   stageNativeRunnerWakeAttachments: vi.fn(async () => ({ attachments: [], cleanup: async () => undefined })),
   renderNativeRunnerStagedAttachmentPrompt: vi.fn(() => null),

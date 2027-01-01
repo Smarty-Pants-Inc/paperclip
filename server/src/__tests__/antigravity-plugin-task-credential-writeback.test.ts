@@ -118,7 +118,10 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
   it("delivers the sanitized saved sign-in and binds writeback to its exact generation", async () => {
     const saved = signIn("fixture-original", { project_id: "fixture-project" });
     const f = await fixture(saved);
-    expect(f.transfer).toMatchObject({ writeback: { mode: "live", requiresGoogleGeneration: true }, credential: { type: "auth-file", provider: "antigravity", content: saved } });
+    expect(f.transfer).toMatchObject({ writeback: { mode: "live", requiresGoogleGeneration: true }, credential: { type: "auth-file", provider: "antigravity" } });
+    // Nobody chose paid credits, so the sign-in says that they're off.
+    const { content } = (f.transfer as { credential: { content: string } }).credential;
+    expect(JSON.parse(content)).toEqual({ ...JSON.parse(saved), paperclip: { usePaidCredits: false } });
     expect(f.managed.credentialWriteback).toMatchObject({ google: { credentialSha256: createHash("sha256").update(saved).digest("hex") } });
     expect(leaked(JSON.stringify((await f.lease()).metadata))).toEqual([]);
   });
