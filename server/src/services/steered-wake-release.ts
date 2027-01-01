@@ -3,7 +3,7 @@ import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedComme
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { currentControllerBootId } from "./controller-process-identity.js";
-import { beganWithMore } from "./pending-steered-wake-release.js";
+import { beganWithMore, beganWithMoreSql } from "./pending-steered-wake-release.js";
 import { inSavedOrder, ownQuestionClosed, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
@@ -503,10 +503,7 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       sql`(${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} in ('failed', 'cancelled')
         and ${heartbeatRuns.finishedAt} > now() - interval '10 seconds' and ${heartbeatRuns.resultJson}->'personStop' is null))`,
       sql`${heartbeatRuns.finishedAt} > now() - interval '10 minutes'`, sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-      sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'->0 is not null
-        -- What opened the turn together comes back only through the turn's own question.
-        or (${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null and exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId}
-          and card.source_run_id = ${heartbeatRuns.id} and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation'))))`,
+      sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql})`,
       sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));
 }

@@ -237,7 +237,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
       // A turn that ended reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
       // But the planned retry of such a turn, as after a full provider, begins with that opening again.
       sql`((${heartbeatRuns.finishedAt} is not null and (jsonb_path_exists(${heartbeatRuns.resultJson},
-          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') or ${beganWithMoreSql(heartbeatRuns.contextSnapshot)}) and not exists (select 1 from heartbeat_runs planned
+          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') or ${beganWithMoreSql}) and not exists (select 1 from heartbeat_runs planned
             where planned.company_id = ${heartbeatRuns.companyId} and planned.retry_of_run_id = ${heartbeatRuns.id}
               and planned.scheduled_retry_at is not null and planned.status in ('scheduled_retry', 'queued', 'running')))
         or exists (select 1 from heartbeat_run_events en

@@ -354,6 +354,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: runId, createdByAgentId: agentId, sourceCommentId: pair[1], idempotencyKey: "bed",
       kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
       payload: { version: 1, questions: [{ id: "bed", prompt: "Which bed?", selectionMode: "single", options: [{ id: "north", label: "North" }] }] } }).returning();
+    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } });
     const putAway = () => db.transaction(async tx => {
       await tx.update(issueThreadInteractions).set({ dismissedAt: new Date() }).where(eq(issueThreadInteractions.id, card!.id));
       await restoreHeldOnClosedCards(tx as unknown as typeof db, { companyId, cardId: card!.id });
@@ -365,6 +366,18 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     if (end === "dies") { await turn.serverDies(); await turn.otherServerPasses(); await turn.pass(); }
     else { await turn.saves(["beans", "peas"]); await turn.ownEnd(); await turn.pass(); }
     expect(await turn.done()).toEqual(expected);
+  }, 60_000);
+
+  // BEANS waits on a question, and its answer's turn is stopped, paused or refused. Until that turn has begun, the answer's own request still has BEANS.
+  it.each([["before it began", false, []], ["after it began", true, ["beans"]]])("what a card's answer carries into a turn that is cancelled %s", async (_when, began, expected) => {
+    const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true }), { runId, companyId, agentId, issueId, names } = turn;
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    await db.update(heartbeatRuns).set({ status: "cancelled", resultJson: {}, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", interactionId: randomUUID(),
+      interactionStatus: "answered", carriedQuestionCommentIds: [names.get("beans")!], conversationSessionGeneration: 0 }, ...(began ? {} : { startedAt: null }) }).where(eq(heartbeatRuns.id, runId));
+    if (began) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } });
+    await ensureSteeredWakeRelease(db, { companyId, runId });
+    expect(Boolean((await turn.result()).steeredWakeReleasePending), "a note only for what it can owe").toBe(began);
+    expect((await releaseUncoveredSteeredWakes(db, { companyId, runId })).map(id => names.get(id))).toEqual(expected);
   }, 60_000);
 
   it("don't start when they were given back too early and he has answered them since, unless the person changed one", async () => {

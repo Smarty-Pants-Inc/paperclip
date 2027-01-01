@@ -1,5 +1,5 @@
 import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, eq, gte, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 
 // Neither the worker nor admission reads old results to find a note. They look only at chat turns that
@@ -9,15 +9,22 @@ const chat = sql`${heartbeatRuns.contextSnapshot}->>'issueId'`;
 const ended = sql`${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.status} in ('succeeded','failed','cancelled','interrupted','timed_out')`;
 
 type Turn = { companyId: string; runId: string };
-/** The turn began with more than the one message that opened it: with what a card's answer carried into it, or with several at once.
- * Nobody else owns those, so its end has to settle them, also when nothing joined it since. */
-export const beganWithMoreSql = (context: SQLWrapper) => sql`(${context}->'carriedQuestionCommentIds'->0 is not null or ${context}->'wakeCommentIds'->1 is not null)`;
+/** The turn began with more than the one message that opened it: with what a card's answer carried into it, or with several at once and a card of its
+ * own about them. Nobody else owns those, so its end has to settle them, also when nothing joined it since. A run that was stopped, paused or refused
+ * before its turn began has heard nothing: its request still has them all. */
+export const beganWithMoreSql = sql`((${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'->0 is not null
+    or (${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null and exists (select 1 from issue_thread_interactions own_card
+      where own_card.company_id = ${heartbeatRuns.companyId} and own_card.source_run_id = ${heartbeatRuns.id}
+        and own_card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation'))))
+  and exists (select 1 from heartbeat_run_events began where began.company_id = ${heartbeatRuns.companyId} and began.run_id = ${heartbeatRuns.id}
+    and began.event_type in ('turn.accepted', 'turn.started')))`;
+/** Whether that can be at all, from the context alone. */
 export const beganWithMore = (context: Record<string, unknown> | null | undefined) =>
   [[context?.carriedQuestionCommentIds, 0], [context?.wakeCommentIds, 1]].some(([ids, more]) => Array.isArray(ids) && ids.length > Number(more));
 function needsNote(input: Turn) {
   return and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), ended,
     sql`${chat} is not null and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-    sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql(heartbeatRuns.contextSnapshot)}) and not coalesce(${pending}, false)`);
+    sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql}) and not coalesce(${pending}, false)`);
 }
 
 /** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
