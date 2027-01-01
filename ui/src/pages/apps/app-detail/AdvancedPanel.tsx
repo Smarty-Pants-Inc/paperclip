@@ -27,7 +27,7 @@ import { connectionTransportLabel } from "@/lib/connection-transport-label";
 import { Link } from "@/lib/router";
 import type { AppDetailSectionProps } from "./types";
 import { RevokeGrantDialog } from "./IdentitiesSection";
-import { connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalEndsGoogleAccess } from "@/features/connections/googleAccessRemoval";
+import { connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { oauthStartFailureMessage } from "@/features/connections/oauthFailureMessages";
 import { describeError } from "@/api/errors";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
@@ -36,6 +36,7 @@ export function AdvancedPanel({
   connection,
   appName,
   ownAppName,
+  applicationMetadata,
   galleryEntry,
   removing,
   onRemove,
@@ -54,6 +55,7 @@ export function AdvancedPanel({
   onRevokeIdentity,
 }: Pick<AppDetailSectionProps, "connection" | "appName" | "galleryEntry"> & {
   ownAppName?: string;
+  applicationMetadata?: unknown;
   removing: boolean;
   onRemove: () => void;
   onReplaced: () => void;
@@ -89,6 +91,7 @@ export function AdvancedPanel({
       <DangerZone
         appName={appName}
         ownAppName={ownAppName}
+        applicationMetadata={applicationMetadata}
         connection={connection}
         galleryEntry={galleryEntry}
         removing={removing}
@@ -484,6 +487,7 @@ export function TechnicalDetails({
 export function DangerZone({
   appName,
   ownAppName = appName,
+  applicationMetadata,
   connection,
   galleryEntry = null,
   removing,
@@ -504,6 +508,8 @@ export function DangerZone({
   appName: string;
   /** The app's name without an owner or a connection label: where its key is changed. */
   ownAppName?: string;
+  /** The server goes by it too when it ends a Google sign-in. */
+  applicationMetadata?: unknown;
   connection?: ToolConnection;
   galleryEntry?: AppDefinition | null;
   removing: boolean;
@@ -629,7 +635,7 @@ export function DangerZone({
               <div>
                 <p className="text-sm font-medium text-foreground">Remove this app</p>
                 <p className="text-xs text-muted-foreground">
-                  {`Agents lose access immediately.${needsNoKey || removalEndsGoogleAccess(connection) ? "" : ` ${keyStillWorksNotice(ownAppName)}`} ${connectAgainNotice(needsNoKey)}`}
+                  {`Agents lose access immediately.${removalLeavesKey(connection, applicationMetadata) ? ` ${keyStillWorksNotice(ownAppName)}` : ""} ${connectAgainNotice(needsNoKey)}`}
                 </p>
                 {googleWorkspace ? <p className="text-xs text-muted-foreground">{deletionNotice}</p> : null}
               </div>

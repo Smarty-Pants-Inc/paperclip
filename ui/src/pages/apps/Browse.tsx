@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { connectionRemovalToast, connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalEndsGoogleAccess } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
 import { ConnectorsToolbar } from "./ConnectorsToolbar";
@@ -278,8 +278,8 @@ type ConnectionRemovalTarget = {
   poolRevision?: number;
   googleWorkspace?: boolean;
   contentDeletionDisabled?: boolean;
-  endsGoogleAccess?: boolean;
   needsNoKey?: boolean;
+  leavesKey?: boolean;
 } & ({ kind: "chat"; provider: ChatProvider } | { kind?: undefined });
 
 // Offer the unified connector for new Google accounts. Existing per-service
@@ -739,7 +739,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           ? removed?.contentDeletionDisabled ? "Connection removed. Its saved data is kept." : "Connection removed. Deleting its saved data."
           : "Connection removed",
         body,
-        appName: target.pool || target.kind === "chat" || target.needsNoKey ? undefined : target.providerName,
+        appName: !target.pool && target.kind !== "chat" && target.leavesKey ? target.providerName : undefined,
         providerAccess: removed?.removal?.providerAccess,
       }));
       setConnectionToRemove(null);
@@ -1396,8 +1396,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
                 ? `This connection will stop receiving new work from ${connectionToRemove.providerName}. Existing Paperclip tasks and conversation history remain available. This does not delete the app, bot, or account in ${connectionToRemove.providerName}.`
                 : connectionToRemove &&
                     connectionToRemove.remainingConnectionCount > 0
-                  ? `Agents lose access through this connection immediately.${connectionToRemove.endsGoogleAccess || connectionToRemove.needsNoKey ? "" : ` ${keyStillWorksNotice(connectionToRemove.providerName)}`} Agents can still use ${connectionToRemove.providerName} through ${connectionToRemove.remainingConnectionCount} other active ${connectionToRemove.remainingConnectionCount === 1 ? "connection" : "connections"}.`
-                  : `Agents lose access immediately.${connectionToRemove && !connectionToRemove.endsGoogleAccess && !connectionToRemove.needsNoKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""} ${connectAgainNotice(connectionToRemove?.needsNoKey === true)}`}
+                  ? `Agents lose access through this connection immediately.${connectionToRemove.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""} Agents can still use ${connectionToRemove.providerName} through ${connectionToRemove.remainingConnectionCount} other active ${connectionToRemove.remainingConnectionCount === 1 ? "connection" : "connections"}.`
+                  : `Agents lose access immediately.${connectionToRemove?.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""} ${connectAgainNotice(connectionToRemove?.needsNoKey === true)}`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {connectionToRemove?.googleWorkspace ? (
@@ -1620,7 +1620,7 @@ export function ConnectorCard({
                       googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
                       needsNoKey: connectionNeedsNoKey(connection),
-                      endsGoogleAccess: removalEndsGoogleAccess(connection,
+                      leavesKey: removalLeavesKey(connection,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
                       accountName,
                       providerName: row.name,

@@ -107,6 +107,19 @@ for (const [device, viewport] of [["computer", { width: 1280, height: 900 }], ["
         await expect(page.getByRole("alertdialog").getByText(/^Agents lose access/)).toHaveText(words);
       }
 
+      // Executor itself behind a Google sign-in: Paperclip ends that one, and a new one is still needed to connect again.
+      const signedIn = await json(await request.post(`/api/companies/${company.id}/tools/connections`, {
+        data: { name: "Executor with Google", transport: "mcp_remote", authKind: "oauth", status: "active", enabled: true,
+          config: { url: `${app.url}?app=executor-google`, sourceTemplateKey: "executor", connectionMethodKey: "mcp", oauth: { provider: "custom", tokenUrl: "https://oauth2.googleapis.com/token" } } },
+      }));
+      await page.goto(`/${company.issuePrefix}/apps/${signedIn.id}/permissions`);
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      const disconnect = page.getByRole("alertdialog");
+      await expect(disconnect.getByText(/^Agents lose access/)).toHaveText("Agents lose access immediately. Other connections are unaffected. Actions already sent to the provider may still complete. To connect it again later, sign in or enter a key again.");
+      await disconnect.getByRole("button", { name: "Disconnect connection" }).click();
+      await expect(page.getByText(/^The connection was removed and agents can no longer use it\./)).toHaveText("The connection was removed and agents can no longer use it.");
+      expect((await json(await request.get(`/api/tool-connections/${signedIn.id}`))).status).toBe("archived");
+
       // Saved as somebody's own sign-in client for Google, without a template that says so.
       const google = await json(await request.post(`/api/companies/${company.id}/tools/connections`, {
         data: { name: "Team Drive", transport: "mcp_remote", authKind: "oauth", status: "active", enabled: true,

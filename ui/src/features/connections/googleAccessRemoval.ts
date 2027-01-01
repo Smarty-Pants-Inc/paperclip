@@ -94,7 +94,7 @@ export function connectAgainNotice(needsNoKey: boolean): string {
  * Google sign-in, through Paperclip's own connector or with another OAuth client. A pasted
  * key and an AI account stay valid at Google.
  */
-export function removalEndsGoogleAccess(
+function removalEndsGoogleAccess(
   connection: Pick<ToolConnection, "authKind" | "connectionPurpose" | "config" | "transportConfig"> | undefined,
   applicationMetadata?: unknown,
 ): boolean {
@@ -111,6 +111,17 @@ export function removalEndsGoogleAccess(
     || ["tokenUrl", "authorizationUrl", "issuer", "revocationUrl", "metadataUrl"].some((field) => isGoogleSignInAddress(oauth[field]));
 }
 
+/**
+ * Whether a key or a sign-in can go on working at the app once the connection is removed.
+ * Everything beside Remove and Disconnect, and the message afterwards, goes by this.
+ */
+export function removalLeavesKey(
+  connection: (Parameters<typeof connectionNeedsNoKey>[0] & Parameters<typeof removalEndsGoogleAccess>[0]) | undefined,
+  applicationMetadata?: unknown,
+): boolean {
+  return !connectionNeedsNoKey(connection) && !removalEndsGoogleAccess(connection, applicationMetadata);
+}
+
 /** The addresses by which the server knows a Google sign-in (`resolveGoogleConnectionRevocationTarget`). */
 function isGoogleSignInAddress(value: unknown): boolean {
   if (typeof value !== "string" || !URL.canParse(value)) return false;
@@ -120,7 +131,7 @@ function isGoogleSignInAddress(value: unknown): boolean {
 export function connectionRemovalToast(input: {
   title: string;
   body: string;
-  /** The app to name in the sentence about its key. Left out for chat channels, connection pools and connections without a key. */
+  /** The app to name in the sentence about its key. Left out for chat channels, connection pools and where the removal leaves no key (`removalLeavesKey`). */
   appName?: string;
   /** Follows that sentence: how to connect again. */
   reconnect?: string;
