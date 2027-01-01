@@ -59,11 +59,29 @@ afterAll(() => server?.end());
 describe("one person", () => {
   // Bea writes all the while, in a document of another company.
   let writing = false, lines = 0, slowest = 0, writer: Promise<void>, process_ = 0;
+  // Beside her the smallest write there is, straight into the database. If a save of hers takes too long, this tells whether the disk did.
+  let plain = 0, inserts: Promise<void>;
   beforeEach(async () => {
     process_ = (await until("the documents' process", () => server.process())).pid;
     const w = await bea.open(await newSmart(bea, beasTask));
     writing = true;
-    lines = slowest = 0;
+    lines = slowest = plain = 0;
+    inserts = (async () => {
+      const db = new pg.Client(server.databaseUrl);
+      await db.connect();
+      try {
+        await db.query("create table if not exists plain_insert (n int)");
+        while (writing) {
+          const at = Date.now();
+          await db.query("insert into plain_insert values (1)");
+          plain = Math.max(plain, Date.now() - at);
+          await new Promise((go) => setTimeout(go, 50));
+        }
+      } finally {
+        await db.end();
+      }
+    })();
+    inserts.catch(() => undefined);
     writer = (async () => {
       while (writing) {
         const at = Date.now();
@@ -79,13 +97,14 @@ describe("one person", () => {
   afterEach(async () => {
     writing = false;
     await writer;
+    await inserts;
     for (const ws of bares.splice(0)) ws.terminate();
     await Window.leaveAll();
     const now = server.process()!;
     expect(now.pid, "it is the same process").toBe(process_);
     expect(now.peakMb, "the most it ever had").toBeLessThan(512);
     expect(lines, "she could write").toBeGreaterThan(5);
-    expect(slowest, "and didn't wait").toBeLessThan(3_000);
+    expect(slowest, `and didn't wait; a plain insert took ${plain} ms at most meanwhile`).toBeLessThan(3_000);
   });
 
   it("opens window after window: from the 41st on they are told so, and closing one makes room", async () => {
