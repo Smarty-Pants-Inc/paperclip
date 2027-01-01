@@ -2544,6 +2544,74 @@ function createSecretService(db: Db | DbTransaction) {
     ).value;
   }
 
+  /** The task a run works on, as its context names it. */
+  function runContextIssueId(contextSnapshot: unknown): string | null {
+    const runContext = asRecord(contextSnapshot) ?? {};
+    return typeof runContext.issueId === "string"
+      ? runContext.issueId
+      : typeof (asRecord(runContext.paperclipIssue) ?? {}).id === "string"
+        ? String((asRecord(runContext.paperclipIssue) ?? {}).id)
+        : null;
+  }
+
+  /**
+   * Record a fetch that was refused because the run holds no grant under the key it sent. A company secret with that
+   * key gets the access event and the activity that a fetch which fails later gets. Other text is never written,
+   * because it can be a pasted secret value. Call this only for a run that listAgentSecretAccess has verified.
+   */
+  async function recordRefusedAgentSecretFetch(
+    companyId: string,
+    key: string,
+    context: Omit<AgentSecretReadContext, "configPath" | "bindingId" | "registerForRedaction">,
+  ): Promise<void> {
+    // Postgres refuses some texts (a NUL byte). No stored key has one, so such a request names no secret.
+    const secret = await getByKey(companyId, key).catch(() => null);
+    const run = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.id, context.heartbeatRunId),
+        eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, context.agentId),
+      ))
+      .then((rows) => rows[0] ?? null);
+    const issueId = context.issueId ?? runContextIssueId(run?.contextSnapshot);
+    const errorCode = "not_granted";
+
+    if (secret) {
+      await recordAccessEvent({
+        companyId,
+        secretId: secret.id,
+        version: null,
+        provider: secret.provider as SecretProvider,
+        context: {
+          consumerType: "agent_api",
+          consumerId: context.agentId,
+          responsibleUserId: context.responsibleUserId ?? null,
+          actorType: "agent",
+          actorId: context.agentId,
+          actorSource: context.actorSource,
+          issueId,
+          heartbeatRunId: context.heartbeatRunId,
+        },
+        outcome: "failure",
+        errorCode,
+      });
+    }
+    await logActivity(db as Db, {
+      companyId,
+      actorType: "agent",
+      actorId: context.agentId,
+      action: "secret.value.read",
+      entityType: secret ? "secret" : "agent",
+      entityId: secret?.id ?? context.agentId,
+      agentId: context.agentId,
+      runId: context.heartbeatRunId,
+      issueId,
+      details: { outcome: "failure", errorCode },
+    });
+  }
+
   async function resolveSecretValueForAgentAccess(
     companyId: string,
     secretId: string,
@@ -2637,14 +2705,7 @@ function createSecretService(db: Db | DbTransaction) {
       };
     }
 
-    const runContext = asRecord(run.contextSnapshot) ?? {};
-    const effectiveIssueId = context.issueId ?? (
-      typeof runContext.issueId === "string"
-        ? runContext.issueId
-        : typeof (asRecord(runContext.paperclipIssue) ?? {}).id === "string"
-          ? String((asRecord(runContext.paperclipIssue) ?? {}).id)
-          : null
-    );
+    const effectiveIssueId = context.issueId ?? runContextIssueId(run.contextSnapshot);
     bindingContext.issueId = effectiveIssueId;
 
     const accessContext: SecretConsumerContext = {
@@ -6623,6 +6684,7 @@ function createSecretService(db: Db | DbTransaction) {
     resolveSecretVersionIdentities,
     resolveSecretValueForAgentAccess,
     listAgentSecretAccess,
+    recordRefusedAgentSecretFetch,
     resolveSecretValueForEphemeralAccess,
     resolveSecretValueForReadOnlyEnvironmentInspection,
     resolveSecretValueForSandboxCleanup,

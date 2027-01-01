@@ -31,6 +31,7 @@ import { createRunSecretRedactionRegistry } from "../services/run-secret-redacti
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
 import { assertCanResolveProposal } from "../services/secret-proposal-authorization.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
+import { logger } from "../middleware/logger.js";
 
 type SecretRoutesDeps = {
   heartbeat?: IssueAssignmentWakeupDeps;
@@ -343,7 +344,13 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const context = agentSecretContext(req);
     const available = await svc.listAgentSecretAccess(context.companyId, context);
     const secret = available.find((entry) => entry.key === req.params.key);
-    if (!secret) throw forbidden("Secret access is not granted for this agent");
+    if (!secret) {
+      // Every refusal answers the same, recorded or not, so the answer does not tell which keys exist.
+      await svc.recordRefusedAgentSecretFetch(context.companyId, req.params.key as string, context).catch((err) => {
+        logger.warn({ err, agentId: context.agentId, runId: context.heartbeatRunId }, "Could not record a refused secret fetch");
+      });
+      throw forbidden("Secret access is not granted for this agent");
+    }
     const resolution = await svc.resolveSecretValueForAgentAccess(
       context.companyId,
       secret.secretId,
