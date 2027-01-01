@@ -19,6 +19,8 @@ import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { prepareHistoricalSandboxStopVerification, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { recoveryService } from "./recovery/service.js";
+import { adoptSystemRecovery } from "./system-recovery.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 import { requestTaskRetry } from "./task-retry.js";
@@ -178,6 +180,50 @@ describe("a saved remote workspace waiting only for its stop", () => {
     expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
     // No writer was in the way and no card is left. The result itself isn't applied: a newer start overtakes it (newerResultAttempt).
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  }, 40_000);
+
+  it("leaves a hold to the rescue that took it over while another pass was deciding about it", async () => {
+    const f = await scene(false);
+    // As before the rescue takes it over: the board's, and the task's next start waits.
+    await db.update(issueRecoveryActions).set({ cause: "native_workspace_sync_out_unrecoverable", ownerType: "board", evidence: { runId: f.runId } })
+      .where(eq(issueRecoveryActions.id, f.actionId));
+    await db.update(nativeRunFinalizations).set({ failureCode: "native_workspace_sync_out_unrecoverable" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: (await run(f.runId)).agentId,
+      status: "queued", nativeIssueId: f.issueId, contextSnapshot: { issueId: f.issueId } }).returning();
+    const holder = createDb(connectionString);
+    let release!: () => void, held!: () => void;
+    const locked = new Promise<void>(resolve => { held = resolve; });
+    const holding = holder.transaction(async tx => {
+      await tx.execute(sql`lock table issue_approvals in access exclusive mode`);
+      held();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    try {
+      await locked;
+      const deciding = recoveryService(db, { enqueueWakeup: vi.fn() as never }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+      // It has read the hold, and waits while it asks what else the task has.
+      await waitForReal(async () => expect(await db.execute(sql`select 1 from pg_locks where relation = 'issue_approvals'::regclass and not granted`)).toHaveLength(1), { timeout: 10_000 });
+      await adoptSystemRecovery(db, f);
+      release();
+      await holding;
+      await deciding;
+    } finally {
+      release();
+      await holding;
+      await holder.$client.end();
+    }
+    expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "system" });
+    // The rescue goes on to its end: a second copy after the confirmed stop, and only then the start.
+    await f.start();
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", savedStop: { proof: "needs_recapture" } });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+    vi.setSystemTime(f.now + 17_000);
+    await f.confirm();
+    await f.pass();
+    expect(await f.state()).toMatchObject({ state: "complete" });
+    expect(await f.saves()).toHaveLength(2);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    expect((await run(waiting!.id)).startedAt).toBeNull();
   }, 40_000);
 
   it("keeps the stop-only obligation but gives the task back to the board after five minutes", async () => {

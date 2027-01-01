@@ -469,6 +469,29 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
   }, 400_000);
 
+  boxIt("an older version of the conversation never becomes the save when the server's own copy is damaged: the stored one is asked", async () => {
+    const { first, second, one } = await twoTurnsAsleep(), other = await t.otherServer(), [sandbox] = t.boxes.keys();
+    const copy = await ownCopy(), whole = await readFile(copy, "utf8");
+    await chmod(copy, 0o600);
+    await writeFile(copy, whole.replaceAll("Checked", "Chexked"));
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => {
+      if (live) return;
+      await writeFile(join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
+    };
+    const fallen = await fall(() => t.say(WORDS), false, () => live);
+    expect(await savedRuns()).toEqual([second.id]);
+    expect(await readFile(await ownCopy(), "utf8"), "the server's own copy is whole again").toBe(whole);
+    // The sandbox is gone after the fallen start's files are dealt with. Only the store has the last turn now.
+    let gone = false;
+    t.provider.before = async method => { gone ||= method === "environmentResumeLease" && (await t.holds()).some(h => h.evidence.runId === fallen.id
+      && (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete"); };
+    t.provider.resume = box => gone && box === sandbox ? "expired" : undefined;
+    await expect.poll(async () => { await pass(20, other.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+  }, 400_000);
+
   const idleClose = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
 
   // One entry of the conversation is one line. Pi gives each an id, and a newer Pi may write the whole file anew.
