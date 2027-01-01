@@ -211,7 +211,6 @@
   "server/src/__tests__/sleep-backup-observation.test.ts",
   "server/src/__tests__/snapshot-attempt-upload-abort.test.ts",
   "server/src/__tests__/steered-message-issue-secret-mask.fork.integration.test.ts",
-  "server/src/__tests__/steered-message-issue-secret-mask.fork.test.ts",
   "server/src/__tests__/steered-person-continues-conversation.fork.integration.test.ts",
   "server/src/__tests__/storage-s3-credential-rotation.test.ts",
   "server/src/__tests__/support-session-lasting-credentials.test.ts",
