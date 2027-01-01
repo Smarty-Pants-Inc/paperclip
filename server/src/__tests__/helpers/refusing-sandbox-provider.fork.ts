@@ -307,8 +307,8 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
 
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
-export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  const storage = createMaintenanceS3Boundary();
+export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>, options?: Parameters<typeof createMaintenanceS3Boundary>[0]) {
+  const storage = createMaintenanceS3Boundary(options);
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -381,7 +381,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     freezes?: boolean;
     /** Hears of each call, from every server, and can hold it. */
     before?: (method: string, providerLeaseId: string | undefined) => void | Promise<void>;
-    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
+    resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | undefined } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -469,7 +469,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
-      const unavailable = provider.resume?.();
+      const unavailable = provider.resume?.(id);
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
