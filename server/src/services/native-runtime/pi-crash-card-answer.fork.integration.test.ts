@@ -102,8 +102,10 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     const t = await waitingTask(false);
     await writeFile(t.mode, "timeout");
     await t.press("comments", { body: "Please go on." });
-    expect((await t.pass()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
-    expect(await t.status()).toBe("blocked");
+    // On this line that run doesn't fail: nobody would come after it, so it goes on in a new conversation itself.
+    expect((await t.pass()).at(-1)).toMatchObject({ status: "succeeded" });
+    // The stand-in reports the task as done. The card still waits, so the task does, too.
+    await t.db.update(issues).set({ status: "in_review", completedAt: null }).where(eq(issues.id, t.issueId));
     await writeFile(t.mode, "ok");
     await t.answer();
     for (let n = 0; n < 2; n++) await t.pass();
@@ -132,14 +134,13 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     expect(await t.heard(), String(retry)).toBe(1);
   }, 180_000);
 
-  realProcessIt("starts nothing when a person blocked the task again", async () => {
+  realProcessIt("goes on when the person answers after they blocked the task again: their later word counts", async () => {
     const t = await waitingTask(true);
     for (const status of ["todo", "blocked"]) await issueService(t.db).update(t.issueId, { status, actorUserId: t.owner } as never);
     await t.answer();
     for (let n = 0; n < 2; n++) await t.pass();
-    expect.soft((await t.runs()).slice(2).filter(run => run.startedAt).length).toBe(0);
-    expect(await t.status()).toBe("blocked");
-    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect.soft((await t.runs()).slice(2).filter(run => run.startedAt).map(run => run.status)).toEqual(["succeeded"]);
+    expect(await t.heard()).toBe(1);
   }, 180_000);
 
   // Such an answer has a road of its own: it is told to the agent, and the task goes on waiting.

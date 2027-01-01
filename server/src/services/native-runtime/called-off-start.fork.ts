@@ -11,8 +11,9 @@ import { crashSourceStillSaved, previousStartCrashed } from "./native-terminal-h
 type Fallen = { companyId: string; issueId: string; agentId: string; normalizedSessionId: string; runId: string };
 
 /** Whether the server's own start after this fall was called off, and the conversation is still where the last good turn left it. The hold names
- * the conversation only after a first fall: when the start after it falls as well, a new conversation answers. */
-export async function ownStartCalledOff(db: Pick<Db, "select">, fallen: Fallen): Promise<boolean> {
+ * the conversation only after a first fall: when the start after it falls as well, a new conversation answers. A task that waits for a person's
+ * answer gets no start of the server's own. Then that answer goes on for the fallen start, though the hold is still open (`byAnswer`). */
+export async function ownStartCalledOff(db: Pick<Db, "select">, fallen: Fallen, byAnswer = false): Promise<boolean> {
   const { companyId, issueId, agentId, normalizedSessionId, runId } = fallen;
   const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
     .innerJoin(agentTaskSessions, and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
@@ -20,7 +21,7 @@ export async function ownStartCalledOff(db: Pick<Db, "select">, fallen: Fallen):
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${normalizedSessionId}`))
     .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
-      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
+      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), inArray(issueRecoveryActions.status, byAnswer ? ["active", "escalated", "resolved", "cancelled"] : ["resolved", "cancelled"]),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' is distinct from 'pending'`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' is null`,
@@ -32,8 +33,8 @@ export async function ownStartCalledOff(db: Pick<Db, "select">, fallen: Fallen):
 export async function goesOnForCalledOffStart(db: Pick<Db, "select">, fallen: Fallen, currentRunId: string): Promise<boolean> {
   const { companyId, issueId, agentId, runId } = fallen;
   const context = heartbeatRuns.contextSnapshot, person = heartbeatRuns.responsibleUserId;
-  const [own] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-    eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.agentId, agentId),
+  const [own] = await db.select({ byAnswer: sql<boolean>`coalesce(${context}->>'mutation' = 'interaction' and ${context}->>'interactionId' is not null, false)` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), eq(heartbeatRuns.agentId, agentId),
     sql`${context}->'forceFreshSession' is distinct from 'true'::jsonb`,
     sql`exists (select 1 from heartbeat_runs fallen where fallen.company_id = ${companyId} and fallen.id = ${runId}::uuid
       and fallen.responsible_user_id = ${person})`,
@@ -42,7 +43,7 @@ export async function goesOnForCalledOffStart(db: Pick<Db, "select">, fallen: Fa
     sql`not exists (select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId} and ${issueComments.issueId} = ${issueId}
       and ${issueComments.authorType} = 'user' and ${issueComments.authorUserId} is distinct from ${person}
       and (${issueComments.id}::text = ${context}->>'wakeCommentId' or ${context}->'wakeCommentIds' ? ${issueComments.id}::text))`));
-  return !!own && ownStartCalledOff(db, fallen);
+  return !!own && ownStartCalledOff(db, fallen, own.byAnswer);
 }
 
 /** Whether the task's last two starts fell while Pi opened this conversation, and it is still the task's own. Then it may be the cause itself, so
@@ -72,8 +73,8 @@ export async function lastTryInConversation(db: Pick<Db, "select">, run: Fallen)
 }
 
 /** `ownStartCalledOff` for the fallen run of which only the id is at hand. */
-export async function calledOffAfter(db: Pick<Db, "select">, fallen: Omit<Fallen, "normalizedSessionId">): Promise<boolean> {
+export async function calledOffAfter(db: Pick<Db, "select">, fallen: Omit<Fallen, "normalizedSessionId">, byAnswer = false): Promise<boolean> {
   const [run] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, fallen.companyId),
     eq(heartbeatRuns.id, fallen.runId), eq(heartbeatRuns.agentId, fallen.agentId)));
-  return !!run?.sessionId && ownStartCalledOff(db, { ...fallen, normalizedSessionId: run.sessionId });
+  return !!run?.sessionId && ownStartCalledOff(db, { ...fallen, normalizedSessionId: run.sessionId }, byAnswer);
 }
