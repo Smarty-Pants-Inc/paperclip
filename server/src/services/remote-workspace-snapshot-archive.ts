@@ -92,7 +92,9 @@ export async function workspaceArchive(input: {
   /** Set when the capture checked every Git repository it saved: the repositories and packs that passed, by content. */
   gitCheck?: { schema: "paperclip.workspace-git-check.v1"; states: string[]; packs: string[] };
   /** How much of that check had to run: repositories saved, histories connected, packs verified. */
-  gitCheckRuns?: { repositories: number; histories: number; packs: number } }> {
+  gitCheckRuns?: { repositories: number; histories: number; packs: number };
+  /** Older stashes that a capture couldn't fetch from a borrowed store, or not in time. The save goes on without them. */
+  stashesNotFetched?: number }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
@@ -198,10 +200,10 @@ export async function workspaceArchive(input: {
   // The box uses one Git command policy for both buffered replies and streaming inventories.
   // No hooks, inherited repository selection, or lazy fetches when counting objects at restore.
   const gitCommand = <T>(cwd: string, args: string[], start: (file: string, argv: string[],
-    options: { signal: AbortSignal | undefined; timeout: number; env: NodeJS.ProcessEnv }) => T, environment = process.env): T => {
+    options: { signal: AbortSignal | undefined; timeout: number; killSignal: NodeJS.Signals; env: NodeJS.ProcessEnv }) => T, environment = process.env, limitMs = Infinity): T => {
     check();
     return start("git", ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.threads=1", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-      signal: input.signal, timeout: gitTimeoutMs(),
+      signal: input.signal, timeout: Math.max(1, Math.min(gitTimeoutMs(), limitMs)), killSignal: limitMs === Infinity ? "SIGTERM" : "SIGKILL",
       env: { ...environment, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
@@ -209,13 +211,13 @@ export async function workspaceArchive(input: {
         GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
     });
   };
-  const git = (cwd: string, args: string[], stdin?: string, output?: { stdout: string; stderr: string }) => new Promise<string>((resolve, reject) => {
+  const git = (cwd: string, args: string[], stdin?: string, output?: { stdout: string; stderr: string }, limitMs?: number) => new Promise<string>((resolve, reject) => {
     const command = gitCommand(cwd, args, (file, argv, options) => child.execFile(file, argv,
       { ...options, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (output) Object.assign(output, { stdout, stderr });
         if (error && stdin === undefined) repeats.set(error, () => git(cwd, args));
         return error ? reject(error) : inputError ? reject(inputError) : resolve(stdout);
-      }));
+      }), undefined, limitMs);
     // Git can exit before it reads all of its input, for example when it
     // rejects a ref update. The write then fails with EPIPE. Report git's own
     // failure; the input error matters only if git claims success.
@@ -602,6 +604,9 @@ export async function workspaceArchive(input: {
   const checkedGit = new Set([...input.checkedGit?.states ?? [], ...input.checkedGit?.packs ?? []]);
   const gitStates = new Set<string>(), gitPacks = new Map<string, number>();
   const gitCheckRuns = { repositories: 0, histories: 0, packs: 0 };
+  // What a capture may spend on older stashes that lie in a borrowed store, all its repositories together. A stash never
+  // holds up a save: what isn't there by then stays out.
+  let stashTimeMs = 10_000, stashesNotFetched = 0;
   let gitVersion: string | undefined;
   // The index's content without the file times, file numbers, owner and size of its entries. An ordinary `git status`
   // rewrites those after a restore, and the connectivity check doesn't read them. Everything else counts, byte for
@@ -1090,15 +1095,39 @@ export async function workspaceArchive(input: {
             await fs.writeFile(path.join(destination, "logs", "refs", "stash"), Buffer.concat(lines), { mode: 0o600 });
           }
           // Only that list names the older stashes. The clone of a repository that borrows objects packs what a reference names and
-          // leaves them out, so they are fetched from the source. One that the source itself has lost doesn't keep the others away.
+          // leaves them out, so the copy packs them itself while it sees the source's objects. What the source has lost stays out.
           const borrows = await fs.stat(path.join(await gitStatePath(repo, "objects"), "info", "alternates")).then(file => file.size > 0, () => false);
           if (listed && borrows && !offline) {
-            // Git's own "no" is about these stashes. A command that was stopped says nothing about them, and the save fails as usual.
-            const unlessStopped = (error: { code?: unknown }) => { if (typeof error?.code !== "number") throw error; return null; };
-            const take = (stashes: string[]) => git(restoredRepo, ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules",
-              "--no-write-fetch-head", "--no-auto-maintenance", "--stdin", "--", repo], `${stashes.join("\n")}\n`).catch(unlessStopped);
-            const stashes = (await git(repo, ["rev-list", "--walk-reflogs", "refs/stash"]).catch(unlessStopped))?.split("\n").filter(Boolean) ?? [];
-            if (stashes.length && await take(stashes) === null) for (const stash of stashes) await take([stash]);
+            const started = Date.now(), objects = path.join(destination, "objects"), packs = path.join(objects, "pack");
+            // Neither Git's "no" nor the end of the time refuses anything here. The end of the whole capture still does.
+            const inTime = async (cwd: string, args: string[], stdin?: string) => {
+              const limitMs = stashTimeMs - (Date.now() - started);
+              const answer = limitMs > 0 ? await git(cwd, args, stdin, undefined, limitMs).catch(() => null) : null;
+              check(); return answer;
+            };
+            for (const directory of [packs, path.join(objects, "info")]) await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+            const complete = new Set(await fs.readdir(packs));
+            const pack = async (stashes: string[]) => {
+              const packed = await inTime(restoredRepo, ["pack-objects", "-q", "--revs", "--non-empty", "--missing=allow-any", path.join(packs, "pack")],
+                `${[...stashes, "--not", ...new Set(refs.split("\n").filter(Boolean).map(row => row.split(" ")[0]!))].join("\n")}\n`);
+              // A command that failed or was stopped can leave a part of a pack. None of it gets into the save.
+              for (const name of await fs.readdir(packs)) if (packed !== null) complete.add(name); else if (!complete.has(name)) await fs.rm(path.join(packs, name));
+              return packed !== null;
+            };
+            // One that can't be read keeps only itself away: what doesn't go together is tried in halves.
+            const take = async (stashes: string[]): Promise<void> => {
+              if (await pack(stashes)) return;
+              if (stashes.length === 1) { stashesNotFetched++; return; }
+              await take(stashes.slice(0, stashes.length >> 1)); await take(stashes.slice(stashes.length >> 1));
+            };
+            const list = await inTime(repo, ["rev-list", "--walk-reflogs", "refs/stash"]), stashes = [...new Set(list?.split("\n").filter(Boolean))];
+            if (list === null) stashesNotFetched++;
+            if (stashes.length) {
+              await fs.writeFile(path.join(objects, "info", "alternates"), `${await gitStatePath(repo, "objects")}\n`);
+              await take(stashes);
+              await fs.rm(path.join(objects, "info", "alternates"));
+            }
+            stashTimeMs -= Date.now() - started;
           }
         }
         const operation = await assertGitOperationComplete(repo);
@@ -1297,7 +1326,8 @@ export async function workspaceArchive(input: {
       const packs = [...gitPacks].sort((a, b) => b[1] - a[1]).slice(0, 150 - states.length).map(([digest]) => digest);
       completed = true;
       return { schema: notes ? deltaSchema : compress ? compressedSchema : schema, manifestDigest, ...content, entries: entries.length,
-        ...(gitCheckRuns.repositories ? { gitCheckRuns, ...(states.length || packs.length ? { gitCheck: { schema: gitCheckSchema, states, packs } } : {}) } : {}) };
+        ...(gitCheckRuns.repositories ? { gitCheckRuns, ...(states.length || packs.length ? { gitCheck: { schema: gitCheckSchema, states, packs } } : {}) } : {}),
+        ...(stashesNotFetched ? { stashesNotFetched } : {}) };
     } catch (error) {
       // A capture that fails elsewhere starts no further check, and the running one ends before its copy is removed.
       return await refuseUnreadable(await endGitChecks(error), reading);

@@ -18,7 +18,7 @@ describe.skipIf(process.platform === "win32")("the refs of a saved repository", 
   const git = async (cwd: string, ...args: string[]) =>
     (await execute("git", ["-C", cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024 })).stdout;
   const archive = async (...args: string[]) =>
-    JSON.parse((await execute(process.execPath, [helper, ...args], { env })).stdout) as { manifestDigest: string };
+    JSON.parse((await execute(process.execPath, [helper, ...args], { env })).stdout) as { manifestDigest: string; stashesNotFetched?: number };
 
   beforeEach(async () => {
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "saved-refs-")));
@@ -194,4 +194,58 @@ describe.skipIf(process.platform === "win32")("the refs of a saved repository", 
     for (const [at, text] of [[0, "newest"], [2, "oldest"]] as const)
       expect(await git(restored, "show", `stash@{${at}}:work.txt`)).toBe(`${text}\n`);
   }, 60_000);
+
+  /** Moves every object of the workspace to another store, from which it then borrows them, and returns that store. */
+  const lend = async (workspace: string) => {
+    const objects = path.join(workspace, ".git/objects"), store = path.join(root, "store");
+    await fs.cp(objects, store, { recursive: true });
+    for (const name of await fs.readdir(objects)) if (/^(?:[0-9a-f]{2}|pack)$/u.test(name)) await fs.rm(path.join(objects, name), { recursive: true });
+    await fs.writeFile(path.join(objects, "info/alternates"), `${store}\n`);
+    return store;
+  };
+
+  it("keeps every stash but the one that is damaged in a borrowed store, and says so", async () => {
+    const workspace = path.join(root, "workspace"), names = Array.from({ length: 9 }, (_, at) => `work ${at}`);
+    await git(root, "clone", "--quiet", await origin(), workspace);
+    await stash(workspace, ...names);
+    await git(workspace, "config", "remote.origin.url", "https://example.invalid/team/repository.git");
+    const tree = (await git(workspace, "rev-parse", "stash@{4}^{tree}")).trim(), store = await lend(workspace);
+    await fs.chmod(path.join(store, tree.slice(0, 2), tree.slice(2)), 0o600);
+    await fs.writeFile(path.join(store, tree.slice(0, 2), tree.slice(2)), "damaged");
+    await fs.writeFile(path.join(workspace, "new.txt"), "not saved yet\n");
+
+    const saved = path.join(root, "workspace.pcws"), restored = path.join(root, "restored");
+    const { manifestDigest, stashesNotFetched } = await archive("capture", workspace, saved);
+    await archive("restore", saved, restored, manifestDigest);
+
+    expect(stashesNotFetched).toBe(1);
+    expect(await fs.readFile(path.join(restored, "new.txt"), "utf8")).toBe("not saved yet\n");
+    for (const [at, name] of [...names].reverse().entries())
+      if (at !== 4) expect(await git(restored, "show", `stash@{${at}}:work.txt`)).toBe(`${name}\n`);
+  }, 60_000);
+
+  it("goes on without the older stashes when a borrowed store takes too long", async () => {
+    const workspace = path.join(root, "workspace"), slow = path.join(root, "slow");
+    await shapes["three stashes among borrowed objects"]!(workspace);
+    await git(workspace, "config", "remote.origin.url", "https://example.invalid/team/repository.git");
+    await fs.writeFile(path.join(workspace, "new.txt"), "not saved yet\n");
+    // A disk that answers too late: Git has begun to write the stashes and doesn't come to an end.
+    await fs.mkdir(slow);
+    await fs.writeFile(path.join(slow, "git"), `#!/bin/sh
+case " $* " in *" pack-objects "*" --missing=allow-any "*) for base in "$@"; do :; done; echo part > "$base-0.pack"; exec sleep 50;; esac
+PATH="\${PATH#*:}"; exec git "$@"
+`, { mode: 0o755 });
+
+    const saved = path.join(root, "workspace.pcws"), restored = path.join(root, "restored"), started = Date.now();
+    const { stdout } = await execute(process.execPath, [helper, "capture", workspace, saved], { env: { ...env, PATH: `${slow}:${env.PATH}` } });
+    expect(Date.now() - started).toBeLessThan(40_000);
+    const { manifestDigest, stashesNotFetched } = JSON.parse(stdout) as Awaited<ReturnType<typeof archive>>;
+    await archive("restore", saved, restored, manifestDigest);
+
+    expect(stashesNotFetched).toBe(3);
+    expect(await fs.readFile(path.join(restored, "new.txt"), "utf8")).toBe("not saved yet\n");
+    expect(await git(restored, "show", "stash@{0}:work.txt")).toBe("newest\n");
+    expect(await fs.readdir(path.join(restored, ".git/objects/pack"))).not.toContain("pack-0.pack");
+    await git(restored, "fsck", "--full", "--strict", "--no-reflogs");
+  }, 90_000);
 });
