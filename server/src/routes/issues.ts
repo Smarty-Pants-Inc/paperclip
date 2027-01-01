@@ -485,6 +485,7 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import { forgetDeletedText } from "../services/deleted-text-in-activity.fork.js";
+import { subtaskIds } from "../services/person-deletes-task.fork.js";
 import { isPersonsOwnClick } from "../services/persons-own-click.fork.js";
 import { stopTaskRuns } from "../services/stop-task-runs.fork.js";
 import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
@@ -20190,6 +20191,7 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
     const byPerson = await isPersonsOwnClick(db, req.actor, existing.companyId);
+    const subtasks = byPerson ? await subtaskIds(db, existing) : [];
     if (byPerson) {
       // First see that the delete goes through, so that a refused one leaves the agents at work. Then stop them, as a
       // person's own Stop does, and wait until their runs are over.
@@ -20235,6 +20237,19 @@ export function issueRoutes(
       entityType: "issue",
       entityId: issue.id,
       details: { parentId: issue.parentId },
+    });
+
+    for (const subtaskId of subtasks) await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.updated",
+      entityType: "issue",
+      entityId: subtaskId,
+      details: { parentId: null, _previous: { parentId: issue.id } },
     });
 
     // The removed child can no longer pass live read authorization. Notify

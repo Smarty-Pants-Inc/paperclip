@@ -263,6 +263,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
+import { closeWaitingRuns, releaseSubtasks } from "./person-deletes-task.fork.js";
 import { assertRunsAreOver } from "./stop-task-runs.fork.js";
 import { assertAgentDeletesNoTaskRecord } from "./task-record-delete.fork.js";
 import { logger } from "../middleware/logger.js";
@@ -15238,7 +15239,11 @@ export function issueService(db: Db) {
           .from(issueDocuments)
           .where(eq(issueDocuments.issueId, id));
 
-        if (task && options?.byPerson && !options.rehearse) await assertRunsAreOver(tx, { id, companyId: task.companyId });
+        if (task && options?.byPerson) {
+          if (!options.rehearse) await assertRunsAreOver(tx, { id, companyId: task.companyId });
+          await releaseSubtasks(tx, { id, companyId: task.companyId });
+          await closeWaitingRuns(tx, { id, companyId: task.companyId });
+        }
 
         let removedIssue;
         try {

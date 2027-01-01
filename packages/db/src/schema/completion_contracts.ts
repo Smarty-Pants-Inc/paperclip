@@ -10,13 +10,13 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
-import { issues } from "./issues.js";
 
 export const completionContracts = pgTable(
   "completion_contracts",
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
+    // Not a foreign key: a run's record outlives its task, as heartbeat_runs.native_issue_id does.
     issueId: uuid("issue_id").notNull(),
     revision: integer("revision").notNull(),
     schemaVersion: text("schema_version").notNull(),
@@ -37,11 +37,6 @@ export const completionContracts = pgTable(
       table.issueId,
       table.id,
     ),
-    issueCompanyFk: foreignKey({
-      columns: [table.companyId, table.issueId],
-      foreignColumns: [issues.companyId, issues.id],
-      name: "completion_contracts_issue_company_fk",
-    }),
     supersedesOwnerFk: foreignKey({
       columns: [table.companyId, table.issueId, table.supersedesContractId],
       foreignColumns: [table.companyId, table.issueId, table.id],

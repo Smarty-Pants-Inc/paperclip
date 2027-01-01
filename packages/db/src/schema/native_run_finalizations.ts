@@ -11,7 +11,6 @@ import {
   jsonb,
 } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
-import { issues } from "./issues.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { nativeRunResults } from "./native_run_results.js";
 import { statusDecisions } from "./status_decisions.js";
@@ -22,6 +21,7 @@ export const nativeRunFinalizations = pgTable(
   {
     runId: uuid("run_id").primaryKey(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
+    // Not a foreign key: a run's record outlives its task, as heartbeat_runs.native_issue_id does.
     issueId: uuid("issue_id").notNull(),
     phase: text("phase").notNull(),
     attempt: integer("attempt").notNull().default(0),
@@ -113,11 +113,6 @@ export const nativeRunFinalizations = pgTable(
       .on(table.runId)
       .where(sql`${table.resultId} IS NOT NULL AND ${table.leaseOwner} IS NULL AND ${table.phase} NOT IN ('committed', 'terminal_failure')`)
       .concurrently(),
-    issueCompanyFk: foreignKey({
-      columns: [table.companyId, table.issueId],
-      foreignColumns: [issues.companyId, issues.id],
-      name: "native_run_finalizations_issue_company_fk",
-    }),
     runOwnerFk: foreignKey({
       columns: [table.companyId, table.issueId, table.runId],
       foreignColumns: [heartbeatRuns.companyId, heartbeatRuns.nativeIssueId, heartbeatRuns.id],

@@ -11,7 +11,6 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
-import { issues } from "./issues.js";
 import { statusDecisions } from "./status_decisions.js";
 
 export const statusDecisionEffects = pgTable(
@@ -19,6 +18,7 @@ export const statusDecisionEffects = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
+    // Not a foreign key: a run's record outlives its task, as heartbeat_runs.native_issue_id does.
     issueId: uuid("issue_id").notNull(),
     decisionId: uuid("decision_id").notNull(),
     ordinal: integer("ordinal").notNull(),
@@ -39,11 +39,6 @@ export const statusDecisionEffects = pgTable(
     pendingDeliveryIdx: index("status_decision_effects_pending_delivery_idx")
       .on(table.companyId, table.issueId, table.decisionId)
       .where(sql`${table.deliveryState} in ('pending', 'failed')`),
-    issueCompanyFk: foreignKey({
-      columns: [table.companyId, table.issueId],
-      foreignColumns: [issues.companyId, issues.id],
-      name: "status_decision_effects_issue_company_fk",
-    }),
     decisionOwnerFk: foreignKey({
       columns: [table.companyId, table.issueId, table.decisionId],
       foreignColumns: [statusDecisions.companyId, statusDecisions.issueId, statusDecisions.id],

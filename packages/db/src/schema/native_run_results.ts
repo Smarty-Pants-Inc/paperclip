@@ -11,7 +11,6 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
-import { issues } from "./issues.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { completionContracts } from "./completion_contracts.js";
 
@@ -20,6 +19,7 @@ export const nativeRunResults = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id),
+    // Not a foreign key: a run's record outlives its task, as heartbeat_runs.native_issue_id does.
     issueId: uuid("issue_id").notNull(),
     runId: uuid("run_id").notNull(),
     turnId: text("turn_id"),
@@ -40,11 +40,6 @@ export const nativeRunResults = pgTable(
       table.runId,
       table.id,
     ),
-    issueCompanyFk: foreignKey({
-      columns: [table.companyId, table.issueId],
-      foreignColumns: [issues.companyId, issues.id],
-      name: "native_run_results_issue_company_fk",
-    }),
     runContractOwnerFk: foreignKey({
       columns: [
         table.companyId,

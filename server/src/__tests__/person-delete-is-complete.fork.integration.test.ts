@@ -77,10 +77,10 @@ describe.skipIf(!support.supported)("a person's delete, on the running server", 
   }, 300_000);
 
   it("RED on base: a delete that is refused leaves the agent at work", async () => {
-    const agent = await worker("Agent with a subtask");
-    const taskId = await task("Has a subtask", { status: "todo", assigneeAgentId: agent.id });
+    const agent = await worker("Agent with a private subtask");
+    const taskId = await task("Has a private subtask", { status: "todo", assigneeAgentId: agent.id });
     await agent.begun();
-    const subtask = await task("Subtask", { parentId: taskId });
+    const subtask = await task("Private subtask", { parentId: taskId, visibility: "private" });
     expect(await personDeletes(`/issues/${taskId}`)).toBe(409);
     expect(await agent.isAtWork()).toBe(true);
     expect([await personDeletes(`/issues/${subtask}`), await personDeletes(`/issues/${taskId}`)]).toEqual([200, 200]);
