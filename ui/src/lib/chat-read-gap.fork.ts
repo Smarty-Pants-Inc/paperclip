@@ -8,6 +8,7 @@ import { readAgainAfterInFlightRead } from "./reread-after-joined-invalidation";
  * Ours. Live events are not replayed, so what a page asked for before its live line opened can miss a change made in
  * between. A chat on the page is read again when the line opens (`LiveUpdatesProvider`). This does the same for the
  * chat reads that were not there yet: under way, waiting for their chat to come onto the page, or still to arrive.
+ * What came first is told by `performance.now()`: the computer's clock can be set back in between.
  */
 type Line = { openedAt: number; changedAt: Map<unknown, number>; endedAt: Map<unknown, number>; due: WeakSet<Query> };
 const lines = new WeakMap<QueryClient, Line>();
@@ -35,10 +36,10 @@ export function chatPictureShown(client: QueryClient) {
 }
 
 /** The live line has just opened, or the server said to start over. Reads at rest on the page are the caller's. */
-export function readChatsAgainAfterOpen(client: QueryClient, openedAt: number) {
+export function readChatsAgainAfterOpen(client: QueryClient) {
   const cache = client.getQueryCache();
   const known = lines.get(client);
-  const line: Line = { openedAt, changedAt: new Map(), endedAt: known?.endedAt ?? new Map(), due: known?.due ?? new WeakSet() };
+  const line: Line = { openedAt: performance.now(), changedAt: new Map(), endedAt: known?.endedAt ?? new Map(), due: known?.due ?? new WeakSet() };
   lines.set(client, line);
   if (!known) cache.subscribe((event) => {
     const line = lines.get(client)!;
@@ -56,21 +57,21 @@ export function readChatsAgainAfterOpen(client: QueryClient, openedAt: number) {
 /** The line says that a task has changed, or that a run is over. An answer asked for before that can still be on its way. */
 export function noteChatChange(client: QueryClient, { type, payload }: LiveEvent) {
   const line = lines.get(client);
-  if (type === "activity.logged" || type === "heartbeat.run.status") line?.changedAt.set(payload.issueId ?? payload.entityId, Date.now());
-  if (type === "heartbeat.run.status" && isTerminalRunStatus(String(payload.status))) line?.endedAt.set(payload.runId, Date.now());
+  if (type === "activity.logged" || type === "heartbeat.run.status") line?.changedAt.set(payload.issueId ?? payload.entityId, performance.now());
+  if (type === "heartbeat.run.status" && isTerminalRunStatus(String(payload.status))) line?.endedAt.set(payload.runId, performance.now());
 }
 
 /** An answer about a task's runs, without those that have ended since it was asked for: they must not come back as live. */
-export function withoutEndedRuns<T>(client: QueryClient, answer: T, requestedAt: number): T {
+export function withoutEndedRuns<T>(client: QueryClient, answer: T, askedAt: number): T {
   const endedAt = lines.get(client)?.endedAt;
-  const hasEnded = (run: unknown) => (endedAt?.get((run as { id?: string } | null | undefined)?.id) ?? -1) >= requestedAt;
+  const hasEnded = (run: unknown) => (endedAt?.get((run as { id?: string } | null | undefined)?.id) ?? -1) >= askedAt;
   if (Array.isArray(answer)) return answer.some(hasEnded) ? answer.filter((run) => !hasEnded(run)) as T : answer;
   return hasEnded(answer) ? null as T : answer;
 }
 
 /** An early answer for this task, known by these refs, has arrived. It can be older than the line, or than the last change. */
-export function readChatAgainIfOld(client: QueryClient, refs: readonly string[], requestedAt: number) {
+export function readChatAgainIfOld(client: QueryClient, refs: readonly string[], askedAt: number) {
   const line = lines.get(client);
-  if (!line || requestedAt > Math.max(line.openedAt, ...refs.map((ref) => line.changedAt.get(ref) ?? 0))) return;
+  if (!line || askedAt > Math.max(line.openedAt, ...refs.map((ref) => line.changedAt.get(ref) ?? 0))) return;
   for (const query of client.getQueryCache().findAll({ predicate: (query) => refs.includes(chatRef(query) ?? "") })) readAgain(client, query, line);
 }

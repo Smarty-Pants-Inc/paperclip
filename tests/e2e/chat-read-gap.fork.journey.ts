@@ -86,6 +86,8 @@ async function attach(request: APIRequestContext, companyId: string, chatId: str
 
 const history = (page: Page) => page.locator('[data-testid="task-chat-history-content"]:not([inert])');
 const questionCard = (page: Page) => page.getByTestId("task-chat-composer-takeover").getByText("Which side first?");
+/** As when a computer gets the right time from the network. The clock goes on from there; the page's own running time doesn't jump. */
+const setClockBack = async (page: Page) => page.clock.setSystemTime(await page.evaluate(() => Date.now()) - 30_000);
 /** What says that a task's agent works: its picture in the title card, or the word Live where there is none. */
 const working = (page: Page) => page.getByTestId("task-title-working").or(page.getByText("Live", { exact: true }));
 /** The two frames in which a page shows what has just arrived. */
@@ -281,12 +283,14 @@ for (const [order, { held, changes }] of Object.entries(ORDERS)) for (const chan
   });
 }
 
-for (const held of ["its early answer is on its way", "the line is down after it was read"] as const) {
+for (const held of ["its early answer is on its way", "its early answer is on its way, with the clock set back", "the line is down after it was read"] as const) {
   test(`question in a second chat while ${held}`, async ({ page, request }) => {
     const { id: companyId, issuePrefix } = await company(request);
     const one = await newChat(request, companyId, "Gardener"), two = await newChat(request, companyId, "Mason");
     await one.say(FIRST);
     await two.say("The second chat.");
+    const onItsWay = held.startsWith("its early answer"), back = held.endsWith("clock set back");
+    if (back) await page.clock.install();
     const opened = gate(), asked = gate(), told = gate(), changed = gate(), again = gate();
     let lines = 0, over = false, changing = false, old = "", drop = () => {};
     await page.routeWebSocket(/\/events\/ws/, async socket => {
@@ -306,7 +310,7 @@ for (const held of ["its early answer is on its way", "the line is down after it
       const response = await route.fetch();
       old = await response.text();
       asked.open();
-      if (held === "its early answer is on its way") await changed.opened;
+      if (onItsWay) await changed.opened;
       await route.fulfill({ response });
     });
     const go = (name: string) => page.getByRole("link", { name, exact: true }).first().click();
@@ -322,8 +326,9 @@ for (const held of ["its early answer is on its way", "the line is down after it
       drop();
     }
     // The page has acted on the event once it asks for the open questions again.
-    const acted = held === "its early answer is on its way" ? page.waitForRequest(sent => sent.url().includes(`${two.chat.id}/pending-questions`)) : null;
+    const acted = onItsWay ? page.waitForRequest(sent => sent.url().includes(`${two.chat.id}/pending-questions`)) : null;
     changing = true;
+    if (back) await setClockBack(page);
     await call(request, "POST", `issues/${two.chat.id}/interactions`, QUESTION);
     if (acted) await Promise.all([told.opened, acted]);
     over = true;
@@ -581,9 +586,10 @@ for (const [size, viewport] of Object.entries({ desktop: { width: 1280, height: 
   });
 
   // The page's first answer is a request of its own. It fills the page before the task comes, or the task waits for it.
-  for (const comes of ["before the task comes", "while the task waits for it"] as const) test(`a stopped task stays stopped when the page's first answer, ${comes}, still says that it runs`, async ({ page, request }) => {
+  for (const comes of ["before the task comes", "before the task comes, with the clock set back", "while the task waits for it"] as const) test(`a stopped task stays stopped when the page's first answer, ${comes}, still says that it runs`, async ({ page, request }) => {
     const { id: companyId, issuePrefix } = await company(request);
     const { task, run } = await runningTask(request, companyId);
+    if (comes.endsWith("clock set back")) await page.clock.install();
     const early = gate(), told = gate(), release = gate(), arrived = gate(), code = gate(), checked = gate();
     const line = await pageLine(page, () => early.opened);
     line.heard = data => { if (/"status":"cancelled"/.test(data) && data.includes(run)) told.open(); };
@@ -607,6 +613,7 @@ for (const [size, viewport] of Object.entries({ desktop: { width: 1280, height: 
 
     await page.goto(`/${issuePrefix}/issues/${task.identifier}`, { waitUntil: "commit" });
     await line.opened[0]!.opened;
+    if (comes.endsWith("clock set back")) await setClockBack(page);
     await call(request, "POST", `heartbeat-runs/${run}/cancel`, {});
     await told.opened;
     line.muted = true; // The server says it more than once, and the second time would hide the fault.
@@ -628,6 +635,84 @@ for (const [size, viewport] of Object.entries({ desktop: { width: 1280, height: 
     expect(await shown(), "Live, Stop").toEqual([0, 0]);
     await expect(history(page).getByText(/^Stopped/).first()).toBeVisible();
     expect(await shown(), "Live, Stop").toEqual([0, 0]);
+    checked.open();
+  });
+
+  // The list of tasks has read the task beforehand, while its agent still worked.
+  test("a stopped task stays stopped when it is opened from the list right after", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const { task, run } = await runningTask(request, companyId);
+    const told = gate(), checked = gate();
+    const line = await pageLine(page);
+    line.heard = data => { if (/"status":"cancelled"/.test(data) && data.includes(run)) told.open(); };
+    const read = page.waitForResponse(async response => isBootstrap(new URL(response.url())) && (await response.text()).includes(run));
+    await page.goto(`/${issuePrefix}/issues?view=all`);
+    await Promise.all([read, line.opened[0]!.opened]);
+    const row = page.getByRole("link", { name: `Open ${task.identifier}: Tile the wall`, exact: true });
+    await expect(row).toBeVisible({ timeout: 60_000 });
+
+    await call(request, "POST", `heartbeat-runs/${run}/cancel`, {});
+    await told.opened;
+    await frames(page);
+    // What the page reads afterwards would hide the fault.
+    await page.route(({ pathname }) => (pathname.includes(task.id) || pathname.includes(`/${task.identifier}/`)) && /\/(active-run|live-runs)$/.test(pathname), async route => {
+      await checked.opened;
+      await route.continue();
+    });
+    await row.click();
+    const shown = async () => { await frames(page); return [await working(page).count(), await page.getByRole("button", { name: /^Stop/ }).count()]; };
+    await expect(history(page).getByText(FIRST).first()).toBeVisible();
+    expect(await shown(), "Live, Stop").toEqual([0, 0]);
+    await expect(history(page).getByText(/^Stopped/).first()).toBeVisible();
+    expect(await shown(), "Live, Stop").toEqual([0, 0]);
+    checked.open();
+  });
+
+  // The browser's saved copy still has the run that ends. Another one starts before the list's first answer comes.
+  test("a task that was stopped and started again shows that its agent works, opened from the list", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const { task, run } = await runningTask(request, companyId);
+    await page.goto(`/${issuePrefix}/issues/${task.identifier}`);
+    await expect(working(page).first()).toBeVisible({ timeout: 60_000 });
+    await expect.poll(() => page.evaluate(({ companyId, run }) => {
+      const key = Object.keys(localStorage).find(key => key.startsWith("paperclip:query-cache:") && key.endsWith(`:${companyId}`));
+      const queries: { queryKey: string[]; state: unknown }[] = key ? JSON.parse(localStorage.getItem(key)!).state.queries : [];
+      return queries.some(query => query.queryKey[1] === "live-runs" && JSON.stringify(query.state).includes(run));
+    }, { companyId, run }), "the saved copy has the run").toBe(true);
+    await page.goto("about:blank");
+
+    const told = gate(), asked = gate(), release = gate(), arrived = gate(), checked = gate();
+    const line = await pageLine(page);
+    line.heard = data => { if (/"status":"cancelled"/.test(data) && data.includes(run)) told.open(); };
+    await page.route(url => isBootstrap(url) && /\/companies\//.test(url.pathname), async route => {
+      asked.open();
+      await release.opened;
+      await route.continue();
+      await (await route.request().response())?.finished();
+      arrived.open();
+    });
+    await page.route(({ pathname }) => (pathname.includes(task.id) || pathname.includes(`/${task.identifier}/`)) && /\/(active-run|live-runs)$/.test(pathname), async route => {
+      await checked.opened;
+      await route.continue();
+    });
+    await page.goto(`/${issuePrefix}/issues?view=all`);
+    const row = page.getByRole("link", { name: `Open ${task.identifier}: Tile the wall`, exact: true });
+    await expect(row).toBeVisible({ timeout: 60_000 });
+    await Promise.all([asked.opened, line.opened[0]!.opened]);
+
+    await call(request, "POST", `heartbeat-runs/${run}/cancel`, {});
+    await told.opened;
+    await expect.poll(async () => (await call(request, "GET", `issues/${task.id}?view=core`)).executionRunId, { timeout: 30_000 }).toBeNull();
+    await call(request, "POST", `issues/${task.id}/comments`, { body: NEW, resume: true, clientRequestId: randomUUID() });
+    await expect.poll(async () => (await call(request, "GET", `issues/${task.id}/active-run`))?.status, { timeout: 30_000 }).toBe("running");
+    release.open();
+    await arrived.opened;
+    await frames(page);
+
+    await row.click();
+    await expect(history(page).getByText(NEW).first()).toBeVisible();
+    await expect(working(page).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Stop/ }).first()).toBeVisible();
     checked.open();
   });
 
