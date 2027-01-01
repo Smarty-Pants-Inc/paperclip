@@ -73,10 +73,11 @@ interface Flow {
   hears: (at?: number) => Promise<(from?: number) => Promise<void>>;
 }
 
-interface FlowOptions { clockAheadMs?: number; dueInMs?: number; path?: "decisions" | "issues" | "issues?view=needs_attention"; endsInInbox?: boolean }
+interface FlowOptions { clockAheadMs?: number; dueInMs?: number; path?: "decisions" | "issues" | "issues?view=needs_attention"; endsInInbox?: boolean; movableClock?: boolean }
 
-async function openPage(page: Page, url: string, clockAheadMs: number) {
-  await page.addInitScript((aheadMs) => {
+async function openPage(page: Page, url: string, clockAheadMs: number, movableClock: boolean) {
+  if (movableClock) await page.clock.install();
+  else await page.addInitScript((aheadMs) => {
     const RealDate = Date;
     // Only the clock is wrong. The page's stopwatch, performance.now(), runs as on a real computer.
     window.Date = class extends RealDate {
@@ -131,7 +132,7 @@ async function runFlow(page: Page, width: number, companyId: string, due: number
 
 let companiesTaken = 0;
 /** An agent's task is refused while its person has a page open: on a computer and on a phone at once, each in its own company. */
-function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisions", endsInInbox = path === "decisions" }: FlowOptions, run: (flow: Flow) => Promise<void>) {
+function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisions", endsInInbox = path === "decisions", movableClock = false }: FlowOptions, run: (flow: Flow) => Promise<void>) {
   const firstCompany = companiesTaken;
   companiesTaken += 2;
   test(name, async ({ browser }) => {
@@ -139,7 +140,7 @@ function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisio
       prefix: `R${"FG"[Math.floor((firstCompany + index) / 26)]}${String.fromCharCode(65 + (firstCompany + index) % 26)}`, page: await browser.newPage({ viewport: { width, height: 844 } }) })));
     await withDb(async (db) => { for (const { companyId, prefix } of windows) await seedCompany(db, companyId, prefix); });
     await Promise.all(windows.map(async ({ page, prefix }) => {
-      await openPage(page, `/${prefix}/${path}`, clockAheadMs);
+      await openPage(page, `/${prefix}/${path}`, clockAheadMs, movableClock);
       await expect(page.getByRole("link", { name: /^Inbox\b/ }).first()).toBeVisible({ timeout: 25_000 });
       if (path === "decisions") await expect(page.getByText(/^You[’']re caught up\./)).toBeVisible({ timeout: 25_000 });
     }));
@@ -264,6 +265,56 @@ flow("the Inbox receives it when it was opened just before the hour and its very
   await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
   await expect.poll(() => lost).toBe(1);
   await arrives(due + 17_000);
+});
+
+flow("the Inbox receives it when each of its reads takes longer than three minutes", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears }) => {
+  let movedOnMs = 0;
+  const pageTime = () => Date.now() + movedOnMs;
+  await page.route((url) => url.pathname === `/api/companies/${companyId}/attention`, async (route) => {
+    await until(due + 200);
+    const response = await route.fetch();
+    const arrivesAt = pageTime() + 190_000;
+    while (pageTime() < arrivesAt) await until(Date.now() + 20);
+    await route.fulfill({ response }).catch(() => undefined); // The page may have called this read off.
+  });
+  const arrives = await hears();
+  await until(due - 2_000);
+  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
+  await until(due + 1_000);
+  for (; movedOnMs < 7 * MINUTE_MS; movedOnMs += 5_000) {
+    await page.clock.runFor(5_000);
+    await until(Date.now() + 50);
+  }
+  await arrives(Date.now());
+});
+
+flow("older runs that the person asks for stay when a lost read is replaced", { dueInMs: 15_000, endsInInbox: false }, async ({ page, companyId, due, isRead, hears }) => {
+  await withDb(async (db) => {
+    const task = (await db.select().from(issues)).find((issue) => issue.companyId === companyId && issue.title === "Prepare the weekly report");
+    await db.insert(heartbeatRuns).values(Array.from({ length: 105 }, (_, index) => ({ companyId, agentId: task!.createdByAgentId!, status: "failed",
+      scopeKind: "issue", issueId: task!.id, contextSnapshot: { issueId: task!.id }, finishedAt: new Date(Date.now() - (index + 1) * MINUTE_MS) })));
+  });
+  await page.goto(`${page.url()}?folder=history`);
+  const rows = page.locator(".inbox-run-table tbody tr");
+  const older = page.getByRole("button", { name: "Show older runs" });
+  await expect(older).toBeVisible();
+  const shown = await rows.count();
+  await page.route((url) => url.pathname.endsWith("/attention/run-history") && url.searchParams.has("at"), async (route) => {
+    const response = await route.fetch();
+    await until(due + 18_500);
+    await route.fulfill({ response });
+  });
+  await page.route(isRead, async (route) => {
+    if (Date.now() >= due - 500 && Date.now() < due + 16_500) return; // Lost, until the sixth read.
+    await route.continue();
+  });
+  const arrives = await hears();
+  await until(due + 15_500);
+  await older.click();
+  await arrives(due + 17_000);
+  await until(due + 19_000);
+  await expect(rows).not.toHaveCount(shown);
+  await expect(older).toBeHidden();
 });
 
 flow("a card that the person put off comes back at its time", { dueInMs: -MINUTE_MS }, async ({ page, companyId, hears }) => {
