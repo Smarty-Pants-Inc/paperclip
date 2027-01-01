@@ -10,13 +10,14 @@
 // another server with a disk of its own, and backups of the database.
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { and, desc, eq, exists, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, storedObjectDeletions, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { connectionContentDeletionDisabled } from "../tool-access/connections/content-deletion-policy.js";
+import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { settledRunSql } from "../tool-access/connections/tool-invocation-liveness.js";
 import { clearAgentComputers, type AgentComputers } from "./conversation-computers.fork.js";
 import { canFollow, conversationHoldsDeletedContent, firstDeletedTurnIn, oldestSourceSql, other } from "./conversation-copies.fork.js";
@@ -29,11 +30,11 @@ const SAVE_ARRIVES_WITHIN = sql`interval '30 minutes'`;
 
 const own = alias(heartbeatRuns, "own"); // As oldestSourceSql calls it.
 
-/** In the transaction that deletes this run's content. */
-export async function forgetWholeConversation(tx: Pick<Db, "execute">, companyId: string, runId: string): Promise<boolean> {
+/** In the transaction that deletes this run's content. `again`: something of it was stored afterwards, and a row that is being worked on may not have seen it. */
+export async function forgetWholeConversation(tx: Pick<Db, "execute">, companyId: string, runId: string, again = false): Promise<boolean> {
   const queued = await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key) select ${heartbeatRuns.companyId}, 'conversation', ${heartbeatRuns.id}::text
     from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.nativeSessionId} is not null
-      and not exists (select 1 from ${storedObjectDeletions} queued where queued.company_id = ${companyId} and queued.kind = 'conversation' and queued.object_key = ${runId})
+      and (${again} or not exists (select 1 from ${storedObjectDeletions} queued where queued.company_id = ${companyId} and queued.kind = 'conversation' and queued.object_key = ${runId}))
     returning id`);
   return queued.length > 0;
 }
@@ -43,19 +44,25 @@ export const mayNotGoOn = async (db: Pick<Db, "select">, run: Parameters<typeof 
   !connectionContentDeletionDisabled() && conversationHoldsDeletedContent(db, run);
 
 /**
- * Clears what a "conversation" row stands for, and with it every other one queued for the same task. It concerns each conversation of the task that was there
- * when the content was deleted, with its turns from the first deleted one on: a later conversation can have been given the earlier one to read. Earlier
- * turns stay, and so does what began after the deletion. It throws while something is still at work or can't be reached; every step may be done again.
+ * Clears what a "conversation" row stands for, and with it every other one queued for the same agent and task. It concerns each conversation that this agent
+ * had there when the content was deleted, with its turns from the first deleted one on: a later conversation can have been given the earlier one to read.
+ * Another agent is never given it. Earlier turns stay, and so does what began after the deletion. It throws while something is still at work or can't be
+ * reached. Nothing is cleared before all of that is known: whoever still holds the conversation needs it whole to close it. Every step may be done again.
  */
 export async function clearWholeConversation(db: Db, { storage, computers }: { storage: () => StorageService; computers?: AgentComputers },
   companyId: string, runId: string, signal: AbortSignal): Promise<void> {
   const queued = and(eq(storedObjectDeletions.companyId, companyId), eq(storedObjectDeletions.kind, "conversation"));
-  const [task] = await db.select({ issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+  const [task] = await db.select({ agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
     .innerJoin(storedObjectDeletions, and(queued, eq(storedObjectDeletions.objectKey, sql`${heartbeatRuns.id}::text`)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   if (!task?.sessionId) return; // Cleared with another turn of its task.
+  const seen = (await db.select({ id: storedObjectDeletions.id }).from(storedObjectDeletions).where(queued)).map(row => row.id);
+  // A start reads which conversation it goes on with long before it is bound to it. One that read it before the deletion can still be on its way there.
+  const [starting] = task.issueId ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, task.agentId),
+    eq(heartbeatRuns.issueId, task.issueId), eq(heartbeatRuns.status, "running"), isNull(heartbeatRuns.nativeSessionId))).limit(1) : [];
+  if (starting) throw new Error("conversation_in_use");
   // The rule of the copies (conversation-copies.fork.ts): what a conversation holds reaches back to its own start, or to that of the one it was given to read.
-  const ofTask = (run: typeof heartbeatRuns | typeof other | typeof own) => and(eq(run.companyId, companyId), or(eq(run.nativeSessionId, task.sessionId!), task.issueId ? eq(run.nativeIssueId, task.issueId) : undefined));
+  const ofTask = (run: typeof heartbeatRuns | typeof other | typeof own) => and(eq(run.companyId, companyId), eq(run.agentId, task.agentId), or(eq(run.nativeSessionId, task.sessionId!), task.issueId ? eq(run.nativeIssueId, task.issueId) : undefined));
   const held = db.select({ session: own.nativeSessionId, since: oldestSourceSql.as("since") }).from(own).where(and(ofTask(own), isNotNull(own.nativeSessionId)))
     .groupBy(own.nativeSessionId).as("held");
   const runs = await db.select({ id: heartbeatRuns.id, sessionId: heartbeatRuns.nativeSessionId, settled: sql<boolean>`${settledRunSql(sql`${heartbeatRuns.id}`)}` })
@@ -72,19 +79,27 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
   for (let page = 0; page < ids.length; page += 25) { // An input can be large.
     for (const { execution } of await db.select({ execution: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'` }).from(heartbeatRuns)
       .where(inArray(heartbeatRuns.id, ids.slice(page, page + 25)))) {
-      try { scopes.add(nativeSessionScopeDigest(parseNativeExecutionInput(execution))); } catch { /* A run that never got that far: no input, no folder. */ }
+      if (!execution) continue; // A run that never got that far: no input, no folder.
+      try { scopes.add(nativeSessionScopeDigest(parseNativeExecutionInput(execution))); } catch { throw new Error("conversation_folder_unknown"); }
     }
   }
   const stamp = sql`${environmentLeases.metadata}->'nativeHarnessBackup'`;
   for (const { scope } of await db.select({ scope: sql<string>`${stamp}->>'sessionScopeSha256'` }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
     inArray(environmentLeases.heartbeatRunId, ids), inArray(sql<string>`${stamp}->>'normalizedSessionId'`, sessions)))) if (/^[0-9a-f]{64}$/.test(scope)) scopes.add(scope);
   if ([...scopes].some(nativeSessionScopeDigestIsBusy)) throw new Error("conversation_in_use");
+  const saves = scopes.size === 0 ? [] : await db.select({ id: nativeHarnessBackups.id, scope: nativeHarnessBackups.scopeDigest,
+    arriving: sql<boolean>`${nativeHarnessBackups.status} = 'pending' and ${nativeHarnessBackups.createdAt} > now() - ${SAVE_ARRIVES_WITHIN}` })
+    .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId), inArray(nativeHarnessBackups.runId, ids), inArray(nativeHarnessBackups.scopeDigest, [...scopes])));
+  if (saves.some(save => save.arriving)) throw new Error("conversation_in_use");
+  // Another server can hold the session open between two turns, or be closing it for the next conversation in the same computer. Here only a lease of that
+  // computer says so, whoever has it now.
+  const used = alias(environmentLeases, "used");
+  const [open] = await db.select({ id: environmentLeases.id }).from(environmentLeases).innerJoin(used, and(eq(used.companyId, companyId), inArray(used.heartbeatRunId, ids),
+    eq(used.providerLeaseId, environmentLeases.providerLeaseId))).where(and(eq(environmentLeases.companyId, companyId),
+    inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]))).limit(1);
+  if (open) throw new Error("agent_computer_in_use");
 
   if (scopes.size > 0) {
-    const saves = await db.select({ id: nativeHarnessBackups.id, scope: nativeHarnessBackups.scopeDigest,
-      arriving: sql<boolean>`${nativeHarnessBackups.status} = 'pending' and ${nativeHarnessBackups.createdAt} > now() - ${SAVE_ARRIVES_WITHIN}` })
-      .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId), inArray(nativeHarnessBackups.runId, ids), inArray(nativeHarnessBackups.scopeDigest, [...scopes])));
-    if (saves.some(save => save.arriving)) throw new Error("conversation_in_use");
     for (const { id, scope } of saves) {
       signal.throwIfAborted();
       await storage().deleteObject(companyId, `${companyId}/native-harness-backups/${scope}/${id}.pchn`, { signal, allVersions: true });
@@ -105,7 +120,8 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
   });
   await deleteFromHistoryStore(db, companyId, ids, signal);
   await clearAgentComputers(db, computers, companyId, ids, sessions, signal);
-  await db.delete(storedObjectDeletions).where(and(queued, inArray(storedObjectDeletions.objectKey, ids)));
+  // Only what was queued at the beginning: a save that was stored meanwhile has a row of its own.
+  await db.delete(storedObjectDeletions).where(and(inArray(storedObjectDeletions.id, seen), inArray(storedObjectDeletions.objectKey, ids)));
 }
 
 /**
@@ -140,7 +156,7 @@ export async function dropSaveOfDeletedContent(db: Db, companyId: string, savedR
     const deleted = last && await firstDeletedTurnIn(db, last);
     if (!deleted) return;
     await db.transaction(async tx => {
-      if (await forgetWholeConversation(tx as unknown as Db, companyId, deleted)) await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.toolConnectionContentDeletion);
+      if (await forgetWholeConversation(tx as unknown as Db, companyId, deleted, true)) await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.toolConnectionContentDeletion);
     });
   } catch (error) {
     logger.error({ err: error, companyId }, "could not look whether a saved conversation holds deleted content");

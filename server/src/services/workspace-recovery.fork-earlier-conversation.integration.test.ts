@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts,
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts,
   storedObjectDeletions, toolApplications, toolConnections, toolInvocations, workspaceOperations } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { getStorageService } from "../storage/index.js";
@@ -567,7 +567,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     await db.insert(toolInvocations).values({ companyId, connectionId: connection!.id, runId, toolName: "read_doc", status: "succeeded", createdAt: new Date(Date.now() - 1000) });
     await db.update(heartbeatRuns).set({ stdoutExcerpt: "what it read" }).where(eq(heartbeatRuns.id, runId));
     // These sources' computers were never real: their provider doesn't know them any more.
-    const computers = environmentRuntimeService(db, { drivers: [{ driver: "sandbox", inspectRunLease: async () => ({ state: "absent" }) } as never] });
+    const computers = environmentRuntimeService(db, { drivers: [{ driver: "sandbox", inspectRunLease: async () => ({ state: "destroyed" }) } as never] });
     const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore, computers }), signal = new AbortController().signal;
     await deletion.request(connection!, { actorType: "user", actorId: "board" });
     for (let n = 0; n < 40 && await deletion.nextDeadline() !== null; n++) await deletion.processPending(signal);
@@ -595,6 +595,19 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(saved?.metadata).not.toHaveProperty("conversationObject");
     await expectDeleted(f);
     const next = await fresh(other);
+    expect(next.prompt).toContain(next.file);
+    await next.cleanup();
+  }, 60_000);
+
+  it("keeps the copy when it was another agent's content on the same task that was deleted", async () => {
+    const f = await storedCut(), source = await run(f.runId), colleague = randomUUID(), theirs = randomUUID();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId)), startedAt = new Date(+source.createdAt - 1000);
+    await db.insert(agents).values({ ...agent!, id: colleague, name: "Colleague" });
+    await db.insert(heartbeatRuns).values({ id: theirs, companyId: f.companyId, agentId: colleague, issueId: f.issueId, nativeIssueId: f.issueId, nativeSessionId: randomUUID(),
+      runtimeMode: "native", driverKind: "pi_rpc", status: "succeeded", responsibleUserId: "board", createdAt: startedAt, startedAt, finishedAt: source.createdAt });
+    await deleteContentOf(f.companyId, theirs);
+    expect(await f.copyIsThere()).toBe(true);
+    const next = await fresh(f);
     expect(next.prompt).toContain(next.file);
     await next.cleanup();
   }, 60_000);

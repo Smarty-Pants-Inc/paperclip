@@ -17,12 +17,19 @@ const HELD_FOR = 15 * 60_000;
 const remove = String.raw`
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const [cwd, ...names] = process.argv.slice(1);
+// The agent's skills lie there in folders that refuse a change. Only real folders are opened, a link is never followed.
+const open = dir => {
+  if (!fs.lstatSync(dir,{throwIfNoEntry:false})?.isDirectory()) return;
+  fs.chmodSync(dir,0o700);
+  for (const name of fs.readdirSync(dir)) open(path.join(dir,name));
+};
 const real = dir => { try { return fs.realpathSync(dir) === dir && fs.lstatSync(dir).isDirectory() } catch (e) { if (e.code === 'ENOENT') return false; throw e } };
 for (const base of [path.join(cwd,'.paperclip-runtime','paperclip-runner','sessions'), path.join(os.homedir(),'.paperclip-pi-spool')]) {
   if (!real(base)) { if (fs.lstatSync(base,{throwIfNoEntry:false})) throw Error('not a folder of ours'); continue }
   for (const name of names) {
     if (!/^[a-f0-9]{64}$/.test(name)) throw Error('name');
     const dir = path.join(base,name);
+    open(dir);
     fs.rmSync(dir,{recursive:true,force:true});
     if (fs.lstatSync(dir,{throwIfNoEntry:false})) throw Error('still there');
   }
@@ -42,7 +49,7 @@ export async function clearAgentComputers(db: Db, computers: AgentComputers | un
     const stopped = rows[0]!, environment = stopped.environment as unknown as Environment;
     const termination = stopped.lease.metadata?.remoteExecutionTermination as { state?: string } | undefined;
     if (hasRemoteTerminationReceipt(stopped.lease) && termination?.state === "destroyed") continue;
-    if ((await computers.inspectRunLeaseAllocation({ environment, lease: stopped.lease as EnvironmentLease }).catch(() => undefined))?.state === "absent") continue;
+    if ((await computers.inspectRunLeaseAllocation({ environment, lease: stopped.lease as EnvironmentLease }).catch(() => undefined))?.state === "destroyed") continue;
     const cwd = stopped.lease.metadata?.remoteCwd;
     if (typeof cwd !== "string" || !cwd.startsWith("/")) throw new Error("agent_computer_folder_unknown");
     const attemptId = randomUUID();

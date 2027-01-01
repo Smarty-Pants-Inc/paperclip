@@ -35,13 +35,13 @@ export function canFollow(first: Turn, next: Turn) {
 
 /**
  * The content of this run is deleted. A copy holds the turns before its own as well, and a new conversation can have read an earlier copy. So the
- * copies of later runs on the task go too, as their handoffs do (run-copies.ts). The receipts go at once: nobody is given such a copy any more.
+ * copies of this agent's later runs on the task go too. Another agent is never given them. The receipts go at once: nobody is given such a copy any more.
  */
 export async function forgetConversationCopies(tx: Db, companyId: string, runId: string): Promise<boolean> {
   const concerned = tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(other, and(eq(other.id, runId), eq(other.companyId, companyId)))
     .where(and(eq(heartbeatRuns.companyId, companyId), mayHaveCopySql, or(eq(heartbeatRuns.id, runId),
-      and(eq(heartbeatRuns.nativeIssueId, other.nativeIssueId), canFollow(other, heartbeatRuns)))));
+      and(eq(heartbeatRuns.nativeIssueId, other.nativeIssueId), eq(heartbeatRuns.agentId, other.agentId), canFollow(other, heartbeatRuns)))));
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key) select ${heartbeatRuns.companyId}, 'saved_response', ${keySql} from ${heartbeatRuns}
     where ${inArray(heartbeatRuns.id, concerned)} and not exists (select 1 from ${storedObjectDeletions} queued where queued.company_id = ${companyId} and queued.object_key = ${keySql})`);
   const named = await tx.update(workspaceOperations)
@@ -82,7 +82,7 @@ export async function firstDeletedTurnIn(db: Pick<Db, "select">, run: Source): P
   if (!run.nativeIssueId || !run.nativeSessionId) return null;
   const [deleted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(other, and(eq(other.companyId, run.companyId), eq(other.id, run.id)))
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
       sql`${heartbeatRuns.resultJson} ? 'contentDeletedAt'`, canFollow(heartbeatRuns, other),
       sql`(${heartbeatRuns.resultJson}->>'contentDeletedAt')::timestamptz >= ${since(run)}`)).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
   return deleted?.id ?? null;

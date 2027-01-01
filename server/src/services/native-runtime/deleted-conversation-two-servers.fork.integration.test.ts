@@ -44,11 +44,21 @@ describeEmbeddedPostgres("deleting content of a conversation that another server
     const second = (await t.runs()).at(-1)!;
     expect(second).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
 
-    // The other server keeps its session open. The next message comes here, and the old session is closed for it.
-    await expect.poll(async () => (await deletion.pass()).status, { timeout: 60_000 }).toBe("completed");
+    // The other server keeps its session open between two turns, and will need the conversation to close it.
+    const whole = await deletion.left(WORDS, [first!.id, second.id]);
+    expect(whole.saves.length, "the other server has saved it").toBeGreaterThan(0);
+    expect(await deletion.pass()).toMatchObject({ status: "pending", lastError: "agent_computer_in_use" });
+    expect(await deletion.left(WORDS, [first!.id, second.id]), "nothing is cleared under it").toEqual(whole);
+
+    // The next message comes here, and the old session is closed for it. It is heard, in a new conversation in the same computer.
     const next = await deletion.expectNewConversation(second);
-    await expect.poll(async () => { await deletion.pass(); return deletion.queued(); }, { timeout: 60_000 }).toEqual([]);
+    expect(t.boxes.size).toBe(1);
+    expect(await deletion.pass(), "now that one is at work there").toMatchObject({ status: "pending", lastError: "agent_computer_in_use" });
+    await deletion.closeSession();
+    await expect.poll(async () => (await deletion.pass()).status, { timeout: 60_000 }).toBe("completed");
+    expect(await deletion.queued()).toEqual([]);
     expect(await deletion.left(WORDS, [first!.id, second.id])).toEqual(nothing);
+    expect(deletion.onComputers(`Read the ${WORDS} notes.`).length, "the new conversation may quote the person's own words").toBeLessThanOrEqual(1);
     expect((await deletion.expectSameConversation(next)).status).toBe("succeeded");
   }, 280_000);
 });

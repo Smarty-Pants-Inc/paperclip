@@ -21,8 +21,11 @@
 // history store has the conversation that this server may not delete from.
 // The ended conversation's folder in the agent's own computer goes as well (native-runtime/conversation-computers.fork.ts).
 // NOT reached: what the agent itself wrote into its work files, older saves that the provider made of that computer's
-// disk, the folder of another server with a disk of its own, and backups of the database. This stays off on every server
-// of another org until it's settled there what happens to them and what the person is told.
+// disk, the folder of another server with a disk of its own, and backups of the database. Nor another agent's conversation
+// on the same task: it can quote what the first one wrote, as the task's comments do. This stays off on every server of
+// another org until it's settled there what happens to them and what the person is told.
+// It also stays off wherever the steps of old turns have been copied into files, until a program clears those files as
+// well: while such a copy stands, no deletion can finish, and the person would read "still open" for good.
 //
 // Nobody turns this on, on any server of ours, without the product owner's word in the register. Turning it on is an
 // exception to the product owner's rule that a trace is never deleted or altered.

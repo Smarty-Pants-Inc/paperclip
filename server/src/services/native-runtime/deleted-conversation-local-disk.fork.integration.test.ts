@@ -54,6 +54,8 @@ describeEmbeddedPostgres("deleting content that a whole conversation holds, with
 
     await deletion.closeSession({ computerRuns: true });
     expect(await deletion.press(), "its computer still runs").toMatchObject({ status: "pending", lastError: "agent_computer_in_use" });
+    expect((await deletion.left(WORDS, [first.id])).files.length, "whoever still holds it finds it whole").toBeGreaterThan(0);
+    expect((await deletion.left(WORDS, [first.id])).journals.length).toBeGreaterThan(0);
     await deletion.closeSession();
     t.provider.resume = () => "refused";
     expect(await deletion.pass(), "it doesn't wake").toMatchObject({ status: "pending" });

@@ -83,11 +83,12 @@ export function createStoredObjectDeletion(db: Db, deps: {
 
   /** Fork: clears this company's queued conversations now, whatever hour they wait for. Says why one of them is still there, or null. */
   async function clearConversations(companyId: string, signal: AbortSignal): Promise<string | null> {
+    const queued = () => db.select().from(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, companyId), eq(storedObjectDeletions.kind, "conversation")));
     let left: string | null = null;
-    for (const row of await db.select().from(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, companyId), eq(storedObjectDeletions.kind, "conversation")))) {
+    for (const row of await queued()) {
       await remove(row, signal).catch((error: unknown) => { left = error instanceof Error ? error.message : "conversation deletion failed"; });
     }
-    return left;
+    return left ?? ((await queued()).length > 0 ? "conversation_saved_meanwhile" : null);
   }
 
   async function drain(signal: AbortSignal) {

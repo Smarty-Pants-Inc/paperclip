@@ -64,6 +64,7 @@ export async function placeRestoredNativeHarnessBackup(input: {
     await removeNativeHarnessBackup(previousRoot);
     if (swapped.result === "placed") break;
   }
+  await dropSaveOfDeletedContent(input.db as Db, input.companyId, currentRoot);
   noteNativeHarnessBackupChange(input.db, { companyId: input.companyId, scopeDigest: input.scopeDigest });
   return true;
 }

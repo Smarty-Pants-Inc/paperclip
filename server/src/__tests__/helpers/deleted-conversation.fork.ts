@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunnerCheckpoints, storedObjectDeletions, toolApplications, toolConnectionContentDeletions, toolConnections, toolInvocations } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunnerCheckpoints, storedObjectDeletions, toolApplications, toolConnectionContentDeletions, toolConnections, toolInvocations } from "@paperclipai/db";
 import { loadNativeRunnerCheckpointPart } from "../../services/native-runtime/native-runner-checkpoint.js";
 import { closeWarmNativeSessionsForEnvironment } from "../../services/native-runtime/native-session-executor.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
@@ -17,8 +17,12 @@ export async function deletedConversation(t: Awaited<ReturnType<typeof refusingS
   const [app] = await t.db.insert(toolApplications).values({ companyId: t.companyId, name: `Docs ${randomUUID()}`, type: "mcp_http" }).returning();
   const [connection] = await t.db.insert(toolConnections).values({ companyId: t.companyId, applicationId: app!.id, name: "Docs", uid: randomUUID(),
     transport: "mcp_remote", status: "active" }).returning();
+  // A provider says "destroyed" of a computer that it no longer has (PluginEnvironmentLeaseObservation).
+  const { call } = t.pluginWorkerManager as unknown as { call: (plugin: string, method: string, params: { providerLeaseId: string }) => Promise<unknown> };
+  const provider = { ...t.pluginWorkerManager, call: async (plugin: string, method: string, params: { providerLeaseId: string }) =>
+    method === "environmentInspectLease" && !t.boxes.has(params.providerLeaseId) ? { state: "destroyed", providerLeaseId: params.providerLeaseId } : call(plugin, method, params) };
   const service = createConnectionContentDeletion(t.db, { runLogStore: getRunLogStore,
-    computers: environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }) });
+    computers: environmentRuntimeService(t.db, { pluginWorkerManager: provider as unknown as typeof t.pluginWorkerManager }) });
   const work = () => service.processPending(new AbortController().signal);
   const job = async () => (await t.db.select().from(toolConnectionContentDeletions).where(eq(toolConnectionContentDeletions.connectionId, connection!.id)))[0]!;
   return {
@@ -37,6 +41,19 @@ export async function deletedConversation(t: Awaited<ReturnType<typeof refusingS
       await t.db.update(storedObjectDeletions).set({ notBefore: new Date(0) });
       await work().catch(() => undefined);
       return job();
+    },
+    /** The task goes to another agent of the company, with the same settings. A person writes there, and that agent answers. */
+    async colleague() {
+      const [worker] = await t.db.select().from(agents).where(eq(agents.id, t.agentId)), id = randomUUID();
+      await t.db.insert(agents).values({ ...worker!, id, name: "Colleague" });
+      await t.db.update(issues).set({ assigneeAgentId: id }).where(eq(issues.id, t.issueId));
+      return async (words: string) => {
+        await t.say(words, {}, (_worker, wake) => t.heartbeat.wakeup(id, wake));
+        await t.drain();
+        const [last] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, id)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+        expect(last, last!.error ?? "the colleague's turn").toMatchObject({ status: "succeeded", agentId: id });
+        return last!;
+      };
     },
     queued: async () => (await t.db.select().from(storedObjectDeletions)).map(({ kind, objectKey, lastError }) => ({ kind, objectKey, lastError })),
     /** As after the idle time: the session is saved a last time and closed, and then its computer is stopped. */

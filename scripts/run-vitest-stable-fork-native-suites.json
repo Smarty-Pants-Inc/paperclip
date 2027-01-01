@@ -1,5 +1,6 @@
 [
   "server/src/services/native-runtime/cut-off-turn-in-new-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/deleted-conversation-in-use.fork.integration.test.ts",
   "server/src/services/native-runtime/deleted-conversation-local-disk.fork.integration.test.ts",
   "server/src/services/native-runtime/deleted-conversation-object-storage.fork.integration.test.ts",
   "server/src/services/native-runtime/deleted-conversation-two-servers.fork.integration.test.ts",
