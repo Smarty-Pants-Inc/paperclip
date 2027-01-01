@@ -1,7 +1,8 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueRecoveryActions, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { readRunFailureCause, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { continuationCauseIsSystemOwned, isSetupFailureBeforeProviderWork } from "./continuation-cause.js";
+import type { KnownInterruptions } from "./recovery/assigned-work-sweep.js";
 import { REFUSED_INPUT_ERRORS } from "./provider-input-codes.fork.js";
 import { readWorkspaceProviderFailure, workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 
@@ -39,10 +40,23 @@ function stoppedMessage(what: string, wait: SetupWait) {
 }
 
 const ASK_ADMIN = "If it fails again, ask an admin to check the agent’s environment.";
-/** The hold's own text: the same words, for places that cannot show the card's link. */
-export const setupWaitText = (card: SetupWaitCard) => card.checkEnvironment ? `${card.message} ${ASK_ADMIN}` : card.message;
 
-/** The title of the attention entry of a wait that nothing ends by itself. The hold's own text promised that it goes on. */
+/** What is saved with the hold and in the task's thread. It is read long after it was written, when the agent may be paused or the task
+ * blocked, so while Paperclip still tries it only says what happened. That the task goes on is said where it is worked out anew. */
+export function setupWaitRecord(wait: SetupWait): { title: string; message: string } {
+  if (wait.stoppedAt) {
+    const { title, message, checkEnvironment } = setupWaitCard(wait);
+    return { title, message: checkEnvironment ? `${message} ${ASK_ADMIN}` : message };
+  }
+  const why = wait.missing === "workspace" && wait.why ? ` ${sentence(wait.why)}` : "";
+  return { title: wait.missing === "computer" ? "No computer for this run" : "This run’s workspace couldn’t be set up",
+    message: `${wait.missing === "computer" ? "This run couldn’t get a computer" : "This task’s workspace couldn’t be set up for this run"}, so no agent work started.${why}${
+      wait.personMessage ? " Your message is saved." : ""}` };
+}
+
+const sentence = (text: string) => `${text.replace(/[.!?]+$/, "")}.`;
+
+/** What a wait that nothing ends by itself says, in the attention list and on the task. */
 export const setupWaitLeftText = (wait: SetupWait) => `${wait.missing === "computer" ? "This run couldn’t get a computer" : "This task’s workspace couldn’t be set up"}, and Paperclip isn’t trying again by itself.${
   wait.personMessage ? " Your message is saved." : ""} Look at the task to decide how it goes on.`;
 
@@ -50,7 +64,7 @@ export function setupWaitCard(wait: SetupWait, personBlocked = false): SetupWait
   if (personBlocked) return { state: "blocked", title: "This task is blocked",
     message: `Nothing starts until it’s unblocked.${wait.personMessage ? " Your message is saved." : ""}` };
   if (wait.missing === "workspace") {
-    const why = wait.why ? ` ${wait.why.replace(/[.!?]+$/, "")}.` : "";
+    const why = wait.why ? ` ${sentence(wait.why)}` : "";
     if (wait.stoppedAt) return { state: "stopped", title: "This task’s workspace couldn’t be set up", checkEnvironment: true,
       ...stoppedMessage(`Paperclip tried for ${duration(Date.parse(wait.stoppedAt) - Date.parse(wait.since))} and stopped.${why}`, wait) };
     return { state: "waiting", title: "Waiting to start", message: `This task’s workspace couldn’t be set up yet, so no work has started.${why} ${
@@ -71,14 +85,18 @@ export const setupWaitEvidence = (wait: SetupWait) => ({ [KEY]: wait });
 
 const setupCommandFailed = (result: unknown) => Boolean(result && typeof result === "object" && (result as Record<string, unknown>).setupCommandFailure);
 
-type FailedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "errorCode"> & Partial<Pick<typeof heartbeatRuns.$inferSelect,
-  "error" | "retryOfRunId" | "wakeupRequestId" | "createdAt">> & { contextSnapshot?: unknown; runnerProfileJson?: unknown; resultJson?: unknown };
+const runColumns = { status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, resultJson: heartbeatRuns.resultJson,
+  contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson, retryOfRunId: heartbeatRuns.retryOfRunId,
+  wakeupRequestId: heartbeatRuns.wakeupRequestId, createdAt: heartbeatRuns.createdAt };
 
-/** The wait that this failed run starts or carries on, or null when it failed for another reason. */
-export async function setupWaitOf(db: Pick<Db, "select">, scope: { companyId: string; issueId: string }, run: FailedRun | null | undefined): Promise<SetupWait | null> {
+/** The wait that this failed run starts or carries on, or null when it failed for another reason. The run is read anew: the stranded sweep hands over
+ * a row without the run's result, and that looked like another failure, which asks a person. */
+export async function setupWaitOf(db: Pick<Db, "select">, scope: { companyId: string; issueId: string }, runId: string | null | undefined): Promise<SetupWait | null> {
+  if (!runId) return null;
+  const [run] = await db.select(runColumns).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, runId)));
   if (!run || !isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: run.resultJson })) return null;
   // Nor does the sweep try again after a plain refusal of the provider, such as a 403 or a 404.
-  if (!continuationCauseIsSystemOwned({ ...run, error: run.error ?? null })) return null;
+  if (!continuationCauseIsSystemOwned(run)) return null;
   // The project's own setup command failed: its card names the command to fix.
   if (setupCommandFailed(run.resultJson) || REFUSED_INPUT_ERRORS.includes(run.error ?? "")) return null;
   const missing = readRunFailureCause(run.resultJson) === "lease_acquire_failed" ? "computer" as const : "workspace" as const;
@@ -97,12 +115,13 @@ export async function setupWaitOf(db: Pick<Db, "select">, scope: { companyId: st
   const [wake] = run.wakeupRequestId && typeof (context.wakeCommentId ?? context.commentId) === "string"
     ? await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId))) : [];
-  return { ...now, since: (run.createdAt ?? new Date()).toISOString(), personMessage: wake?.actor === "user" };
+  return { ...now, since: run.createdAt.toISOString(), personMessage: wake?.actor === "user" };
 }
 
 /** The cards of the blocked tasks whose hold records a wait after `runId`. A person who blocked the task
- * decides about it: then nothing starts by itself, and the card says that. */
-export async function setupWaitCards(db: Db, companyId: string, tasks: Array<{ issueId: string; runId: string }>): Promise<Map<string, SetupWaitCard>> {
+ * decides about it: then nothing starts by itself, and the card says that. `interruptions` is what the caller already knows about these tasks. */
+export async function setupWaitCards(db: Db, companyId: string, tasks: Array<{ issueId: string; runId: string }>,
+  interruptions?: KnownInterruptions): Promise<Map<string, SetupWaitCard>> {
   if (!tasks.length) return new Map();
   const { blockDecisionSql } = await import("./interruption-block-release.js");
   const personBlocked = sql<boolean>`exists (select 1 from activity_log entry where entry.company_id = ${companyId}
@@ -116,7 +135,7 @@ export async function setupWaitCards(db: Db, companyId: string, tasks: Array<{ i
   const runs = new Map(tasks.map(task => [task.issueId, task.runId]));
   // A wait that nothing ends by itself gets no card of its own: the failed run's card asks a person, as for any other failure.
   const promised = rows.flatMap(row => row.personBlocked || readSetupWait(row.evidence)?.stoppedAt ? [] : [row.issueId]);
-  const quiet = promised.length ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksWithQuietSetupWait(db, companyId, promised) : new Set<string>();
+  const quiet = promised.length ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksTriedAgain(db, companyId, promised, { interruptions }) : new Set<string>();
   return new Map(rows.flatMap(row => {
     const wait = readSetupWait(row.evidence);
     const evidence = row.evidence as Record<string, unknown>;

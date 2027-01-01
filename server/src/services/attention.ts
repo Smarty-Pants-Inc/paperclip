@@ -2000,7 +2000,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           return wait && !wait.stoppedAt ? [row.sourceIssueId] : [];
         });
         const quietTasks = waitingIssueIds.length
-          ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksWithQuietSetupWait(readDb, companyId, waitingIssueIds, new Date(now))
+          ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksTriedAgain(readDb, companyId, waitingIssueIds, { now: new Date(now) })
           : new Set<string>();
         for (const recovery of recoveryRows) {
           const holdWait = readSetupWait(recovery.evidence);

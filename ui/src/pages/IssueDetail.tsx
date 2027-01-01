@@ -1454,6 +1454,8 @@ type IssueDetailChatTabProps = {
   liveIssueIds: ReadonlySet<string>;
   blockerAttention: Issue["blockerAttention"] | null;
   stalledDependencies?: Issue["stalledDependencies"];
+  /** Fork: the task waits for a computer and goes on by itself. Its status line says so, and Classic asks nobody. */
+  waitsForSetup?: boolean;
   successfulRunHandoff: Issue["successfulRunHandoff"] | null;
   scheduledRetry: Issue["scheduledRetry"] | null;
   recoveryAction: Issue["activeRecoveryAction"];
@@ -1646,6 +1648,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   liveIssueIds,
   blockerAttention,
   stalledDependencies,
+  waitsForSetup,
   successfulRunHandoff,
   scheduledRetry,
   recoveryAction,
@@ -3432,9 +3435,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             liveIssueIds={liveIssueIds}
             blockerAttention={blockerAttention}
             stalledDependencies={stalledDependencies}
+            waitsForSetup={waitsForSetup}
             successfulRunHandoff={successfulRunHandoff}
             scheduledRetry={scheduledRetry}
-            recoveryAction={isPreviousServerStopCause(recoveryAction?.cause) ? null : recoveryAction ?? null}
+            recoveryAction={isPreviousServerStopCause(recoveryAction?.cause) || classicTaskInterfaceEnabled && waitsForSetup ? null : recoveryAction ?? null}
             onResolveRecoveryAction={onResolveRecoveryAction}
             onReissueIsolatedRecoveryAction={onReissueIsolatedRecoveryAction}
             reissueIsolatedRecoveryActionPending={
@@ -10420,6 +10424,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   liveIssueIds={liveIssueIds}
                   blockerAttention={issue.blockerAttention ?? null}
                   stalledDependencies={issue.stalledDependencies}
+                  waitsForSetup={issue.interruption?.setupWait?.state === "waiting"}
                   successfulRunHandoff={issue.successfulRunHandoff ?? null}
                   scheduledRetry={issue.scheduledRetry ?? null}
                   recoveryAction={

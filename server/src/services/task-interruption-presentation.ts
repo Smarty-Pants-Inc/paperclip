@@ -1535,7 +1535,7 @@ export async function taskInterruptionPresentations(
     const presentation = result.get(issue.id);
     return issue.status === "blocked" && presentation?.state === "failed" && presentation.canRetry && presentation.observedRunId
       ? [{ issueId: issue.id, runId: presentation.observedRunId }] : [];
-  }));
+  }), options?.liftPause ? undefined : result);
   for (const [issueId, setupWait] of setupWaits) result.set(issueId, { ...result.get(issueId)!, setupWait });
   await emitTaskInterruptionFailures({
     db,

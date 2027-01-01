@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test, type APIResponse, type Page } from "@playwright/test";
+import { expect, test, type APIResponse, type Browser, type Page } from "@playwright/test";
 
 // A person writes in a chat, and a task is started, while no computer is free.
 // Each page says so in one calm sentence, left open or opened anew, on a desktop
@@ -65,6 +65,57 @@ async function readyAgent(api: Page["request"], holdFile: string) {
   await expect.poll(async () => (await json(await api.get(`/api/agents/${agent.id}`))).lifecycleState,
     { timeout: 90_000 }).toBe("ready");
   return { company, agent };
+}
+
+const NOT_TRYING = "Paperclip isn’t trying again by itself";
+/** A sentence that says the work starts without anybody. */
+const PROMISE = /starts automatically|tries again automatically|tries again by itself|as soon as there is one/i;
+
+/** The sidebar's count of failed runs. */
+const failedRuns = async (api: Page["request"], companyId: string) =>
+  (await json(await api.get(`/api/companies/${companyId}/sidebar-badges`))).failedRuns;
+
+/** The person switches to the older workspace and task page for a while. */
+async function inClassic(api: Page["request"], companyId: string, act: () => Promise<void>) {
+  const choose = async (classic: boolean) => {
+    await json(await api.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: classic } }));
+    await json(await api.put(`/api/companies/${companyId}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: !classic } }));
+  };
+  await choose(true);
+  try {
+    await act();
+  } finally {
+    await choose(false);
+  }
+}
+
+/** A visit without anything that an earlier one saved in the browser, so each page reads its state anew. */
+async function asNewVisit(browser: Browser, viewport: { width: number; height: number }, act: (page: Page) => Promise<void>) {
+  const context = await browser.newContext({ viewport });
+  await context.route("**/api/announcements/current", route => route.fulfill({ json: null }));
+  try {
+    await act(await context.newPage());
+  } finally {
+    await context.close();
+  }
+}
+
+/** Opens a page of Classic, and waits until it has read everything that it would ask a person about. */
+function classicViews(page: Page, company: { issuePrefix: string }, tasks: Record<"task" | "parent", { identifier: string; title: string }>) {
+  const open = async (route: string, title: string) => {
+    await page.goto(`/${company.issuePrefix}/${route}`);
+    await expect(page.getByText(title).filter({ visible: true }).first()).toBeVisible();
+    await page.waitForLoadState("networkidle");
+  };
+  const openTask = async (task: { identifier: string; title: string }) => {
+    await open(`issues/${task.identifier}`, task.title);
+    await expect(page.getByTestId("issue-chat-thread-notices")).toBeAttached();
+  };
+  return {
+    inbox: (tab: "all" | "mine") => open(`inbox/${tab}`, tasks.task.title),
+    task: () => openTask(tasks.task),
+    parent: () => openTask(tasks.parent),
+  };
 }
 
 test("a chat and a task that wait for a computer say so calmly, and go on by themselves", async ({ page, context }, info) => {
@@ -145,7 +196,7 @@ test("a chat and a task that wait for a computer say so calmly, and go on by the
   }
 });
 
-test("a held task waits for a computer without an Inbox card, then finishes by itself", async ({ page, context }, info) => {
+test("a held task waits for a computer without an Inbox card, then finishes by itself", async ({ page, context, browser }, info) => {
   test.setTimeout(480_000);
   const api = page.request;
   const folder = await mkdtemp(path.join(tmpdir(), "held-task-"));
@@ -154,8 +205,10 @@ test("a held task waits for a computer without an Inbox card, then finishes by i
     const { company, agent } = await readyAgent(api, holdFile);
     // No HTTP status or retry time: a failed setup, not an environment_provider_wait.
     await writeFile(holdFile, "no machine");
+    // The person's own task, whose step Ada takes.
+    const parent = await json(await api.post(`/api/companies/${company.id}/issues`, { data: { title: "Prepare the launch", status: "backlog" } }));
     const task = await json(await api.post(`/api/companies/${company.id}/issues`, { data: {
-      title: "Send the launch note", status: "todo", assigneeAgentId: agent.id,
+      title: "Send the launch note", status: "todo", assigneeAgentId: agent.id, parentId: parent.id,
     } }));
     const issue = async () => json(await api.get(`/api/issues/${task.id}`));
     await expect.poll(async () => (await issue()).status, { timeout: 120_000 }).toBe("blocked");
@@ -191,6 +244,75 @@ test("a held task waits for a computer without an Inbox card, then finishes by i
       expect(words.match(/starts automatically as soon as there is one/g)).toHaveLength(1);
       expect(words).not.toMatch(/press retry/i);
     }
+    const keep = async (view: Page, name: string) => {
+      const file = info.outputPath(`${name.replace(/\W+/g, "-")}.png`);
+      await view.screenshot({ path: file });
+      await info.attach(name, { path: file, contentType: "image/png" });
+    };
+    const classicSizes = (act: (size: string, classic: Page, views: ReturnType<typeof classicViews>) => Promise<void>) => inClassic(api, company.id, async () => {
+      for (const [size, viewport] of Object.entries(SIZES)) {
+        await asNewVisit(browser, viewport, async classic => act(size, classic, classicViews(classic, company, { task, parent })));
+      }
+    });
+    await classicSizes((size, classic, views) => test.step(`Classic on a ${size}, while Ada's task waits`, async () => {
+      expect.soft(await failedRuns(api, company.id)).toBe(0);
+      for (const tab of ["all", "mine"] as const) {
+        await views.inbox(tab);
+        await keep(classic, `Classic ${size} Inbox ${tab} waiting`);
+        await expect.soft(classic.getByRole("button", { name: "Retry", exact: true }).filter({ visible: true })).toHaveCount(0);
+        await expect.soft(classic.getByText(/agents? (has|have) errors|Recovery needed/)).toHaveCount(0);
+      }
+      await views.task();
+      await expect.soft(classic.getByTestId("task-waiting-for-computer")).toBeVisible();
+      await keep(classic, `Classic ${size} task waiting`);
+      // Counted once, as shown: The next try would take the words away for a moment.
+      for (const asks of ["Recovery needed", "until someone moves it back to To do"]) expect.soft(await classic.getByText(asks).count(), asks).toBe(0);
+      await views.parent();
+      await keep(classic, `Classic ${size} parent waiting`);
+      await expect.soft(classic.getByTestId("stalled-dependency-notice")).toHaveCount(0);
+    }));
+
+    await test.step("The next try gets no computer either: it's the same quiet wait", async () => {
+      await expect.poll(async () => (await json<Array<{ status: string }>>(await api.get(`/api/companies/${company.id}/heartbeat-runs`)))
+        .filter(run => run.status === "failed").length, { timeout: 240_000 }).toBeGreaterThan(1);
+      await expect.poll(async () => (await issue()).status).toBe("blocked");
+      await expect(wait).toBeVisible();
+      for (const kind of ["recovery_action", "agent_error_alert"]) {
+        expect.soft((await json(await api.get(`${attention}/summary`))).countsBySourceKind[kind]).toBe(0);
+      }
+      expect.soft(await failedRuns(api, company.id)).toBe(0);
+      expect.soft((await issue()).activeRecoveryAction.nextAction).not.toMatch(/press retry/i);
+      const notices = (await json<Array<{ authorType: string; body: string }>>(await api.get(`/api/issues/${task.id}/comments`))).filter(c => c.authorType === "system");
+      expect.soft(notices.map(notice => notice.body)).toEqual(["This run couldn’t get a computer, so no agent work started."]);
+    });
+
+    // Ada is paused: nobody tries the task again, so a person is asked, and nothing promises a start.
+    await json(await api.post(`/api/agents/${agent.id}/pause`, { data: {} }));
+    await expect.poll(async () => (await json(await api.get(`${attention}/summary`))).countsBySourceKind.recovery_action, { timeout: 60_000 }).toBe(1);
+    await classicSizes((size, classic, views) => test.step(`Classic on a ${size}, while Ada is paused`, async () => {
+      expect.soft(await failedRuns(api, company.id)).toBe(1);
+      for (const tab of ["all", "mine"] as const) {
+        await views.inbox(tab);
+        // The failed run is back. A paused agent's run has no Retry: the person resumes the agent.
+        await expect.soft(classic.getByText("Work is paused").filter({ visible: true })).toHaveCount(1);
+        await keep(classic, `Classic ${size} Inbox ${tab} paused`);
+      }
+      await views.task();
+      await expect.soft(classic.getByText("Recovery needed").first()).toBeVisible();
+      await expect.soft(classic.getByText(NOT_TRYING).first()).toBeVisible();
+      await keep(classic, `Classic ${size} task paused`);
+      await expect.soft(classic.locator("body")).not.toContainText(PROMISE);
+      await views.parent();
+      await expect.soft(classic.getByTestId("stalled-dependency-notice").getByText(NOT_TRYING)).toBeVisible();
+      await keep(classic, `Classic ${size} parent paused`);
+      await expect.soft(classic.locator("body")).not.toContainText(PROMISE);
+    }));
+    await page.bringToFront();
+    await page.reload();
+    await expect(page.getByText("Ada is paused.")).toBeVisible();
+    await expect.soft(page.locator("body")).not.toContainText(PROMISE);
+    await json(await api.post(`/api/agents/${agent.id}/resume`, { data: {} }));
+    await expect.poll(async () => (await json(await api.get(`${attention}/summary`))).countsBySourceKind.recovery_action, { timeout: 60_000 }).toBe(0);
     await rm(holdFile);
     await expect(page.getByText(TASK_ANSWER).first()).toBeVisible({ timeout: 300_000 });
     await expect(wait).toHaveCount(0);

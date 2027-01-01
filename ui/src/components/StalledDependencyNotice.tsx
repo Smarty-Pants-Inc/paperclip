@@ -34,8 +34,9 @@ function StalledDependencyList({ entries }: { entries: IssueBlockerStalledWakeCo
   // The waiter's saved list refreshes only with the waiter. Once a child's own
   // refreshed state has moved on (its Retry started it, or it was unblocked),
   // drop it here rather than show a cleared stall.
+  // Fork: so too when the child only waits for a computer again.
   const rows = entries.map((entry, index) => ({ entry, child: children[index] }))
-    .filter(({ entry, child }) => !child?.data || child.data.status === entry.stalledIssueStatus);
+    .filter(({ entry, child }) => !child?.data || child.data.status === entry.stalledIssueStatus && child.data.interruption?.setupWait?.state !== "waiting");
   if (rows.length === 0) return null;
   return (
     <div
