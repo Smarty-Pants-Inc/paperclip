@@ -47,6 +47,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
+import { clonePredecessors, onlyPreparationsRan, retireFailedCloneSandboxes, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -543,6 +544,8 @@ export interface EnvironmentDriverAcquireInput {
   purpose?: "run" | "login";
   /** Set when the caller already arbitrated the newest predecessor stop (#22515). */
   predecessorStopArbitration?: PredecessorStopArbitration;
+  /** The run clones with a login, so it takes no sandbox in which something has run. */
+  unusedSandboxOnly?: boolean;
   loginCommandKey?: import("@paperclipai/plugin-sdk").PluginLoginCommandKey;
   companyId: string;
   environment: Environment;
@@ -2212,11 +2215,22 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
+      // Keep the identities, not a cleanup claim: restore may need the idle
+      // source, and a failed preparation must leave it available to retry.
+      const passedOver: ClonePredecessor[] = [];
+      const clonePredecessorsOf = (reused: Pick<EnvironmentLease, "metadata"> | null | undefined) => {
+        const refs = [...passedOver, ...(reused ? clonePredecessors(reused) : [])];
+        // An empty list still says that this sandbox was made for a clone (retireFailedCloneSandboxes).
+        return refs.length || input.unusedSandboxOnly ? refs : undefined;
+      };
+      if (input.unusedSandboxOnly) await retireFailedCloneSandboxes(db, { companyId: input.companyId, environmentId: input.environment.id,
+        executionWorkspaceId: input.executionWorkspaceId, agentId: input.agentId, runId: input.heartbeatRunId });
       const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
         if (candidates.length === 0) return [];
         const checked = await measureRunPhase("environment.acquire.guards", () => Promise.all(
           candidates.map(async (lease) => {
-            const [exportPending, shutdownProtected, neverLaunched] = await Promise.all([
+            const [used, exportPending, shutdownProtected, neverLaunched] = await Promise.all([
+              input.unusedSandboxOnly ? sandboxWasUsed(db, lease, input.heartbeatRunId!) : false,
               measureRunPhase("environment.acquire.guard_export_pending", () => nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId)),
               measureRunPhase("environment.acquire.guard_legacy_shutdown", () => legacyShutdownWorkspaceResourceProtected(db, lease)),
               input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
@@ -2225,7 +2239,18 @@ function createSandboxEnvironmentDriver(
                   }))
                 : false,
             ]);
-            return exportPending || shutdownProtected || neverLaunched ? null : lease;
+            if (exportPending || shutdownProtected) return null;
+            if (used) {
+              if (storedParsed.driver === "sandbox" && lease.provider === storedParsed.config.provider
+                && lease.providerLeaseId && lease.status !== "active") {
+                // One in which earlier tries got no further than their clone has nothing to go back to.
+                if (await onlyPreparationsRan(db, lease)) await retireReplacedReusableSandboxLease({ db, lease,
+                  companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, turnsSaved: true });
+                else passedOver.push({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId });
+              }
+              return null;
+            }
+            return neverLaunched ? null : lease;
           }),
         ));
         return checked.filter((lease): lease is EnvironmentLease => lease !== null);
@@ -2990,6 +3015,7 @@ function createSandboxEnvironmentDriver(
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
           ...withoutReplacementMarker(sanitizedProviderMetadata),
+          lowTrustClonePredecessors: clonePredecessorsOf(reusableLease),
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -3192,6 +3218,7 @@ function createSandboxEnvironmentDriver(
         driver: input.environment.driver,
         executionWorkspaceMode: input.executionWorkspaceMode,
         ...providerLease.metadata,
+        lowTrustClonePredecessors: clonePredecessorsOf(reusableLease),
         sandboxLeaseAcquisition:
           reusableLease && providerLease.providerLeaseId === reusableLease.providerLeaseId
             ? {
@@ -4442,6 +4469,7 @@ const INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS = new Set([
   "sandboxProviderPlugin",
   "creationOperationId",
   "sandboxLeaseAcquisition",
+  "lowTrustClonePredecessors",
   "nativeHarnessBackup",
   "savedConversationLost",
   "nativeWorkspaceSync",
@@ -5564,6 +5592,7 @@ export function environmentRuntimeService(
        */
       assertCompanyBinding?: boolean;
       predecessorStopArbitration?: PredecessorStopArbitration;
+      unusedSandboxOnly?: boolean;
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -5588,6 +5617,7 @@ export function environmentRuntimeService(
         runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
         replacementWorkspaceCreation: input.replacementWorkspaceCreation,
         ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
+        ...(input.unusedSandboxOnly ? { unusedSandboxOnly: true } : {}),
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,

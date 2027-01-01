@@ -11,6 +11,7 @@ import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.j
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 import { logger } from "../middleware/logger.js";
+import { sandboxHasUnsavedTurns } from "./unused-sandbox.js";
 
 /** Failure reason of a replaced sandbox whose last hold or owner ended after the replacement. */
 export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
@@ -133,6 +134,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
   // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
   if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
+  // A task left it for a clone, after the same question. It is asked again, in case the sandbox saw more work.
+  if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { turnsSaved?: unknown }).turnsSaved === true) return leftSandboxUnsaved(db, lease);
   const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
@@ -149,6 +152,15 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
       order by turn.seq desc limit 1) last_turn
     where date_trunc('milliseconds', last_turn.created_at) > ${new Date(savedAt).toISOString()}::timestamptz limit 1`);
   return Boolean(later) || await earlierConversationUnsaved(db, lease);
+}
+
+/**
+ * Whether a sandbox that a task leaves for a clone can hold the only copy of a conversation. The end of a run says nothing here: a
+ * Runner that lives for one turn saves before its run ends. All else is asked as of every replaced sandbox: each session's turns
+ * against its own save, whose save that is, a turn that a crash cut aside, and each conversation before the newest one.
+ */
+export async function leftSandboxUnsaved(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId">): Promise<boolean> {
+  return await sandboxHasUnsavedTurns(db, lease) || await turnsInSandbox(db, lease) === "only here" || earlierConversationUnsaved(db, lease);
 }
 
 /**

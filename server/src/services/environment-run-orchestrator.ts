@@ -436,6 +436,7 @@ export function environmentRunOrchestrator(
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
     predecessorStopArbitration?: PredecessorStopArbitration;
+    unusedSandboxOnly?: boolean;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -641,6 +642,8 @@ export function environmentRunOrchestrator(
     replacementWorkspaceCreation?: string;
     /** Set after `arbitratePredecessorStop`: its result is final, and the settling wait shares its deadline. */
     predecessorStopArbitration?: PredecessorStopArbitration;
+    /** The run clones with a login: an ordinary acquisition takes no sandbox in which something has run. */
+    unusedSandboxOnly?: boolean;
     /** Return `activityLogPromise` instead of awaiting it so callers can overlap it with `realizeForRun`. */
     deferActivityLog?: boolean;
   }): Promise<EnvironmentAcquisitionResult> {
@@ -705,6 +708,7 @@ export function environmentRunOrchestrator(
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
       ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
+      ...(input.unusedSandboxOnly ? { unusedSandboxOnly: true } : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;

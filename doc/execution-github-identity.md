@@ -84,6 +84,70 @@ policies before credential resolution. An external guest's internal sponsor is
 accountable for the task, but does not authorize using the sponsor's account.
 Read-only access must use separately authorized tools that enforce that boundary.
 
+The controller's own clone into a low-trust run's sandbox is the one exception.
+It runs before the agent starts. Two rules must both allow the repository. It
+must be configured on a project in the run's trust boundary, and the boundary
+must allow `git.read`. It must also be in the instance setting
+`experimental.lowTrustCloneRepositories`, a list of `owner/name` entries that
+only an instance admin can read or change. An empty or missing list allows none.
+The clone then gets a new GitHub App token that can only read that repository.
+Every active App whose saved list names the repository is tried, and the clone
+is refused only when each of them says no for good.
+A personal login or a personal access token cannot be limited this way, so the
+controller uses neither. When the clone ends, even on failure, the controller
+asks GitHub to revoke the token. It logs the run ID, connection ID and status
+(204 for revoked, 401 for no longer accepted), never the token. If GitHub does
+not confirm revocation, or the server itself stops during the clone, the token
+can live for up to an hour from issue.
+
+Without an eligible login, a public repository is cloned anonymously. If GitHub
+cannot say whether the repository is public (a rate limit, 401, 403, server
+error or no answer), Git still tries without a login. This grants no access to
+a private repository. A known private repository, a 404 or another definite
+refusal stops the clone before Git starts with `low_trust_clone_login_refused`.
+The agent has no login afterwards, so a later command in a partial clone cannot
+fetch file contents that the checkout did not need.
+
+The login only goes into a sandbox in which nothing has run yet. A provision
+command or an agent could have left a program there, and it could read the login
+from the clone's environment. The clone itself runs no hook, filter or submodule
+of the repository. Only a repository still to be cloned **on the instance list**
+calls for an unused sandbox. An unlisted public repository or an empty list
+does not change the usual choice of sandbox. The controller checks the boundary,
+list and sandbox again before issuing a login.
+
+The task stays in its sandbox if its files are unsaved or the saved folder is
+missing from storage. It also stays while that sandbox can hold the only copy of
+a turn. Tasks that share a folder share its sandbox, so each session that worked
+there is judged by its own last save, never by another session's. A session
+without a save counts as unsaved once a turn was handed to it. The task's own
+session must also have a save that the server can read, and it must be the last
+save of that sandbox, because only that one can be restored elsewhere. That does
+not hold for an older session once the agent has worked on the task in a newer
+one, nor for a sandbox that the provider has confirmed destroyed. The same questions go to
+every other sandbox that the agent has for the folder, such as its older one
+after the task was with another agent. And a sandbox stays while a session of
+another open task goes on in it. Another agent's sandbox plays no part: this
+agent neither leaves nor removes it.
+The controller first gives a warm Runner a chance to save. If the sandbox must
+stay, a clone needing a login is refused. Retry after the work is saved, or use
+a new task for that repository. In a folder that tasks share, and after a reset
+of a session with an unsaved turn, a retry often cannot help: each run of the
+task needs the clone, so none can save there first. Use a new task then.
+
+Otherwise the task can continue with its saved folder and session in a new
+sandbox. The old one stays through restore, until the same session has done a
+turn in the new sandbox and that work is saved; this can be a later run's save. A missing
+save during the move does not authorize removal. Before each removal the
+controller asks again whether a turn, or a conversation before the newest one,
+is in no save. A sandbox in which runs got no further than their clone has
+nothing to go back to. The next try hands it to the cleanup, so clones that keep
+failing leave only the last one. Cleanup
+respects file holds and waits if the old run or another lease uses the sandbox
+again. A sandbox that cannot go this way goes with its task. So does one whose
+session never does a turn in the new sandbox because a new session began at the
+move.
+
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.
 
 Native task completion verifies PR merges with the run's current accepted GitHub

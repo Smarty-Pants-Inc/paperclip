@@ -15,6 +15,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
+import { clonePredecessors, currentSandboxHolder, retireClonePredecessors, sandboxMustStay, sandboxWasUsed } from "./unused-sandbox.js";
 import {
   companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
@@ -29,7 +30,8 @@ import { loadConfig } from "../config.js";
 import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { createGitRemoteAuthProvider } from "./git-credentials.js";
+import { createGitRemoteAuthProvider, gitHubRepositoryHint, isSupportedGitHubRemoteUrl, type GitRemoteAuthProvider } from "./git-credentials.js";
+import { lowTrustCloneRepositories, resolveLowTrustSandboxCloneAuth } from "./github-operation-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
@@ -37,7 +39,7 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
-  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
+  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, removeRemoteRepositoryStaging, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, isRemoteWorkspaceCloneRefusedError, isRepositoryNotInSaveError, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
@@ -520,9 +522,9 @@ const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
  * start no new preparation, let every started one settle, then throw the earliest
  * failing entry in input order so the reported error does not depend on timing.
  */
-async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number, prepare: (item: T) => Promise<void>) {
+async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number, prepare: (item: T, index: number) => Promise<void>) {
   if (items.length === 1) {
-    await prepare(items[0]!);
+    await prepare(items[0]!, 0);
     return;
   }
   const failures: Array<{ error: unknown } | undefined> = new Array(items.length);
@@ -531,13 +533,54 @@ async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: n
     while (!failed) {
       const index = next++;
       if (index >= items.length) return;
-      try { await prepare(items[index]!); }
+      try { await prepare(items[index]!, index); }
       catch (error) { failures[index] = { error }; failed = true; return; }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
   const first = failures.find(failure => failure !== undefined);
   if (first) throw first.error;
+}
+
+type EarlyClone = { path: string; settled: Promise<{ error: unknown } | null> };
+
+/**
+ * Clones a fresh workspace's other repositories while its primary one is still being cloned. Their final
+ * places lie inside the primary folder, so each goes to its own path in a staging folder beside it. The
+ * folder's name is random for every attempt, and `clones` holds only what this attempt started: a leftover
+ * of an earlier attempt, or a command that outlives its timeout, is never looked for or used. One place of
+ * the ceiling stays with the primary clone. An index missing from `clones` was never started.
+ */
+function earlyRepositoryClones(repositories: NonNullable<RemoteWorkspaceSource["repositories"]>, stagingRoot: string,
+  clone: (repository: NonNullable<RemoteWorkspaceSource["repositories"]>[number], stagedPath: string) => Promise<void>) {
+  const clones: EarlyClone[] = [];
+  let open = true, failed = false;
+  const worker = async () => {
+    while (open && clones.length < repositories.length) {
+      const index = clones.length, stagedPath = path.posix.join(stagingRoot, String(index));
+      const settled = clone(repositories[index]!, stagedPath).then(() => null, (error: unknown) => {
+        open = false; failed = true;
+        return { error };
+      });
+      clones.push({ path: stagedPath, settled });
+      await settled;
+    }
+  };
+  const settle = async () => { await Promise.all(clones.map(entry => entry.settled)); };
+  return {
+    clones,
+    start() { for (let place = 1; place < REMOTE_REPOSITORY_PREPARE_CONCURRENCY; place++) void worker(); },
+    /** Starts no further clone; the started ones go on. */
+    close() { open = false; },
+    settle,
+    /** After a failure, nothing behind the earliest failed repository is prepared; the ones before it still get their final check. */
+    async preparable() {
+      if (!failed) return repositories.length;
+      await settle();
+      for (const [index, entry] of clones.entries()) if (await entry.settled) return index + 1;
+      return repositories.length;
+    },
+  };
 }
 
 // Recovery can publish the first checkpoint after preparation's upload failed.
@@ -641,6 +684,67 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
   return answer;
 }
 
+/** A database receipt alone cannot tell us whether the store still has the folder. */
+async function savedFolderPresent(db: Db, workspace: Workspace, snapshotId: string, storage?: StorageService) {
+  try {
+    const saved = await getWorkspaceSnapshot(db, { companyId: workspace.companyId, workspaceId: workspace.id, snapshotId });
+    if (!saved) return false;
+    const head = await (storage ?? getStorageService()).headObject(saved.companyId, saved.objectKey);
+    return head.exists && head.contentLength === saved.byteSize;
+  } catch {
+    return false;
+  }
+}
+
+/** Placement only. The clone still checks both permissions and the actual
+ * sandbox immediately before obtaining a login. */
+export async function lowTrustCloneNeedsUnusedSandbox(db: Db, input: { workspace: Workspace | null; source: RemoteWorkspaceSource; runId: string;
+  issueId: string | null; agentId: string; environmentId: string }) {
+  const { workspace, source, runId, issueId, agentId, environmentId } = input, authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+  if (authority?.dirty) return false;
+  const pending = (source.repositories ?? [])
+    .filter(repo => !workspace || !authority?.snapshotId || !isSavedWorkspaceRepository(workspace, authority, repo))
+    .map(repo => repo.repoUrl);
+  if (!authority?.snapshotId && source.kind === "git") pending.push(source.repoUrl);
+  if (!pending.length) return false;
+  const listed = await lowTrustCloneRepositories(db);
+  if (!pending.some(url => isSupportedGitHubRemoteUrl(url) && listed.has(gitHubRepositoryHint(url) ?? ""))) return false;
+  if (!workspace || !authority?.location) return true;
+  if (authority.snapshotId && !await savedFolderPresent(db, workspace, authority.snapshotId)) return false;
+
+  // The run leaves every sandbox that this agent has for the folder in the run's environment, also its older one after
+  // the task was with another agent. Each has to be free to go. Another agent's sandbox is neither left nor removed.
+  const { listReusableSandboxLeaseCandidates } = await import("./environment-runtime.js");
+  const own = await listReusableSandboxLeaseCandidates(db, { companyId: workspace.companyId, environmentId, executionWorkspaceId: workspace.id,
+    issueId, agentId, heartbeatRunId: runId });
+  // The last one can still be on its way out of the run before, and is not in that list then.
+  const last = authority.location.environmentId === environmentId ? await currentSandboxHolder(db, workspace.companyId, authority.location) : undefined;
+  const left = new Map([...(last?.metadata?.agentId === agentId ? [last] : []), ...own]
+    .map(lease => [lease.providerLeaseId!, { environmentId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId! }]));
+  for (const location of left.values()) {
+    const mustStay = async () => {
+      const lease = await currentSandboxHolder(db, workspace.companyId, location);
+      return lease ? sandboxMustStay(db, lease, { runId, issueId, agentId }) : null;
+    };
+    if (!await mustStay()) continue;
+    const { closeWarmNativeSessionsForEnvironment } = await import("./native-runtime/native-session-executor.js");
+    await closeWarmNativeSessionsForEnvironment({ environmentId, providerLeaseId: location.providerLeaseId,
+      db, forceStopUnsettled: false, reason: "the task's next run clones a repository in a new sandbox" }).catch(() => undefined);
+    const reason = await mustStay();
+    if (reason) {
+      logger.warn({ runId, leaseId: location.leaseId, reason }, "kept a task's sandbox; a clone there gets no login");
+      return false;
+    }
+  }
+  return true;
+}
+
+async function assertUnusedSandbox({ db, lease, runId }: { db: Db; lease: EnvironmentLease; runId: string }) {
+  if (await sandboxWasUsed(db, lease, runId)) throw unprocessable(
+    "This clone needs a sandbox in which nothing has run yet, but this task's sandbox is kept: it holds work that can't go on in a new one yet, "
+    + "such as an unsaved turn or another open task's session. If a retry does not help, use a new task for this repository.", { retryable: true });
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
@@ -669,6 +773,8 @@ export async function prepareRemoteWorkspace(input: {
     try { checkout = pinnedInitialSource(recovering, source, commands, input.workspace.projectWorkspaceId); }
     catch (error) { return refuseInitialRecovery(input, recovering, initial.epoch, { path: null }, error); }
   }
+  // Read before this run publishes its workspace: a repository added during recovery is cloned after that.
+  const unusedSandbox = recovering !== null && await assertUnusedSandbox(input).then(() => true, () => false);
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
   if (initial.location && !sameAllocation && initial.dirty) {
@@ -697,6 +803,32 @@ export async function prepareRemoteWorkspace(input: {
   const hasRetainedRecoveredFiles = Array.isArray(input.workspace.metadata?.remoteWorkspaceRecoveredFiles)
     && input.workspace.metadata.remoteWorkspaceRecoveredFiles.length > 0;
   let retiredOperationIds: ReadonlySet<string> = new Set();
+  const sourceRepositories = checkout.repositories ?? [];
+  // Only a fresh Git folder: never a recovery, a migration, a restored save or a kept folder. Nor one that is fetched
+  // again because its save is missing: there each repository goes to its last branch, and one that refuses is left out.
+  const stagingRoot = `${remoteRoot}.staging-${randomUUID()}`;
+  let primaryFailed = false;
+  let earlyGitAuth: ReturnType<typeof createRemoteWorkspaceGitAuth> | undefined;
+  const early = !sameAllocation && !initial.snapshotId && !missing && !recovering && !migration && initial.source.kind === "git" && sourceRepositories.length
+    ? earlyRepositoryClones(sourceRepositories, stagingRoot, (repository, stagedPath) =>
+      measureRunPhase("workspace.remote.repositories_early", async () => {
+        const resolveGitAuth = await (earlyGitAuth ??= createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, () => assertUnusedSandbox(input)));
+        await prepareRemoteRepository({ target, remoteCwd: stagedPath, repoUrl: repository.repoUrl, ref: repository.ref,
+          pinnedCommit: repository.pinnedCommit, resolveGitAuth, beforeClone: async () => {
+            await input.assertOwned?.();
+            if (primaryFailed) throw new Error("remote_workspace_preparation_stopped");
+          } });
+      })) : null;
+  // Every started clone has settled before this attempt's own staging folder goes. Removal is best effort: a
+  // command that timed out can still write there, and what is left has a name no later attempt uses.
+  const finishEarlyClones = async () => {
+    if (!early) return;
+    early.close();
+    await early.settle();
+    // A provider's own error can repeat its settings, so only its name is logged.
+    if (early.clones.length) await removeRemoteRepositoryStaging(target, stagingRoot).catch(error =>
+      logger.warn({ reason: error instanceof Error ? error.name : "unknown", runId: input.runId, workspaceId: input.workspace.id }, "Repository staging folder could not be removed"));
+  };
   if (sameAllocation) {
     const [cleanupResult, retiredResult] = await Promise.allSettled([
       measureRunPhase("workspace.remote.export_cleanup", () => cleanupSavedExports({ db: input.db, companyId: input.workspace.companyId,
@@ -713,6 +845,7 @@ export async function prepareRemoteWorkspace(input: {
   }
   if (!sameAllocation) {
     if (initial.snapshotId) {
+      const movingForClone = clonePredecessors(input.lease).some(ref => ref.providerLeaseId === initial.location?.providerLeaseId);
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup", saved: Awaited<ReturnType<typeof getWorkspaceSnapshot>> = null;
       try {
         const retiredCheckPromise = migration === null && !initial.dirty
@@ -727,7 +860,7 @@ export async function prepareRemoteWorkspace(input: {
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
           const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
-            temporaryParent: scratch, timing: restoreTiming }));
+            temporaryParent: scratch, timing: restoreTiming, bypassCache: movingForClone }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
             step = "snapshot_lookup";
@@ -750,6 +883,9 @@ export async function prepareRemoteWorkspace(input: {
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
+        // The object disappeared after placement. Don't fall back to an older
+        // folder and then retire the sandbox that still has the latest files.
+        if (objectMissing && movingForClone) throw new RemoteWorkspaceRestoreError(step, true, error);
         if (objectMissing && saved) {
           // Fork: the key is without the prefix in the storage settings.
           logger.warn({ companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, objectKey: saved.objectKey },
@@ -803,12 +939,16 @@ export async function prepareRemoteWorkspace(input: {
           ...(missing && source.kind === "git" ? { pushedBranch: missing.branches["."] ?? source.branchName ?? undefined } : {}),
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
-          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) });
+          onCloneRequired: () => early?.start(),
+          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, () => assertUnusedSandbox(input)) });
         createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", () => prepareFolder(folderSource).catch(error => {
           leaveOut(".")(error);
           return prepareFolder({ kind: "empty" });
         })) === true;
+        early?.close();
       } catch (error) {
+        primaryFailed = true;
+        await finishEarlyClones();
         if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: "." }, error);
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
           && !initial.dirty && !initial.location) {
@@ -824,39 +964,46 @@ export async function prepareRemoteWorkspace(input: {
       }
     }
   }
-  const sourceRepositories = checkout.repositories ?? [];
   const additions: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
-      const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
-      // Fork: recovery prepares pinned repositories one at a time; a fresh workspace keeps the four-way ceiling.
-      await prepareRepositoriesBounded(sourceRepositories, recovering ? 1 : REMOTE_REPOSITORY_PREPARE_CONCURRENCY, async repository => {
-        await input.assertOwned?.();
-        // Only repositories already owned by the saved authority may rely on the
-        // archive when their old local origin was intentionally omitted. New source
-        // descriptors still follow normal acquisition and origin verification.
-        const pin = recovering && recoveryPin(recovering, repository);
-        // A new project can be unavailable independently of the recorded sources.
-        // Do not let it prevent the replacement's first verified publication.
-        if (recovering && !pin) return;
-        const prepare = (again: MissingSave | null) => prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
-          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: again ? undefined : repository.pinnedCommit,
-          restoreBranch: pin?.branch, pushedBranch: again?.branches[repository.relativePath],
-          savedArchive: !again && isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth });
-        // Fork: it was added after the older save that this folder came from.
-        const fetchedAgain = missingSave?.older?.snapshotId === initial.snapshotId && !isSavedWorkspaceRepository(input.workspace, initial, repository) ? missingSave : null;
-        await prepare(missing ?? fetchedAgain).catch(error => {
-          if (missingSave?.older?.snapshotId !== initial.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
-          return prepare(missingSave);
-        }).catch(error => {
-            if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
-            leaveOut(repository.relativePath)(error);
-          });
-      });
-      if (recovering) for (const repository of sourceRepositories) {
-        if (!recoveryPin(recovering, repository)) additions.push(repository);
-      }
+      try {
+        const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, () => assertUnusedSandbox(input));
+        const preparable = early ? sourceRepositories.slice(0, await early.preparable()) : sourceRepositories;
+        // Fork: recovery prepares pinned repositories one at a time; a fresh workspace keeps the four-way ceiling.
+        await prepareRepositoriesBounded(preparable, recovering ? 1 : REMOTE_REPOSITORY_PREPARE_CONCURRENCY, async (repository, index) => {
+          // Done, failed, still running and never started stay apart: only a repository that was never started is cloned here.
+          const staged = early?.clones[index];
+          const failure = await staged?.settled;
+          if (failure) throw failure.error;
+          await input.assertOwned?.();
+          // Only repositories already owned by the saved authority may rely on the
+          // archive when their old local origin was intentionally omitted. New source
+          // descriptors still follow normal acquisition and origin verification.
+          const pin = recovering && recoveryPin(recovering, repository);
+          // A new project can be unavailable independently of the recorded sources.
+          // Do not let it prevent the replacement's first verified publication.
+          if (recovering && !pin) return;
+          const prepare = (again: MissingSave | null) => prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
+            repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: again ? undefined : repository.pinnedCommit,
+            restoreBranch: pin?.branch, pushedBranch: again?.branches[repository.relativePath], stagedClone: staged?.path,
+            ...(early ? { beforeClone: input.assertOwned } : {}),
+            savedArchive: !again && isSavedWorkspaceRepository(input.workspace, initial, repository),
+            resolveGitAuth });
+          // Fork: it was added after the older save that this folder came from.
+          const fetchedAgain = missingSave?.older?.snapshotId === initial.snapshotId && !isSavedWorkspaceRepository(input.workspace, initial, repository) ? missingSave : null;
+          await prepare(missing ?? fetchedAgain).catch(error => {
+            if (missingSave?.older?.snapshotId !== initial.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
+            return prepare(missingSave);
+          }).catch(error => {
+              if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
+              leaveOut(repository.relativePath)(error);
+            });
+        });
+        if (recovering) for (const repository of sourceRepositories) {
+          if (!recoveryPin(recovering, repository)) additions.push(repository);
+        }
+      } finally { await finishEarlyClones(); }
     });
   }
   if (missingSave) await recordFetchedRepositories(input.db, input.workspace, { refused, heads: missing
@@ -1042,11 +1189,14 @@ export async function prepareRemoteWorkspace(input: {
     if (initialSetup) {
       if (recovering && additions.length) {
         const acquired: typeof additions = [];
+        // Only Git has run here so far, unless the project has a provision command.
+        const resolveGitAuth = unusedSandbox && (resumeSetup || !input.provisionCommand?.trim())
+          ? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId, undefined, async () => undefined) : undefined;
         for (const repository of additions) {
           try {
             // Publish the complete checkout set and any setup output together.
             const { pinnedCommit } = await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace,
-              lease: prepared.lease, target, repository, deferSave: true });
+              lease: prepared.lease, target, repository, deferSave: true, resolveGitAuth });
             acquired.push({ ...repository, pinnedCommit });
           } catch (error) {
             if (error instanceof Error && error.name === "AbortError") throw error;
@@ -1219,6 +1369,10 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  // A final save (including a proven unchanged folder) and the hand-off to
+  // cleanup commit together. No cleanup for initial or intermediate saves.
+  const retirePrior = boundary === "final" && clonePredecessors(input.lease).length > 0
+    && (!expected.snapshotId || await savedFolderPresent(input.db, input.workspace, expected.snapshotId, input.storage));
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1241,6 +1395,7 @@ export async function saveRemoteWorkspace(input: {
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
           eq(executionWorkspaceSnapshots.id, released.authority.snapshotId)));
         if (!snapshot?.sha256) throw new Error("remote_workspace_snapshot_missing");
+        if (retirePrior) await retireClonePredecessors(tx as unknown as Db, input.lease, workspace.id, input.runId);
         return { kind: "unchanged" as const, saved: { snapshotId: snapshot.id, generation: snapshot.generation, sha256: snapshot.sha256,
           savedAt: snapshot.updatedAt.toISOString(), unchanged: true as const } };
       }
@@ -1448,6 +1603,7 @@ export async function saveRemoteWorkspace(input: {
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
       if (boundary === "final") {
+        if (retirePrior) await retireClonePredecessors(tx as unknown as Db, input.lease, workspace.id, input.runId);
         await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
         await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
@@ -1635,9 +1791,13 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
   };
 }
 
-/** Bind credentials to the current run's identity, including shared workspace users. */
+/** Bind credentials to the current run's identity, including shared workspace users. A low-trust run's
+ * sandbox gets a login for the one clone instead, or none. It needs a caller that can tell that nothing has run in
+ * the sandbox yet. */
 export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, runId: string,
-  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider) {
+  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider,
+  assertUnusedSandbox: () => Promise<void> = async () => { throw unprocessable("A sandbox in use gets no GitHub login for a clone."); },
+): Promise<GitRemoteAuthProvider> {
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
     nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, status: heartbeatRuns.status,
     contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
@@ -1645,8 +1805,10 @@ export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, ru
   const issueId = run?.nativeIssueId ?? run?.issueId ?? run?.contextIssueId;
   if (!run || run.status !== "running" || typeof issueId !== "string"
     || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(issueId)) throw new Error("remote_workspace_git_run_unavailable");
-  return create(db, companyId, { issueId, heartbeatRunId: runId, agentId: run.agentId,
+  const signIn = create(db, companyId, { issueId, heartbeatRunId: runId, agentId: run.agentId,
     responsibleUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId });
+  return async remoteUrl => await resolveLowTrustSandboxCloneAuth(db, { companyId, runId, agentId: run.agentId, remoteUrl }, assertUnusedSandbox)
+    ?? signIn(remoteUrl);
 }
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
