@@ -2,7 +2,7 @@
 # The future-line rules also take a build's own branch (build-19, build-19b) and channels, on the same conditions.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
-# Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
+# Except for reverts, rules normally require a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
 # ordinary fix-line rules and on future-line: a labelled PR may land on the Paperclip Review check while
 # `review` has not failed, unless it changes credential, secret or access-boundary code, by path or by a
@@ -12,10 +12,8 @@
 # Two ways in without a passed Paperclip Review, besides the label lane-b. The label alone opens neither:
 # - label let-in: a change below 5/5, or one that got no Paperclip Review, that has every yes. `review` and `ci-count`
 #   have to pass on its head, and whoever sets `review` has read the whole change and says so on the PR.
-# - a revert (label revert, a revert/ branch, a fleet write App): only `review`, set once a comparison shows that the
-#   line is then exactly as it was before the landing.
-# In both, `review` has to be set by hand, so by smarty-fleet-write. One that a workflow sets comes from
-# github-actions and opens neither.
+# - a revert (label revert, a revert/ or revert- branch, a fleet write App): only `revert-same`.
+#   Set it by hand through smarty-fleet-write after comparing the tree with the one before the landing.
 #
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
 # next serving build, so it takes only a fix that build's daily use needs; the label is set
@@ -26,7 +24,7 @@ queue_rules:
   # then dequeues the PR while that job is still running (#3057, 19:49Z Dec 20). 30 min covers a re-run with runner
   # wait. https://docs.mergify.com/merge-queue/failed-checks/ (read Dec 20).
   # `size` is reported on each head but no longer required: fork-growth accounting does not hold a fix.
-  # A revert (label revert, GitHub's revert branch, a fleet write App) lands on `review` alone, ahead of everything else.
+  # A verified revert lands on `revert-same` alone, ahead of everything else.
   - name: fix-line-revert
     batch_size: 1
     checks_timeout: 30 min
@@ -47,7 +45,7 @@ queue_rules:
       - label = revert
       - head ~= ^revert[-/]
       - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
-      - check-success = @smarty-fleet-write/review
+      - check-success = @smarty-fleet-write/revert-same
     merge_conditions: []
   - name: future-line-revert
     batch_size: 1
@@ -62,7 +60,7 @@ queue_rules:
       - label = revert
       - head ~= ^revert[-/]
       - author ~= ^[a-z]+-fleet-write(-leads|-lanes|-leads-2)?\[bot\]$
-      - check-success = @smarty-fleet-write/review
+      - check-success = @smarty-fleet-write/revert-same
     merge_conditions: []
   - name: fix-line-solo
     max_checks_retries: 1
