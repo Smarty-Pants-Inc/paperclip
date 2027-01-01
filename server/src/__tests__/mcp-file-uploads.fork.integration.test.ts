@@ -669,7 +669,7 @@ const support = await getEmbeddedPostgresTestSupport();
   type Way = typeof paths[number];
   type Outcome = "refused" | "store" | "stop-before" | "deadline-before" | "stop" | "deadline" | "lost" |
     "rpc" | "action" | "broken" | "blocked" | "save" | "interrupted";
-  type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap";
+  type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap" | "answers";
   type Trace = { way: Way; outcome: Outcome; repeat: Repeat; question: boolean };
   const traces: Trace[] = [];
   for (const way of paths) {
@@ -689,6 +689,7 @@ const support = await getEmbeddedPostgresTestSupport();
       row("lost", repeat);
       row("store", repeat);
     }
+    if (way === "allowed") row("lost", "answers", true); // Two callers race to carry one answer on the same invocation.
     row("lost", "overlap"); // A different run takes over before the app answers.
     if (way !== "allowed") row("interrupted", "restart"); // Only approved executions have a stale-review sweep.
   }
@@ -775,6 +776,10 @@ const support = await getEmbeddedPostgresTestSupport();
           Partial<Record<Outcome, Behaviour["replies"]>>)[outcome],
       });
       const attempt = question && approved ? approve(card!, true) : start();
+      if (repeat === "answers") {
+        const replies = await Promise.all([attempt, first()]);
+        for (const reply of replies) expect.soft(reply).toMatch(/may have run|may go through/i);
+      }
       if (repeat === "overlap") {
         await Promise.race([applied.promise, attempt]);
         expect(app.ran).toHaveLength(1);
