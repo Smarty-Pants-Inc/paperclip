@@ -64,14 +64,15 @@ export async function readRunForSlot(db: Db, runId: string): Promise<"free" | "h
 /** How often in a row a task's runs may be cut off before the next one waits like any other: one that never gets through
  * must not take every free place. */
 const CUT_OFF_IN_A_ROW = 3;
-const cutOffCodes = sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVIDER_PROCESS_CRASHED, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE]
+// Built at each use: the crash code comes from a module that can still be loading when this one is read.
+const cutOffCodes = () => sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVIDER_PROCESS_CRASHED, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE]
   .map(code => sql`${code}`), sql`, `);
 
 /** Whether the agent's last run of this task had its place and lost it to a lost machine, a lost Runner or this server,
  * not to anything the agent or a person did. Null when the task has not run yet. */
 const cutOffSql = () => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
   from (select before.created_at, before.status in ('failed', 'timed_out', 'interrupted') and before.error_code is not null
-      and (before.error_code in (${cutOffCodes}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
+      and (before.error_code in (${cutOffCodes()}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
     from heartbeat_runs before where before.company_id = ${heartbeatRuns.companyId} and before.issue_id = ${issues.id}
       and before.agent_id = ${heartbeatRuns.agentId} and before.started_at is not null and before.id <> ${heartbeatRuns.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
