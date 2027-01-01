@@ -318,6 +318,12 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     await f.queuedWake();
     const [retried] = (await f.reviewsOf(87, head)).filter(row => row.id !== first!.id);
     expect(retried!.event).toMatchObject({ deliveryId: `review-sweep:97531:87:${head}:1` });
+    const [older, current] = (await f.checkActionsOf(head)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    expect(older).toMatchObject({ status: "cancelled", result: { code: "review_replaced", replacedBy: current!.id } });
+    // An older server may have left the original check open. Process it first, before the new
+    // check can bind a run: it must follow the sweep delivery, not its own failed wake.
+    await db.update(chatActions).set({ status: "received", result: null, updatedAt: older!.createdAt })
+      .where(eq(chatActions.id, older!.id));
     // The head's check reports the new attempt, queued, not the first run's result, and binds no run to it yet.
     expect(await publish()).toMatchObject({ title: "Queued for agent" });
     expect(f.checkWrites.map(write => (write.output as { title: string }).title)).not.toContain("Review execution did not complete");
@@ -338,7 +344,8 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     const settled = (await f.checkActionsOf(head)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
     expect(settled.map(row => [(row.payload.event as { deliveryId: string }).deliveryId, row.status])).toEqual([
       [first!.event.deliveryId, "processed"], [retried!.event.deliveryId, "processed"]]);
-    expect(settled[1]!.result).toMatchObject({ code: "assessment_owns_check", reviewId: retried!.id });
+    for (const check of settled)
+      expect(check.result).toMatchObject({ code: "assessment_owns_check", reviewId: retried!.id });
   });
 
   /** The rows of these two kinds on one endpoint that the server's idle check still counts as unfinished. */

@@ -158,7 +158,9 @@ export function githubExplicitMentionEvent(
   };
 }
 const payloadSchema = z.object({
-  action: z.enum(["opened", "synchronize", "reopened", "ready_for_review"]),
+  action: z.enum(["opened", "synchronize", "reopened", "ready_for_review", "labeled"]),
+  // Present on `labeled`: the one label this delivery added.
+  label: z.object({ name: z.string() }).optional(),
   repository: z.object({
     id,
     full_name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
@@ -166,6 +168,8 @@ const payloadSchema = z.object({
   sender: person,
   pull_request: z.object({
     number: z.number().int().positive(),
+    // GitHub sends `open` or `closed`; read only for `labeled`.
+    state: z.string().optional(),
     title: z.string().max(1000),
     body: z.string().nullable(),
     draft: z.boolean(),
@@ -214,8 +218,13 @@ export function githubAutomaticReviewEvent(
   if (!parsed.success) return null;
   const { data } = parsed;
   const pr = data.pull_request;
+  // A label added to a closed pull request is not the lost `opened` notice: closed work gets no review.
+  if (data.action === "labeled" && (!data.label || pr.state !== "open")) return null;
   return {
-    event: data.action,
+    // GitHub cannot create a PR with labels, so the label that completes the
+    // required set arrives as `labeled`. It stands in for the lost `opened`.
+    event: data.action === "labeled" ? "opened" : data.action,
+    ...(data.action === "labeled" ? { addedLabel: data.label!.name } : {}),
     deliveryId,
     repositoryId: data.repository.id,
     repository: data.repository.full_name.toLowerCase(),
@@ -236,6 +245,24 @@ export function githubAutomaticReviewEvent(
     labels: pr.labels.map((label) => label.name),
     previousHeadSha: data.before,
   };
+}
+
+/** The saved effective policy for a repository, or null when none is saved. */
+export async function githubAutomaticReviewPolicy(
+  db: Db,
+  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId">,
+  repositoryId: string,
+) {
+  const [saved] = await db
+    .select()
+    .from(chatGitHubConfigurations)
+    .where(
+      and(
+        eq(chatGitHubConfigurations.companyId, endpoint.companyId),
+        eq(chatGitHubConfigurations.endpointId, endpoint.id),
+      ),
+    );
+  return saved ? effectiveGitHubReviewPolicy(saved.configuration, repositoryId) : null;
 }
 
 export async function githubAutomaticAdmission(
@@ -281,6 +308,7 @@ export async function githubAutomaticAdmission(
         eq(chatExternalPrincipals.companyId, endpoint.companyId),
         eq(chatExternalPrincipals.provider, "github"),
         eq(chatExternalPrincipals.externalId, context.author.id),
+        eq(chatIdentityLinks.companyId, endpoint.companyId),
         eq(chatIdentityLinks.endpointId, endpoint.id),
       ),
     );
@@ -351,7 +379,9 @@ export async function githubPreviousAssessment(
         eq(chatGitHubReviews.endpointId, endpoint.id),
         eq(chatGitHubReviews.repositoryId, repositoryId),
         eq(chatGitHubReviews.pullNumber, pullNumber),
-        ...(headSha ? [eq(chatGitHubReviews.headSha, headSha)] : []),
+        // A head change can cancel publication after submit_review saved the assessment.
+        // Keep it in the PR's history, but it cannot settle that exact commit.
+        ...(headSha ? [eq(chatGitHubReviews.headSha, headSha), ne(chatGitHubReviews.state, "superseded")] : []),
         isNotNull(chatGitHubReviews.assessment),
       ),
     )

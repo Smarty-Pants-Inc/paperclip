@@ -11,6 +11,7 @@ import { agents, agentWakeupRequests, authUsers, chatIdentityLinks, companies, c
   heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import { continueSweepTaskFromSavedWork } from "../../services/recovery/sweep-saved-work-continuation.js";
+import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
@@ -99,6 +100,15 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     const twoPushes = board || afterStop || ["two pushes", "last push withdrawn", "legacy competing", "legacy last withdrawn", "out of order",
       "unacknowledged steering", "repeat old head", "push during stop", "withdraw during read"].includes(scenario);
     const pending = async () => (await wakes()).filter(w => w.status === "deferred_issue_execution");
+    if (scenario === "repeat old head") {
+      // The branch leaves the old head and comes back to it. The check worker sees it away and supersedes the first
+      // review, so the event for the old head asks for a review again, while the first review's run is still running.
+      head = "d".repeat(40);
+      await expect.poll(async () => {
+        await githubReviewCheckService(db, f.providerFetch).processPending();
+        return (await h.readChatGitHubReviewsByEndpointId(f.endpoint.id)).map(review => review.state);
+      }, { timeout: 10_000 }).toEqual(["superseded"]);
+    }
     if (twoPushes) {
       head = scenario === "repeat old head" ? oldHead : scenario === "out of order" ? newHead : "d".repeat(40);
       await deliver("synchronize");

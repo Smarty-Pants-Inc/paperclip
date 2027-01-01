@@ -17,8 +17,9 @@ import { githubAutomaticAdmission, githubAutomaticReviewEvent, githubPreviousAss
 import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
+import { githubReviewRun, githubReviewRunState, runsOfReview } from "./review-check-state.js";
 import { FINISHED_RUN_STATUSES } from "./response-run-state.js";
-import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
+import type { DbOrTransaction, DbTransaction, EndpointRow } from "../runtime-types.js";
 
 /** One line in the endpoint's activity per review the sweep starts again. */
 export const GITHUB_REVIEW_SWEEP_KIND = "github_review_sweep";
@@ -52,8 +53,8 @@ const GITHUB_REVIEW_SWEEP_CAP_WINDOW = "5 minutes";
 const GITHUB_REVIEW_SWEEP_HEAD_AGE = "48 hours";
 /**
  * One line per review request on the automatic path, from a delivery or from
- * the sweep. A request is skipped while the other path has a live request for
- * the same head, so the two never ask for two reviews of one head.
+ * the sweep. A request is skipped while another one for the same head is live,
+ * whichever path it came by, so no two ask for two reviews of one head.
  */
 export const GITHUB_REVIEW_REQUEST_KIND = "github_review_request";
 const SWEEP_DELIVERY_PREFIX = "review-sweep:";
@@ -150,74 +151,153 @@ async function wakeEndedWithoutRun(db: DbOrTransaction, endpoint: EndpointRow, d
     : wake.action === "failed");
 }
 
+/** The message id that a review request's delivery has on the pull request's thread. */
+export const githubReviewRequestMessageId = (deliveryId: string) => `pr-event:${deliveryId}`;
+export const githubReviewThreadId = (event: Pick<GitHubReviewEventContext, "repository" | "pullNumber">) =>
+  `github:${event.repository}:${event.pullNumber}`;
+
+type Review = typeof chatGitHubReviews.$inferSelect;
+
+// Match the exact-head lookup in githubPreviousAssessment, including under the claim lock.
+const hasStandingAssessment = (review: Review) => review.state !== "superseded" && review.assessment != null;
+
 /**
- * A request still owns its head: it has no assessment, and its review is
- * still to run, running or waited on; or it was made less than the grace
- * period ago and its delivery has not yet made a review nor ended without one.
- * A review keyed by its inbound delivery's id whose wakes all ended with no run
- * can no longer start one, so it holds the head only while its task has other
- * work live or waiting. A review keyed by a run (a retry or manual row,
- * run:<run>:<head>) has no inbound wake: its run decides, as for any review.
+ * Work that waits on the task goes on with a review whose run has finished: a
+ * wake or an asked-for retry that names one of the review's own runs, or the
+ * review's own request, waiting for another run.
  */
-async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
-  request: { payload: Record<string, unknown>; fresh: boolean }) {
-  const deliveryId = String(request.payload.deliveryId);
-  const reviews = await db.select().from(chatGitHubReviews).where(and(
-    eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id),
-    sql`${chatGitHubReviews.event}->>'deliveryId' = ${deliveryId}`,
-  )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
-  if (reviews.some(review => review.assessment)) return false;
-  const latest = reviews.at(-1);
-  if (latest) {
-    if (isUuidLike(latest.deliveryId) && await wakeEndedWithoutRun(db, endpoint, latest.deliveryId))
-      return taskBusy(db, endpoint.companyId, latest.issueId);
-    return !await reviewRunEnded(db, latest) || await taskBusy(db, endpoint.companyId, latest.issueId);
-  }
-  const [delivery] = await db.select({ state: chatDeliveries.state }).from(chatDeliveries).where(and(
-    eq(chatDeliveries.companyId, endpoint.companyId), eq(chatDeliveries.endpointId, endpoint.id),
-    sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${deliveryId}`,
-  )).limit(1);
-  if (delivery && ["filtered", "failed"].includes(delivery.state)) return false;
-  return request.fresh;
+async function reviewWaits(db: Db, review: Review, run: { id: string }) {
+  const { companyId, issueId } = review;
+  const wakes = await db.select({ payload: agentWakeupRequests.payload, runId: agentWakeupRequests.runId,
+    own: sql<boolean>`exists (select 1 from chat_actions request where request.id = ${agentWakeupRequests.id}
+      and request.company_id = ${companyId} and request.kind = 'inbound_wakeup' and request.delivery_id::text = ${review.deliveryId})`,
+  }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, [...PENDING_WAKE_STATUSES]),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+  ));
+  const retries = await db.select({ payload: chatActions.payload }).from(chatActions).where(and(
+    eq(chatActions.companyId, companyId), eq(chatActions.kind, "failed_run_retry"),
+    inArray(chatActions.status, ["issued", "processing"]), sql`${chatActions.payload}->>'issueId' = ${issueId}`,
+  ));
+  // Dispatch can end the run and return its request at the same instant. A pending
+  // request with no run or a different run still owns this review.
+  if (wakes.some(wake => wake.own && wake.runId !== run.id)) return true;
+  if (!wakes.length && !retries.length) return false;
+  const runs = [run.id, ...(await runsOfReview(db, companyId, issueId, run.id)).map(one => one.id)];
+  return [...wakes, ...retries].some(({ payload }) => {
+    const text = JSON.stringify(payload);
+    return runs.some(id => text.includes(id));
+  });
 }
 
-/** The requests for this head from the other path: deliveries for a sweep attempt, the sweep for a delivery. */
-async function otherPathRequestLive(db: DbOrTransaction, endpoint: EndpointRow, event: GitHubReviewEventContext) {
-  const requests = await db.select({ payload: chatActions.payload,
+/**
+ * A review can no longer be assessed. Its own run decides, by the rule its
+ * check goes by: a live retry, a retry still being decided and a continuation
+ * on another model keep it, as does work that waits to go on with it. Other
+ * work on the same task, such as a person's message there, does not.
+ * A review with no run of its own yet ends when its request's wakes all ended
+ * with no run, or a later run of its task ended, and the task has nothing live
+ * or waiting. A review keyed by a run (a retry or manual row, run:<run>:<head>)
+ * has no inbound wake. The check's worker supersedes the review of a head the
+ * pull request has left; if the pull request comes back to it, that is a new request.
+ */
+async function reviewEnded(db: Db, endpoint: EndpointRow, review: Review) {
+  if (review.state === "superseded") return true;
+  const { run } = await githubReviewRun(db, { companyId: endpoint.companyId, endpointId: endpoint.id,
+    agentId: endpoint.assignedAgentId, deliveryId: review.event.deliveryId }, review);
+  if (run) return (await githubReviewRunState(db, endpoint.companyId, review.issueId, run)).ended && !await reviewWaits(db, review, run);
+  return (isUuidLike(review.deliveryId) && await wakeEndedWithoutRun(db, endpoint, review.deliveryId)
+    || await reviewRunEnded(db, review)) && !await taskBusy(db, endpoint.companyId, review.issueId);
+}
+
+/** Every review of one head, oldest first. */
+const reviewsOfHead = (db: DbOrTransaction, endpoint: EndpointRow, event: GitHubReviewEventContext) =>
+  db.select().from(chatGitHubReviews).where(and(
+    eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id),
+    eq(chatGitHubReviews.repositoryId, event.repositoryId), eq(chatGitHubReviews.pullNumber, event.pullNumber),
+    eq(chatGitHubReviews.headSha, event.headSha),
+  )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
+
+/** The ids of these reviews that have ended. An assessed one has. */
+async function endedReviews(db: Db, endpoint: EndpointRow, reviews: Review[]) {
+  const ended = new Set<string>();
+  for (const review of reviews) if (review.assessment || await reviewEnded(db, endpoint, review)) ended.add(review.id);
+  return ended;
+}
+
+type HeadHold = { reason: "head_already_assessed" } | { reason: "review_in_progress"; deliveryId: string };
+
+/**
+ * What keeps a request from starting a review of its head: the head is
+ * assessed, a review of it has not ended (`ended` names those that have), or
+ * another request for it is on its way to a review. A request is on its way
+ * while its delivery waits or is being processed, and before it has a delivery
+ * for the grace period after it was made. One whose delivery was refused or
+ * failed holds nothing. The deliveries are read before the reviews, so a
+ * request that makes its review in between is seen by that review.
+ */
+async function headHold(db: DbOrTransaction, endpoint: EndpointRow, event: GitHubReviewEventContext, ended: Set<string>) {
+  const requestId = sql<string>`(${chatActions.payload}->>'deliveryId')`;
+  const requests = await db.select({ deliveryId: requestId, delivery: chatDeliveries.state,
     // Made within the grace period, by database time.
-    fresh: sql<boolean>`${chatActions.createdAt} > clock_timestamp() - ${`${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`}::interval`,
-  }).from(chatActions).where(and(
+    fresh: sql<boolean>`${chatActions.createdAt} > clock_timestamp() - ${GRACE_INTERVAL}::interval`,
+  }).from(chatActions).leftJoin(chatDeliveries, and(
+    eq(chatDeliveries.companyId, chatActions.companyId), eq(chatDeliveries.endpointId, chatActions.endpointId),
+    eq(chatDeliveries.providerEventId, sql`${`${githubReviewThreadId(event)}:${githubReviewRequestMessageId("")}`}::text || ${requestId}`),
+  )).where(and(
     eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
     eq(chatActions.kind, GITHUB_REVIEW_REQUEST_KIND),
     sql`${chatActions.payload}->>'repositoryId' = ${event.repositoryId}`,
     sql`${chatActions.payload}->>'pullNumber' = ${String(event.pullNumber)}`,
     sql`${chatActions.payload}->>'headSha' = ${event.headSha}`,
-    sql`(${chatActions.payload}->>'sweep')::boolean is distinct from ${githubReviewSweepDelivery(event.deliveryId)}`,
+    sql`${requestId} <> ${event.deliveryId}`,
   )).orderBy(desc(chatActions.createdAt)).limit(GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS + 10);
-  for (const request of requests) if (await reviewRequestLive(db, endpoint, request)) return true;
-  return false;
+  const reviews = (await reviewsOfHead(db, endpoint, event)).filter(review => review.event.deliveryId !== event.deliveryId);
+  const hold = (): HeadHold | null => {
+    if (reviews.some(hasStandingAssessment)) return { reason: "head_already_assessed" };
+    const review = reviews.findLast(row => !ended.has(row.id));
+    if (review) return { reason: "review_in_progress", deliveryId: review.event.deliveryId };
+    const request = requests.find(row => !reviews.some(one => one.event.deliveryId === row.deliveryId) &&
+      (row.delivery ? ["received", "processing", "retry"].includes(row.delivery) : row.fresh));
+    return request ? { reason: "review_in_progress", deliveryId: request.deliveryId } : null;
+  };
+  return { hold: hold(), latest: reviews.at(-1) };
 }
 
 /**
  * Takes the head for an admitted review request on the automatic path, the
- * one a `pull_request` delivery and the sweep share. False, with nothing
- * recorded, when the other path holds a live request for the same head: a
- * delivery staged or redelivered while the sweep's review runs, or a sweep
- * attempt while a delivery's review is on its way. One lock per head makes
- * the check and the record one step across servers.
+ * one a `pull_request` delivery and the sweep share: null, with the request
+ * recorded and its check made by `start`, or the reason why it starts nothing,
+ * with nothing recorded and the check of the live request kept by `keep`. One
+ * lock per head makes the look, the record and the check one step across
+ * servers. It is the first lock taken, and rows are locked only under it.
+ *
+ * Whether a review has ended is read before the lock: that takes several reads
+ * and asks for the retry-decision lock, which a transaction would keep to its
+ * end. Under the lock only a review read as ended counts as ended, so a review
+ * made since holds the head.
  */
-export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, event: GitHubReviewEventContext) {
+export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, event: GitHubReviewEventContext, check: {
+  start: (tx: DbTransaction, replacesReviewId?: string) => Promise<void>;
+  keep: (tx: DbTransaction, deliveryId: string) => Promise<void>;
+}): Promise<HeadHold["reason"] | null> {
+  const ended = await endedReviews(db, endpoint, await reviewsOfHead(db, endpoint, event));
   return db.transaction(async tx => {
     const head = `github-review-request:${endpoint.id}:${event.repositoryId}:${event.pullNumber}:${event.headSha}`;
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${head}, 0))`);
-    if (await otherPathRequestLive(tx, endpoint, event)) return false;
+    const { hold, latest } = await headHold(tx, endpoint, event, ended);
+    if (hold) {
+      if (hold.reason === "review_in_progress") await check.keep(tx, hold.deliveryId);
+      return hold.reason;
+    }
     await tx.insert(chatActions).values({
       companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_REQUEST_KIND,
       providerActionId: `github-review-request:${event.deliveryId}`, status: "processed",
       payload: { repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha,
         deliveryId: event.deliveryId, sweep: githubReviewSweepDelivery(event.deliveryId) },
     }).onConflictDoNothing();
-    return true;
+    await check.start(tx, latest?.id);
+    return null;
   });
 }
 
@@ -310,7 +390,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   /** The endpoint's first delivery for this head, from its review rows and its review checks. */
   async function firstDeliveryAt(endpoint: EndpointRow, event: GitHubReviewEventContext) {
     const [review] = await db.select({ at: chatGitHubReviews.createdAt }).from(chatGitHubReviews).where(and(
-      eq(chatGitHubReviews.endpointId, endpoint.id), eq(chatGitHubReviews.repositoryId, event.repositoryId),
+      eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id), eq(chatGitHubReviews.repositoryId, event.repositoryId),
       eq(chatGitHubReviews.pullNumber, event.pullNumber), eq(chatGitHubReviews.headSha, event.headSha),
     )).orderBy(asc(chatGitHubReviews.createdAt)).limit(1);
     const [check] = await db.select({ at: chatActions.createdAt }).from(chatActions).where(and(
@@ -343,16 +423,12 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     if (counted >= GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS || attempts.length >= GITHUB_REVIEW_SWEEP_ATTEMPT_IDS) return null;
     const attempt = { attempt: counted + 1, prefix,
       id: Math.max(0, ...attempts.map(row => Number(row.providerActionId.slice(prefix.length)) || 0)) + 1 };
-    const reviews = await db.select().from(chatGitHubReviews).where(and(
-      eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id),
-      eq(chatGitHubReviews.repositoryId, event.repositoryId), eq(chatGitHubReviews.pullNumber, event.pullNumber),
-      eq(chatGitHubReviews.headSha, event.headSha),
-    )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
-    if (reviews.some(review => review.assessment)) return null;
+    const reviews = await reviewsOfHead(db, endpoint, event);
+    if (reviews.some(hasStandingAssessment)) return null;
     for (const issueId of new Set(reviews.map(review => review.issueId)))
       if (await taskBusy(db, endpoint.companyId, issueId)) return null;
-    // A delivery's review request for this head is still on its way.
-    if (await otherPathRequestLive(db, endpoint, { ...event, deliveryId: prefix })) return null;
+    // The rule its start goes by, read first: a refused start would cost one of the three tries.
+    if ((await headHold(db, endpoint, { ...event, deliveryId: prefix }, await endedReviews(db, endpoint, reviews))).hold) return null;
     const latest = reviews.at(-1);
     if (latest && await reviewRunEnded(db, latest)) return { reason: "run_ended" as const, ...attempt };
     const key = `${endpoint.id}:${prefix}`;
@@ -467,7 +543,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   async function closeInterruptedClaims() {
     await db.update(chatActions).set({
       result: sql`jsonb_build_object('started', exists (select 1 from chat_actions request
-        where request.endpoint_id = chat_actions.endpoint_id and request.kind = ${GITHUB_REVIEW_REQUEST_KIND}
+        where request.company_id = chat_actions.company_id and request.endpoint_id = chat_actions.endpoint_id and request.kind = ${GITHUB_REVIEW_REQUEST_KIND}
           and request.provider_action_id = 'github-review-request:' || chat_actions.provider_action_id),
         'code', ${GITHUB_REVIEW_SWEEP_INTERRUPTED}::text)`,
       updatedAt: new Date(),

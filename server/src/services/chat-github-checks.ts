@@ -6,7 +6,7 @@ import {
   GitHubPublicationLeaseLost,
   withGitHubPublicationLease,
 } from "./chat-github-publication-lease.js";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import {
   chatActions,
   chatEndpoints,
@@ -18,6 +18,7 @@ import {
   resolveGitHubReviewCheckName,
   type GitHubReviewEventContext,
 } from "@paperclipai/shared";
+import type { DbTransaction } from "./chat-channels/runtime-types.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
   githubBotRepositoryClient,
@@ -34,6 +35,11 @@ export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
 export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
 const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
 
+/** A check that a worker may still publish. */
+const openCheck = sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`;
+const runtimeGeneration = (endpoint: Pick<typeof chatEndpoints.$inferSelect, "setup">) =>
+  (endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
+
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
 export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
@@ -42,11 +48,16 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     event: GitHubReviewEventContext,
     admitted: boolean,
     reason: string,
+    // The transaction that claimed the head for this request, and the ended review it replaces.
+    request?: { tx: DbTransaction; replacesReviewId?: string },
   ) {
-    const [config] = await db
+    const [config] = await (request?.tx ?? db)
       .select()
       .from(chatGitHubConfigurations)
-      .where(eq(chatGitHubConfigurations.endpointId, endpoint.id));
+      .where(and(
+        eq(chatGitHubConfigurations.companyId, endpoint.companyId),
+        eq(chatGitHubConfigurations.endpointId, endpoint.id),
+      ));
     if (!config?.configuration.toolsEnabled) return;
     const policy = {
       ...config.configuration.defaults,
@@ -62,10 +73,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;
     const checkName = resolveGitHubReviewCheckName(policy.checkName);
-    await db.transaction(async tx => {
+    const insert = async (tx: DbTransaction) => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
-      await tx
+      const [inserted] = await tx
         .insert(chatActions)
         .values({
           companyId: endpoint.companyId,
@@ -78,28 +89,65 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             admitted,
             reason,
             checkName,
-            runtimeGeneration:
-              (endpoint.setup as { runtimeGeneration?: number })
-                .runtimeGeneration ?? 0,
+            ...(request?.replacesReviewId ? { replacesReviewId: request.replacesReviewId } : {}),
+            runtimeGeneration: runtimeGeneration(endpoint),
           },
           status: "received",
         })
-        .onConflictDoNothing();
-    });
+        .onConflictDoNothing()
+        .returning({ id: chatActions.id });
+      // The request that holds the head has its only live check. The checks
+      // before it are retired with it, so no worker writes for them again.
+      if (request && inserted) await tx.update(chatActions).set({
+        status: "cancelled",
+        result: { code: "review_replaced", replacedBy: inserted.id },
+        updatedAt: new Date(),
+      }).where(and(
+        eq(chatActions.companyId, endpoint.companyId),
+        eq(chatActions.endpointId, endpoint.id),
+        sql`${chatActions.kind} = 'github_review_check'`,
+        openCheck,
+        sql`${chatActions.payload}->'event'->>'repositoryId' = ${event.repositoryId}`,
+        sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(event.pullNumber)}`,
+        sql`${chatActions.payload}->'event'->>'headSha' = ${event.headSha}`,
+        ne(chatActions.id, inserted.id),
+      ));
+    };
+    await (request ? insert(request.tx) : db.transaction(insert));
   }
-  async function dispatch(id: string, canContinue = () => true) {
+  /**
+   * An event that finds a live request for its head leaves that request's check
+   * live too. A closed pull request ends only the check, so an event after the
+   * reopen takes it up again. A worker that read the pull request as closed and
+   * has not cancelled the check yet finds the row changed and leaves it.
+   */
+  async function keep(tx: DbTransaction, endpoint: typeof chatEndpoints.$inferSelect, event: GitHubReviewEventContext, deliveryId: string) {
+    const check = and(
+      eq(chatActions.companyId, endpoint.companyId),
+      eq(chatActions.endpointId, endpoint.id),
+      eq(chatActions.kind, "github_review_check"),
+      eq(chatActions.providerActionId, `github-check:${deliveryId}`),
+    );
+    const [resumed] = await tx.update(chatActions).set({ status: "received", result: null, updatedAt: new Date() }).where(and(
+      check,
+      eq(chatActions.status, "cancelled"),
+      sql`${chatActions.result}->>'code' = 'pull_closed'`,
+      sql`${chatActions.payload}->>'runtimeGeneration' = ${String(runtimeGeneration(endpoint))}`,
+    )).returning({ id: chatActions.id });
+    if (resumed) await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
+      repositoryId: event.repositoryId, number: event.pullNumber });
+    else await tx.update(chatActions).set({ updatedAt: new Date() }).where(and(check, openCheck));
+  }
+  async function dispatch({ companyId, id }: { companyId: string; id: string }, canContinue = () => true) {
     if (!canContinue()) return;
-    const [action] = await db
-      .select()
-      .from(chatActions)
-      .where(
-        and(
-          eq(chatActions.id, id),
-          eq(chatActions.kind, "github_review_check"),
-        ),
-      )
-      .limit(1);
-    if (!action || ["processed", "cancelled"].includes(action.status)) return;
+    const pendingAction = and(
+      eq(chatActions.companyId, companyId),
+      eq(chatActions.id, id),
+      eq(chatActions.kind, "github_review_check"),
+      openCheck,
+    );
+    const [action] = await db.select().from(chatActions).where(pendingAction);
+    if (!action) return;
     const event = action.payload.event as GitHubReviewEventContext;
     const guardedFetch: typeof fetch = (input, init) => {
       if (!canContinue()) throw new GitHubPublicationLeaseLost();
@@ -116,11 +164,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       },
       guardedFetch,
       async (lease) => {
-        const [fresh] = await db
-          .select()
+        const [snapshot] = await db
+          .select({ action: chatActions, revision: sql<string>`${chatActions}.xmin::text` })
           .from(chatActions)
-          .where(eq(chatActions.id, id));
-        if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
+          .where(pendingAction);
+        const fresh = snapshot?.action;
+        if (!fresh) return;
+        // A new request can retire this check while a call to GitHub is on its
+        // way. Its review is written only while the check is still open, so a
+        // late answer cannot bring a replaced review back.
+        const commitReview = (write: (tx: DbTransaction) => Promise<void>) =>
+          lease.commit(async (tx) => {
+            const [open] = await tx.select({ id: chatActions.id }).from(chatActions).where(pendingAction).for("update");
+            if (open) await write(tx);
+          });
         let attempts = Number(fresh.result?.attempts ?? 0);
         try {
           const currentState = await githubReviewCheckState(db, fresh);
@@ -131,7 +188,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 result: { code: currentState.disposition,
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
-              }).where(eq(chatActions.id, id));
+              }).where(pendingAction);
             });
             return;
           }
@@ -188,12 +245,13 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           );
           if (current.head.sha !== event.headSha) {
             if (review)
-              await lease.commit(async (tx) => {
+              await commitReview(async (tx) => {
                 await tx
                   .update(chatGitHubReviews)
                   .set({ state: "superseded", updatedAt: new Date() })
                   .where(
                     and(
+                      eq(chatGitHubReviews.companyId, companyId),
                       eq(chatGitHubReviews.id, review.id),
                       isNull(chatGitHubReviews.assessment),
                     ),
@@ -208,18 +266,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   result: { code: "stale_head" },
                   updatedAt: new Date(),
                 })
-                .where(eq(chatActions.id, id));
+                .where(pendingAction);
             });
             return;
           }
           if (current.state === "closed" || current.merged) {
             // Only cancel this check. An unchanged head can still receive an assessment.
+            // An event since the read keeps the check: the worker then reads the pull request again.
             await lease.commit(async (tx) => {
               await tx.update(chatActions).set({
                 status: "cancelled",
                 result: { code: "pull_closed" },
                 updatedAt: new Date(),
-              }).where(eq(chatActions.id, id));
+              }).where(and(pendingAction, sql`${chatActions}.xmin::text = ${snapshot.revision}`));
             });
             return;
           }
@@ -250,6 +309,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             const updateCheck =
               check &&
               !(check.status === "completed" && status !== "completed");
+            // Asked again after the reads. The pull request's publication lease keeps
+            // a write already sent ahead of the write of the check that replaces this one.
+            const [open] = await db.select({ id: chatActions.id }).from(chatActions).where(pendingAction);
+            if (!open) return;
             const posted = await request<{ id: number; html_url: string }>(
               updateCheck ? `/check-runs/${check.id}` : "/check-runs",
               {
@@ -272,7 +335,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             );
             postedCheckId = String(posted.id);
             if (review)
-              await lease.commit(async (tx) => {
+              await commitReview(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
                 await tx
                   .update(chatGitHubReviews)
@@ -288,18 +351,20 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   })
                   .where(
                     and(
+                      eq(chatGitHubReviews.companyId, companyId),
                       eq(chatGitHubReviews.id, review.id),
                       isNull(chatGitHubReviews.assessment),
                     ),
                   );
               });
           } else if (review && !review.checkId && postedCheckId) {
-            await lease.commit(async (tx) => {
+            await commitReview(async (tx) => {
               await tx
                 .update(chatGitHubReviews)
                 .set({ checkId: postedCheckId, updatedAt: new Date() })
                 .where(
                   and(
+                    eq(chatGitHubReviews.companyId, companyId),
                     eq(chatGitHubReviews.id, review.id),
                     isNull(chatGitHubReviews.checkId),
                     isNull(chatGitHubReviews.assessment),
@@ -329,7 +394,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, id));
+              .where(pendingAction);
           });
         } catch (error) {
           if (error instanceof GitHubPublicationLeaseLost || !canContinue()) return;
@@ -349,7 +414,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, id));
+              .where(pendingAction);
           });
         }
       },
@@ -359,7 +424,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
   async function processPending(limit = 10) {
     await repairSupersededReviews();
     const rows = await db
-      .select({ id: chatActions.id })
+      .select({ id: chatActions.id, companyId: chatActions.companyId })
       .from(chatActions)
       .where(
         and(
@@ -379,10 +444,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       )
       .orderBy(chatActions.updatedAt)
       .limit(limit);
-    for (const row of rows) await dispatch(row.id);
+    for (const row of rows) await dispatch(row);
   }
-  return { enqueue, processPending, repairSupersededReviews,
+  return { enqueue, keep, processPending, repairSupersededReviews,
     registerCheckWork: (coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) =>
-      registerGitHubReviewCheckWork(db, coordinator, dispatch, canRun),
+      registerGitHubReviewCheckWork(db, coordinator, (id, canContinue, companyId) => dispatch({ companyId, id }, canContinue), canRun),
   };
 }
