@@ -170,7 +170,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     const synced$ = signal(false);
     ws.docSync.onStatusChange.subscribe(({ step }) => (synced$.value = step === DocEngineStep.Synced));
     const sync$ = computed<SaveState>(() =>
-      conn.full$.value ? "full" : !conn.open$.value ? "offline" : !conn.may$.value.write ? "reading" : conn.unsaved$.value > 0 || !synced$.value ? "saving" : "saved");
+      conn.full$.value ? "full" : !conn.open$.value ? "offline" : !conn.may$.value.write ? "reading" : conn.unsaved$.value > 0 || !synced$.value || words.waits$.value ? "saving" : "saved");
     const save$ = computed<SaveState>(() => (sync$.value === "saved" && (words.broken$.value || words.unread$.value) ? "partly" : sync$.value));
 
     await ws.docSync.waitForLoadedRootDoc();
@@ -184,21 +184,20 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     if (closed || conn.isOver) return;
 
     const parts = new Map([[ws.doc.guid, ws.doc], [doc.spaceDoc.guid, doc.spaceDoc]]);
-    // Who may only read just now can't send what was left behind. It goes in once they may write again.
-    const mayWrite = conn.may$.peek().write;
-    if (mayWrite) await words.putBack(parts);
-    const mustWait = !mayWrite && await words.isWaiting();
-    const readAgain = async () => { await (conn.may$.peek().write ? words.putBack(parts) : words.isWaiting()); };
+    // Who may only read just now can't send what was left behind. It waits, and goes in once they may write again.
+    const recover = async () => {
+      if (!conn.may$.peek().write) return words.look();
+      await words.putBack(parts);
+      if (sync$.peek() === "saved") words.saved(); // the service had all of it already
+    };
+    await recover();
     for (const [part, ydoc] of parts) {
       const keep = (data: Uint8Array, _origin: unknown, _doc: Y.Doc, change: Y.Transaction) => { if (change.local) words.keep(part, data); };
       ydoc.on("update", keep);
       offs.push(() => ydoc.off("update", keep));
     }
     offs.push(effect(() => { if (sync$.value === "saved") words.saved(); }));
-    if (mustWait) {
-      let still = true;
-      offs.push(effect(() => { if (still && conn.may$.value.write) { still = false; void words.putBack(parts); } }));
-    }
+    offs.push(effect(() => { if (conn.may$.value.write && words.waits$.value) void recover(); }));
 
     const together = (change: () => void) => source.together([...parts.values()], change);
     const comments = new Comments(ws.doc, store, user, together);
@@ -233,7 +232,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       if (until === "not" && state !== "saved" && state !== "partly") return { say: "What you typed isn’t saved, and this browser can’t keep it. Copy your text before you close this page." };
       if (typeof until === "number" && state === "offline") return { say: `Only in this browser${day(until)}. It’s saved as soon as you’re connected again.${lasting ? "" : " Do that soon, or copy your text."}` };
       if (typeof until === "number" && state === "reading") return { say: `What you typed here isn’t saved yet. It’s only in this browser${day(until)}, and goes in as soon as you may write here again.` };
-      if (words.unread$.value) return { say: "This browser couldn’t check whether something you typed here earlier still waits to be saved.", help: { again: readAgain } };
+      if (words.unread$.value) return { say: "This browser couldn’t check whether something you typed here earlier still waits to be saved.", help: { again: recover } };
       if (state === "partly" && broken) return { say: `Some of what you typed here earlier can’t be put back, because this browser has lost a piece of it. What’s left is only in this browser${day(broken.until)}:`, help: { left: broken.words } };
       return null;
     });
