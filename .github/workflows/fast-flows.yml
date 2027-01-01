@@ -6,7 +6,7 @@ name: Fast flows
 
 on:
   push:
-    branches: [future-line]
+    branches: [ci/both/sharper-next]
   pull_request:
     paths: ["tests/fast-flows/**", ".github/workflows/fast-flows.yml"]
 
@@ -34,6 +34,7 @@ jobs:
         timeout-minutes: 3
         with:
           persist-credentials: false
+          ref: 651cbeab0a2df3b897297018d886a8223930589b
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
@@ -131,6 +132,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: 651cbeab0a2df3b897297018d886a8223930589b
           sparse-checkout: tests/fast-flows
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
