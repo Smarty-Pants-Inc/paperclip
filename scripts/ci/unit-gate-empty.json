@@ -39,6 +39,12 @@
       "packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs"
     ],
     [
+      "scripts/__tests__/build-standalone-concurrency.test.mjs"
+    ],
+    [
+      "scripts/check-module-boundaries.test.mjs"
+    ],
+    [
       "scripts/check-no-git-push.test.mjs"
     ],
     [

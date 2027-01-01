@@ -1,6 +1,6 @@
 // @ts-check
 // Fork-only CI retirement list. Local selections do not use it.
-import { globSync, readFileSync } from "node:fs";
+import { globSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -64,7 +64,11 @@ export function ciNodeTestArgs(args, cwd = process.cwd()) {
   const after = expand(selected);
   /** @type {string[][]} */
   const intentionallyEmpty = JSON.parse(readFileSync(new URL("./unit-gate-empty.json", import.meta.url), "utf8")).node;
-  const approved = intentionallyEmpty.some(selection => JSON.stringify(selection) === JSON.stringify(before));
+  const approved = before.length > 0 && after.length === 0
+    && before.every(file => files.has(file) && statSync(path.join(repoRoot, file)).isFile())
+    && selected.every(arg => arg.startsWith("-"))
+    && intentionallyEmpty.some(selection => JSON.stringify(selection) === JSON.stringify(before));
+  if (approved) process.stderr.write(`[unit-gate] All files explicitly retired: ${before.join(", ")}\n`);
   process.stderr.write(`[unit-gate] node:${path.relative(repoRoot, cwd) || "."} selected=${after.length} excluded=${before.length - after.length} intentionally-empty=${approved}\n`);
   if (after.length === 0 && !approved) {
     throw new Error("CI unit gate selected zero Node files; review the selection or explicitly list it in unit-gate-empty.json");
