@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const SELF = /^Count of own reds/;
-const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native)?$/;
+const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native(?: \(\d+\/\d+\))?)?$/;
 const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-configs.json', import.meta.url), 'utf8'))
   .configs.filter(entry => entry.journeys).map(entry => entry.config);
 const GATE = /^(?:suite \/ )?Full-suite plan$/;
@@ -149,7 +149,7 @@ const MADE_UP = /[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d{4}-\d\d-\d\dT[\d
  */
 export const errorShape = (error) => {
   const text = error.replace(/\/tmp\/[^\s'"`]+/g, tempPath).replace(/\s+/g, ' ').trim();
-  const [, seen, wanted] = /^(.*?Error: expected .*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
+  const [, seen, wanted] = /^(.*?Error: expected\b.*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
   return seen.replace(MADE_UP, '#') + wanted
     .replace(/( to have a length of (\d+) but got )\+?(\d+)/, (_, words, want, got) => `${words}${Number(got) < Number(want) ? 'fewer' : 'more'}`)
     .replace(MADE_UP, (found) => (/^\d{1,4}$/.test(found) ? found : '#'));
@@ -359,12 +359,6 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       // A known red only accounts for its own exit. A killed script may never reach the remaining configs.
       if (job.conclusion === 'success' || job.conclusion === 'failure') {
         for (const mark of strip(job.log ?? '').matchAll(ENDED)) finished.add(mark[1]);
-        if (!plan) for (const config of JOURNEY_CONFIGS) {
-          if (finished.has(config)) continue;
-          verdict.notRun.push(config);
-          // A reported failure to start is already red. Silence about a config gives no verdict.
-          if (!job.log?.includes(`##[error]${config} failed:`)) verdict.unread.push(`${job.name}: no end for ${config}`);
-        }
       }
     }
     if (job.log) for (const file of filesRun(job.log, dirs, skipped)) ran.add(file);
@@ -391,6 +385,14 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       const shown = fresh[0] ?? errors[0] ?? violation ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
       verdict.own.push({ title: `job ${job.name}${part.name ? `: ${part.name}` : ''}`, error: shown.slice(0, 300), job: job.name });
     }
+  }
+  // The configs are spread over the parts, so ask only when every part is read.
+  const parts = jobs.filter(job => JOURNEYS.test(job.name) && (job.conclusion === 'success' || job.conclusion === 'failure'));
+  if (full && !plan && parts.length) for (const config of JOURNEY_CONFIGS) {
+    if (finished.has(config)) continue;
+    verdict.notRun.push(config);
+    // A reported failure to start is already red. Silence about a config gives no verdict.
+    if (!parts.some(job => job.log?.includes(`##[error]${config} failed:`))) verdict.unread.push(`${parts.map(job => job.name).join(', ')}: no end for ${config}`);
   }
   verdict.titles = seen.size;
   // A Vitest FAIL heading can mean that the file failed to load before it ran even one case.

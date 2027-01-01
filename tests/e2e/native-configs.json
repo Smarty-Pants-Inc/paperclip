@@ -33,6 +33,16 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-own-computer.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-own-computer-who-starts.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-sidebar-follows-mark.config.ts",
       "mode": "strict"
     },
@@ -43,7 +53,7 @@
     {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict",
-      "journeys": true
+      "journeys": true, "seconds": 85
     },
     {
       "config": "playwright-sidebar-chat-filter.config.ts",
@@ -53,18 +63,18 @@
       "config": "playwright-steer-placement.config.ts",
       "mode": "strict",
       "native": true,
-      "journeys": true
+      "journeys": true, "seconds": 290
     },
     {
       "config": "playwright-chat-messages-in-a-row.config.ts",
       "mode": "strict",
       "native": true,
-      "journeys": true
+      "journeys": true, "seconds": 40
     },
     {
       "config": "playwright-reasoning-display.config.ts",
       "mode": "strict",
-      "journeys": true
+      "journeys": true, "seconds": 140
     },
     {
       "config": "playwright-composer-stop.config.ts",

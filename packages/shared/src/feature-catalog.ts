@@ -155,6 +155,11 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     description: "Connect your personal Meta Muse through its managed background receiver and the external Paperclip Runner. Experimental; requires authenticated public HTTPS and Paperclip Runner.",
     tier: "managed", cloudDefault: false, selfHostedDefault: false,
   },
+  enableOwnComputer: {
+    title: "A person's own computer",
+    description: "Let a person connect the Claude Code or Codex on their own computer as their agent. It does only the work that this person started. Experimental; requires authenticated public HTTPS and Paperclip Runner.",
+    tier: "managed", cloudDefault: false, selfHostedDefault: false,
+  },
   enableChatConnectors: {
     title: "Chat connectors",
     description:

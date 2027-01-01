@@ -109,6 +109,24 @@ export function accessService(db: Db) {
       && affectedAudienceRows.filter((row) => row.grantId === grantId).length === 1,
     ));
 
+    const ownGrant = and(
+      eq(connectionGrants.companyId, companyId),
+      eq(connectionGrants.kind, "user"),
+      eq(connectionGrants.subjectUserId, userId),
+    );
+    // Fork: lock first, then read. What is written below are lists of
+    // credentials, other people's among them, and an edit, a reconnect or a
+    // renewal may be changing them. Grants come before connections.
+    const lockedConnectionIds = [...new Set((await tx.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(ownGrant))
+      .map((grant) => grant.connectionId))];
+    if (lockedConnectionIds.length > 0) {
+      await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+        .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, lockedConnectionIds)))
+        .orderBy(connectionGrants.id).for("update");
+      await tx.select({ id: toolConnections.id }).from(toolConnections)
+        .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, lockedConnectionIds)))
+        .orderBy(toolConnections.id).for("update");
+    }
     const ownedGrants = await tx.select({
       id: connectionGrants.id,
       connectionId: connectionGrants.connectionId,
@@ -118,11 +136,7 @@ export function accessService(db: Db) {
       subjectAgentId: connectionGrants.subjectAgentId,
       providerTenant: connectionGrants.providerTenant,
       credentialSecretRefs: connectionGrants.credentialSecretRefs,
-    }).from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, companyId),
-      eq(connectionGrants.kind, "user"),
-      eq(connectionGrants.subjectUserId, userId),
-    ));
+    }).from(connectionGrants).where(ownGrant);
     const grantIds = ownedGrants.map((grant) => grant.id);
     const ownedGrantIds = new Set(grantIds);
     const affectedConnectionIds = [...new Set(ownedGrants.map((grant) => grant.connectionId))];
@@ -279,19 +293,6 @@ export function accessService(db: Db) {
     const connectionSecretIdsToRemove = new Set(
       ownedSecretIds.filter((secretId) => !sharedConnectionSecretIds.has(secretId)),
     );
-    const affectedGrantIds = [...new Set([...grantIds, ...grantRefs
-      .filter(grant => affectedConnections.has(grant.connectionId))
-      .map(grant => grant.id)])];
-    if (affectedGrantIds.length > 0) {
-      await tx.select({ id: connectionGrants.id }).from(connectionGrants)
-        .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.id, affectedGrantIds)))
-        .orderBy(connectionGrants.id).for("update");
-    }
-    if (affectedConnectionIds.length > 0) {
-      await tx.select({ id: toolConnections.id }).from(toolConnections)
-        .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, affectedConnectionIds)))
-        .orderBy(toolConnections.id).for("update");
-    }
     if (secretIdsToDelete.length > 0) {
       await tx.select({ id: companySecrets.id }).from(companySecrets)
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
