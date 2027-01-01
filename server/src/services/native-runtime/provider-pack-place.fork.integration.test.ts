@@ -42,7 +42,10 @@ describe.skipIf(!ready)("the place of a provider pack", () => {
     expect(await b.now()).toEqual(["only-in-second"]);
     expect(await b.lay("third")).toBe(true);
     expect(await b.now()).toEqual(["only-in-third"]);
-    expect(b.scripts.filter(script => script.includes("rm -rf"))).toEqual([]);
+    // Nothing waited for a delete: both packs before it are still there, whole.
+    const before = (await b.names()).filter(name => name !== "provider-pack");
+    expect((await Promise.all(before.map(name => fs.readdir(path.join(b.home, name))))).flat().filter(name => name.startsWith("only-in-")).sort())
+      .toEqual(["only-in-first", "only-in-second", "only-in-third"]);
   });
 
   it("keeps the last pack when the new one can't be unpacked", async () => {
@@ -80,6 +83,22 @@ describe.skipIf(!ready)("the place of a provider pack", () => {
     await b.lay("second"); await b.lay("third");
     expect(await b.now()).toEqual(["only-in-third"]);
     expect(await b.names()).toEqual(["provider-pack", await fs.readlink(b.target)]);
+  });
+
+  it("takes the place although the moved folder can still be seen under its old name, also when the first try was cut there", async () => {
+    // The sandbox's own mv moves the folder, and a part of it is back under the old name. The first rm is cut half way.
+    const b = await box({ mv: `/usr/bin/mv "$@" || exit 1\ncase "$*" in *.old-*) mkdir -p "$3/dist"; echo ghost > "$3/dist/only-in-the-old-one.js";; esac`,
+      rm: `n="$(dirname "$0")/cut"; if [ -e "$n" ]; then exec /usr/bin/rm "$@"; fi; : > "$n"; exit 1` });
+    await b.write(b.target, "first");
+    await expect(b.lay("second")).rejects.toThrow("runner_remote_provider_archive_extract_failed");
+    const again = await b.runner.execute({ command: "sh", args: ["-c", b.scripts.at(-1)!] });
+    expect(again.exitCode, again.stderr).toBe(0);
+    expect([await b.now(), await fs.readlink(b.target)]).toEqual([["only-in-second"], expect.stringMatching(/^provider-pack\.v\d+-[0-9a-f]{8}$/)]);
+    expect((await fs.readdir(b.target)).includes("dist")).toBe(false);
+    // The last pack is whole under its other name, and the next one takes the place at once.
+    expect(await fs.readdir(path.join(b.home, (await b.names()).find(name => name.includes(".old-"))!))).toContain("only-in-first");
+    await b.lay("third");
+    expect(await b.now()).toEqual(["only-in-third"]);
   });
 
   it("links a pack that lies ready and puts the last one aside", async () => {
