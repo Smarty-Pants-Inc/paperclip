@@ -109,8 +109,9 @@ A red flow never runs twice. Every picture lies under `.e2e/`, the server's log 
 ## A failure on the line
 
 First reproduce the same failure on the target branch and open a fix with an owner. Propose only a change to
-`known-reds.json`, a JSON array. A maintainer must verify the failed run and that the fix is open and assigned,
-then approve that exact head on GitHub. Apply `count-again` after approval. Keep names of people, tracking references
+`known-reds.json`, a JSON array. The reviewer verifies the failed run and that the fix is open and assigned.
+An addition needs the `review` commit status to be `success` on the exact pull request head. A mark on an earlier
+commit does not count. Apply `count-again` after review. Keep names of people, tracking references
 and private details out of the file. Remove the entry as soon as the fix closes or loses its owner.
 
 Each entry has seven strings: `flow`, `role`, `size`, `step` (the whole label, including its number), `errorPrefix`

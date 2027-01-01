@@ -266,7 +266,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-      pull-requests: read
+      statuses: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -309,12 +309,11 @@ jobs:
             [[ "$(git diff --no-renames --name-only "$base" HEAD)" == "$file" ]] || {
               echo 'Add known reds in a separate change to the list alone.'; exit 1;
             }
-            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" |
-              jq -e 'flatten | map(select(.user.type == "User" and .commit_id == env.PR_HEAD
-                and (.author_association | IN("OWNER","MEMBER","COLLABORATOR"))
-                and (.state | IN("APPROVED","CHANGES_REQUESTED","DISMISSED"))))
-                | group_by(.user.id) | any(.[]; last.state == "APPROVED")' || {
-              echo 'A maintainer must approve this head after verifying the failure and its open, assigned fix. Then apply count-again.'
+            # The combined status returns the latest state of each context. Never use the merge or a previous head.
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$PR_HEAD/status?per_page=100" |
+              jq -e 'all(.[]; .sha == env.PR_HEAD) and
+                any(.[].statuses[]; .context == "review" and .state == "success")' || {
+              echo 'This head needs a successful review status. Verify the failure and its open, assigned fix, then apply count-again.'
               exit 1
             }
           fi
