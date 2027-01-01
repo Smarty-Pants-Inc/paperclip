@@ -46,6 +46,12 @@ export function settingsChangeFixture() {
     const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
       /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
       accepts?: boolean;
+      /** A program that opens the saved session says so, as the real Runner does: only then does the server know which form of the turn it got. */
+      namesResume?: boolean;
+      /** The turn is about to go out, and the provider has none of its text yet. */
+      beforeSubmit?: (runId: string) => Promise<void>;
+      /** The provider has taken the text, and the server knows nothing of it yet. */
+      onSubmit?: (runId: string) => Promise<void>;
       /** While the program is being prepared: the run is the native executor's, and no turn is reserved yet. */
       whileOpening?: () => Promise<void>;
       /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
@@ -64,18 +70,20 @@ export function settingsChangeFixture() {
         let how: Turn["how"] = opened;
         let turn = Promise.withResolvers<string>();
         let turnId = "";
-        let fresh = opened === "opened";
+        let fresh = opened === "opened", resumed = opened === "recovered";
         return {
           identity: () => identity,
           capabilities: async () => capabilities,
           attachRun: async input => { identity = input.identity; },
           startTurn: async input => {
+            await gate.beforeSubmit?.(identity.runId);
             const answer = once(child, "message");
             child.send(envKey);
             const [message] = await answer as [{ value: string | null }];
             turns.push({ runId: identity.runId, how, program, value: message.value, message: input.message.text });
             how = "held";
             turnId = randomUUID();
+            await gate.onSubmit?.(identity.runId);
             turn.resolve(turnId);
             return { turnId };
           },
@@ -87,14 +95,16 @@ export function settingsChangeFixture() {
               sourceEventId: `${run!.runner}:${identity.runId}:${sourceSeq}`, sourceSeq, runId: identity.runId,
               normalizedSessionId: identity.sessionId, turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
             if (fresh) yield event(1, "session.started", { providerSessionId: "provider-thread" });
-            fresh = false;
+            else if (gate.namesResume && resumed) yield event(1, "session.resumed", { providerSessionId: "provider-thread" });
+            fresh = resumed = false;
             yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
-            if (gate.stopsAtToolLimit) yield event(3, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", noticeId: "codex-warning", severity: "warning",
+            let seq = 3;
+            if (gate.stopsAtToolLimit) yield event(seq++, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", noticeId: "codex-warning", severity: "warning",
               category: "pi_tool_call_limit_reached", scope: "turn", recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." });
-            yield event(4, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
+            yield event(seq++, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
             turn = Promise.withResolvers<string>();
-            yield event(5, "turn.completed", { status: "completed" });
+            yield event(seq, "turn.completed", { status: "completed" });
           },
           result: async () => {
             const contract = execution.completionContract.contract;
@@ -268,7 +278,13 @@ export function settingsChangeFixture() {
       const disconnect = () => access.archiveConnection(connection.id, companyId);
       return { connection, guide, addTool, dropTool, changeSchema, disconnect };
     };
-    return { db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, message, runs, rotate,
+    /** Another server on the same database, with the same provider. */
+    const startServer = () => {
+      const server = heartbeatService(db, { nativeSessionBackendFactory: fake.factory });
+      cleanups.push(() => server.drainActiveRunExecutions());
+      return server;
+    };
+    return { startServer, db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, message, runs, rotate,
       bindings, pointer, editInstructions, connectApp, heartbeat, owner, envKey, turns: fake.turns, programs: fake.programs, gate: fake.gate };
   }
   /** The connected apps' actions this run's program is offered, by the driver's own listing, with each one's schema. */

@@ -2058,16 +2058,11 @@ suite("fresh-continuation fallback", () => {
     }
 
     const outcomes = continuation.recoveryOutcomes ?? [];
-    expect(outcomes.length).toBeLessThanOrEqual(8);
-    expect(outcomes.length).toBeGreaterThanOrEqual(2);
+    // Fork: the newest eight, and beside them the older one of the run that the wake continues.
+    expect(outcomes).toHaveLength(9);
     expect(Buffer.byteLength(JSON.stringify(outcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
     const outcomeIds = outcomes.map((entry) => entry.recoveryActionId);
-    expect(outcomeIds[0]).toBe(seededIds[sourceRowIndex]);
-    expect(outcomeIds.at(-1)).toBe(seededIds[totalRows - 1]);
-    expect(outcomeIds).toEqual([
-      seededIds[sourceRowIndex],
-      ...seededIds.slice(totalRows - (outcomes.length - 1)),
-    ]);
+    expect(outcomeIds).toEqual([...seededIds.slice(totalRows - 8), seededIds[sourceRowIndex]]);
     const stored = await db.select({ id: issueRecoveryActions.id })
       .from(issueRecoveryActions)
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, f.issueId)));
@@ -2121,8 +2116,9 @@ suite("fresh-continuation fallback", () => {
       summary: null,
       exposeLowTrustRaw: false,
     });
-    expect(bounded.recoveryOutcomes).toHaveLength(1);
-    expect(bounded.recoveryOutcomes![0]!.recoveryActionId).toBe(ids[4]);
+    // Fork: the newest one whole, and the four older ones short, each with the call that returns it whole.
+    expect(bounded.recoveryOutcomes!.map(({ recoveryActionId }) => recoveryActionId)).toEqual(ids);
+    expect(bounded.recoveryOutcomes!.map(({ decision }) => "readWhole" in (decision as object))).toEqual([true, true, true, true, false]);
     expect(Buffer.byteLength(JSON.stringify(bounded.recoveryOutcomes), "utf8")).toBeLessThanOrEqual(32 * 1024);
 
     const hugeId = randomUUID();

@@ -78,48 +78,49 @@ function compactOversizedRecoveryOutcome(entry: RecoveryOutcomeEntry): RecoveryO
 }
 
 function selectBoundedRecoveryOutcomes(
+  issueId: string,
   reconciliations: Array<{ id: string; evidence: Record<string, unknown> }>,
   priorityRunIds: Set<string>,
+  /** Fork: the decision that the wake is about. */
+  wakeActionId?: string | null,
 ): RecoveryOutcomeEntry[] {
-  const entries: RecoveryOutcomeEntry[] = reconciliations
-    .filter((row) => row.evidence.executionReconciliation)
-    .map((row) => ({
-      recoveryActionId: row.id,
-      decision: row.evidence.executionReconciliation,
+  const recorded = reconciliations.filter((row) => row.evidence.executionReconciliation);
+  const entries: RecoveryOutcomeEntry[] = recorded.map((row) => ({
+    recoveryActionId: row.id,
+    decision: row.evidence.executionReconciliation,
+  }));
+  const bytes = (entry: RecoveryOutcomeEntry) => Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+  /** Fork: the forms of one decision, the longest first. A short one names the call that returns it whole. */
+  const forms = (index: number): RecoveryOutcomeEntry[] => {
+    const evidence = recorded[index]!.evidence, runId = string(evidence.runId) ?? string(evidence.latestRunId);
+    const short = compactOversizedRecoveryOutcome(entries[index]!);
+    const { workspaceReconstruction, ...rest } = object(short.decision);
+    const readWhole = runId ? { readWhole: `Read it before you act on what it may say: call_api, operationId "GET /api/issues/{id}/recovery-actions", pathParams ${
+      JSON.stringify({ id: issueId })}, query ${JSON.stringify({ inspectSourceRunId: runId })}` } : {};
+    return [entries[index]!, ...(workspaceReconstruction === undefined ? [] : [{ ...short, decision: { workspaceReconstruction, ...rest, ...readWhole } }]),
+      { ...short, decision: { ...rest, ...readWhole } }];
+  };
+  /** Fork: the first eight of these, none left out without a word: each whole while there is room, the others short. */
+  const take = (indices: number[]) => {
+    const chosen = indices.slice(0, MAX_CONTINUATION_RECOVERY_OUTCOMES).map((index) => ({ index, forms: forms(index) }));
+    let room = MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES - 2 - chosen.reduce((sum, { forms }) => sum + bytes(forms.at(-1)!), 0);
+    return new Map(chosen.map(({ index, forms }) => {
+      const shortest = bytes(forms.at(-1)!);
+      const form = forms.find((form) => bytes(form) - shortest <= room) ?? forms.at(-1)!;
+      room -= bytes(form) - shortest;
+      return [index, form];
     }));
-  if (entries.length === 0) return [];
-
-  const priorityIndices: number[] = [];
-  const otherIndices: number[] = [];
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const runId = string(object(entries[index]!.decision).runId);
-    if (runId && priorityRunIds.has(runId)) {
-      priorityIndices.push(index);
-    } else {
-      otherIndices.push(index);
-    }
-  }
-
-  const selected = new Map<number, RecoveryOutcomeEntry>();
-  let totalBytes = 2;
-  for (const index of [...priorityIndices, ...otherIndices]) {
-    if (selected.size >= MAX_CONTINUATION_RECOVERY_OUTCOMES) break;
-    let candidate = entries[index]!;
-    let candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
-    if (candidateBytes + 2 > MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
-      candidate = compactOversizedRecoveryOutcome(candidate);
-      candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
-    }
-    const separatorBytes = selected.size > 0 ? 1 : 0;
-    if (totalBytes + separatorBytes + candidateBytes <= MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
-      selected.set(index, candidate);
-      totalBytes += separatorBytes + candidateBytes;
-    }
-  }
-
-  return [...selected.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([, entry]) => entry);
+  };
+  // Fork: the newest decisions are the same whatever the wake is about. An older one of its own stands beside them, never
+  // in the place of one: that one would be missing here, and the next wake would bring it too late. The wake's own come
+  // last, the one it names at the end: a prompt with too little room leaves out the first ones (boundNewestFirst).
+  const newestFirst = entries.map((_entry, index) => index).reverse();
+  const newest = take(newestFirst);
+  const isNamed = (index: number) => entries[index]!.recoveryActionId === wakeActionId;
+  const own = newestFirst.filter((index) => !newest.has(index)
+    && (isNamed(index) || priorityRunIds.has(string(object(entries[index]!.decision).runId) ?? "")));
+  const beside = take([...own.filter(isNamed), ...own.filter((index) => !isNamed(index))]);
+  return [...[...newest].sort(([a], [b]) => a - b), ...[...beside].reverse()].map(([, entry]) => entry);
 }
 
 const savedRecordOperations = new Set([
@@ -1150,7 +1151,7 @@ export async function buildExecutionContinuation(input: {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
     ...(answeredBy ? { answeredBy } : {}),
-    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
+    recoveryOutcomes: selectBoundedRecoveryOutcomes(issueId, reconciliations, priorityRecoveryRunIds, string(input.context.recoveryActionId)),
     version: 1,
     companyId,
     issueId,
