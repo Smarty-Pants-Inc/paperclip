@@ -49,6 +49,8 @@ export interface InstanceGeneralSettings {
   primaryAgentLinksStopped?: boolean;
   /** A theme the served page offers; null is the build's own look. */
   uiTheme: string | null;
+  /** The name this instance shows for itself; null is the build's own name. */
+  productName?: string | null;
   /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
    * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
   modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
@@ -220,6 +222,11 @@ export interface InstanceExperimentalSettings {
    * at the start of a task comment. Local hosts with a Google sign-in only. Default off.
    */
   enableAntigravitySwarm: boolean;
+  /**
+   * Let a personal assistant connection read the question cards of the person
+   * it acts for, and no others (`paperclip_list_task_questions`). Default off.
+   */
+  enableAssistantQuestionCards: boolean;
   /**
    * @deprecated Compatibility-only. Provider WebSocket ingress now follows
    * enableNativeRunner and this value has no runtime effect.
