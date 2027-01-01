@@ -23,16 +23,17 @@ export interface Flow<X> {
 }
 
 // One flow for one role in one window size: what is run, counted and timed. It has a person, a world and a browser of its own, so
-// nothing that another flow did can reach it.
-export interface Unit { id: string; flow: string; role: string; size: string; person: string }
+// nothing that another flow did can reach it. Its three letters name its person and its company: they come from its own name, so
+// that they are the same in every run, whatever else runs.
+export interface Unit { id: string; flow: string; role: string; size: string; person: string; letters: string }
 // What one machine runs. `seconds` is the time it needs for its flows side by side, `work` all of them one after the other.
 export interface Share { units: Unit[]; seconds: number; work: number }
 
 // Seconds measured by earlier runs: to open the page, and for each flow after that.
 export interface Times { open: number; flows: Record<string, number> }
 
-// What the product has made: `worlds` by the unit's id, `people` with their sign-in.
-export interface Made<World = any> { base: string; people: Record<string, { name: string; value: string }[]>; worlds: Record<string, World> }
+// What the product has made: `worlds` by the unit's id, `people` with their sign-in, `shared` what it wants to keep for the next call.
+export interface Made<World = any> { base: string; people: Record<string, { name: string; value: string }[]>; worlds: Record<string, World>; shared?: any }
 
 // How to tell that a page is at rest, in the product's own markup.
 // `bare` is a pattern for the addresses of pages that stand alone, without a main part and a menu.
@@ -55,6 +56,11 @@ export interface Product<World = any, X = any> {
   // the page's other look (dark beside light), if it has one: runs in the page and changes over at once, without a fade; called
   // again, it changes back. Every state is photographed in both.
   other?: () => Promise<null>;
+  // what is different on each picture though nobody changed anything (a time, an id), and the words that stand there instead while
+  // the picture is taken
+  moving: [pattern: string, instead: string][];
+  // a selector for what goes away by itself after seconds (a note on the screen): whether a picture still shows it would be chance
+  passing: string;
   // what a flow gets besides the kit's own things
   stage(made: Made<World>, world: World, kit: Stage): X;
 }
@@ -64,6 +70,7 @@ export interface Stage {
   app: App; screen: Screen; browser: Browser; role: string; size: string; person: string;
   // `nobody`: as somebody who isn't signed in
   go(path: string, as?: 'nobody'): Promise<void>;
-  // one thing the person does, the check of what they then see, and a picture once the page is at rest
-  step(what: string, does: () => Promise<unknown>): Promise<void>;
+  // one thing the person does, the check of what they then see, and a picture once the page is at rest. `chance` is a selector for the
+  // parts that other flows, or the order in which the server gets things done, decide: the picture leaves them out
+  step(what: string, does: () => Promise<unknown>, chance?: string): Promise<void>;
 }

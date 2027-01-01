@@ -6,7 +6,8 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { launch } from './end.ts';
 import { load } from './flow.ts';
-import { cut, unitsOf } from './plan.ts';
+import { cut, lettersOf, unitsOf } from './plan.ts';
+import { pictures } from './pictures.ts';
 import { read, times, type Result } from './result.ts';
 import { planOf, sum, type Delivery, type Plan } from './sum.ts';
 import type { Made, Product, Share, Times, Unit } from './types.ts';
@@ -21,9 +22,11 @@ const processors = () => { const a = /^cpu +(.*)/.exec(fs.readFileSync('/proc/st
 export async function main({ dir, product, flows: where, sources, times: timesFile }: Setup, argv: string[]): Promise<number> {
   const { positionals: [command, ...args], values } = parseArgs({ args: argv, allowPositionals: true, options: {
     only: { type: 'string', default: '.' }, machines: { type: 'string', default: '1' }, workers: { type: 'string' }, copies: { type: 'string', default: '1' }, times: { type: 'string', default: '1' },
-    run: { type: 'string', default: '' }, share: { type: 'string', default: '1' }, tag: { type: 'string' }, measure: { type: 'boolean' } } });
+    run: { type: 'string', default: '' }, commit: { type: 'string', default: 'unknown' }, share: { type: 'string', default: '1' }, tag: { type: 'string' }, measure: { type: 'boolean' } } });
   const whole = (s: string) => { if (!/^[1-9]\d{0,5}$/.test(s)) throw Error(`a whole number above zero is needed, not "${s}"`); return Number(s); };
   if (command === 'sum') return sum(args[0], args[1], values.run);
+  // pictures RESULTS BEFORE OUT [--commit ID]: what looks different from the album in BEFORE, and the next album
+  if (command === 'pictures') { pictures(args[0], args[1], args[2], values.commit); return 0; }
 
   let interrupted = '', end = () => {};
   for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { interrupted ||= s; end(); });
@@ -44,12 +47,16 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
     if (!modules) throw Error('the test tool is not installed');
     // The browser reaches this machine and nothing else: everything else would go through a proxy that isn't there.
     const nowhere = 'http://127.0.0.1:9', alone = { http_proxy: nowhere, https_proxy: nowhere, no_proxy: '127.0.0.1,localhost' };
-    const tool = launch([path.join(modules, 'node_modules/.bin/e2e'), 'run', '--output', output], dir, log, { ...process.env, ...alone, E2E_TELEMETRY_DISABLED: '1', DO_NOT_TRACK: '1', FLOWS_GIVEN: path.resolve(given), FLOWS_WORKERS: String(n) });
+    // letters in grey: with coloured edges they come out a little different whenever the browser paints only a part of the page anew
+    const letters = { FONTCONFIG_FILE: path.join(dir, 'kit/fonts.conf') };
+    const tool = launch([path.join(modules, 'node_modules/.bin/e2e'), 'run', '--output', output], dir, log, { ...process.env, ...alone, ...letters, E2E_TELEMETRY_DISABLED: '1', DO_NOT_TRACK: '1', FLOWS_GIVEN: path.resolve(given), FLOWS_WORKERS: String(n) });
     end = tool.stop;
     const code = await tool.done;
     end = () => {};
     active();
-    try { return read(path.join(dir, output), list, code, looks); } catch (e) { throw Error(`${tag}: ${e}; see ${log}`); }
+    const keep = path.join(out, 'pictures');
+    fs.mkdirSync(keep, { recursive: true });
+    try { return read(path.join(dir, output), list, code, looks, tag.endsWith('-warm') ? undefined : keep); } catch (e) { throw Error(`${tag}: ${e}; see ${log}`); }
   };
   const tell = (rows: Result[]) => { for (const r of rows) if (!r.ok) console.log(`RED ${r.id} | step ${r.step}\n    ${r.error!.replaceAll('\n', '\n    ')}\n    ${r.picture ?? 'no picture'}`); };
 
@@ -57,7 +64,7 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
   if (command === 'make') {
     const state = path.resolve(args[0]), t0 = Date.now(), id = randomUUID();
     const shares = cut(units(), known, machines, workers).map((s) => s.units);
-    const warm = unitsOf(flows, Object.keys(product.sizes), /./, 1).filter((u) => flows.get(u.flow)!.warms).slice(0, 3).map((u, i) => ({ ...u, id: u.id + ' | warm', person: `${u.role}-warm-${i + 1}` }));
+    const warm = unitsOf(flows, Object.keys(product.sizes), /./, 1).filter((u) => flows.get(u.flow)!.warms).slice(0, 3).map((u) => ({ ...u, id: u.id + ' | warm', person: u.person + '-warm', letters: lettersOf(u.id + ' | warm') }));
     if (fs.existsSync(state)) throw Error(state + ' is there already');
     fs.mkdirSync(state, { recursive: true, mode: 0o700 });
     const server = await product.start(state, { fresh: true, log: path.join(state, 'server.log') });
@@ -131,7 +138,7 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
     let red = 0;
     fs.mkdirSync(out, { recursive: true });
     for (let round = 1; round <= rounds; round++) {
-      const stamp = Date.now().toString(36), list = cut(units(), known, 1, 1)[0].units.map((u) => ({ ...u, id: `${u.id} | ${stamp}`, person: `${u.person}-${stamp}` }));
+      const stamp = Date.now().toString(36), list = cut(units(), known, 1, 1)[0].units.map((u) => ({ ...u, id: `${u.id} | ${stamp}`, person: `${u.person}-${stamp}`, letters: lettersOf(u.id + stamp) }));
       const made = s.made = await product.make(state, list, flows, s.made);
       write(path.join(state, 'flows.json'), s);
       const t0 = Date.now(), results = await run(made, out, 'try-' + stamp, list, whole(values.workers ?? '8')), bad = results.filter((r) => !r.ok).length;
@@ -169,5 +176,5 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
     return 0;
   }
 
-  throw new Error('usage: run.ts here | make | share | sum | serve | try | times | shares | list (see README.md)');
+  throw new Error('usage: run.ts here | make | share | sum | pictures | serve | try | times | shares | list (see README.md)');
 }

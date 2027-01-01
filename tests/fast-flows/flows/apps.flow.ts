@@ -1,6 +1,6 @@
 // The apps that a company's agents may use.
 import { expect } from 'e2e';
-import { ACTIONS, PRESS, button, connectApp, dialog, didFor, readsWhy, visible, type Api, type Make, type PaperclipFlow, type Steps, type World, type X } from '../product.ts';
+import { ACTIONS, PRESS, LOOKS, button, connectApp, dialog, didFor, readsWhy, visible, type Api, type Make, type PaperclipFlow, type Steps, type World, type X } from '../product.ts';
 
 const NAME = {
   app: /Leaflet press$/, agents: 'Which agents can use this connection', some: /^Just agents I pick/, all: /^Any agent/, choose: 'Choose agents', allow: (agent: string) => `Allow ${agent}`, done: 'Done', notYours: /^You cannot edit agent /, anyAgent: 'Any agent can use this connection.',
@@ -135,7 +135,7 @@ const gone: Steps = async (x) => {
 // ---- what the companies hold
 const connected = async ({ maker, world }: Make) => connectApp(maker, world.company.id);
 const twoAgents = (chosen: boolean) => async ({ maker, world }: Make) => {
-  const beta = await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false } } });
+  const beta = await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false } } });
   return { ...await connectApp(maker, world.company.id, chosen ? { agents: [beta.id] } : {}), beta };
 };
 const askToPrint = (by: Api, w: World, app: string) => by.post(`/api/tool-connections/${app}/test-calls`, { agentId: w.agent.id, toolName: 'print_leaflet', parameters: {} });
