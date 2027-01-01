@@ -242,7 +242,6 @@
   "server/src/services/native-runtime/pi-crash-second-try.fork.integration.test.ts",
   "server/src/services/native-runtime/waiting-try-folder.fork.integration.test.ts",
   "server/src/services/native-runtime/waiting-try-person.fork.integration.test.ts",
-  "server/src/services/native-runtime/start-asks-for-open-stop.fork.integration.test.ts",
   "server/src/services/native-runtime/close-while-a-message-waits.fork.integration.test.ts",
   "server/src/services/native-runtime/half-fetched-repository-turn.fork.integration.test.ts",
   "server/src/__tests__/comment-wake-after-deadlock.fork.integration.test.ts",
@@ -259,5 +258,6 @@
   "server/src/services/native-runtime/pre-turn-busy-upload.hq.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.hq.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-two-broken-turns.hq.fork.integration.test.ts",
-  "server/src/services/native-runtime/startup-stop-keeps-conversation.hq.fork.integration.test.ts"
+  "server/src/services/native-runtime/startup-stop-keeps-conversation.hq.fork.integration.test.ts",
+  "server/src/__tests__/message-after-queued-stop.fork.integration.test.ts"
 ]
