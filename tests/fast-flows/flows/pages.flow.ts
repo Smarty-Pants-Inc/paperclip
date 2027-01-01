@@ -9,7 +9,7 @@ const title = (x: X, name: string) => expect(x.screen.getByRole('heading', { nam
 const wrongAddress: Steps = async (x) => {
   await x.go('/leaflets/2020');
   await x.step('no such page', async () => { await title(x, NAME.noPage); await x.see(`/${x.prefix}/leaflets/2020`); });
-  await x.step('home', async () => { await x.main.getByRole('link', { name: NAME.home }).click(); await x.browser.waitForURL(new RegExp(`^https?://[^/]+/${x.prefix}/dashboard$`)); await x.see(NAME.onlyAtHome); await x.see(x.agent.name); });
+  await x.step('home', async () => { await x.main.getByRole('link', { name: NAME.home }).click(); await x.browser.waitForURL(new RegExp(`^https?://[^/]+/${x.prefix}/dashboard$`)); await x.see(NAME.onlyAtHome); await x.see(x.agent.name); await expect(x.screen.getByRole('heading', { name: NAME.noPage })).toHaveCount(0); });
 };
 const wrongCompany: Steps = async (x) => {
   await x.out('/ZZZZQ/issues');

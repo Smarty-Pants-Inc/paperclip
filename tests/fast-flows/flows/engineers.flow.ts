@@ -12,8 +12,13 @@ const note = (x: X, text: string) => expect(x.screen.getByText(text, { exact: tr
 const tools = (x: X) => `/api/companies/${x.company.id}/tools`;
 const profiles = async (x: X): Promise<any[]> => (await x.stored(`${tools(x)}/profiles`)).profiles;
 const mine = async (x: X, name: string) => (await profiles(x)).find((p) => p.name === name);
-// The tools that this profile gives to the company's agent.
-const given = async (x: X): Promise<string[]> => (await x.stored(`${tools(x)}/profiles/effective/agents/${x.agent.id}`)).allowedTools.map((t: any) => t.title ?? t.name).sort();
+// The same tools can come from elsewhere, so check the profile itself as well.
+const expectAccess = async (x: X, assigned: boolean, actions: string[]) => {
+  const effective = await x.stored(`${tools(x)}/profiles/effective/agents/${x.agent.id}`);
+  const names: string[] = effective.profiles.map((p: any) => p.name);
+  expect(names.filter((name) => name === NAME.profile)).toEqual(assigned ? [NAME.profile] : []);
+  expect(effective.allowedTools.map((t: any) => t.title ?? t.name).sort()).toEqual(actions);
+};
 const every = Object.values(ACTIONS).sort();
 
 // ---- profiles
@@ -23,7 +28,7 @@ const make: Steps = async (x) => {
   await x.step('its tools', async () => { await button(x.main, NAME.next).click(); await x.main.getByRole('checkbox', { name: NAME.allTools }).click(); await x.see('Allows 4 of 4 tools'); });
   await x.step('who gets it', async () => { await button(x.main, NAME.next).click(); await button(x.main, NAME.choose).click(); await dialog(x).getByRole('checkbox', { name: `Allow ${x.agent.name}` }).click(); await button(dialog(x), NAME.done).click(); await x.see(x.agent.name); });
   await x.step('saved', async () => { await button(x.main, NAME.save).click(); await note(x, NAME.saved); await x.see(ACTIONS.print); });
-  expect((await mine(x, NAME.profile)).status).toBe('active'); expect(await given(x)).toEqual(every);
+  expect((await mine(x, NAME.profile)).status).toBe('active'); await expectAccess(x, true, every);
 };
 const makeRefused: Steps = async (x) => {
   await x.go('/apps/advanced/profiles/new');
@@ -39,9 +44,9 @@ const rename: Steps = async (x) => {
 };
 const takeAway: Steps = async (x) => {
   await open(x);
-  await x.step('assigned', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); expect(await given(x)).toEqual(every); });
-  await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); expect(await given(x)).toEqual(every); });
-  await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); expect(await given(x)).toEqual([]); });
+  await x.step('assigned', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); await expectAccess(x, true, every); });
+  await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); await expectAccess(x, true, every); });
+  await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); await expectAccess(x, false, []); });
 };
 const remove: Steps = async (x) => {
   await open(x);

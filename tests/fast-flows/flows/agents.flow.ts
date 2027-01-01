@@ -37,6 +37,7 @@ const walk: Steps = async (x) => {
     const [name, url] = NAME.tabs[page];
     await menu.getByRole('link', { name, exact: true }).first().click(); await x.browser.waitForURL(url);
     await shows(x, page); await expect.poll(marked).toEqual([name]);
+    await expect(x.main).not.toContainText(/something went wrong|page not found/i);
   });
 };
 
