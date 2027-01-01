@@ -211,6 +211,8 @@ export type IssueUpdateResponse = Issue & {
   comment?: IssueComment | null;
   changes: IssueChanges;
   blockedByIssueIds?: string[];
+  /** Fork: the save with this id was taken before. Nothing was written now, and this is the task as it stands. */
+  textSaveRepeated?: boolean;
 };
 
 export type ResolveRecoveryActionResponse = {
@@ -478,8 +480,8 @@ export const issuesApi = {
     api.put<{ id: string; title: string; titleNeedsGeneration: boolean; changed: boolean }>(`/issues/${id}/title`, data),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<IssueCreateResponse>(`/companies/${companyId}/issues`, data),
-  update: (id: string, data: Record<string, unknown>) => {
-    const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data);
+  update: (id: string, data: Record<string, unknown>, options?: Pick<RequestInit, "keepalive">) => {
+    const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data, options);
     return typeof data.comment === "string"
       ? confirmedCommentResponse(response, (value) =>
           hasCommentReceipt(value?.comment),
@@ -577,7 +579,8 @@ export const issuesApi = {
           note?: string | null;
         } | null;
       } | null;
-    }>(`/issues/${id}/tree-control/state`),
+      // A read after a change must not be handed the answer of an older request that is still open.
+    }>(`/issues/${id}/tree-control/state`, { fresh: true }),
   releaseTreeHold: (id: string, holdId: string, data: ReleaseIssueTreeHold) =>
     api.post<ReleaseIssueTreeHoldResponse>(
       `/issues/${id}/tree-holds/${holdId}/release`,
@@ -837,8 +840,10 @@ export const issuesApi = {
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
     ),
   getDocument: (id: string, key: string) =>
+    // A read after a change must not be handed the answer of an older request that is still open.
     api.get<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
+      { fresh: true },
     ),
   upsertDocument: (id: string, key: string, data: UpsertIssueDocument) =>
     api.put<IssueDocument>(
@@ -871,7 +876,8 @@ export const issuesApi = {
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
     ),
   listAttachments: (id: string) =>
-    api.get<IssueAttachment[]>(`/issues/${id}/attachments`),
+    // A read after a change must not be handed the answer of an older request that is still open.
+    api.get<IssueAttachment[]>(`/issues/${id}/attachments`, { fresh: true }),
   uploadAttachment: (
     companyId: string,
     issueId: string,

@@ -1089,7 +1089,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
-  it("holds a task with an incompatible bundled Claude Code until its configuration is repaired", async () => {
+  it("holds automated input with an incompatible bundled Claude Code until its configuration is repaired", async () => {
     const bundle = vi.spyOn(claudeCliCapabilities, "readBundledClaudeCodeVersion").mockResolvedValue("2.1.257");
     try {
       const { companyId, coderId, sourceIssueId } = await seedCompany();
@@ -1125,6 +1125,9 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       const refused = await request(app).post(`/api/issues/${sourceIssueId}/retry`)
         .send({ observedRunId: runId, idempotencyKey: randomUUID() }).expect(409);
       expect(refused.body.error).toContain("This model requires Claude Code 2.1.284");
+      // Service users still cannot restart it by comment. Direct board messages
+      // exercise the other path in person-task-start.fork.integration.test.ts.
+      await db.update(companies).set({ serviceAccountUserIds: ["board"] }).where(eq(companies.id, companyId));
       await request(app).post(`/api/issues/${sourceIssueId}/comments`)
         .send({ body: "continue", resume: true }).expect(201);
       await request(app).patch(`/api/issues/${sourceIssueId}`)

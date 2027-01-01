@@ -126,6 +126,8 @@ export type ReleaseIssueExecutionInput = {
   resumeStrandedQueue?: boolean;
   /** A stranded-queue release on behalf of this settled recovery hold of the run (see the adapter's lock). */
   settledRecoveryHoldId?: string;
+  /** This pass has already handed back what the run's turn left unanswered. */
+  steeredWakesReleased?: boolean;
 };
 
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
@@ -240,9 +242,23 @@ async function runReleaseDrain(
           issue = resumed;
         }
         await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+          ...(issue.status === "blocked" && candidate.payload.interactionKind === "ask_user_questions"
+            ? { consumedByRunId: run.id } : {}),
           reason: "Interaction response consumed by the successful live run", now: input.now });
         continue;
       }
+    }
+
+    // Fork: not only the turn that ends now can have read the answer. An earlier one can have, before the request was saved.
+    const heardBy = issue.status === "blocked" && candidate.payload.mutation === "interaction" && candidate.agentId === issue.assigneeAgentId &&
+      !candidate.authorizedFailedChatRetry && candidate.deferredContextSeed.resumeIntent !== true
+      ? await ports.transaction.turnThatHeardAnswer?.({ companyId: run.companyId, issueId: issue.id, agentId: candidate.agentId, payload: candidate.payload,
+        commentIds: [...candidate.queuedCommentIds, ...candidate.deferredCommentIds] })
+      : null;
+    if (heardBy) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        consumedByRunId: heardBy, reason: "Interaction response read by an earlier turn", now: input.now });
+      continue;
     }
 
     // An earlier reply in this conversation already reported this wake's
@@ -379,6 +395,14 @@ async function runReleaseDrain(
       workingCandidate = normalized;
     }
 
+    // A release drain can race the pause resumer. A message saved by a pause
+    // predates the hold; its author is not asking to work through the hold.
+    const wait = workingCandidate.payload.executionWait as { savedAtPauseStop?: boolean } | undefined;
+    if (pauseHold.activePauseHold && wait?.savedAtPauseStop === true) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
     // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
     // it saved for the next pass: neither promoted nor cancelled.
     const refusal = await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
@@ -387,6 +411,12 @@ async function runReleaseDrain(
     // Later messages must not jump a conversation waiting for its owner.
     if (refusal === "saved_session_unverified") return { outcome: { kind: "released" }, postCommitEffects };
     if (refusal) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
+    // Later in the queue may be a person's own message, which goes on.
+    if (await ports.transaction.waitsForPerson?.(workingCandidate)) {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }
@@ -462,18 +492,24 @@ async function promoteDeferredWake(
       issueId: currentIssue.id,
       finishingRunId: run.id,
       commentIds: freshDeferredCommentIds,
+      ...(workingCandidate.requestedByActorType === "system" && workingCandidate.deferredContextSeed.resumeIntent === true
+        ? { systemWakeId: workingCandidate.id } : {}),
     });
+    // Keep the system receipt (including its child-completion identity). Only
+    // still-queued comments with their own agent request carry resume intent.
+    const feedbackIds = workingCandidate.requestedByActorType === "agent" ? freshQueuedCommentIds
+      : freshQueuedCommentIds.filter(id => selfAuthorship.agentResumeIds?.includes(id));
+    const superseded = workingCandidate.payload.agentResumeSuperseded === true;
     const agentFeedbackAfterCompletion =
-      currentIssue.status === "done" &&
+      !superseded &&
       workingCandidate.agentId === currentIssue.assigneeAgentId &&
-      workingCandidate.requestedByActorType === "agent" &&
       workingCandidate.deferredContextSeed.resumeIntent === true &&
-      freshQueuedCommentIds.length > 0;
+      feedbackIds.length > 0;
     shouldReopen =
       !selfAuthorship.allSelfAuthored &&
       (workingCandidate.requestedByActorType === "user" ||
         selfAuthorship.includesPersonComment ||
-        workingCandidate.wakeReason === "issue_reopened_via_comment" ||
+        (!superseded && workingCandidate.wakeReason === "issue_reopened_via_comment") ||
         // The agent watching the task posted it while the run that closed the
         // task was active. That agent receives the completed result and can
         // follow up from it; reopening would only repeat finished work. A
@@ -481,7 +517,7 @@ async function promoteDeferredWake(
         (agentFeedbackAfterCompletion && run.agentId === currentIssue.assigneeAgentId &&
           !await ports.transaction.isWatcherCommentDuringFinishingRun({
             companyId: run.companyId, issueId: currentIssue.id, finishingRunId: run.id,
-            commentIds: freshQueuedCommentIds,
+            commentIds: feedbackIds,
           })));
   }
 
@@ -492,23 +528,26 @@ async function promoteDeferredWake(
   // unresolved blockers forbid in_progress, an answer continuation cannot run
   // (it requires in_progress), so the task stays done and the wake is
   // cancelled with that reason; it never fails or stalls this drain.
-  let reopenForAnswer = false;
+  let reopenForAnswer: "in_progress" | "blocked" | null = null;
   if (
-    !shouldReopen &&
+    (!shouldReopen || workingCandidate.payload.mutation === "interaction") &&
     currentIssue.status === "done" &&
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
     const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
       wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
-    if (owed === "blocked") {
+    // Fork: on a task that waits for another one, the answer to its agent's own question is heard as well, and the task goes on waiting.
+    // Also when the person's message that started the turn that asked would open the task: it would be opened as ready for work.
+    if (owed === "while_blocked") { shouldReopen = true; reopenForAnswer = "blocked"; }
+    if (!shouldReopen && owed === "blocked") {
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
         reason: "Queued answer cannot continue a task with unresolved blockers", now: input.now,
       });
       return null;
     }
-    if (owed === "deliver") shouldReopen = reopenForAnswer = true;
+    if (!shouldReopen && owed === "deliver") { shouldReopen = true; reopenForAnswer = "in_progress"; }
     if (owed === "question") shouldReopen = true;
   }
 
@@ -550,7 +589,7 @@ async function promoteDeferredWake(
       companyId: run.companyId,
       issueId: currentIssue.id,
       runId: run.id,
-      ...(reopenForAnswer ? { status: "in_progress" as const } : {}),
+      ...(reopenForAnswer ? { status: reopenForAnswer } : {}),
     });
     if (reopened) {
       postCommitEffects.push({
@@ -574,6 +613,8 @@ async function promoteDeferredWake(
   delete promotedPayload["queuedCommentInterrupt"];
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
+  // Fork: the other task can have come between the answer and now, so the saved wake doesn't always say it yet. Without it the turn would be refused at its start.
+  if (reopenForAnswer === "blocked") promotedContextSeed.dependencyBlockedInteraction = true;
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {
@@ -587,7 +628,9 @@ async function promoteDeferredWake(
   }
 
   const { contextSnapshot: promotedContextSnapshot, taskKey: promotedTaskKey } = enrichPromotedWakeContext({
-    contextSnapshot: promotedContextSeed,
+    // The start of an answered confirmation takes its task out of review, as it does when the turn had ended before the answer.
+    contextSnapshot: currentIssue.status === "in_review" && !currentIssue.conversationAgentId && promotedPayload.mutation === "interaction"
+      && promotedContextSeed.interactionKind === "request_confirmation" ? { ...promotedContextSeed, mutation: "interaction" } : promotedContextSeed,
     reason: promotedReason,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
@@ -610,7 +653,9 @@ async function promoteDeferredWake(
     requestedByActorId: workingCandidate.requestedByActorId,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
-    existingRunResponsibleUserId: run.responsibleUserId,
+    // Fork: a hand-over's start works for whoever answers for the task, not for whoever the former holder worked for last.
+    existingRunResponsibleUserId: workingCandidate.agentId !== run.agentId && ["issue_assigned", "issue_handed_off"].includes(String(workingCandidate.wakeReason))
+      ? null : run.responsibleUserId,
   });
   if (!responsibleUserId) {
     throw new WakeQueueApplicationError(
@@ -941,6 +986,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   wakeCommentId: string | null;
   /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
   onePersonAuthorId?: string | null;
+  /** Fork: the active run is a retry that waits to start, and works for somebody else than this message's author. */
+  waitingTryIsForAnotherPerson?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1012,14 +1059,15 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       readNonEmptyString(input.contextSnapshot.wakeCommentId) !== null &&
       activeRunContext.source === "issue.comment" &&
       readNonEmptyString(activeRunContext.interruptedRunId) !== null;
-    const sameWakeActor =
+    // Fork: a message that waits for a run of its own is saved like one behind a running run.
+    const sameWakeActor = input.waitingTryIsForAnotherPerson !== true && (
       (!input.durableReceipt && !userCommentBehindInterruptCommentWake) ||
       (await deps.reader.matchesActiveWakeActor({
         companyId: input.companyId,
         wakeupRequestId: availableActiveExecutionRun?.wakeupRequestId ?? null,
         requestedByActorType: input.requestedByActorType,
         requestedByActorId: input.requestedByActorId,
-      }));
+      })));
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
@@ -1068,6 +1116,8 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    const agentResume = input.requestedByActorType === "agent" && input.contextSnapshot.resumeIntent === true &&
+      Boolean(input.wakeCommentId);
     const existingDeferred =
       (interactionReceipt || input.allowRunCoalescing === false)
         ? null
@@ -1076,6 +1126,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+            ...(agentResume ? { agentResume } : {}),
             ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
@@ -1111,7 +1162,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         mergedPayload,
         nextCoalescedCount: (existingDeferred.coalescedCount ?? 0) + 1,
         ...(manualUserWakeActorId ? { manualUserWakeActorId } : {}),
-        ...(input.durableReceipt || (input.requestedByActorType === "user" &&
+        ...(input.durableReceipt || agentResume || (input.requestedByActorType === "user" &&
             readNonEmptyString(input.requestedByActorId) && readNonEmptyString(input.wakeCommentId))
           ? {
               coalescedReceipt: {
@@ -1123,6 +1174,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
                 payload: {
                   ...(input.payload ?? {}),
                   issueId: input.issueId,
+                  ...(agentResume ? { commentId: input.wakeCommentId, resumeIntent: true } : {}),
                   coalescedIntoWakeupRequestId: existingDeferred.id,
                 },
                 requestedByActorType: input.requestedByActorType,
@@ -1166,7 +1218,8 @@ export function createReleaseIssueExecution(deps: {
     const result = await deps.issueLock.withIssueExecutionLock(
       { companyId: input.companyId, runId: input.runId, now: input.now,
         ...(input.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
-        ...(input.resumeStrandedQueue && input.settledRecoveryHoldId ? { settledRecoveryHoldId: input.settledRecoveryHoldId } : {}) },
+        ...(input.resumeStrandedQueue && input.settledRecoveryHoldId ? { settledRecoveryHoldId: input.settledRecoveryHoldId } : {}),
+        ...(input.steeredWakesReleased ? { steeredWakesReleased: true } : {}) },
       (locked, ports) => runReleaseDrain(locked, ports, input),
     );
 

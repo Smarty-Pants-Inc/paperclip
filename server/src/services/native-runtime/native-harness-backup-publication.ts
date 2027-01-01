@@ -26,3 +26,41 @@ export async function publishNativeHarnessBackup(input: {
   await removeNativeHarnessBackup(previousRoot);
   noteNativeHarnessBackupChange(input.db, { companyId: input.companyId, scopeDigest: input.scopeDigest });
 }
+
+/**
+ * Fork: puts a restored copy in place of the current one. `ifStillNewest` runs the swap under the lock under which a save
+ * becomes the newest one, or doesn't run it because there is a newer save. Only the renames are in the swap; the deletes
+ * come before or after it, without the lock. A copy that is the only one here is deleted only once the new one is in place.
+ * After a crash the old copy is in `previous`, as in the publication above, and the next publication clears it.
+ */
+export async function placeRestoredNativeHarnessBackup(input: {
+  db: object; companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string;
+  ifStillNewest: (swap: () => void) => Promise<unknown>;
+}): Promise<boolean> {
+  const currentRoot = resolve(input.backupRoot, "current");
+  const previousRoot = resolve(input.backupRoot, "previous");
+  for (;;) {
+    const swapped: { result?: "placed" | "previous_in_the_way" } = {};
+    try {
+      await input.ifStillNewest(() => {
+        const replaces = existsSync(currentRoot);
+        if (replaces && existsSync(previousRoot)) { swapped.result = "previous_in_the_way"; return; }
+        if (replaces) renameSync(currentRoot, previousRoot);
+        try { renameSync(input.pendingRoot, currentRoot); }
+        catch (error) {
+          if (replaces) renameSync(previousRoot, currentRoot);
+          throw error;
+        }
+        swapped.result = "placed";
+      });
+    } catch (error) {
+      // The transaction only held the lock. If it fails after the swap, for example at its commit, the copy is in place.
+      if (swapped.result !== "placed") throw error;
+    }
+    if (!swapped.result) return false;
+    await removeNativeHarnessBackup(previousRoot);
+    if (swapped.result === "placed") break;
+  }
+  noteNativeHarnessBackupChange(input.db, { companyId: input.companyId, scopeDigest: input.scopeDigest });
+  return true;
+}

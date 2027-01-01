@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { companyProjectsQuery, selectActiveProjects } from "@/lib/company-projects-query";
 import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
@@ -7,7 +7,7 @@ import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
-import type { AgentEnvConfig, EnvBinding, IssueWorkMode } from "@paperclipai/shared";
+import type { AgentEnvConfig, EnvBinding, IssueWorkMode, Project } from "@paperclipai/shared";
 import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { TaskMentionPickerContext } from "../context/EditorAutocompleteContext";
@@ -58,6 +58,8 @@ import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySel
 import { getTrustPreset } from "../lib/trust-policy-ui";
 import { useStagedIssueFiles } from "../hooks/useStagedIssueFiles";
 import { readStagedIssueFiles, writeStagedIssueFiles, type StagedIssueFile } from "../lib/staged-issue-files";
+import { assetsApi } from "@/api/assets";
+import { useCreationUploads } from "./task-chat/useCreationUploads";
 import { isImageAttachment } from "./task-chat/task-chat-attachments";
 import { hasActiveCloudTrialAgents, requestCloudTrialConnectModal, type CloudTrialInferenceStatusCompat } from "@/lib/cloud-trial-gate";
 
@@ -69,7 +71,7 @@ const PENDING_CREATE_KEY = "paperclip:issue-draft:pending-create";
  * The create request keeps file names for reconciliation. File bytes are stored
  * separately in the account- and company-scoped browser draft.
  */
-type PendingCreate = { fingerprint: string; data: Record<string, unknown>; stagedFileNames?: string[]; draft?: IssueDraft; requiresOriginalFiles?: boolean };
+type PendingCreate = { fingerprint: string; data: Record<string, unknown>; stagedFileNames?: string[]; imageReferences?: string; draft?: IssueDraft; requiresOriginalFiles?: boolean };
 
 function isPendingCreate(value: unknown): value is PendingCreate {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -78,6 +80,7 @@ function isPendingCreate(value: unknown): value is PendingCreate {
     typeof row.fingerprint === "string" &&
     !!row.data && typeof row.data === "object" && !Array.isArray(row.data) &&
     typeof (row.data as Record<string, unknown>).companyId === "string" &&
+    (row.imageReferences === undefined || typeof row.imageReferences === "string") &&
     (row.requiresOriginalFiles === undefined || typeof row.requiresOriginalFiles === "boolean") &&
     (row.draft === undefined || (isRecord(row.draft) && typeof row.draft.title === "string" && typeof row.draft.description === "string")) &&
     (row.stagedFileNames === undefined ||
@@ -192,6 +195,8 @@ function useVisualViewportLayout(enabled: boolean) {
 interface IssueDraft {
   pendingCreateKey?: string;
   isPrivate?: boolean;
+  /** The private mark of a sent task came from its project or parent, not from the person. */
+  privateByPlace?: boolean;
   title: string;
   description: string;
   status: string;
@@ -495,6 +500,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const [selectedExecutionWorkspaceId, setSelectedExecutionWorkspaceId] = useState("");
   const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
   const [isPrivate, setIsPrivate] = useState(false);
+  const privateByPlace = useRef(false);
   const [sandboxSize, setSandboxSize] = useState<string>();
   const { isMobile } = useSidebar();
   const [composerSettings, setComposerSettings] = useState<ComposerRunSettings | null>(null);
@@ -556,8 +562,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
 
-  const { data: projects } = useQuery({
-    ...companyProjectsQuery(effectiveCompanyId!),
+  const { data: allProjects } = useQuery({
+    ...companyProjectsQuery(effectiveCompanyId!, { includeArchived: true }),
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
   const { data: mentionIssues, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
@@ -579,6 +585,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: newIssueOpen,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
+  const projects = useMemo(() => allProjects && selectActiveProjects(allProjects), [allProjects]);
   const activeProjects = useMemo(() => projects ?? [], [projects]);
   const { orderedProjects } = useProjectOrder({
     projects: activeProjects,
@@ -586,6 +593,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     userId: currentUserId,
   });
   const currentProject = orderedProjects.find((project) => project.id === projectId);
+  // A draft or a project's own page can name an archived project. The list leaves it out, but the task would go there.
+  const shownProject = currentProject ?? allProjects?.find((project) => project.id === projectId);
   const currentProjectExecutionWorkspacePolicy =
     experimentalSettings?.enableIsolatedWorkspaces === true ? (currentProject?.executionWorkspacePolicy ?? null) : null;
   const currentProjectSupportsExecutionWorkspace = Boolean(currentProjectExecutionWorkspacePolicy?.enabled);
@@ -615,12 +624,17 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const parentPrivacyUnresolved = isSubIssueMode && !privacyParent;
   const inheritsPrivateAccess = privacyParent?.visibility === "private" || privacyParent?.project?.visibility === "private";
   const privateParentProject = privacyParent?.project?.visibility === "private" ? privacyParent.project : null;
-  const inheritedPrivateProject = privateParentProject ?? (!isPrivate && currentProject?.visibility === "private" ? currentProject : null);
+  const inheritedPrivateProject = privateParentProject ?? (!isPrivate && shownProject?.visibility === "private" ? shownProject : null);
   const inheritedPrivacyReason = privacyParent?.visibility === "private"
     ? `Subtask of private task ${privacyParent.title || newIssueDefaults.parentTitle || parentIssueLabel}`
     : inheritedPrivateProject ? `In private project ${inheritedPrivateProject.name}` : undefined;
-  const effectivePrivate = isPrivate || inheritsPrivateAccess
-    || orderedProjects.some(project => project.id === projectId && project.visibility === "private");
+  const effectivePrivate = isPrivate || inheritsPrivateAccess || shownProject?.visibility === "private";
+  // With tasks.privacy set, an archived private project is closed. The server refuses the task; say so before it is sent.
+  const isClosed = (project: Pick<Project, "visibility" | "archivedAt"> | null | undefined) =>
+    !privateControls && project?.visibility === "private" && Boolean(project.archivedAt);
+  const closedReason = isClosed(privacyParent?.project)
+    ? "The parent task is in an archived private project, so it takes no new sub-tasks."
+    : isClosed(shownProject) ? "This project is archived and private, so it takes no new tasks. Pick another project." : undefined;
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
@@ -803,7 +817,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       }
       const result = await createIssue.mutateAsync({
         ...(payload.data as { companyId: string }),
-        stagedFiles: stagedFiles ?? [],
+        // Draft assets referenced in the description are bound by the server
+        // in the create transaction. Never upload those bytes a second time.
+        ...(payload.imageReferences ? {
+          description: [payload.data.description, payload.imageReferences].filter(Boolean).join("\n\n"),
+        } : {}),
+        stagedFiles: payload.imageReferences ? stagedFiles!.filter(item => !isStagedImage(item)) : stagedFiles ?? [],
         idempotencyKey,
       });
       if (payload.draft && stagedFiles?.length) {
@@ -927,6 +946,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         selectedExecutionWorkspaceId,
         workMode,
         isPrivate,
+        privateByPlace: privateByPlace.current,
         sandboxSize,
         composerSettings,
       });
@@ -1001,6 +1021,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     const hasExplicitExecutionWorkspaceId = defaults.executionWorkspaceId !== undefined;
     const hasExplicitExecutionWorkspaceMode = defaults.executionWorkspaceMode !== undefined;
     setIsPrivate(draft.isPrivate ?? false);
+    privateByPlace.current = draft.privateByPlace ?? false;
     setIssueText(draft.title, draft.description);
     setComposerSettings(draft.composerSettings ?? null);
     setStatus(draft.status || "todo");
@@ -1085,6 +1106,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     defaultAssigneePendingRef.current = !newIssueDefaults.assigneeAgentId && !newIssueDefaults.assigneeUserId;
     setComposerSettings(null);
     setIsPrivate(false);
+    privateByPlace.current = false;
     setSandboxSize(undefined);
     createIssue.reset();
     if (newIssueDefaults.parentId) {
@@ -1215,7 +1237,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   async function handleSubmit(body: string, mode: IssueWorkMode, settings: ComposerRunSettings | null) {
     const currentTitle = titleRef.current.trim();
     const currentDescription = body.trim();
-    if (!effectiveCompanyId || filesRestoring || (!currentTitle && !currentDescription) || visiblePending || worktreeSelectionIncomplete || parentPrivacyUnresolved || sandboxSizeRefusal) return;
+    if (!effectiveCompanyId || filesRestoring || (!currentTitle && !currentDescription) || visiblePending || worktreeSelectionIncomplete || parentPrivacyUnresolved || sandboxSizeRefusal || closedReason) return;
     const inheritedOverrides = buildAssigneeAdapterOverrides({
       adapterType: assigneeAdapterType,
       lane: assigneeChrome ? "custom" : assigneeModelLane,
@@ -1302,11 +1324,18 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       createRequestRef.current = request;
     }
     let createPayload: PendingCreate = {
+      ...(imageReceipts.length ? {
+        imageReferences: imageReceipts.map((receipt, i) => {
+          const name = stagedImages[i]!.file.name.replace(/[\\[\]]/g, "\\$&").replace(/[\r\n]/g, " ");
+          return `![${name}](${receipt.contentPath})`;
+        }).join("\n"),
+      } : {}),
       fingerprint, data: { ...createData, allowDuplicate: true, navigateOnCreate: newIssueDefaults.navigateOnCreate === true },
       draft: { title: currentTitle, description: currentDescription, status, priority, assigneeValue,
         reviewerValue, approverValue, watchdogAgentId, watchdogInstructions, projectId, projectWorkspaceId,
         assigneeModelLane, assigneeModelOverride, assigneeThinkingEffort, assigneeChrome,
-        executionWorkspaceMode, selectedExecutionWorkspaceId, sandboxSize, workMode: mode, isPrivate: effectivePrivate, composerSettings: settings },
+        executionWorkspaceMode, selectedExecutionWorkspaceId, sandboxSize, workMode: mode, isPrivate: effectivePrivate,
+        privateByPlace: privateByPlace.current || (effectivePrivate && !isPrivate), composerSettings: settings },
       ...(stagedFiles.length ? { stagedFileNames: stagedFiles.map(file => file.file.name) } : {}),
     };
     if (request.recovering) {
@@ -1447,6 +1476,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   );
   const stagedDocuments = stagedFiles.filter((file) => file.kind === "document");
   const isStagedImage = (item: StagedIssueFile) => isImageAttachment({ name: item.file.name, url: "", contentType: item.file.type });
+  const stagedImages = stagedFiles.filter(isStagedImage);
+  const { uploads, receipts: imageReceipts } = useCreationUploads(
+    JSON.stringify([effectiveCompanyId, draftOwner]), stagedImages,
+    file => assetsApi.uploadImage(effectiveCompanyId!, file, "issues/drafts"),
+  );
   const stagedAttachments = stagedFiles.filter((file) => file.kind === "attachment" && !isStagedImage(file));
 
   const handleProjectChange = useCallback(
@@ -1454,13 +1488,16 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       defaultProjectPendingRef.current = false;
       trackRecentProject(nextProjectId, effectiveCompanyId ?? undefined);
       setProjectId(nextProjectId);
+      // With tasks.privacy set, a refused task can go to another project without the mark that only its old one gave it.
+      if (privateByPlace.current && !privateControls) setIsPrivate(false);
+      privateByPlace.current = false;
       const nextProject = orderedProjects.find((project) => project.id === nextProjectId);
       executionWorkspaceDefaultProjectId.current = nextProjectId || null;
       setProjectWorkspaceId(defaultProjectWorkspaceIdForProject(nextProject));
       setExecutionWorkspaceMode(defaultExecutionWorkspaceModeForProject(nextProject));
       setSelectedExecutionWorkspaceId("");
     },
-    [orderedProjects, effectiveCompanyId],
+    [orderedProjects, effectiveCompanyId, privateControls],
   );
 
   useEffect(() => {
@@ -1625,7 +1662,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                   inherited: inheritedPrivacyReason,
                   onChange: (checked) => {
                     setIsPrivate(checked);
-                    if (!checked && currentProject?.visibility === "private") handleProjectChange("");
+                    privateByPlace.current = false;
+                    if (!checked && shownProject?.visibility === "private") handleProjectChange("");
                     if (checked && !projectId && currentUserId) {
                       const personalProject = orderedProjects.find(project => project.personalOwnerUserId === currentUserId);
                       if (personalProject) handleProjectChange(personalProject.id);
@@ -1635,7 +1673,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 submitLabel: isSubIssueMode ? "Create sub-task" : "Create task",
                 canSubmitWithoutBody: Boolean(title.trim()),
                 onSelectFiles: stageFiles,
-                images: stagedFiles.filter(isStagedImage).map(item => ({ id: item.id, name: item.file.name, file: item.file })),
+                uploads,
+                draftContext: JSON.stringify([title, ...stagedFiles.map(item => item.id)]),
+                images: stagedImages.map(item => ({ id: item.id, name: item.file.name, file: item.file, status: uploads.status(item.id) })),
                 onRemoveImage: removeStagedFile,
                 runSettings: composerSettings,
                 onRunSettingsChange: setComposerSettings,
@@ -1721,6 +1761,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                         {parentPrivacyError ? <Button variant="ghost" size="sm" onClick={() => void refetchParentPrivacy()}>Retry</Button> : null}
                       </div>
                     ) : null}
+                    {closedReason && closedReason !== resendError?.body ? <p role="alert" className="mb-2 text-xs text-destructive">{closedReason}</p> : null}
                     {worktreeSelectionIncomplete && !worktreesLoading ? (
                       <p role="alert" className="mb-2 text-xs text-destructive">
                         {worktreesError ? "Couldn't check the selected worktree. Retry in Worktrees or choose New worktree."
@@ -1857,7 +1898,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     ) : null}
                   </>
                 ),
-                submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending) || Boolean(sandboxSizeRefusal),
+                submitDisabled: filesRestoring || worktreeSelectionIncomplete || parentPrivacyUnresolved || Boolean(visiblePending) || Boolean(sandboxSizeRefusal) || Boolean(closedReason),
                 readOnly: filesRestoring || Boolean(visiblePending),
                 contextBar: (
                   <>
@@ -1877,12 +1918,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                       searchPlaceholder="Search projects..."
                       emptyMessage="No projects found."
                       onChange={handleProjectChange}
-                      renderTriggerValue={(option) =>
-                        option && currentProject ? (
+                      renderTriggerValue={() =>
+                        shownProject ? (
                           <>
-                            <Folder className="size-3.5 shrink-0" style={{ color: currentProject.color ?? "var(--project-seed)" }} aria-hidden />
-                            <span className="truncate">{option.label}</span>
-                            {currentProject.visibility === "private" ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
+                            <Folder className="size-3.5 shrink-0" style={{ color: shownProject.color ?? "var(--project-seed)" }} aria-hidden />
+                            <span className="truncate">{shownProject.name}</span>
+                            {shownProject.visibility === "private" ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="Private project" /> : null}
                             <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
                           </>
                         ) : (

@@ -717,6 +717,8 @@ export interface IssueScheduledRetry {
   scheduledRetryAt: Date | string | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  /** Task detail only, when the viewer can read the task holding this folder. */
+  workspaceHolderIdentifier?: string;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;
@@ -781,6 +783,9 @@ export interface IssueExecutionStage {
 
 export interface IssueExecutionMonitorPolicy {
   nextCheckAt: string;
+  wakeWhen?: string[];
+  /** Bound by the monitor tool, never accepted as caller input. */
+  wakeBooking?: { agentId: string; userIds: string[]; event?: string; bookedFor?: string; checkEnded?: boolean };
   notes: string | null;
   scheduledBy: IssueMonitorScheduledBy;
   kind?: IssueExecutionMonitorKind | null;
@@ -820,6 +825,15 @@ export interface IssueExecutionPolicy {
 }
 
 export interface IssueExecutionMonitorState {
+  /** Server identity of one scheduled check. Older schedules have none. */
+  bookingId?: string;
+  github?: {
+    booking: string; agentId: string; responsibleUserId: string | null;
+    bookedAt: number; nextPollAt: number; seen: string[];
+    /** Per-name queue age and provider backoff survive a change of polling server. */
+    deferredSince?: Record<string, number>;
+    retryAt?: Record<string, number>;
+  };
   status: IssueExecutionMonitorStateStatus;
   nextCheckAt: string | null;
   lastTriggeredAt: string | null;
@@ -1347,6 +1361,8 @@ export interface IssueCommentMetadataSection {
 
 export interface IssueCommentMetadata {
   version: 1;
+  /** Server-only attribution from the authenticated assistant connection. */
+  mcpAuthor?: true;
   resubmittedCommentIds?: string[];
   onboardingWelcomeAgentId?: string;
   /** "plain": the body is a person's literal text from the plain chat composer, shown exactly as typed. Absent: Markdown. */

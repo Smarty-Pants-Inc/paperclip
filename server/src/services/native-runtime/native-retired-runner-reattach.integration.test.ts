@@ -83,6 +83,8 @@ type Case = {
    * session, as the runtime does when a resume fails: the kept session must not be replaced.
    */
   replace?: boolean | "launchedThenExited" | "identityStalls";
+  /** The box's Runner closed after the save was made, and that close kept the save: only its own journal holds the close's commands. */
+  boxClosed?: "close" | "otherWork";
   /** One condition of the proof made false after the claim, before the executor runs. */
   breaks?: "stopMark" | "providerWork" | "newerRun" | "staleCurrentBackup" | "sandboxRestartEvidence" | "replacedBox" | "noPiHistory" | "markerConflict";
 };
@@ -222,7 +224,8 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
       lifecycle: "session_open", activeProviderTurnId: null, ambiguousTurnStartPending: false, pendingEvents: [], queuedEvents: [],
       toolBridge: { pending: {}, turnClosed: true }, completedProviderTurnId: uuid(), completedTurnAuthoritative: true };
     const runnerState = { ...identity, runId: c.backupOwner === "A" ? a : b, schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended",
-      nextSourceSeq: 17, ackedSourceSeq: 16, generation: 1, processedCommands: {}, outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null };
+      nextSourceSeq: 17, ackedSourceSeq: 16, generation: 1, processedCommands: {}, outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null,
+      ...(c.boxClosed ? { lastControllerCommandSeq: 4, compactedThroughControllerSeq: 0, processedCommandFingerprints: {}, reconnectCount: 0, diagnostics: [] } : {}) };
     const sole = async (file: string, value: unknown) => {
       await mkdir(dirname(file), { recursive: true, mode: 0o700 });
       await writeFile(file, JSON.stringify(value), { flag: "wx", mode: 0o600 });
@@ -490,6 +493,13 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
           filter: path => path !== join(backupRoot, "runner", "runner-state.json") });
         await mkdir(join(sessionRoot, "authority-epochs", `epoch-${key}`), { recursive: true, mode: 0o700 });
         await copyFile(join(backupRoot, "runner", "runner-state.json"), join(sessionRoot, "authority-epochs", `epoch-${key}`, "runner-state.json"));
+        if (c.boxClosed) {
+          const commands = ["runner.drain", "runner.suspend"].map((commandType, index) => ({ commandId: uuid(), commandType, controllerSeq: 5 + index, status: "completed", result: { status: "completed" } }));
+          await writeFile(join(sessionRoot, "authority-epochs", `epoch-${key}`, "runner-state.json"), JSON.stringify({ ...runnerState,
+            lastControllerCommandSeq: 6, processedCommands: Object.fromEntries(commands.map(command => [command.commandId, command])),
+            processedCommandFingerprints: Object.fromEntries(commands.map(command => [command.commandId, "0".repeat(64)])),
+            ...(c.boxClosed === "otherWork" ? { nextSourceSeq: 18 } : {}) }));
+        }
         await writeFile(stoppedRunner, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
       } else {
         await mkdir(join(sessionRoot, "runner"), { recursive: true, mode: 0o700 });
@@ -906,6 +916,14 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
     expect(o.replacement).toMatchObject({ launches: 1, boxSessionKept: true, boxArchives: [], localArchives: [],
       canonicalJournal: { owner: "B", connections: 0, committed: 0, commands: ["run.attach:pending"] }, backupKept: true });
     expect(o.error).toMatch(/^native_session_recovery_failed: /);
+    expect(o.after).toMatchObject({ runStatus: "failed", phase: "retryable_failure" });
+  }, 240_000);
+
+  it.each([["close", 1], ["otherWork", 0]] as const)("starts from a box closed after its save only when nothing but that close differs (%s)", async (boxClosed, launches) => {
+    const o = await runCase(boxClosed === "close" ? "jclosed" : "jwork", { backupOwner: "A", stopProven: true, personStop: false, replace: "launchedThenExited", boxClosed });
+    expect({ quarantined: o.quarantined, passedMigration: o.passedMigration }).toEqual({ quarantined: false, passedMigration: true });
+    expect(o.replacement).toMatchObject({ launches, boxSessionKept: true, localArchives: [], backupKept: true,
+      canonicalJournal: { owner: "B", connections: 0, committed: 0, commands: ["run.attach:pending"] } });
     expect(o.after).toMatchObject({ runStatus: "failed", phase: "retryable_failure" });
   }, 240_000);
 

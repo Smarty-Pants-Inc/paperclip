@@ -23,6 +23,7 @@ import { boardActor, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
+import { holdAgentStarts } from "../helpers/hold-agent-starts.fork.js";
 
 describeEmbeddedPostgres("a branch moved while the pull request was closed", () => {
   const h = createChatChannelHarness();
@@ -46,6 +47,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
     // Hold capacity until we can observe the independently admitted replacement.
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    const start = await holdAgentStarts(db, agentId);
     // Replace the transport harness's receipt stub with the real queue.
     f.wakeup.mockImplementation((id, options) => heartbeat.wakeup(id, { ...options, allowRunCoalescing: false }));
     const oldHead = "e".repeat(40), newHead = "f".repeat(40);
@@ -326,6 +328,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       }
     } });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+    await start();
     await worker.resumeQueuedRunsForAgent(companyId, agentId);
     await worker.drainActiveRunExecutions();
     expect(starts).toEqual([promoted.runId]);

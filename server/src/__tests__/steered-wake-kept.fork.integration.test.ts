@@ -8,6 +8,7 @@ import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js"
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -19,6 +20,8 @@ import {
 import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
+import { personRetryOwedQuestionIds } from "../services/fresh-continuation-retry-fold.js";
+import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { buildPaperclipWakePayload, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -350,6 +353,15 @@ const support = await getEmbeddedPostgresTestSupport();
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
   const owners = (d: { live: number; runs: number }) => (d.runs > 0 ? d.runs : d.live);
 
+  it("leaves the acknowledged message to its restored wake when the worker dies before replying", async () => {
+    const f = await ended({ status: "failed" });
+    const owed = () => personRetryOwedQuestionIds(db, { ...f, sourceRunId: f.runId, unstopped: true });
+    expect(await owed()).toEqual([f.alphaId, f.kiwiId]);
+    expect(await releaseUncoveredSteeredWakes(db, f)).toContain(f.kiwiId);
+    expect(await f.deliveries()).toMatchObject({ live: 1, runs: 0 });
+    expect(await owed()).toEqual([f.alphaId]);
+  });
+
   it.each(["succeeded", "failed", "cancelled"] as const)("a %s run with the message acknowledged and no reply leaves exactly one delivery for it", async status => {
     const f = await ended({ status, reply: "none" });
     await f.end();
@@ -430,7 +442,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries(f.alphaId))).toBe(0);
   }, 60_000);
 
-  it("a question before the steer: a reply only to a later message leaves the opening owed with a wake", async () => {
+  it.each([["a reply only to a later message", false], ["a note about a prepared file before the next message joins, then a reply only to a later one,", true]] as const)(
+    "a question before the steer: %s leaves the opening owed with a wake", async (_what, fileNote) => {
     const f = await ended({ status: "succeeded", duringTool: true, noNote: true });
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId } = f;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -469,6 +482,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
       .where(and(inChat, eq(heartbeatRuns.id, answerRun!.id))).returning();
     await prepareConversationTurn(db, started!);
+    // The run saves this note itself when the agent prepares a file. It answers nobody.
+    if (fileNote) await issueService(db).addComment(issueId, "Prepared Spring.csv for this response.", { agentId, runId: answerRun!.id },
+      { authorizationReason: "paperclip_runner_protocol", metadata: { version: 1, sections: [], attachmentPreparation: { attachmentId: randomUUID() } } });
     // During the answer's run the person sends a third and then a fourth message; the model reads both, then answers only the fourth.
     const t = Date.now(), when = (ms: number) => new Date(t + ms);
     const thirdId = randomUUID(), fourthId = randomUUID(), turnId = "answer-turn";

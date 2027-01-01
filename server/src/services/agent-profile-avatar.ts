@@ -1,4 +1,5 @@
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
@@ -42,6 +43,7 @@ export async function setAgentProfileAvatar(db: Db, storage: StorageService, com
   try {
     const result = await db.transaction(async tx => {
       const txDb = tx as unknown as Db;
+      await lockAgentChange(tx, agentId);
       const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
       const [company] = await tx.select().from(companies).where(eq(companies.id, companyId));
       if (!agent || company?.status !== "active" || ["terminated", "pending_approval"].includes(agent.status)) throw conflict("Agent avatar cannot be updated in its current state");

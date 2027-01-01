@@ -1,3 +1,4 @@
+import { requestAttribution } from "../../lib/request-attribution.js";
 import { IncomingMessage } from "node:http";
 import express, { type Router } from "express";
 import { inject } from "light-my-request";
@@ -42,6 +43,8 @@ export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, 
     }
     app.use(express.json({ limit: DEFAULT_JSON_BODY_LIMIT }));
     app.use((req, _res, next) => { req.actor = principal.actor; next(); });
+    // This internal Express request bypasses the outer app's actor middleware.
+    app.use(requestAttribution());
     app.use("/api", api);
     app.use(errorHandler);
     const response = await inject(app, {

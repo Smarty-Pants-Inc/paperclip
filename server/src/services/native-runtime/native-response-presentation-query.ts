@@ -1,9 +1,10 @@
-import { alias, QueryBuilder } from "drizzle-orm/pg-core";
+import { alias, QueryBuilder, type PgTable } from "drizzle-orm/pg-core";
 import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
-import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, getTableColumns, getTableName, gt, isNotNull, isNull, notExists, or, sql, Subquery, type AnyColumn, type SQL } from "drizzle-orm";
 import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
 import { preparedStatements } from "../prepared-statements.js";
+import { fixedLimit, pinnedColumn } from "../prepared-pins.js";
 
 type ScopeValue = string | ReturnType<typeof sql.placeholder>;
 type QueryScope = {
@@ -191,23 +192,54 @@ function exactRunCandidateQuery(scope: QueryScope, after?: ScopeValue) {
     )).orderBy(asc(heartbeatRuns.id)).limit(100);
 }
 
+/**
+ * Fork: the one row of a table with this key, read again for each row before it. OFFSET 0 keeps the other conditions out of the lookup.
+ * Joined freely, the plan PostgreSQL keeps for one task expects one run and reads every run of the task again for each of them.
+ */
+function byKey<T extends PgTable, A extends PgTable = T>(table: T, key: SQL, alias?: A) {
+  const as = alias ?? table;
+  return new Subquery<A["_"]["name"], A["_"]["columns"]>(
+    sql`select * from ${table} where ${key} offset 0`, getTableColumns(as), getTableName(as),
+  );
+}
+const finalizationOf = (runId: AnyColumn) => byKey(nativeRunFinalizations, eq(nativeRunFinalizations.runId, runId));
+const decisionOfFinalization = () => byKey(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId), decision);
+
+// Without heartbeat_runs_native_succeeded_unpresented_idx, forcing a run-first lookup can
+// open every large context in an agent's history. Keep the original joins and bound limits
+// for the agent scan (with or without a cursor) and the first page of one agent's task.
+function isUnpinnedAgentRead(scope?: QueryScope, after?: ScopeValue) {
+  return !!scope?.agentId && (!scope.issueId || !after);
+}
+
+function decisionBinding() {
+  return and(eq(decision.id, nativeRunFinalizations.decisionId),
+    eq(decision.companyId, nativeRunFinalizations.companyId), eq(decision.issueId, nativeRunFinalizations.issueId),
+    eq(decision.runId, heartbeatRuns.id), eq(decision.assessmentId, nativeRunFinalizations.assessmentId));
+}
+
 function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
   const result = buildResultSubquery(db);
   const task = sql`(${issues.conversationAgentId} is null or nullif(${issues.conversationUserId}, '') is null)`;
   const blockedTask = buildBlockedTaskCondition(db);
   const conversationTurn = buildConversationTurnCondition(db, result.turnId);
-  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+  const free = isUnpinnedAgentRead(scope, after);
+  const source = db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
     wakeupRequestId: heartbeatRuns.wakeupRequestId,
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     taskReply: sql<boolean>`coalesce(${task} and ${result.disposition} in ('done', 'needs_review', 'blocked'), false)`.as("task_reply"),
-  }).from(heartbeatRuns)
-    .innerJoin(nativeRunFinalizations, sourceRunBinding())
+  }).from(heartbeatRuns);
+  const finalized = free
+    ? source.innerJoin(nativeRunFinalizations, sourceRunBinding())
+    : source.innerJoinLateral(finalizationOf(heartbeatRuns.id), sourceRunBinding());
+  const joined = finalized
     .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
-    .innerJoinLateral(result, sql`true`)
-    .innerJoin(decision, and(eq(decision.id, nativeRunFinalizations.decisionId),
-      eq(decision.companyId, nativeRunFinalizations.companyId), eq(decision.issueId, nativeRunFinalizations.issueId),
-      eq(decision.runId, heartbeatRuns.id), eq(decision.assessmentId, nativeRunFinalizations.assessmentId)))
+    .innerJoinLateral(result, sql`true`);
+  const decided = free
+    ? joined.innerJoin(decision, decisionBinding())
+    : joined.innerJoinLateral(decisionOfFinalization(), decisionBinding());
+  return decided
     .where(and(
       pendingSource(sql`${heartbeatRuns.status} = 'succeeded'`),
       notExternalChatReviewDecision(),
@@ -236,26 +268,31 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: S
 }
 
 function failedYieldedCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
-  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+  const free = isUnpinnedAgentRead(scope, after);
+  const source = db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
     wakeupRequestId: heartbeatRuns.wakeupRequestId,
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     taskReply: sql<boolean>`false`.as("task_reply"),
-  }).from(nativeRunResults)
-    .innerJoin(nativeRunFinalizations, and(
-      eq(nativeRunFinalizations.resultId, nativeRunResults.id),
-      eq(nativeRunFinalizations.companyId, nativeRunResults.companyId),
-      eq(nativeRunFinalizations.issueId, nativeRunResults.issueId),
-      eq(nativeRunFinalizations.runId, nativeRunResults.runId),
-    ))
-    .innerJoin(heartbeatRuns, and(
-      sourceRunBinding(),
-      eq(heartbeatRuns.completionContractId, nativeRunResults.completionContractId),
-    ))
-    .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
-    .innerJoin(decision, and(eq(decision.id, nativeRunFinalizations.decisionId),
-      eq(decision.companyId, nativeRunFinalizations.companyId), eq(decision.issueId, nativeRunFinalizations.issueId),
-      eq(decision.runId, heartbeatRuns.id), eq(decision.assessmentId, nativeRunFinalizations.assessmentId)))
+  }).from(nativeRunResults);
+  const resultBinding = and(
+    eq(nativeRunFinalizations.resultId, nativeRunResults.id),
+    eq(nativeRunFinalizations.companyId, nativeRunResults.companyId),
+    eq(nativeRunFinalizations.issueId, nativeRunResults.issueId),
+    eq(nativeRunFinalizations.runId, nativeRunResults.runId),
+  );
+  const finalized = free
+    ? source.innerJoin(nativeRunFinalizations, resultBinding)
+    : source.innerJoinLateral(finalizationOf(nativeRunResults.runId), resultBinding);
+  const runBinding = and(sourceRunBinding(), eq(heartbeatRuns.completionContractId, nativeRunResults.completionContractId));
+  const runs = free
+    ? finalized.innerJoin(heartbeatRuns, runBinding)
+    : finalized.innerJoinLateral(byKey(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId)), runBinding);
+  const joined = runs.innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)));
+  const decided = free
+    ? joined.innerJoin(decision, decisionBinding())
+    : joined.innerJoinLateral(decisionOfFinalization(), decisionBinding());
+  return decided
     .where(and(
       acceptedResultDispositionMatch(),
       sql`${nativeRunResults.resultJson} #>> '{result,reportedWorkDisposition}' = 'yielded'`,
@@ -330,9 +367,10 @@ const nativeResponsePresentationPrecheckStatements = preparedStatements((db: Db,
 function selectSplitCandidates(db: Pick<Db, "select">, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
   const qb = new QueryBuilder();
   const candidates = splitCandidateQuery(scope, after, checkPendingEffects).as("candidate");
-  const ordered = qb.select().from(candidates).orderBy(asc(candidates.id)).limit(100).as("ordered_candidate");
+  const free = isUnpinnedAgentRead(scope, after);
+  const ordered = qb.select().from(candidates).orderBy(asc(candidates.id)).limit(free ? 100 : fixedLimit(100)).as("ordered_candidate");
   return db.select({
-    id: ordered.id,
+    id: free ? ordered.id : pinnedColumn("native.response-presentation", ordered.id),
     companyId: ordered.companyId,
     issueId: ordered.issueId,
     agentId: ordered.agentId,

@@ -508,6 +508,11 @@ export const issueExecutionStageSchema = z.object({
 
 export const issueExecutionMonitorPolicySchema = z.object({
   nextCheckAt: z.string().datetime(),
+  wakeWhen: z.array(z.string().trim().min(1).max(256)).min(1).max(10).optional(),
+  wakeBooking: z.object({
+    agentId: z.string().uuid(), userIds: z.array(z.string()),
+    event: z.string().optional(), bookedFor: z.string().datetime().optional(), checkEnded: z.boolean().optional(),
+  }).optional(),
   notes: z.string().max(500).optional().nullable().default(null),
   scheduledBy: z
     .enum(ISSUE_MONITOR_SCHEDULED_BY)
@@ -580,6 +585,13 @@ export const issueExecutionPolicySchema = z.object({
 });
 
 export const issueExecutionMonitorStateSchema = z.object({
+  bookingId: z.string().uuid().optional(),
+  github: z.object({
+    booking: z.string().uuid(), agentId: z.string().uuid(), responsibleUserId: z.string().nullable(),
+    bookedAt: z.number(), nextPollAt: z.number(), seen: z.array(z.string()).max(10),
+    deferredSince: z.record(z.string(), z.number()).optional(),
+    retryAt: z.record(z.string(), z.number()).optional(),
+  }).optional(),
   status: z.enum(ISSUE_EXECUTION_MONITOR_STATE_STATUSES),
   nextCheckAt: z.string().datetime().nullable(),
   lastTriggeredAt: z.string().datetime().nullable(),
@@ -941,7 +953,10 @@ const createIssueBaseSchema = z.object({
   assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema
     .optional()
     .nullable(),
-  executionPolicy: issueExecutionPolicySchema.optional().nullable(),
+  // Only set_task_monitor resolves and authorizes event names under lock.
+  executionPolicy: issueExecutionPolicySchema.extend({
+    monitor: issueExecutionMonitorPolicySchema.omit({ wakeWhen: true, wakeBooking: true }).optional().nullable(),
+  }).optional().nullable(),
   executionWorkspaceId: z.string().guid().optional().nullable(),
   executionWorkspacePreference: z
     .enum(ISSUE_EXECUTION_WORKSPACE_PREFERENCES)
@@ -1144,6 +1159,11 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /** Fork: reject a text write if the title or description changed after the caller read it. */
+    expectedTitle: z.string().optional(),
+    expectedDescription: z.string().nullable().optional(),
+    /** Fork: names one save of the title or description, so a repeat of it is known and written once. Goes with no other field. */
+    textSaveId: z.string().guid().optional(),
     /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
     expectedExecutionStageId: z.string().guid().optional(),
     /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */
@@ -1347,6 +1367,8 @@ export const issueCommentMetadataSchema = z
       senderUserId: z.string().min(1).max(200).optional(),
       senderAgentId: z.string().max(200).nullable().optional(),
     }).strict().optional(),
+    /** Set only on the server, from the authenticated assistant connection. */
+    mcpAuthor: z.literal(true).optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),
     successorRunId: z.string().guid().nullable().optional(),
@@ -1375,7 +1397,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.primaryAgentLink !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.mcpAuthor === true || metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.primaryAgentLink !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1406,6 +1428,7 @@ export const addIssueCommentSchema = z.object({
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
   metadata: issueCommentMetadataSchema.nullable().optional()
+    .refine(metadata => metadata?.mcpAuthor === undefined, { message: "Only the server records an assistant connection" })
     .refine(metadata => metadata?.primaryAgentLink === undefined, { message: "Only the server marks a primary agent link message" }),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),

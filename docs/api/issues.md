@@ -96,6 +96,12 @@ Read-only bootstrap endpoint for cold browser loads of `/:companyPrefix/chats/:a
   - `bootstrap`: When `chat` is non-null, the single-issue chat-bootstrap payload (identical to `GET /api/issues/{ref}/chat-bootstrap`); `null` when `chat` is `null`.
 - **Error responses**: `400` on unexpected query parameters, `401` when unauthenticated, `403` for non-board or scoped board API keys, `404` when the company prefix is unknown/inaccessible, the agent is missing/unreadable, or the conversation is unreadable, and `409` when `agentRef` is ambiguous.
 
+## Edit or delete a work product
+
+`PATCH /api/work-products/{id}` lets an agent edit a work product but not change its `createdByRunId`. A change of creator is refused with `403` (`work_product_creator_kept`) before any part of the edit is saved.
+
+`DELETE /api/work-products/{id}` removes the work product from the task. After the usual task checks, an agent may remove it only if one of its own runs made it. Otherwise, including when no run is recorded, the server returns `403` (`work_product_kept`) and changes nothing. A person with permission to edit the task can still remove it.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
@@ -194,6 +200,8 @@ Structured coordination update rules:
 - **Agent completion requirement (`422 result_schema_validation_failed`)**: when an agent (`req.actor.type === "agent"`) transitions a task into `done` (or approves its final execution-policy stage) and the task has a non-null `resultSchemaRef`, at least one trusted valid matching schema block must exist across the incoming `PATCH` (`output`, `schemaBlocks`, `commentSchemaBlocks`, `description`, or `comment`/`summary`) or existing stored non-quarantined issue/comment blocks. Otherwise the server returns `422` with `{ code: "result_schema_validation_failed", requiredResultSchema, jsonSchema, errors }` so the caller can attach a conforming deliverable block and retry. Human board closures and follow-up edits to tasks that are already `done` are not blocked.
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
+
+**One-time handovers:** An agent acting for an active company member can give another person's main agent a new task (including a child or an accepted plan's task), or reassign a task that already has that member as its responsible person. The assignment runs for the requesting member. This does not authorize a recurring assignment or a direct wake. Run settings other than the model and the reasoning level stay with the main agent's owner.
 
 **Responsible user transfer on assignment:** When a human board user assigns an unassigned non-closed task (`assigneeAgentId: null` and `assigneeUserId: null`, status other than `done` or `cancelled`) to an agent, `responsibleUserId` transfers to that acting user so agent runs execute under their credentials and approval authority. `createdByUserId` is unchanged, `changes.responsibleUserId` records the transfer, and on agent-created private tasks the previous responsible user keeps an explicit read grant. Existing `responsibleUserId` is preserved when reassigning an already-assigned task, assigning to a human, updating a closed task without reopening, running agent/system/workflow-controlled assignments, or updating direct agent chats and personal dashboard conversations.
 
@@ -303,6 +311,16 @@ POST /api/issues/{issueId}/release
 ```
 
 Releases your ownership of the task.
+
+## Delete Task
+
+```
+DELETE /api/issues/{issueId}
+```
+
+Deletes the task for good, with its messages, question cards, files, documents and work products. To close a task and keep all of that, set its status to `cancelled` instead.
+
+An agent that may change the task can delete it only while none of these is on it and it has no run. Otherwise the server answers `403` with `details.code` `task_record_kept`, names what it found in `details.kept`, and changes nothing. The usual checks for changing a task come first, so an agent can get their answer instead, for example `401` for a task in progress without a run id. A person's delete has no check of the record.
 
 ## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
 
@@ -620,6 +638,16 @@ PUT|DELETE /api/routines/{routineId}/description/annotations/{threadId}/comments
 
 ## Attachments
 
+### Draft pictures
+
+Before an issue exists, the new-task composer posts a multipart `file` with
+`namespace=issues/drafts` to `POST /api/companies/{companyId}/assets/images`.
+This endpoint reads browser filenames as UTF-8. For draft pictures with a
+generic binary type it infers a permitted image type from the filename (for
+example, `.heic` → `image/heic`). SVG sanitization still applies. The create
+request references the returned content path in the description so the server
+can attach the author's draft picture in the same transaction.
+
 ### Upload
 
 ```
@@ -663,6 +691,8 @@ Optional query parameters:
 ```
 DELETE /api/attachments/{attachmentId}
 ```
+
+Deletes the file for good. An agent can delete only a file that an agent made. For a file that a person uploaded, or that came in by mail or chat, the server answers an agent with `403` and `details.code` `person_file_kept`, and changes nothing; a person can remove it.
 
 ## Tool Call Progress
 

@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, ChevronRight, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
 import { aiConnectionBindingSchema, aiRoutingHarness, aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
@@ -46,6 +46,7 @@ interface Props {
   /** The phone row uses a single two-line model/level trigger. */
   triggerLayout?: "inline" | "stacked";
   triggerRef?: Ref<HTMLButtonElement>;
+  openAssigneesRef?: Ref<() => void>;
   /** Storybook can supply a fixed catalog; the app loads it for the selected harness. */
   modelOptionsOverride?: readonly (AdapterModel & { detail?: string })[];
   renderAssigneeIdentity?: (value: string, label: string, placement: "trigger" | "option") => ReactNode;
@@ -106,7 +107,7 @@ function AnimatedBody({ children }: { children: ReactNode }) {
 
 export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
-  settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
+  settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, openAssigneesRef, modelOptionsOverride, renderAssigneeIdentity,
   triggerLayout = "inline",
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "", steerUnavailable = false, showDeliveryDefault = false,
 }: Props) {
@@ -115,6 +116,12 @@ export function ComposerRunSettingsPicker({
   const [modelSearch, setModelSearch] = useState(initialModelSearch);
   const [assigneeSearch, setAssigneeSearch] = useState(initialAssigneeSearch);
   const [highlightedAssignee, setHighlightedAssignee] = useState(0);
+  useImperativeHandle(openAssigneesRef, () => () => {
+    if (disabled || !allowAssigneeChange) return;
+    setView("agents");
+    setHighlightedAssignee(0);
+    setOpen(true);
+  }, [allowAssigneeChange, disabled]);
   const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 639px)").matches);
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;

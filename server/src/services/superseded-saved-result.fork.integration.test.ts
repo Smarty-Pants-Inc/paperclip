@@ -26,6 +26,7 @@ import { createSystemRecovery } from "./system-recovery-state.js";
 import { canResumePreservedResultFinalization, resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasVerifiedWorkspaceRepair, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 
 const exhausted = "native_workspace_sync_out_retry_exhausted";
 const reconciled = "native_continuation_requires_reconciliation";
@@ -62,6 +63,7 @@ describe("continuing a chat after its saved result was overtaken", () => {
         ...(!options.shared ? { visibility: "private", privacyRootIssueId: issueId } : {}) } : {}) });
     // Occupy the only executor slot on unrelated work. These tests end at admission, not provider launch.
     await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: at(0) });
+    await holdAgentStarts(db, agentId);
     await db.insert(completionContracts).values({ ...issueScope, id: contractId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
       policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
       contractJson: {}, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });

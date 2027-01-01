@@ -31,11 +31,6 @@ export type ReleaseTransactionResult = {
   postCommitEffects: PostCommitEffect[];
 };
 
-/**
- * The three host callbacks the release use case needs. These members do
- * not run on the module's own transaction, which is why two of them take
- * the transaction-scoped issue snapshot instead of an issue id.
- */
 export interface WakeQueueHost {
   /**
    * Takes the transaction-scoped issue snapshot, not an issue id, so this
@@ -137,8 +132,9 @@ export interface WakeQueueTransaction {
     /** Live comment ids a succeeded run of the wake's agent already received in its prompt. */
     deliveredCommentIds?: string[];
   }>;
-  /** Cancels the wake with `status = 'deferred_issue_execution'` as an atomic compare-and-set guard. */
+  /** Retires a deferred wake by compare-and-set. Keep a consumed answer bound to its run for delivery retries. */
   cancelDeferredWake(input: {
+    consumedByRunId?: string;
     companyId: string;
     wakeId: string;
     agentId: string;
@@ -162,6 +158,8 @@ export interface WakeQueueTransaction {
   handedBackInputRefusal?(input: {
     companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
   }): Promise<string | null>;
+  /** Fork: the provider refused the task's last turn and this start is not a person's. It stays saved, not promoted. */
+  waitsForPerson?(candidate: DeferredWakeCandidate): Promise<boolean>;
   /**
    * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
    * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
@@ -188,22 +186,27 @@ export interface WakeQueueTransaction {
   }>;
   hasConsumedInteractionResponse(input: { companyId: string; issueId: string; runId: string; agentId: string; payload: Record<string, unknown>;
     parkedSource?: { wakeId: string; commentId: string } }): Promise<boolean>;
+  /** Fork: the finished turn that had read this answer before its request was saved, on a task that another one still blocks. */
+  turnThatHeardAnswer?(input: { companyId: string; issueId: string; agentId: string; payload: Record<string, unknown>;
+    commentIds: string[] }): Promise<string | null>;
   /** Apply the resolved-answer checkout status without creating another run or clearing execution policy state. */
   resumeConsumedInteractionIssue(input: { companyId: string; issueId: string; agentId: string }): Promise<IssueSnapshot | null>;
   /**
    * Whether the wake carries a person's saved answer to an interaction on this task that no run has received yet and
    * that was saved before the task was completed. Such an answer is owed input, like the person's own queued message.
    * "deliver" when the task can run now; "blocked" when unresolved blockers keep it from in_progress.
+   * Fork: "while_blocked" for a person's answer to a question of the task's own agent. It's heard while the task goes on waiting (question-answer-reopens.fork.ts).
    * A verified annotation question behind a quota retry reopens like a person's comment, not an answer continuation.
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;
-    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "question" | null>;
+    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "while_blocked" | "question" | null>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;
     finishingRunId: string;
     commentIds: string[];
-  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean }>;
+    systemWakeId?: string;
+  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean; agentResumeIds?: string[] }>;
   /** Proves all candidate comments only report completed child work in the finishing parent's own run. */
   isCompletedDelegationMention(input: {
     companyId: string;
@@ -225,7 +228,7 @@ export interface WakeQueueTransaction {
     commentIds: string[];
   }): Promise<boolean>;
   /** Reopens to todo, or straight to in_progress for an owed answer, which continues the assignee's own execution. */
-  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress" }): Promise<IssueSnapshot | null>;
+  reopenIssue(input: { companyId: string; issueId: string; runId: string; status?: "todo" | "in_progress" | "blocked" }): Promise<IssueSnapshot | null>;
   /**
    * Settles a deferred chat wake whose only news an earlier reply in the same conversation
    * already reported (a delegated task's completion, or a declined tool action), so it ends
@@ -303,7 +306,7 @@ export interface WakeQueueTransaction {
  */
 export interface IssueLockWriter {
   withIssueExecutionLock(
-    input: { companyId: string; runId: string; now: Date; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string },
+    input: { companyId: string; runId: string; now: Date; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string; steeredWakesReleased?: boolean },
     fn: (
       locked: LockedIssueExecution,
       ports: { host: WakeQueueHost; transaction: WakeQueueTransaction },
@@ -445,6 +448,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** An agent's follow-up cannot take over a person's or a channel's turn. */
+      agentResume?: boolean;
       /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
       onePersonAuthorId?: string;
     },

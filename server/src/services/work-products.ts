@@ -8,7 +8,8 @@ import type { WorkProductRegistrationProvenance } from "@paperclipai/db";
 import { isCanonicalGitHubPullRequestUrl } from "./chat-channels/github/review-writer-owner.js";
 import type { IssueWorkProduct } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
-import { unprocessable } from "../errors.js";
+import { forbidden, unprocessable } from "../errors.js";
+import { assertAgentDeletesOwnWorkProduct } from "./task-record-delete.fork.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import {
@@ -453,6 +454,10 @@ export function workProductService(
           .for("update")
           .then((rows) => rows[0] ?? null);
         if (!existing) return null;
+        // PATCH and attachment re-registration both come through this locked row.
+        if (actorAgentId && patch.createdByRunId !== undefined && patch.createdByRunId !== existing.createdByRunId) {
+          throw forbidden("Only a person can change which run made a work product.", { code: "work_product_creator_kept" });
+        }
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId, operation: "edit", issueId: existing.issueId,
           texts: [
             ...(patch.title !== undefined && patch.title !== existing.title ? [patch.title] : []),
@@ -559,10 +564,12 @@ export function workProductService(
       const row = await db.transaction(async tx => {
         const [existing] = await tx.select({ type: issueWorkProducts.type, issueId: issueWorkProducts.issueId, companyId: issueWorkProducts.companyId })
           .from(issueWorkProducts).where(eq(issueWorkProducts.id, id));
-        if (existing) await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId,
+        if (!existing) return null;
+        await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId,
           operation: "edit", issueId: existing.issueId, lock: true });
-        if (existing) await notifyNativeStatusReassessment(tx, { companyId: existing.companyId, issueId: existing.issueId });
-        if (existing?.type === "pull_request") {
+        if (actorAgentId) await assertAgentDeletesOwnWorkProduct(tx, { id, ...existing }, actorAgentId);
+        await notifyNativeStatusReassessment(tx, { companyId: existing.companyId, issueId: existing.issueId });
+        if (existing.type === "pull_request") {
           await notifyTerminalWorkspaceWork(tx, `issue:${existing.issueId}`);
           await notifyApprovalQueueWork(tx, existing.companyId);
         }

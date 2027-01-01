@@ -5,6 +5,7 @@ import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
+import { readSavedHistory, shareSavedHistory } from "./saved-continuation-history.js";
 import { isAssignmentRefusal } from "./project-access-denial.js";
 
 /** The marker a continuation carries in place of answers it leaves out. Fixed text: no id, no value. */
@@ -138,6 +139,7 @@ function maskEachLeavingOutRefused<T extends Record<string, unknown>>(mask: <V>(
  */
 export async function agentVisibleContinuation(db: Db, continuation: Record<string, unknown>,
   scope: { companyId: string; issueId: string; runId: string }): Promise<Record<string, unknown>> {
+  continuation = await readSavedHistory(db, continuation, scope);
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return continuation;
   const entries = (value: unknown) => Array.isArray(value)
@@ -194,8 +196,17 @@ function projectContinuation(projection: Awaited<ReturnType<typeof maskedProject
 
 type RunScope = { companyId: string; issueId: string | null; runId: string; providerExcerpts?: ProviderExcerpts };
 
+// A recovery write can start with a saved snapshot rather than a live envelope. Expand it
+// before masking so even a re-save with sharing off contains no unchecked references.
+async function expandContinuation(db: Db, continuation: unknown, scope: RunScope) {
+  const saved = record(continuation);
+  return saved ? readSavedHistory(db, saved, scope) : continuation;
+}
+
 export async function storedContinuationProjection(db: Db, continuation: unknown, scope: RunScope) {
-  return continuation == null ? null : projectContinuation(await maskedProjection(db, scope), continuation);
+  if (continuation == null) return null;
+  const full = await expandContinuation(db, continuation, scope);
+  return shareSavedHistory(db, projectContinuation(await maskedProjection(db, scope), full), scope);
 }
 
 function record(value: unknown) {
@@ -213,6 +224,7 @@ export async function preparedContextSnapshot(db: Db, context: Record<string, un
     context = { ...context, paperclipWake: wake };
   }
   if (!context.executionContinuation && !wake?.executionContinuation) return context;
+  const full = await expandContinuation(db, context.executionContinuation, scope);
   const projection = await maskedProjection(db, scope);
   // Fork: the wake carries the run's own envelope a second time, for the prompt. The row keeps that envelope once.
   if (wake && context.executionContinuation) {
@@ -220,7 +232,7 @@ export async function preparedContextSnapshot(db: Db, context: Record<string, un
     wake = rest;
   }
   return { ...context,
-    ...(context.executionContinuation ? { executionContinuation: projectContinuation(projection, context.executionContinuation) } : {}),
+    ...(context.executionContinuation ? { executionContinuation: await shareSavedHistory(db, projectContinuation(projection, full), scope) } : {}),
     ...(wake ? { paperclipWake: projection.value(wake) } : {}),
   };
 }
@@ -231,7 +243,9 @@ export async function withStoredContinuationProjection<T extends { companyId: st
   const context = record(run.contextSnapshot), profile = record(run.runnerProfileJson);
   if (!context?.executionContinuation && !context?.paperclipWake && !profile?.nativeExecutionInput) return run;
   const issueId = run.nativeIssueId ?? run.issueId ?? (typeof context?.issueId === "string" ? context.issueId : null);
-  const projection = await maskedProjection(db, { companyId: run.companyId, issueId, runId: run.id });
+  const scope = { companyId: run.companyId, issueId, runId: run.id };
+  const full = await expandContinuation(db, context?.executionContinuation, scope);
+  const projection = await maskedProjection(db, scope);
   // A late registration can cover a protocol id. Omit that served copy rather than rewriting an id or returning it raw.
   const served = (value: unknown) => {
     try { return projection.value(value); }
@@ -242,7 +256,7 @@ export async function withStoredContinuationProjection<T extends { companyId: st
   };
   return { ...run,
     ...(context ? { contextSnapshot: { ...context,
-      ...(context.executionContinuation ? { executionContinuation: projectContinuation(projection, context.executionContinuation) } : {}),
+      ...(context.executionContinuation ? { executionContinuation: projectContinuation(projection, full) } : {}),
       ...(context.paperclipWake ? { paperclipWake: served(context.paperclipWake) } : {}),
     } } : {}),
     ...(profile?.nativeExecutionInput ? { runnerProfileJson: { ...profile, nativeExecutionInput: served(profile.nativeExecutionInput) } } : {}),

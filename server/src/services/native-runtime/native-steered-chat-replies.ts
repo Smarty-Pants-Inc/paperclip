@@ -37,8 +37,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
   responseInput: Parameters<typeof resolveHeartbeatRunResponse>[0];
 }) {
   const context = parseObject(input.contextSnapshot);
-  if (parseObject(input.resultJson)[RUN_CONTENT_DELETED_MARKER] != null ||
-    (Array.isArray(context.chatCompletionDeliveryIds) && context.chatCompletionDeliveryIds.length > 0)) return null;
+  if (parseObject(input.resultJson)[RUN_CONTENT_DELETED_MARKER] != null) return null;
   const acks = acknowledgedSteering(input.resultJson).filter(ack => ack.turnId === input.turnId);
   if (acks.length === 0 || input.finals.length < 2) return null;
   const openIds = [...new Set([
@@ -122,6 +121,10 @@ export async function readSteeredChatReplies(tx: Db, input: {
     } else if (continuing) {
       // The tail of the answer to the steered messages: its own block, presented with them, never a separate answer.
       questionCommentIds = continuing;
+    } else if (!openIds.length && firstTurn?.id === input.turnId) {
+      // No message opened this turn: a card's answer, a check or a plain start did. What it answers has no message to name, so
+      // the reply is posted without one. A joined message it may have meant stays unanswered and comes back.
+      questionCommentIds = [];
     } else {
       // ACK can precede the opening answer. The actual user item, not the ACK, changes attribution.
       if (firstTurn?.id !== input.turnId || openIds.length !== 1 || !person.has(openIds[0]) || row.seq >= nextInputSeq) return null;

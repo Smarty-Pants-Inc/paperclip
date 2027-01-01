@@ -41,6 +41,8 @@ export function createDeliveryWorkCoordinator(input: {
       // Scoped hints belong to the outer transaction, including uncertainty recovery.
       onSettled?: (hints?: ReadonlySet<string>) => void;
       onStop?: () => void;
+      // Fork: leave the producer's uncertain-XID reconciliation here, not the queue's hints or deadlines.
+      watchCarrier?: (change: (active: boolean) => void) => (() => void) | undefined;
       /** SQL-free cancellation of joins that require dispatch admission. */
       onDispatchBlocked?: () => void;
       // Optional maintenance/retry deadline restored from durable state.
@@ -63,6 +65,7 @@ export function createDeliveryWorkCoordinator(input: {
         workers.set(queue, worker);
         return { ready: Promise.resolve(), ...worker };
       }
+      let resting = false;
       let dirty = false;
       let reschedulePending = false;
       let scheduledAt: number | null = null;
@@ -72,7 +75,7 @@ export function createDeliveryWorkCoordinator(input: {
       let finishIntent: (() => void) | undefined;
       let pendingWork = true;
       function schedule(delay: number, deadline?: number) {
-        if (workerStopped) return;
+        if (workerStopped || resting && !databaseWorkPending(input.owner, queue)) return;
         const at = deadline ?? Date.now() + delay;
         if (scheduledAt !== null && scheduledAt <= at) return;
         // Fork: a sweep serves no single request, so its timer must not be made inside one. A settled commit wakes the
@@ -89,6 +92,7 @@ export function createDeliveryWorkCoordinator(input: {
         if (workerStopped || running) return;
         scheduler.cancel(queue);
         scheduledAt = null;
+        if (resting && !databaseWorkPending(input.owner, queue)) return;
         if (!input.canRun() && !(input.canReconcile?.() ?? false)) { dispatchBlocked(); schedule(task.retryMs); return; }
         if (!input.canRun() && task.pausePassiveMaintenance && !pendingWork && !dirty &&
             !finishIntent && !databaseWorkPending(input.owner, queue)) {
@@ -107,10 +111,10 @@ export function createDeliveryWorkCoordinator(input: {
         controller = attempt;
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
           .then(() => {
-            if (workerStopped) return;
+            if (workerStopped || resting) return;
             if (!(input.canRun() || (task.runDuringDrain && input.canReconcile?.()))) { dispatchBlocked(); return; }
             return task.run(attempt.signal).catch(error => { runFailed = true; throw error; });
-          }).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
+          }).then(() => workerStopped || resting ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
           pendingWork = pending || databaseWorkPending(input.owner, queue);
           if (pendingWork) schedule(task.retryMs);
           else { finishIntent?.(); finishIntent = undefined; }
@@ -151,6 +155,7 @@ export function createDeliveryWorkCoordinator(input: {
       }
       function scheduleNextRun() {
         reschedulePending = false;
+        if (resting) return;
         const next = task.nextRunAt?.();
         if (next == null) return;
         const delay = Math.max(0, next - Date.now());
@@ -177,6 +182,10 @@ export function createDeliveryWorkCoordinator(input: {
       }
       const unsubscribe = subscribeDatabaseWork(input.owner, queue, (event, hints) => {
         if (workerStopped) return;
+        if (resting) {
+          if (event === "settled" && databaseWorkPending(input.owner, queue)) wake();
+          return;
+        }
         if (databaseWorkPending(input.owner, queue)) {
           finishIntent ??= beginIdleTrackedWork();
           // Give the transaction time to settle. Its settlement notification
@@ -185,12 +194,22 @@ export function createDeliveryWorkCoordinator(input: {
         }
         if (event === "settled") { applySettled(hints); wake(); }
       });
+      const unwatch = task.watchCarrier?.(active => {
+        resting = !active;
+        if (active) { wake(); return; }
+        dirty = reschedulePending = false;
+        scheduler.cancel(queue);
+        scheduledAt = null;
+        finishIntent?.(); finishIntent = undefined;
+        if (databaseWorkPending(input.owner, queue)) wake();
+      });
       const worker = {
         ready: Promise.resolve<void | null>(null),
         wake,
         reschedule,
         async stop() {
           workerStopped = true;
+          unwatch?.();
           task.onStop?.();
           controller?.abort(new Error("Delivery worker stopped"));
           unsubscribe();

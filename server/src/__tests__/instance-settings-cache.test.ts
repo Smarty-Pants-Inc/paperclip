@@ -119,6 +119,27 @@ async function waitUntil(check: () => Promise<boolean>, timeoutMs: number) {
     expect((await settings.getExperimental()).enableIsolatedWorkspaces).toBe(false);
   });
 
+  it.each(["rollback", "change", "expiry"])("does not publish child settings after %s", async end => {
+    const settings = instanceSettingsService(db);
+    await settings.updateExperimental({ enableIsolatedWorkspaces: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const saving = db.transaction(async tx => {
+        expect(await settings.getChildWorkspaceDecision(tx)).toBe(true);
+        expect(settings.peekExperimental()).toBeUndefined();
+        if (end === "rollback") throw new Error("cancel child");
+        if (end === "change") await instanceSettingsService(otherProcess).updateExperimental({ enableIsolatedWorkspaces: false });
+        if (end === "expiry") vi.setSystemTime(Date.now() + INSTANCE_SETTINGS_CACHE_TTL_MS);
+      });
+      if (end === "rollback") await expect(saving).rejects.toThrow("cancel child");
+      else await saving;
+      expect(settings.peekExperimental()).toBeUndefined();
+      expect((await settings.getExperimental()).enableIsolatedWorkspaces).toBe(end !== "change");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("never stores a read that started before an invalidation", async () => {
     const owner = {};
     let resolveFirst!: (value: string) => void;

@@ -1,5 +1,10 @@
 import type { TaskInterruptionPresentation } from "@paperclipai/shared";
 
+/** A completion can be superseded after startup, but before provider dispatch. */
+export function isSupersededChatCompletion(status?: string, errorCode?: string | null) {
+  return status === "cancelled" && errorCode === "chat_completion_superseded";
+}
+
 /** A startup cancellation fence alone also covers budget stops, not just person Stop. */
 export function isPersonStoppedRun(run: { errorCode?: string | null; resultJson?: Record<string, unknown> | null } | undefined) {
   const cancellation = run?.resultJson?.cancellation as { source?: string; initiator?: { type?: string } } | undefined;
@@ -49,5 +54,11 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
     && (presentation.state !== "working" || Boolean(presentation.recoveryStep)
       || ["failed", "cancelled", "timed_out", "interrupted", "scheduled_retry"].includes(observedStatus ?? ""));
 }
+
+/** A wait for a computer is not a failure to recover from. The server's sentence for it names the sandbox provider. */
+export const isComputerWait = (presentation?: TaskInterruptionPresentation | null) =>
+  presentation?.retryWait?.reason === "environment_provider_wait";
+export const retryWaitText = (presentation: TaskInterruptionPresentation) => isComputerWait(presentation)
+  ? "Waiting for a computer. The agent starts automatically as soon as there is one." : presentation.retryWait!.message;
 
 export { isObservedPersonStop, isStoppedAcceptedConfirmation };

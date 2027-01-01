@@ -327,7 +327,7 @@ Examples:
   result with an informational run-log entry and no task warning or repair action;
 - other workspace-finalization failures preserve the claim and record a retryable
   error rather than falsely completing the issue;
-- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task stops automatic recovery only at the start of the turn. While that decision blocks the task, an agent's comment stays on the task as a note, even with `resume: true`. It neither reopens the task nor wakes the assignee. A person's message can still resume it. Pi can omit all-zero usage. A later refusal after output, reasoning, tool work or multiple requests follows normal failed-turn recovery, as does incomplete usage. An existing block, backlog item or In review task keeps its status and pending review;
+- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task blocks the task for the board, also after output or tool work, and nothing starts it by itself. Only OpenAI's own "flagged" sentence goes on once after some work, because it is often a false alarm. A person's message, answer, decision, Retry or status change continues the task. Every other start (a finished subtask or blocker, an agent's comment or answer, a sweep) is saved as a deferred wake at admission or stays saved in the release drain (`refused-task-hold.fork.ts`). The turn a person starts carries the saved comments, subtask results and answers. An agent's comment stays on the task, even with `resume: true`, but an agent can't reopen the task, hand it to another agent or take away its last blocker (409). A block that names no person gets the refusal as its reason. A block that already names a person, a backlog item and an In review task keep their status and pending review. A completion review that was refused isn't asked again by itself;
 - a status-version race causes bounded reassessment against current issue
   state; and
 - a materialization failure records the failed phase and next retry time rather
@@ -406,6 +406,18 @@ report is incomplete, verification failed, or the agent says `needs_review`.
 A new review interaction requires an explicit attention request naming the
 reviewer's responsibility and the decision. The card displays that request.
 Waiting for CI remains agent work, not a human completion approval.
+
+A completion request does not make the task creator its reviewer. A standard
+worker can request review from the pool. For that worker, a claim or transfer
+names the reviewer for later submissions, even when a report asks a new question.
+
+A `low_trust_review` worker needs permission to ask a person and a responsible
+user on the task who can answer. Otherwise the report and request stay in a
+masked, quarantined comment on the same task. Links and mentions appear as
+literal text. On resubmission the worker must explicitly ask for a person
+again. A changed file alone is not an ask.
+Other reviewers and independent gates still apply. If no reviewer remains,
+Paperclip uses bounded incomplete-work recovery, not an implied approval.
 
 The native runner returns current approval/dependency constraints to the agent
 when it calls `paperclip_finish`. An empty `needs_review` report without an
@@ -502,10 +514,19 @@ when the same agent still owns a valid ordinary task monitor and the completed
 run has a server-recorded `set_task_monitor` receipt for the task. The current
 monitor can have a later deadline; finalization does not restore an older timer.
 
+After workspace recovery, an ordinary task can also keep a check booked
+by an earlier turn or a person. The latest monitor event must be a unique
+booking for the current time, no later than the accepted result. Even the
+run's own receipt cannot replace that check when lifting a block.
+
 The server rechecks the accepted source, current monitor, empty execution and
-checkout slots, and governance under the coordinator and task locks. The
-`scheduled_monitor_preserved` decision keeps task status and has no task effects.
-It records the completed result without dispatching another provider turn.
+checkout slots, and governance under the coordinator and task locks.
+`scheduled_monitor_preserved` keeps the current status unless the repaired
+run still owns the exact workspace block. Only then can it restore the
+recorded prior status (`in_progress` or `in_review`), with no newer block,
+unblock note, open prerequisite, pause or Stop. This does not apply to chats.
+Settlement closes only the lost-monitor notice created by that run's decision.
+It does not dispatch a provider turn.
 The existing monitor scheduler receives a transaction-aware notification when
 this finalization blocker clears. Replaying the committed decision sends no
 second notification.

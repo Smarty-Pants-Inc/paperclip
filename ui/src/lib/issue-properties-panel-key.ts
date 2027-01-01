@@ -24,7 +24,7 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "blockedBy"
   | "ancestors"
   | "watchdog"
->;
+> & Partial<Pick<Issue, "assigneeAdapterOverrides">>;
 
 type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title">;
 
@@ -41,6 +41,7 @@ export function buildIssuePropertiesPanelKey(
     priority: issue.priority,
     assigneeAgentId: issue.assigneeAgentId,
     assigneeUserId: issue.assigneeUserId,
+    assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? null,
     projectId: issue.projectId,
     projectWorkspaceId: issue.projectWorkspaceId,
     parentId: issue.parentId,

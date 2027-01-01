@@ -30,9 +30,9 @@ describe("a workspace save's refusal never names a path by a hash of it", () => 
       await fs.mkdir(path.join(workspace, name));
       await git(path.join(workspace, name), "init", "-q");
     }
-    // A filter without a promisor: a setting the save refuses (filter_without_promisor).
+    // A filter that names a file of the source: a setting the save refuses (filter_not_supported).
     await git(path.join(workspace, "my repo"), "config", "remote.origin.url", "https://example.invalid/source.git");
-    await git(path.join(workspace, "my repo"), "config", "remote.origin.partialclonefilter", "blob:none");
+    await git(path.join(workspace, "my repo"), "config", "remote.origin.partialclonefilter", "sparse:oid=main:list");
     const failure = await workspaceArchive({ kind: "check", cwd: workspace, archivePath: path.join(workspace, "unused.archive") })
       .then(() => null, (error: Error & { repository?: string }) => error);
     const hash = createHash("sha256").update("my repo").digest("hex");
@@ -43,7 +43,7 @@ describe("a workspace save's refusal never names a path by a hash of it", () => 
     expect({ refusal, repository: failure?.repository, hash: [refusal, failure?.repository, feedback].some(carriesHash),
       keptForTheBoard: recoveryRefusalSchema.safeParse(refusal).success, read: check?.repository ?? null,
       feedback: feedback?.includes("the workspace's Git repository #2 of 3, whose path is not shown") ?? false }).toEqual({
-      refusal: "remote_workspace_archive_unsupported_git_setting: repo=#2 of 3 key=remote.origin.partialclonefilter reason=filter_without_promisor",
+      refusal: "remote_workspace_archive_unsupported_git_setting: repo=#2 of 3 key=remote.origin.partialclonefilter reason=filter_not_supported",
       repository: "repo=#2 of 3", hash: false, keptForTheBoard: true, read: "repo=#2 of 3", feedback: true });
   }, 60_000);
 

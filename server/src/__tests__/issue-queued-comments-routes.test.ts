@@ -7,7 +7,8 @@ import { eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { captureClientQueries } from "./helpers/query-plan.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { onTestFinished, afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import {
   agentRuntimeState,
   agentWakeupRequests,
@@ -65,6 +66,7 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpers/issue-queued-comments-harness.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 
 describeEmbeddedPostgres("issue queued-comment routes", () => {
   const h = createIssueQueuedCommentsHarness("paperclip-queued-comments-");
@@ -213,6 +215,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     const client = app(seeded.companyId);
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
     await request(client).post(`/api/issues/${seeded.issueId}/queued-comments/interrupt`).send({
@@ -416,6 +419,9 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
   });
 
   it("interrupts an active legacy run and delivers the exact approval once", async () => {
+    // A full agent no longer holds direct input. Stop at the real process gate.
+    closeProcessRunAdmission();
+    onTestFinished(resetProcessRunAdmissionForTests);
     const seeded = await seedResponseQueue();
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     testProcesses.set(seeded.runId, child);
@@ -499,6 +505,9 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
   });
 
   it.each(["legacy", "native"] as const)("resumes a queued plan approval across a stopped %s run only after cleanup", async (runtime) => {
+    // A full agent no longer holds direct input. Stop at the real process gate.
+    closeProcessRunAdmission();
+    onTestFinished(resetProcessRunAdmissionForTests);
     const seeded = await seedResponseQueue(runtime === "native");
     await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, seeded.agentId));
     const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
@@ -892,17 +901,20 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
   });
 
   it("promotes an approval after normal completion without a click", async () => {
+    // A full agent no longer holds direct input. Stop at the real process gate.
+    closeProcessRunAdmission();
+    onTestFinished(resetProcessRunAdmissionForTests);
     const seeded = await seedResponseQueue();
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, seeded.runId));
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, seeded.issueId));
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() } });
-    await heartbeatService(db).resumeQueuedRuns();
+    await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: seeded.companyId });
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
     expect(wake.status).toBe("queued");
     const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
     expect(successor.contextSnapshot).toMatchObject(seeded.context);
-    await heartbeatService(db).resumeQueuedRuns();
+    await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: seeded.companyId });
     expect(await db.select().from(heartbeatRuns)).toHaveLength(3);
   });
 

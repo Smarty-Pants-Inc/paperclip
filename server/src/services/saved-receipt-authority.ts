@@ -7,6 +7,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
+import { stopPress } from "./person-stop-clock.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
@@ -127,7 +128,7 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
   for (const run of stops) {
     if (recordedUserStop(run) && (!run.finishedAt || cutoff <= userStopBoundaryAt(run)!)) return false;
     if (!personStopOutcome(run.resultJson)) continue;
-    const pressed = parseObject(run.resultJson.personStop).requestedAt;
+    const pressed = stopPress(run.resultJson);
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
   return true;

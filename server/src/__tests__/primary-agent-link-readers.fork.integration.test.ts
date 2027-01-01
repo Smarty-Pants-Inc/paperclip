@@ -123,21 +123,22 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     // An ordinary task that names both files: only the one of the ordinary task may travel with it.
     await server.db.update(issues).set({ description: [threadFile, openFile].map((id) => `[memo](/api/assets/${id}/content)`).join("\n") }).where(eq(issues.id, w.ordinary));
     await server.db.insert(companyLogos).values({ companyId: w.companyId, assetId: threadFile });
-    // An export needs no right beyond membership today: Ben, an ordinary member, asks for it, and so does the owner.
-    const ben = await signedIn(w.ben), include = { company: true, issues: true, projects: true };
+    // An export needs no right beyond membership: Ben, an ordinary member, asks for it, and so does the owner. It carries what its
+    // reader can open: Ada's ordinary task goes to Ivy, a server admin, and not to them.
+    const ben = await signedIn(w.ben), ivy = await signedIn(w.ivy), include = { company: true, issues: true, projects: true };
     for (const [name, selection, ordinaryThere] of [
       ["everything", {}, true], ["its project", { projectIssues: [w.project] }, true],
       ["its id", { issues: [w.thread] }, null], ["its identifier", { issues: [w.threadIdentifier, w.ordinary] }, true],
     ] as const) {
-      for (const [path, exporter] of [["exports", ben], ["exports/preview", ben], ["exports", await signedIn(w.olu)]] as const) {
+      for (const [path, exporter] of [["exports", ben], ["exports/preview", ben], ["exports", await signedIn(w.olu)], ["exports", ivy], ["exports/preview", ivy]] as const) {
         const answer = await call(exporter, `/api/companies/${w.companyId}/${path}`, { include, ...selection });
         const { warnings, ...exported } = answer.json as { warnings: string[]; files?: unknown; [key: string]: unknown };
         const text = JSON.stringify(exported);
         expect.soft({ name, path, status: answer.status, thread: holds(text) || text.includes("Messages with your other agent"), file: text.includes(sha256(memo)) })
           .toEqual({ name, path, status: 200, thread: false, file: false });
-        if (ordinaryThere) expect.soft({ name, path, ordinary: text.includes("Ada's ordinary private task") }).toEqual({ name, path, ordinary: true });
+        if (ordinaryThere) expect.soft({ name, path, ordinary: text.includes("Ada's ordinary private task") }).toEqual({ name, path, ordinary: exporter === ivy });
         expect.soft({ name, path, logo: Object.keys(exported.files ?? {}).some((file) => file.startsWith("images/company-logo")) }).toEqual({ name, path, logo: false });
-        if (ordinaryThere && path === "exports") expect.soft({ name, openFile: text.includes(sha256(open)) }).toEqual({ name, openFile: true });
+        if (ordinaryThere && path === "exports") expect.soft({ name, openFile: text.includes(sha256(open)) }).toEqual({ name, openFile: exporter === ivy });
         expect.soft({ name, path, said: warnings.filter((line) => line === "Private threads are left out of every export.").length }).toEqual({ name, path, said: 1 });
         // A selector that names the thread is answered as for a task that is not there.
         for (const warning of warnings.filter((line) => line.includes(w.thread) || line.includes(w.threadIdentifier))) {
@@ -150,7 +151,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       const answer = await call(ben, path);
       expect.soft({ path, refused: [403, 404].includes(answer.status), thread: holds(answer.text) }).toEqual({ path, refused: true, thread: false });
     }
-  }, 60_000);
+  }, 180_000);
 
   it("a person's page lists the link thread to that person only, signed in", async () => {
     const words = `Marrowlight ${randomUUID()}`, ada = await signedIn(w.ada), token = `board-${randomUUID()}`;
@@ -184,16 +185,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       const runtime = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
       expect.soft({ who, status: runtime.status, thread: holds(runtime.text), run: runtime.text.includes(w.threadRun) }).toEqual({ who, status: 200, thread: false, run: false });
     }
-    // The last run was the thread's and a later session an ordinary task's: that session stays readable.
+    // The last run was the thread's and a later session an ordinary task's: that session stays readable,
+    // for whoever can open the task. It is Ada's private one: an instance admin can, and the owner can't.
+    const [owner, , admin] = managers.map(([, reader]) => reader);
     await db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() + 180_000) }).where(eq(agentTaskSessions.taskKey, w.ordinary));
-    const later = await call(managers[0][1], `/api/agents/${adasAgent}/runtime-state`);
-    expect.soft({ thread: holds(later.text), display: later.json.sessionDisplayId, params: later.json.sessionParamsJson })
-      .toEqual({ thread: false, display: `${w.plain} session`, params: { note: w.plain } });
+    for (const [reader, opens] of [[admin!, true], [owner!, false]] as const) {
+      const later = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
+      expect.soft({ opens, thread: holds(later.text), display: later.json.sessionDisplayId, params: later.json.sessionParamsJson })
+        .toEqual({ opens, thread: false, display: opens ? `${w.plain} session` : null, params: opens ? { note: w.plain } : null });
+    }
     // The last run was an ordinary task's: its state is told as before, and the thread's session is not.
     await db.update(agentRuntimeState).set({ lastRunId: w.ordinaryRun, lastRunStatus: "succeeded", lastError: w.plain, sessionId: null, stateJson: {} }).where(eq(agentRuntimeState.agentId, adasAgent));
     await db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() + 240_000) }).where(eq(agentTaskSessions.taskKey, w.thread));
-    const ordinary = await call(managers[0][1], `/api/agents/${adasAgent}/runtime-state`);
-    expect.soft({ thread: holds(ordinary.text), run: ordinary.json.lastRunId, error: ordinary.json.lastError }).toEqual({ thread: false, run: w.ordinaryRun, error: w.plain });
+    for (const [reader, opens] of [[admin!, true], [owner!, false]] as const) {
+      const ordinary = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
+      expect.soft({ opens, thread: holds(ordinary.text), run: ordinary.json.lastRunId, error: ordinary.json.lastError })
+        .toEqual({ opens, thread: false, run: opens ? w.ordinaryRun : null, error: opens ? w.plain : null });
+    }
     // Resetting the sessions answers with the state that is left: nothing of the thread in it either.
     await db.update(agentRuntimeState).set(state).where(eq(agentRuntimeState.agentId, adasAgent));
     const reset = await call(await signedIn(w.ivy), `/api/agents/${adasAgent}/runtime-state/reset-session`, { taskKey: w.ordinary });
@@ -439,7 +447,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
 
     // The mail of a task is asked for by the same rule: a finished run of the thread is no run on it.
     const mail = async (reader: Reader) => (await call(reader, `/api/companies/${companyId}/email/tasks/${w.thread}`)).status;
-    expect.soft({ thread: await mail(fromThread), chat: await mail(fromChat), finished: await mail(asAgent(adasAgent, w.threadRun, w.ada)) }).toEqual({ thread: 200, chat: 403, finished: 403 });
+    expect.soft({ thread: await mail(fromThread), chat: await mail(fromChat), finished: await mail(asAgent(adasAgent, w.threadRun, w.ada)) }).toEqual({ thread: 200, chat: 403, finished: 401 });
 
     // The agent asks for a connection in the thread as in any other task.
     const runtime = createRuntimeToolsToken({ companyId, agentId: adasAgent, runId: here, responsibleUserId: w.ada })!;

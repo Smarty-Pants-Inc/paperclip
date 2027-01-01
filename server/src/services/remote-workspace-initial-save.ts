@@ -24,7 +24,8 @@ export async function joinInitialSave(input: { workspace: Workspace; runId: stri
 export async function initialSaveDispatch(db: Db, workspace: Workspace, runId: string, mode: "native" | "legacy",
   saveBeforeDispatch: () => Promise<void>) {
   const recipe = initialRecipe(workspace);
-  if (!recipe || recipe.runId !== runId || recipe.publication) return null;
+  if (!recipe || recipe.runId !== runId) return null;
+  if (recipe.publication) return "published";
   if (mode !== "native") await saveBeforeDispatch();
   return db.transaction(async tx => {
     const scope = and(eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.id, workspace.id));
@@ -85,12 +86,12 @@ export function startInitialSave(db: Db, recipe: InitialRecipe, target: RemoteWo
   const settle = async (status: "succeeded" | "failed", treeBytes: number | null) => {
     const finishedAt = new Date();
     // The boundary can already have claimed the reservation on another controller.
-    const [stored] = await db.update(workspaceOperations).set({ updatedAt: finishedAt,
+    // Setup is advisory. Only a failed physical save can warrant a task warning.
+    await db.update(workspaceOperations).set({ updatedAt: finishedAt,
       metadata: { epoch: recipe.epoch, generation: 1, inventory: { state: status, stageMs: finishedAt.getTime() - start,
         treeBytes, ...(status === "failed" ? { reason: "setup_failed" } : {}) } },
     }).where(and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.id, operationId),
-      eq(workspaceOperations.phase, INITIAL_RESERVATION))).returning({ id: workspaceOperations.id });
-    if (stored && status === "failed") await reportInitialSaveFailure(db, recipe);
+      eq(workspaceOperations.phase, INITIAL_RESERVATION)));
   };
   const job = setup.then(bytes => settle("succeeded", bytes), () => settle("failed", null))
     .catch(() => logger.warn({ companyId, workspaceId, runId }, "Workspace staging receipt not recorded; full save required"))

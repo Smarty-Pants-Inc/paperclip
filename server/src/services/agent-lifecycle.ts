@@ -21,6 +21,7 @@ import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } from "./budgets.js";
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
+import { lockTasksWithOtherSettings } from "./main-agent-task-settings.fork.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
 import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
@@ -83,6 +84,8 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await readmitAgentContinuations(tx, { companyId, agentId });
         // Checks held while the agent was paused become due again.
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        // Fork: so do the saves of his files that waited for him (saveWaitsOnEmergencyStop).
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
         await notifyDeliveryWork(
           tx,
           DELIVERY_QUEUES.managedChannelPools,
@@ -109,6 +112,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     prepareConfiguration: prepareAgentConfiguration,
     completeConfiguration: completeAgentConfiguration,
     resolveApprovedHireRunner,
+    lockDraftTasks: lockTasksWithOtherSettings,
     prepareHire: prepareAgentHire,
     initializeHire: initializeAgentHire,
     initializeHeadless: initializeDurableAgentFiles,
@@ -183,6 +187,6 @@ export async function applyAgentBudgetHoldInTransaction(tx: Db, companyId: strin
   return updated;
 }
 
-export function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived") {
-  return fenceActiveCompanyStops(tx, createAgentLifecycleEffects(), companyId, status);
+export function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived", agentId?: string) {
+  return fenceActiveCompanyStops(tx, createAgentLifecycleEffects(), companyId, status, agentId);
 }

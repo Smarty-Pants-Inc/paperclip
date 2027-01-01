@@ -176,10 +176,19 @@ plus 7 tag and asset tools discovered live on 2026-12-08):
 | Posts & metrics (read) | `list_posts`, `get_post`, `get_aggregated_post_metrics` | read | Allowed |
 | Ideas (read) | `list_ideas`, `list_idea_groups` | read | Allowed |
 | Post templates, tags & assets (read) | `list_post_templates`, `get_post_template`, `list_tags`, `get_tag`, `list_assets` | read | Allowed |
-| Posts, ideas, templates, tags & assets (write) | `create_post`, `edit_post`, `create_idea`, `create_post_template`, `update_post_template`, `create_tag`, `update_tag`, `upload_asset` | write | Allowed |
+| Posts, ideas, templates, tags & assets (write) | `create_post`, `edit_post`, `create_idea`, `create_post_template`, `update_post_template`, `create_tag`, `update_tag`, `upload_asset`, `upload_client_file` | write | Allowed |
 | Deletes | `delete_post`, `delete_post_template`, `delete_tag` | destructive | Allowed |
 
-All 24 tools are declared in `reviewedTools` on `buffer.json` with
+`upload_client_file` is listed from Buffer's documentation, read on 2026-12-25.
+Buffer offers it only to a client that sends files itself
+([MCP-FILE-UPLOADS.md](./MCP-FILE-UPLOADS.md)). Buffer's server declares the
+extension; a full upload with a Buffer account is not yet verified. The files
+go to `uploads.buffer.com` (`fileUploadHosts`). The API key needs the
+`assets:read` and `assets:write` scopes. `upload_asset` works with a public
+`url`. With a `file` it returns an upload address whose key Paperclip hides
+from the agent.
+
+All of these tools are declared in `reviewedTools` on `buffer.json` with
 `unlisted: "write"` and `quarantineNewEntries: true`, so any newly added Buffer
 tool is quarantined on catalog refresh until reviewed. Operators can switch any
 action (such as `create_post` or `delete_post`) to **Ask first** or **Off** on

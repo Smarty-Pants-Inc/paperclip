@@ -27,6 +27,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 type ExplainPlanNode = {
   "Node Type"?: string;
   "Relation Name"?: string;
+  "Alias"?: string;
+  "Actual Loops"?: number;
   "Index Name"?: string;
   "Shared Hit Blocks"?: number;
   "Shared Read Blocks"?: number;
@@ -270,7 +272,8 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     const heartbeatRunsQueries = queries.filter(({ query }) => /from "heartbeat_runs"/i.test(query));
     expect(heartbeatRunsQueries).toHaveLength(1);
 
-    const workPreviewQueries = queries.filter(({ query }) => /from heartbeat_run_events/i.test(query));
+    // Fork: not the run list's check of a message steered into a turn that reports a finished task (its aliases are "en" and "fe").
+    const workPreviewQueries = queries.filter(({ query }) => /from heartbeat_run_events (?!(?:en|fe)\b)/i.test(query) && !/from "native_run_finalizations"/i.test(query));
     expect(workPreviewQueries).toHaveLength(1);
 
     for (const mode of ["auto", "force_generic_plan"] as const) {
@@ -278,6 +281,10 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       const mainNodes = collectPlanNodes(mainPlan);
       // Must not scan activity_log via activity_log_run_id_idx across all non-null run_ids.
       expect(mainNodes.some((node) => node["Index Name"] === "activity_log_run_id_idx")).toBe(false);
+      // Nor enter the steered-message check for an ordinary turn.
+      const steered = mainNodes.filter((node) => node["Relation Name"] === "heartbeat_run_events" && /^(?:en|fe)$/.test(String(node["Alias"])));
+      expect(steered).not.toHaveLength(0);
+      expect(steered.reduce((loops, node) => loops + Number(node["Actual Loops"] ?? 0), 0)).toBe(0);
       expect((mainPlan["Shared Hit Blocks"] ?? 0) + (mainPlan["Shared Read Blocks"] ?? 0)).toBeLessThan(500);
 
       const previewPlan = await explainJson(workPreviewQueries[0]!.query, workPreviewQueries[0]!.parameters, mode);

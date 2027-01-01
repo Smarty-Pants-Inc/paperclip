@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { onTestFinished, expect, it } from "vitest";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
   documents, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issueRequirementLinks, issues, nativeRunFinalizations,
@@ -609,7 +610,12 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const { companyId, issueId, agentId, patch, heartbeat, targetId, busy } = await queuedRemoval(
       scheduled ? mode === "scheduled workspace busy" ? "workspace busy" : "after checkout" : mode,
       scheduled ? "comment" : undefined);
-    if (!scheduled) await patch({ comment: "Please use the revised instructions." });
+    if (!scheduled) {
+      // A full agent no longer holds direct input. Stop at the real process gate.
+      closeProcessRunAdmission();
+      onTestFinished(resetProcessRunAdmissionForTests);
+      await patch({ comment: "Please use the revised instructions." });
+    }
     await heartbeat.drainActiveRunExecutions();
     const [comment] = await h.db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, userId)));
     expect(comment).toBeDefined();
@@ -621,6 +627,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
       expect((await heartbeat.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).runIds).toContain(targetId);
     }
     await patch({ status: "backlog" });
+    if (!scheduled) resetProcessRunAdmissionForTests();
     await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
     await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
     await heartbeat.drainActiveRunExecutions();

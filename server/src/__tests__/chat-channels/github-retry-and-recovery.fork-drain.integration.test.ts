@@ -11,6 +11,7 @@ import { describeEmbeddedPostgres, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createRetryFixtures } from "./retry-fixtures.js";
+import { releaseAgentStarts } from "../helpers/hold-agent-starts.fork.js";
 
 describeEmbeddedPostgres("GitHub input after a restart", () => {
   const h = createChatChannelHarness();
@@ -133,6 +134,7 @@ describeEmbeddedPostgres("GitHub input after a restart", () => {
     } });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running")));
+    await releaseAgentStarts(f.fixture.assignedAgentId);
     await worker.resumeQueuedRunsForAgent(companyId, f.fixture.assignedAgentId);
     await worker.drainActiveRunExecutions();
     expect(started).toEqual([runs[0].id]);

@@ -1,4 +1,5 @@
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -18,7 +19,8 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, getTableColumns, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { pinnedColumn } from "./prepared-pins.js";
 import {
   agentWakeupRequests,
   agents,
@@ -63,7 +65,7 @@ import {
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
-import { legacyPreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { legacyPreTurnWriter, preTurnFailure } from "./native-runtime/pre-turn-session.js";
 import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
@@ -510,7 +512,7 @@ export async function deliverReconciledExecutions(
       .from(issueRecoveryActions)
       .leftJoin(sourceRun, and(
         eq(sourceRun.companyId, issueRecoveryActions.companyId),
-        sql`${sourceRun.id}::text = ${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
+        eq(sourceRun.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`)),
       ))
       .where(
         and(
@@ -690,7 +692,7 @@ export async function deliverReconciledExecutions(
           return Array.isArray(ids) ? ids : [];
         }));
         const returned = parseObject(result.personStop).returned;
-        const settled = new Set([...answered, ...(Array.isArray(returned) ? returned : [])]);
+        const settled = new Set([...answered, ...Object.keys(parseObject(result.fileReadNotices)), ...(Array.isArray(returned) ? returned : [])]);
         const wakeId = retried?.contextSnapshot?.wakeCommentId;
         const inherited = parseObject(result.continuedSessionInput);
         const inheritedIds = inherited.runId === retried?.id && inherited.sessionId === retried?.nativeSessionId && Array.isArray(inherited.commentIds)
@@ -821,6 +823,10 @@ export async function deliverReconciledExecutions(
           });
           if (!upgraded) continue;
         }
+        // Only the recovery owner can certify this edge. Do not infer an
+        // unused turn from an error code, an empty result, or a caller's ids.
+        const beforeTurn = retried && await preTurnFailure(db, { companyId: action.companyId, issueId: task.id,
+          runId: retried.id, agentId: action.returnOwnerAgentId }, "admission");
         const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
           && !await personInputAwaitsContinuation(db, { companyId: action.companyId, issueId: task.id,
             agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })
@@ -834,7 +840,8 @@ export async function deliverReconciledExecutions(
           triggerDetail: "system",
           reason: "issue_recovery_action_restored",
           idempotencyKey: `execution-reconciliation:${action.id}`,
-          payload: withQueuedCommentIdsInWakePayload({ issueId: task.id, recoveryActionId: action.id }, inputIds),
+          payload: withQueuedCommentIdsInWakePayload({ issueId: task.id, recoveryActionId: action.id,
+            ...(beforeTurn ? { recoveredBeforeTurn: retried.id } : {}) }, inputIds),
           requestedByActorType: "system",
           requestedByActorId: "execution-recovery",
           contextSnapshot: withQueuedCommentIdsInRunContext({
@@ -845,6 +852,7 @@ export async function deliverReconciledExecutions(
             retryOfRunId: decision.runId,
             // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
             ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : nobodyAsksForNew({})), // Fork
             ...(fresh?.refusedBackup ? { refusedBackupSourceRunId: decision.runId } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
@@ -932,8 +940,9 @@ function supersedingNativeWorkspaceHold(db: Db, input: {
 }
 
 export function unresolvedExecutionDispositions(db: Db, limit: number, now = new Date()) {
+  // Fork: the deadline probe and the batch share one long predicate. Keep its plan, not its answers.
   return db
-    .select({ action: issueRecoveryActions })
+    .select({ action: { ...getTableColumns(issueRecoveryActions), id: pinnedColumn("recovery.dispositions", issueRecoveryActions.id) } })
     .from(issueRecoveryActions)
     .innerJoin(
       heartbeatRuns,

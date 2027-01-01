@@ -101,7 +101,7 @@ it("tells a user that a reply rechecks usage and keeps Check now vertically cent
     <IssueMonitorComposerStrip issue={waitingIssue("ai_connection_pool_wait")} onCheckNow={() => {}} />,
   );
   const strip = container.querySelector('[data-testid="issue-monitor-composer-strip"]');
-  expect(strip?.textContent).toContain("Pool exhausted");
+  expect(strip?.textContent).toContain("No AI account is free.");
   expect(strip?.textContent).not.toContain("wakes the agent now");
 
   const hint = Array.from(container.querySelectorAll("p")).find((node) =>
@@ -119,7 +119,7 @@ it("tells a user that a reply rechecks usage and keeps Check now vertically cent
   expect(leftColumn).not.toBeNull();
   expect(leftColumn).not.toBe(row);
   expect(leftColumn!.parentElement).toBe(row);
-  expect(leftColumn!.textContent).toContain("Pool exhausted");
+  expect(leftColumn!.textContent).toContain("No AI account is free.");
   expect(leftColumn!.contains(hint!)).toBe(true);
   expect(leftColumn!.contains(button!)).toBe(false);
   expect(row!.contains(hint!)).toBe(true);
@@ -148,6 +148,10 @@ it("omits the reply wake copy and centers Check now for a scheduled monitor", ()
     <IssueMonitorComposerStrip issue={monitoredIssue()} onCheckNow={() => {}} />,
   );
   expect(stripContainer.textContent).toContain("Watching: github_pr_checks");
+  // A look the agent booked for itself must not read as if the task were asleep.
+  expect(stripContainer.textContent).toContain("You can write any time");
+  expect(stripContainer.textContent).toContain("The agent also checks back by itself in");
+  expect(stripContainer.textContent).not.toContain("Resumes in");
   expect(stripContainer.textContent).not.toContain("wakes the agent now");
   expect(stripContainer.textContent).not.toContain("before the scheduled check");
   expect(stripContainer.querySelector("p")).toBeNull();
@@ -245,7 +249,7 @@ it("restores the PR review links and Check status after the active run ends", ()
 
 it.each([
   ["workspace_busy", "Waiting for workspace"],
-  ["ai_connection_pool_wait", "Pool exhausted"],
+  ["ai_connection_pool_wait", "No AI account is free."],
   ["provider_limit_wait", "Provider usage limit"],
   ["runtime_update_wait", "Waiting for computer update"],
   ["runner_revision_wait", "Waiting for Runner update"],
@@ -329,7 +333,11 @@ it("hides IssueScheduledRetryCard for quiet infrastructure waits and tucks raw e
     expect(overdueCard.textContent).toContain("Retry now");
   }
 
+  // The chat's own line says that the agent will continue.
+  expect(renderCard("pi_tool_call_limit_reached", "internal limit notice").innerHTML).toBe("");
+
   const transientCard = renderCard("transient_failure", "ECONNRESET 10.0.0.12:5432 socket hang up");
+  expect(transientCard.textContent).toContain("Retry scheduled");
   expect(transientCard.textContent).toContain("Paperclip will retry automatically.");
   expect(transientCard.textContent).not.toContain("ECONNRESET 10.0.0.12:5432");
 

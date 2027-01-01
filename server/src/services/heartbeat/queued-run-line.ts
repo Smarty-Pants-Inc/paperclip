@@ -3,6 +3,8 @@ import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { savedBehindRunSql } from "../person-task-input.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import {
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
@@ -133,6 +135,43 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
       limit 1
     ) w2 on true
     where not origin_chain.direct_hit)`;
+}
+
+/** Whether a person asked for this run: a request that hangs on it, that waits behind it, or that hangs on a run whose turn it
+ * goes on with, is a person's own by its row. Its sender is a user; none that the company lists as a service account; no event
+ * that came by itself (a pushed change, an opened issue: the record of its delivery tells); and the word has not been taken
+ * back. No reason, note or mark counts: an agent can write those. The run before is what the server wrote: `retry_of_run_id`,
+ * or for a pause and a turn without a result the server's own request. A new turn on the task has none, so an old message
+ * makes no later turn hers. */
+export function askedByPersonSql(companyId: SQL, runId: SQL) {
+  const run = sql`r.id, r.wakeup_request_id, coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
+      case when own.requested_by_actor_id = 'heartbeat' then own.payload->>'sourceRunId' end)`)}
+    from agent_wakeup_requests own where own.id = r.wakeup_request_id and own.company_id = r.company_id and own.requested_by_actor_type = 'system'))`;
+  return sql<boolean>`exists (with recursive turn(run_id, wake_id, before_id, depth) as (
+      select ${run}, 0 from heartbeat_runs r where r.id = ${runId}
+      union all select ${run}, turn.depth + 1 from turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id
+        where turn.depth < ${PERSON_ORIGIN_CHAIN_DEPTH})
+    select 1 from turn cross join lateral (select * from agent_wakeup_requests own where own.id = turn.wake_id
+      union all select * from agent_wakeup_requests joined where joined.company_id = ${companyId} and joined.run_id = turn.run_id
+      union all select * from (${savedBehindRunSql(sql`turn.run_id`)}) behind where turn.depth = 0) asked
+    where asked.company_id = ${companyId} and asked.requested_by_actor_type = 'user'
+      and not exists (select 1 from companies c where c.id = ${companyId} and asked.requested_by_actor_id = any(c.service_account_user_ids))
+      and not exists (select 1 from issue_comments taken where taken.deleted_at is not null
+        and taken.id = ${canonicalExecutionUuid(sql`asked.payload->>'commentId'`)})
+      and not exists (select 1 from chat_actions event join chat_deliveries delivery on delivery.id = event.delivery_id and delivery.company_id = event.company_id
+        where event.id = asked.id and event.company_id = ${companyId} and event.kind = 'inbound_wakeup'
+          and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual'))
+    -- A person's comment joined a request that somebody else had saved behind the turn before: the run counts as that one's by its
+    -- row, but it brings her words. Only a comment that came after the request counts, so naming an old one gives nothing.
+    or exists (select 1 from heartbeat_runs r join agent_wakeup_requests own on own.id = r.wakeup_request_id and own.company_id = r.company_id
+      join issue_comments said on said.company_id = r.company_id and said.issue_id = coalesce(r.issue_id, r.native_issue_id)
+        and said.created_at >= own.requested_at and r.context_snapshot->'wakeCommentIds' ? said.id::text
+      where r.id = ${runId} and r.company_id = ${companyId} and said.author_user_id is not null and said.created_by_run_id is null and said.deleted_at is null
+        -- What an event of GitHub's wrote by itself [an automatic review] stands in a person's name, but it is nobody's word.
+        and not exists (select 1 from chat_message_links link join chat_deliveries delivery on delivery.id = link.delivery_id and delivery.company_id = link.company_id
+          where link.company_id = said.company_id and link.comment_id = said.id
+            and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual')
+        and not exists (select 1 from companies c where c.id = ${companyId} and said.author_user_id = any(c.service_account_user_ids)))`;
 }
 
 export async function listPersonOriginSourceRunIds(db: Db, companyId: string, sourceRunIds: string[]) {

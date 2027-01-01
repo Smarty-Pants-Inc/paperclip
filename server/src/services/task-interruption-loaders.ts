@@ -183,6 +183,7 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "pauseStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "finalizationReasonCode" jsonb,
@@ -360,6 +361,8 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'pauseStop', case when ${rjCol("pauseStop")} is not null then jsonb_build_object(
+          'companyPauseReason', left(${rjCol("pauseStop")}->>'companyPauseReason', 32)) end,
         'personStopped', coalesce(${rjCol("personStop")} is not null
           or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},
@@ -642,7 +645,7 @@ export function deriveRecoveryActionViews(params: {
   const recoveringRunIdSet = new Set(recoveringRunIds);
   const queuedContinuationIdSet = new Set(queuedContinuationIds);
 
-  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
+  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence"> & { boardHold: boolean }>();
   for (const row of recoveryRows) {
     if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
     // R53: the hold left active as the person's wait after a restore wins the projection.
@@ -650,6 +653,8 @@ export function deriveRecoveryActionViews(params: {
     if (!actionMap.has(row.sourceIssueId) || restoredWait) {
       actionMap.set(row.sourceIssueId, {
         updatedAt: row.updatedAt,
+        boardHold: row.ownerType === "board" && !row.hasExecutionReconciliation
+          && (row.status === "active" || row.status === "escalated" || row.preservedWithoutReplay),
         evidence: {
           systemRecovery: row.systemRecovery,
           ...(row.systemRecoveryActiveAt !== null ? { systemRecoveryActiveAt: row.systemRecoveryActiveAt } : {}),

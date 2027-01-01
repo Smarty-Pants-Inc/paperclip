@@ -5,6 +5,7 @@ import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { runnerdStateSuspendedBeforeTurn } from "./native-bootstrap-proof.js";
+import { claimedOnlyForRetry } from "./same-run-resume-disposition.js";
 
 /** Events that mean the provider session opened or worked. Taking over the warm
  * process (`native.process_start_requested`) is not one of them. */
@@ -113,7 +114,7 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * first turn only after it commits `firstTurnDispatchCommitted` while no startup cancellation is recorded, and a
  * startup Stop is recorded only before that commit. It has no provider-session or turn event and no result, its
  * checkpoint names it without a turn, and no Runner work command of it is known: its journal holds none, or it
- * has no journal and no executor ever claimed it. A remote Runner's controller writes each command to the journal
+ * has no journal and no executor ever claimed it (the server's own retry may have). A remote Runner's controller writes each command to the journal
  * before it sends it; a local Runner keeps no journal, and the executor starts or attaches a Runner only after its
  * claim. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
@@ -137,10 +138,11 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     // The loader refuses an incomplete journal.
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
     if (journal) return journal.workCommandIds.length === 0;
-    const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, bootId: nativeRunFinalizations.controllerBootId })
+    const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, controllerBootId: nativeRunFinalizations.controllerBootId,
+      controllerGeneration: nativeRunFinalizations.controllerGeneration, recoveryHistory: nativeRunFinalizations.recoveryHistory })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
-    return coordinator?.attempt === 0 && coordinator.bootId == null;
+    return coordinator?.attempt === 0 && (coordinator.controllerBootId == null || claimedOnlyForRetry(coordinator));
   } catch {
     return false;
   }

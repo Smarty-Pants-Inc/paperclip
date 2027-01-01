@@ -1,3 +1,5 @@
+import type { RecoverableScanLease } from "./instance-scan-lease.js";
+import { watchSharedWork } from "./shared-work.fork.js";
 import { randomUUID } from "node:crypto";
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { takeCompanyWorkBatch } from "./company-work-batch.js";
@@ -232,6 +234,8 @@ export function createAdmissionIndex<Entry extends ScheduledEntry>(options: {
   return { enqueue, reserve, release, next };
 }
 
+type ScanGuard = ReturnType<RecoverableScanLease["pageGuard"]>;
+
 /** Coalesced scope reconstruction and fair deadline dispatch. Domain owners
  * supply persistence, eligibility, and execution; this helper owns no SQL. */
 export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
@@ -254,6 +258,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     reconstructionIntervalMs?: number | ((scope: Scope | undefined) => number);
     /** What the first pass after registration reconstructs; an unscoped reload by default. */
     initialHint?: string;
+    /** Only for queues fully reconstructible by an unscoped read after resetScan. */
+    scanLease?: RecoverableScanLease;
+    resetScan?(): void;
+    localHints?(): Promise<string[]>;
     backstop?(scope: Scope | undefined): number | null;
     beforePass?(): Promise<void>;
     beforeChecks?(entries: readonly Entry[]): void;
@@ -265,11 +273,18 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
      * the scopes of its own key (and unkeyed scopes), not against every scope.
      */
     scopeKey?: { entry(entry: Entry): string; scope(scope: Scope): string | undefined };
+    /**
+     * The id of the only entry a scope can match, or undefined when it can
+     * match more. Such a scope finds its entry by id: no other entry is tested
+     * and no index is built. `matches` still decides. Replaces `scopeKey`.
+     */
+    scopeEntryId?(scope: Scope): string | undefined;
     load(scope?: Scope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[] | null; complete: boolean; keepUnseen?: boolean }>;
     // Owners may retain pending queue priority while refreshing eligibility.
     mergeEntry?(pending: Entry, loaded: Entry): Entry;
     priority?(entry: Entry): number;
-    check(entry: Entry, signal?: AbortSignal): Promise<Entry | null>;
+    /** With a scan lease, `grant` fences what the check writes against a later holder. */
+    check(entry: Entry, signal?: AbortSignal, grant?: ScanGuard): Promise<Entry | null>;
     onStop?(): void;
   },
   canRun: () => boolean,
@@ -286,6 +301,25 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   const failures = new Map<string, { count: number; retryAt: number }>();
   const scopeFailures = new Map<string, { count: number; retryAt: number }>();
   const reconstructAfter = new Map<string, number>();
+  // Fork: cache only the first entry deadline, not whether its scope is
+  // available. Gates can move without an entry changing. If the winner
+  // moves later or leaves, find its replacement once, on demand.
+  const readyAt = (entry: Entry) => Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0);
+  let first: { id: string; at: number } | undefined;
+  function entryChanged(id: string) {
+    if (!first) return;
+    const entry = entries.get(id);
+    const at = entry && readyAt(entry);
+    if (at !== undefined && at <= first.at) first = { id, at };
+    else if (first.id === id) first = undefined;
+  }
+  function firstEntry() {
+    if (!first) for (const entry of entries.values()) {
+      const at = readyAt(entry);
+      if (!first || at < first.at) first = { id: entry.id, at };
+    }
+    return first;
+  }
   let earliest = 0;
   let lastCompany: string | null = null;
   // Hints are immutable strings, so a decoded scope can be reused while the
@@ -301,7 +335,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     if (!options.backstop) return null;
     try { return options.backstop(decode(hint)); } catch { return null; }
   }
-  const holdsIdle = (hint: string) => backstopAt(hint) === null;
+  // Fork: a single active hint holds idle, even with a long backlog.
+  function holdsIdle() {
+    for (const hint of dirty) if (backstopAt(hint) === null) return true;
+    return false;
+  }
   const gate = (hint: string) => Math.max(reconstructAfter.get(hint) ?? 0, backstopAt(hint) ?? 0);
   function forgetDecoded() {
     for (const hint of decodedScopes.keys()) if (!dirty.has(hint) && !scans.has(hint)) decodedScopes.delete(hint);
@@ -309,7 +347,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   /** Whether an entry matches any of `scopes`, without testing every scope. */
   function matcher(scopes: Array<Scope | undefined>): (entry: Entry) => boolean {
     if (scopes.length === 0) return () => false;
-    const keyOf = options.scopeKey;
+    const keyOf = options.scopeEntryId
+      ? { entry: (entry: Entry) => entry.id, scope: options.scopeEntryId } : options.scopeKey;
     if (!keyOf) return entry => scopes.some(scope => options.matches(entry, scope));
     const unkeyed: Array<Scope | undefined> = [];
     const keyed = new Map<string, Scope[]>();
@@ -332,35 +371,116 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
       .filter(hint => gate(hint) <= now || scopeFailures.has(hint))
       .map(hint => { try { return decode(hint); } catch { return undefined; } });
   }
+  const lease = options.scanLease;
+  let waitingForLease = false;
+  let setActive: ((active: boolean) => void) | undefined;
   function next() {
-    if (!canRun()) return dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
-    let nextAt: number | null = null;
-    const take = (at: number) => { nextAt = nextAt === null ? at : Math.min(nextAt, at); };
-    for (const hint of dirty) take(Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0));
+    if (waitingForLease && lease) return canRun() ? lease.retryAt() : Date.now() + 30_000;
+    if (!canRun()) return probe || dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
+    let nextAt: number | null = probe ? earliest : null;
+    for (const hint of dirty) {
+      const at = Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0);
+      // Fork: neither another hint nor an entry can beat the pass floor.
+      if (at === earliest) return earliest;
+      if (nextAt === null || at < nextAt) nextAt = at;
+    }
+    const candidate = firstEntry();
+    if (!candidate) return nextAt;
+    const at = Math.max(earliest, candidate.at);
+    if (nextAt !== null && nextAt <= at) return nextAt;
+    // No scope blocks an entry while all gates are in the future, except
+    // failed scopes. Keep the full matching path for those and overdue gates.
+    if (nextAt === null || (scopeFailures.size === 0 && nextAt > Date.now())) return at;
     const unavailable = matcher(dirtyScopes());
-    for (const entry of entries.values()) if (!unavailable(entry))
-      take(Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0));
+    for (const entry of entries.values()) {
+      // An entry never runs before its due time, so most need no lookup. Only one
+      // that would bring the deadline forward needs the scope test.
+      if (nextAt !== null && entry.dueAt >= nextAt) continue;
+      const at = Math.max(earliest, entry.dueAt, failures.get(entry.id)?.retryAt ?? 0);
+      if ((nextAt === null || at < nextAt) && !unavailable(entry)) nextAt = at;
+    }
     return nextAt;
   }
+  // Fork: retire between checks, never abort a check in flight. Start again at page one.
+  let carrying = true, reset = false, probe = false;
+  function resetPass() {
+    reset = false;
+    dirty.clear(); versions.clear(); scans.clear(); entries.clear(); decodedScopes.clear();
+    first = undefined;
+    failures.clear(); scopeFailures.clear(); reconstructAfter.clear();
+    earliest = 0;
+    lastRunFailed = false;
+    options.resetScan?.();
+    probe = !carrying && !!options.localHints;
+    if (carrying) dirty.add("*");
+  }
   const worker = coordinator.register(options.queue, {
+    watchCarrier: lease ? change => {
+      setActive = change;
+      return lease.subscribe(() => {
+        // Wake even with no cached entries. Only a committed grant starts the new inventory.
+        waitingForLease = true;
+        change(true);
+      });
+    } : change => watchSharedWork(options.queue, (active, leased) => {
+      // Without a lease a server starts with its ordinary first hint. A carrier reads everything once it has one: the
+      // carrier before it may have fallen with a hint about a row that did not change.
+      if (carrying === active && !(active && leased)) return;
+      carrying = active;
+      revision++;
+      if (running) reset = true; else resetPass();
+      change(active || !!options.localHints);
+    }),
     retryMs: 30_000,
     pausePassiveMaintenance: true,
     onStop: () => { stopped = true; revision++; options.onStop?.(); },
-    onSettled: hints => { revision++; for (const hint of hints ?? ["*"]) {
-      dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
-    } },
+    onSettled: hints => {
+      revision++;
+      if (!carrying) { probe = true; return; }
+      for (const hint of hints ?? ["*"]) {
+        dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
+      }
+    },
     run: async signal => {
       revision++; running = true;
+      let grant: ScanGuard | undefined;
+      // A page or check that outlived its grant starts nothing more. The next grant reads everything again.
+      const halted = () => reset || signal.aborted || !canRun() || Boolean(grant && !grant.current());
       try {
-        if (!canRun() || Date.now() < earliest) return;
+        if (!canRun() || (!waitingForLease && Date.now() < earliest)) return;
+        if (lease) {
+          // One grant covers the passes of the next 30 s. A change of holder or a lost dispatch lease ends it early.
+          const continuing = !waitingForLease;
+          waitingForLease = true;
+          if (!await lease.admit(continuing, resetPass)) {
+            // A known live holder lets this coordinator rest through ordinary notices.
+            // A lock timeout or unknown peer still needs the database retry deadline.
+            if (lease.retryAt() === null) setActive?.(false);
+            return;
+          }
+          waitingForLease = false;
+          grant = lease.pageGuard();
+          if (signal.aborted || !canRun()) return;
+        }
+        // Fork: collapse all announcements to one bit. Only locally provable runs supply keys.
+        if (probe && options.localHints) {
+          probe = false;
+          try {
+            for (const hint of await options.localHints()) dirty.add(hint);
+          } catch (error) { probe = true; earliest = Date.now() + 30_000; throw error; }
+          if (reset) return;
+          // A server with no such run of its own asks rarely: every resting one asks.
+          earliest = Date.now() + 10_000;
+        }
         for (const [hint, until] of reconstructAfter) {
           if (until <= Date.now()) reconstructAfter.delete(hint);
         }
         const ready = [...dirty].filter(hint => Math.max(gate(hint), scopeFailures.get(hint)?.retryAt ?? 0) <= Date.now());
-        if (ready.length === 0 && ![...entries.values()].some(entry => Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= Date.now())) return;
+        if (ready.length === 0 && (firstEntry()?.at ?? Infinity) > Date.now()) return;
         earliest = Date.now() + (options.minimumPassIntervalMs ?? 1000);
         try { await options.beforePass?.(); } catch (error) {
           for (const hint of ready) failed(scopeFailures, hint);
+          first = undefined;
           for (const entry of entries.values()) if (entry.dueAt <= Date.now()) failed(failures, entry.id);
           throw error;
         }
@@ -379,13 +499,18 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           ids.add(entry.id); byKey.set(key, ids);
         };
         const entriesIn = (scope: Scope | undefined): Entry[] => {
+          const entryId = scope === undefined ? undefined : options.scopeEntryId?.(scope);
+          if (entryId !== undefined) {
+            const entry = entries.get(entryId);
+            return entry ? [entry] : [];
+          }
           const key = scope === undefined ? undefined : options.scopeKey?.scope(scope);
           if (key === undefined) return [...entries.values()];
           if (!byKey) { byKey = new Map(); for (const entry of entries.values()) indexEntry(entry); }
           return [...(byKey.get(key) ?? [])].flatMap(id => entries.get(id) ?? []);
         };
         for (let index = 0; index < requested.length; index++) {
-          if (signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
+          if (halted()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
           const hint = requested[index];
           let scope: Scope | undefined;
           let decoded = false;
@@ -394,18 +519,20 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
             const scan = scans.get(hint) ?? { version: versions.get(hint) ?? 0, seen: new Set<string>() };
             scans.set(hint, scan);
             const loaded = await options.load(scope, signal);
+            if (grant && !grant.current()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
             const result: { rows: Entry[] | null; complete: boolean; keepUnseen?: boolean } = Array.isArray(loaded)
               ? { rows: loaded, complete: true } : loaded;
             const progressScopes = [...scans].map(([other, progress]) => ({ progress, scope: decode(other) }));
             for (const entry of result.rows ?? []) {
               const pending = entries.get(entry.id);
               entries.set(entry.id, pending && options.mergeEntry ? options.mergeEntry(pending, entry) : entry);
+              entryChanged(entry.id);
               indexEntry(entry);
               for (const { progress, scope: other } of progressScopes) if (options.matches(entry, other)) progress.seen.add(entry.id);
             }
             if (!result.complete) { dirty.add(hint); continue; }
             if (result.rows !== null && !result.keepUnseen) for (const entry of entriesIn(scope)) if (options.matches(entry, scope) && !scan.seen.has(entry.id)) {
-              entries.delete(entry.id); failures.delete(entry.id);
+              entries.delete(entry.id); failures.delete(entry.id); entryChanged(entry.id);
             }
             scans.delete(hint);
             const reconstructionInterval = typeof options.reconstructionIntervalMs === "function"
@@ -422,12 +549,14 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           }
         }
         forgetDecoded();
-        const unavailable = matcher(dirtyScopes());
-        const dueNow = Date.now();
-        const due = [...entries.values()].filter(entry => !unavailable(entry)
-          && Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= dueNow)
-          .sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
+        const due: Entry[] = [];
+        if ((firstEntry()?.at ?? Infinity) <= Date.now()) {
+          const unavailable = matcher(dirtyScopes());
+          const dueNow = Date.now();
+          for (const entry of entries.values()) if (readyAt(entry) <= dueNow && !unavailable(entry)) due.push(entry);
+          due.sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
             || a.dueAt - b.dueAt || a.id.localeCompare(b.id));
+        }
         const batch = takeCompanyWorkBatch(due, options.batchSize ?? 25, lastCompany); lastCompany = batch.lastCompany;
         options.beforeChecks?.(batch.entries);
         const configuredKey = options.concurrentChecks?.key;
@@ -520,11 +649,12 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         };
         const checkEntry = async (entry: Entry) => {
           try {
-            const current = await options.check(entry, signal);
+            const current = await options.check(entry, signal, grant);
             if (current) entries.set(entry.id, current); else entries.delete(entry.id);
             failures.delete(entry.id);
           } catch (error) { failed(failures, entry.id); errors.push(error); }
           finally {
+            entryChanged(entry.id);
             lastChecked.set(entry.id, Date.now());
           }
         };
@@ -546,14 +676,14 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           });
         };
         const checkGroups = async () => {
-          while (!signal.aborted && canRun()) {
+          while (!halted()) {
             const index = nextGroup++;
             const group = pending[index];
             if (group) {
               activeChecks += 1;
               try {
                 for (const entry of group) {
-                  if (signal.aborted || !canRun()) return;
+                  if (halted()) return;
                   try { await checkEntry(entry); } finally { owned.delete(entry.id); admission.enqueue(entry.id); }
                 }
               } finally { activeChecks -= 1; admission.release(groupKeys[index]!); notify(); }
@@ -596,15 +726,19 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         if (errors.length) throw new AggregateError(errors, `${options.queue} could not settle`);
         lastRunFailed = false;
       } catch (error) { lastRunFailed = true; throw error; }
-      finally { running = false; revision++; }
+      finally { running = false; revision++; if (reset) resetPass(); }
     },
     // Retain scopes/deadlines for resume without retaining a settled write's
     // idle hold during drain. The coordinator still fences unresolved XIDs.
-    hasPending: async () => canRun() && [...dirty].some(holdsIdle),
+    hasPending: async () => !waitingForLease && canRun() && holdsIdle(),
     nextRunAt: next,
     nextRunAtOnError: next,
   });
   function invalidate(hint = "*") {
+    if (!carrying) {
+      if (options.localHints) { probe = true; worker.wake(); }
+      return;
+    }
     revision++;
     dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
     worker.wake();
@@ -612,10 +746,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   return { ...worker,
     reconciliationSnapshot: (): DeadlineReconciliationSnapshot => ({
       revision: `${ownerRevision}:${revision}`,
-      reconciled: !stopped && !running && !lastRunFailed && ![...dirty].some(holdsIdle) && scans.size === 0
+      reconciled: !stopped && !running && !probe && !lastRunFailed && !holdsIdle() && scans.size === 0
         && failures.size === 0 && scopeFailures.size === 0,
     }),
-    wake() { revision++; worker.wake(); },
+    wake() { if (carrying) { revision++; worker.wake(); } },
     invalidate,
     refresh(hint = "*") {
       reconstructAfter.delete(hint);
