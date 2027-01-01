@@ -15219,13 +15219,15 @@ export function issueService(db: Db) {
       return cleared;
     },
 
-    remove: (id: string, actorAgentId?: string | null) =>
+    /** `beforeDelete` (fork) reads the task as it is deleted: its row is locked, so no rename or move can come in between. */
+    remove: (id: string, actorAgentId?: string | null,
+      beforeDelete?: (tx: Pick<Db, "select">, task: typeof issues.$inferSelect) => Promise<void>) =>
       db.transaction(async (tx) => {
-        const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId,
-          executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
+        const [task] = await tx.select().from(issues).where(eq(issues.id, id)).for("update");
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
           operation: "edit", issueId: id, lock: true });
         if (task && actorAgentId) await assertAgentDeletesNoTaskRecord(tx, { id, companyId: task.companyId });
+        if (task) await beforeDelete?.(tx, task);
         const attachmentAssetIds = await tx
           .select({ assetId: issueAttachments.assetId })
           .from(issueAttachments)

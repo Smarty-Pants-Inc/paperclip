@@ -42,14 +42,20 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
     ? (event.details as Record<string, unknown> | null)?.agentId as string | undefined
     : undefined;
 
+  // A deleted task has no page and is in no list: its entry brings its number.
+  const isDeletedTask = event.action === "issue.deleted";
+
   const name = isHeartbeatEvent
     ? (heartbeatAgentId ? entityNameMap.get(`agent:${heartbeatAgentId}`) : null)
-    : entityNameMap.get(`${event.entityType}:${event.entityId}`);
+    : isDeletedTask && typeof event.details?.issueIdentifier === "string"
+      ? event.details.issueIdentifier
+      : entityNameMap.get(`${event.entityType}:${event.entityId}`);
 
   const entityTitle = entityTitleMap?.get(`${event.entityType}:${event.entityId}`)
-    ?? (event.entityType === "issue" && typeof event.details?.issueTitle === "string" ? event.details.issueTitle : undefined);
+    ?? (event.entityType === "issue" && typeof event.details?.issueTitle === "string" ? event.details.issueTitle : undefined)
+    ?? (isDeletedTask ? "a task" : undefined);
 
-  const link = isHeartbeatEvent && heartbeatAgentId
+  const link = isDeletedTask ? null : isHeartbeatEvent && heartbeatAgentId
     ? `/agents/${heartbeatAgentId}/runs/${event.entityId}`
     : entityLink(event.entityType, event.entityId, name);
 

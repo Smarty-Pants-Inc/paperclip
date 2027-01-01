@@ -178,9 +178,14 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   const issueRef = issue?.identifier ?? issue?.id ?? null;
 
   if (issueRef) {
+    const label = issue?.identifier
+      ? <>{issue.identifier}{issue.title ? <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span></> : null}</>
+      : "the task";
+    // A deleted task has no page to open.
+    if (issue?.deleted) return <span className="font-medium text-foreground">{label}</span>;
     return (
       <Link to={`/issues/${issueRef}`} className="font-medium text-primary hover:underline">
-        {issue?.identifier ? <>{issue.identifier}{issue.title ? <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span></> : null}</> : "the task"}
+        {label}
       </Link>
     );
   }

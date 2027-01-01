@@ -42,6 +42,7 @@ import { logger } from "../middleware/logger.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { deletedTask, deletedTaskActivityCondition } from "./deleted-task-activity.js";
 import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -91,6 +92,11 @@ export function activityActorFallbackName(actorType: string, actorId: string) {
   if (actorType === "agent") return "An agent";
   if (actorType === "plugin") return "A plugin";
   return "Paperclip";
+}
+
+/** A deletion says the number of its task, and nothing else about it. */
+function withDeletedTask<T extends typeof activityLog.$inferSelect>(row: T): T {
+  return row.entityType === "issue" && row.action === "issue.deleted" ? { ...row, details: deletedTask(row.details) } : row;
 }
 
 /** Wake reasons recorded when a person presses Retry on a failed run or task. */
@@ -572,7 +578,7 @@ export function activityService(db: Db) {
     }
     if (joinsIssues) {
       conditions.push(sql<boolean>`(${activityLog.entityType} != 'issue' or ${filters.readCondition
-        ? sql`${issues}.feed_readable`
+        ? sql`(${issues}.feed_readable or ${deletedTaskActivityCondition})`
         : sql`coalesce(${issues}.feed_readable, true)`})`);
     }
 
@@ -609,7 +615,7 @@ export function activityService(db: Db) {
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
         .where(eq(activityLog.companyId, filters.companyId))
         .orderBy(sql`matched.ord asc`)
-        .then((rows) => rows.map((r) => r.activityLog));
+        .then((rows) => rows.map((r) => withDeletedTask(r.activityLog)));
     },
 
     listWithActorNames: async (filters: ActivityFilters) => {
@@ -623,7 +629,7 @@ export function activityService(db: Db) {
         .leftJoin(authUsers, and(eq(activityLog.actorType, "user"), sql`${activityLog.actorId} <> 'local-board'`, eq(authUsers.id, activityLog.actorId)))
         .where(eq(activityLog.companyId, filters.companyId))
         .orderBy(sql`matched.ord asc`)
-        .then((rows) => rows.map((row) => ({ ...row.activityLog, actorName: resolveActivityActorName(row.activityLog, row.agentName, row.userName) })));
+        .then((rows) => rows.map((row) => ({ ...withDeletedTask(row.activityLog), actorName: resolveActivityActorName(row.activityLog, row.agentName, row.userName) })));
     },
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {

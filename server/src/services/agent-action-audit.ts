@@ -8,6 +8,7 @@ import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues } fro
 import { createActivityDetailsRedactor } from "./activity-log.js";
 import { badRequest } from "../errors.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { deletedTask } from "./deleted-task-activity.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 export interface AgentActionAuditFilters {
@@ -239,6 +240,8 @@ export function agentActionAuditService(db: Db) {
           : document
             ? { id: document.issueId, identifier: document.identifier, title: document.title }
             : issue ? { id: issue.id, identifier: issue.identifier, title: issue.title } : null;
+        // Fork: the task is gone, so its number comes from the record of its deletion. There is no page to open.
+        const deleted = row.entityType === "issue" && row.action === "issue.deleted" && !issue ? deletedTask(row.details) : null;
         const isIssueDerived = row.entityType === "issue"
           || row.entityType === "issue_comment"
           || row.entityType === "issue_document";
@@ -257,7 +260,9 @@ export function agentActionAuditService(db: Db) {
           createdAt: row.createdAt,
           details: isIssueDerived && !issueSnippet ? null : redactDetails(row.details),
           entity: {
-            issue: issueSnippet,
+            issue: issueSnippet ?? (deleted
+              ? { id: row.entityId, identifier: deleted.issueIdentifier, title: null, deleted: true as const }
+              : null),
             comment: comment ? { id: comment.id, excerpt: excerpt(comment.body) } : null,
             document: document ? { id: document.documentId, key: document.key } : null,
           },

@@ -19,6 +19,8 @@ Query parameters:
 | `entityType` | Filter by entity type (`issue`, `agent`, `approval`) |
 | `entityId` | Filter by specific entity |
 
+Entries about a task are listed while you can read that task. When a task that everyone in the company could read is deleted, only its `issue.deleted` entry stays in the list, and its `details` hold the task's number, `issueIdentifier`. The title goes with the task. The deletion of a private task or a chat is not listed, nor is one recorded before numbers were kept.
+
 ## List runs for a task
 
 `GET /api/issues/{issueId}/runs` returns run summaries newest first. The default list, including the JSON from `issue runs`, includes `workPreview` only for the two newest runs. An omitted preview means the work was not read. An empty array means the preview has no work marks.
