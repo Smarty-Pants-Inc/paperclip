@@ -2227,6 +2227,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         );
       } else if (asRecord(config)?.provider === "muse") {
         if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
+      } else if (asRecord(config)?.provider === "own_computer") {
+        if (experimental.enableOwnComputer !== true || experimental.enableNativeRunner !== true) throw unprocessable("Connecting a person's own computer is switched off on this server.", { code: "paperclip_runner_own_computer_disabled" });
       } else if (asRecord(config)?.provider === "grok_bot" && (experimental.enableGrokBot !== true || experimental.enableNativeRunner !== true)) {
         throw unprocessable("Enable Grok Bot and Paperclip Runner before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
       } else if (!([undefined, "codex", "opencode"].includes(asRecord(config)?.provider as string | undefined)) &&
@@ -2407,7 +2409,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ) {
       return input.nextAdapterConfig;
     }
-    if (["openai_dot", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
+    if (["openai_dot", "muse", "azure_foundry", "own_computer"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
     // A provisional setup harness supplies no Cursor model or permissions.
     // Legacy Cursor conversion still retains its provider-specific defaults.
     if (input.nextAdapterConfig.provider === "cursor_cloud" && input.previousAdapterType !== "cursor_cloud") return input.nextAdapterConfig;
@@ -5330,7 +5332,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const existingRollbackProvider = asRecord(existing.adapterConfig)?.provider;
     if (rollbackAdapterType !== existing.adapterType || (rollbackAdapterType === "paperclip_runner"
       && rollbackAdapterConfig.provider !== existingRollbackProvider
-      && (["openai_dot", "muse"].includes(String(rollbackAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRollbackProvider))))) {
+      && (["openai_dot", "muse", "own_computer"].includes(String(rollbackAdapterConfig.provider)) || ["openai_dot", "muse", "own_computer"].includes(String(existingRollbackProvider))))) {
       await assertSelectableAdapterType(rollbackAdapterType, rollbackAdapterConfig, existing.companyId);
     }
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
@@ -6956,7 +6958,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // selection. Preserve historical edits within the general Runner rollout.
       if (!changingAdapterType && requestedAdapterType === "paperclip_runner"
         && rawEffectiveAdapterConfig.provider !== existingRunnerProvider
-        && (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))) {
+        && (["openai_dot", "muse", "azure_foundry", "own_computer"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry", "own_computer"].includes(String(existingRunnerProvider)))) {
         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
       }
       if (!isAgentSetupDraft(existing) && (
