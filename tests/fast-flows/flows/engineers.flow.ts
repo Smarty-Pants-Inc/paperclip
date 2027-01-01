@@ -18,14 +18,34 @@ const given = async (x: X): Promise<string[]> => (await x.stored(`${tools(x)}/pr
 const every = Object.values(ACTIONS).sort(), withTheApp = [ACTIONS.read];
 
 // ---- profiles
-const make: Steps = async (x) => {
-  expect(await given(x)).toEqual(withTheApp);
+// The agent doesn't have the app yet: the page says so, and whoever may gives it there.
+const lacks = (x: X) => x.main.getByText(`${x.agent.name} can't use these tools yet: Leaflet press isn't given to this agent.`, { exact: true, ...visible });
+const giveIt = (x: X) => button(x.main, `Give Leaflet press to ${x.agent.name}`);
+const lacksApp = async (x: X) => { await expect(lacks(x)).toBeVisible(); await expect(giveIt(x)).toHaveCount(x.role === 'owner' ? 1 : 0); expect(await given(x)).toEqual([]); };
+const fillIn = async (x: X) => {
   await x.go('/apps/advanced/profiles/new');
   await x.step('a name', async () => { await x.main.getByRole('textbox', { name: NAME.name, exact: true }).fill(NAME.profile); await expect(button(x.main, NAME.next)).toBeEnabled(); });
   await x.step('its tools', async () => { await button(x.main, NAME.next).click(); await x.main.getByRole('checkbox', { name: NAME.allTools }).click(); await x.see('Allows 4 of 4 tools'); });
   await x.step('who gets it', async () => { await button(x.main, NAME.next).click(); await button(x.main, NAME.choose).click(); await dialog(x).getByRole('checkbox', { name: `Allow ${x.agent.name}` }).click(); await button(dialog(x), NAME.done).click(); await x.see(x.agent.name); });
+};
+const make: Steps = async (x) => {
+  expect(await given(x)).toEqual(withTheApp);
+  await fillIn(x);
   await x.step('saved', async () => { await button(x.main, NAME.save).click(); await note(x, NAME.saved); await x.see(ACTIONS.print); });
   expect((await mine(x, NAME.profile)).status).toBe('active'); expect(await given(x)).toEqual(every);
+};
+const makeWithout: Steps = async (x) => {
+  expect(await given(x)).toEqual([]);
+  await fillIn(x);
+  await x.step('says that the app is missing', () => lacksApp(x));
+  await x.step('saved, and still says so', async () => { await button(x.main, NAME.save).click(); await note(x, NAME.saved); await lacksApp(x); });
+  if (x.role === 'owner') {
+    await x.step('the app given', async () => { await giveIt(x).click(); await expect(lacks(x)).toHaveCount(0); await expect(giveIt(x)).toHaveCount(0); expect(await given(x)).toEqual(every); });
+  } else {
+    // the agent belongs to somebody else
+    expect(await x.tries('PUT', `/api/tool-connections/${x.extra.id}/installs`, { installs: [{ targetType: 'agent', targetId: x.agent.id }] })).toBe(403);
+    expect(await given(x)).toEqual([]);
+  }
 };
 const makeRefused: Steps = async (x) => {
   await x.go('/apps/advanced/profiles/new');
@@ -44,6 +64,15 @@ const takeAway: Steps = async (x) => {
   await x.step('assigned', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); expect(await given(x)).toEqual(every); });
   await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); expect(await given(x)).toEqual(every); });
   await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); expect(await given(x)).toEqual(withTheApp); });
+};
+const takeAwayWithout: Steps = async (x) => {
+  await open(x);
+  await x.step('assigned, and says that the app is missing', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); await lacksApp(x); });
+  await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); expect(await given(x)).toEqual([]); });
+  await x.step('nobody has it', async () => {
+    await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); await expect(lacks(x)).toHaveCount(0);
+    expect((await mine(x, NAME.profile)).bindings).toEqual([]); expect(await given(x)).toEqual([]);
+  });
 };
 const remove: Steps = async (x) => {
   await open(x);
@@ -101,9 +130,11 @@ const gateway = async (m: Make) => {
 const sizes = ['computer'], ONE = ['pages/tools/profiles/ProfileDetailRoute.tsx', 'pages/tools/profiles/ProfileDetail.tsx'], NEW = ['pages/tools/profiles/ProfileWizardRoute.tsx', 'pages/tools/profiles/ProfileWizard.tsx'], GATEWAY = ['pages/apps/gateways/GatewayDetail.tsx'];
 export default [
   { name: 'profile: make one', covers: NEW, sizes, roles: { owner: make, operator: make }, prepare: appGiven },
+  { name: 'profile: make one for an agent without the app', covers: NEW, roles: { owner: makeWithout, operator: makeWithout }, prepare: (m: Make) => app(m) },
   { name: 'profile: who may not make one', covers: NEW.slice(0, 1), sizes, roles: { viewer: makeRefused } },
   { name: 'profile: rename it', covers: ONE, sizes, roles: { owner: rename, operator: rename }, prepare: profile },
   { name: 'profile: take it from an agent', covers: ONE, sizes, roles: { owner: takeAway, operator: takeAway }, prepare: profileGiven },
+  { name: 'profile: take it from an agent without the app', covers: ONE, roles: { owner: takeAwayWithout, operator: takeAwayWithout }, prepare: profile },
   { name: 'profile: delete it', covers: ONE, sizes, roles: { owner: remove, operator: remove }, prepare: profile },
   { name: 'gateway: turn it off and on', covers: GATEWAY, sizes, roles: { owner: turnOff, operator: turnOff, viewer: gatewayRefused }, prepare: gateway },
   { name: 'gateway: make a token', covers: GATEWAY, sizes, roles: { owner: token, operator: token }, prepare: gateway },
