@@ -539,6 +539,15 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     for (const [index, turn] of inputs.entries()) toldAsStopped(turn, text, index > 0 && runs[index + 3]!.nativeSessionId === runs[index + 2]!.nativeSessionId);
   }, 240_000);
 
+  realProcessIt("a Stop during the wait gives a person's messages back in the order they were written, the fallen run's own first", async () => {
+    const t = await task("exit", "opening");
+    const [first] = await t.db.select().from(issueComments)
+      .where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "user"))).orderBy(asc(issueComments.createdAt));
+    const later = await t.write(ORANGE);
+    await pressStop(t, t.crashed.id);
+    expect((await t.runs())[1]?.resultJson?.personStop).toMatchObject({ returned: [first!.id, later] });
+  }, 120_000);
+
   realProcessIt("a message returned during the wait is told to the next writer's turns as stopped, even on a later start", async () => {
     const t = await task("exit", "opening-two");
     const [first, second] = await t.db.select().from(issueComments)

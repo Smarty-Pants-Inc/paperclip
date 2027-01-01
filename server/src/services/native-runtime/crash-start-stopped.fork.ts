@@ -29,10 +29,9 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
     const [run] = await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
       || jsonb_build_object('personStop', ${JSON.stringify({ requestedAt: pressedAt, userId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb))` })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, stopped.id))).returning();
+    // The message this run itself was started with was never read either. It was written before those that wait, so it goes back first.
+    await returnWakeComments(tx as unknown as Db, run!, { userId, pressedAt });
     await returnQueuedStopInput(tx, { ...stopped, agentId: run!.agentId, issueId }, { userId, pressedAt });
-    // The message this run itself was started with was never read either.
-    const [current] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stopped.id));
-    await returnWakeComments(tx as unknown as Db, current!, { userId, pressedAt });
     await returnOthersInputOfStoppedFall(tx as unknown as Db, { ...stopped, issueId }, ended[0]!.id, userId, now);
     await tx.update(agentWakeupRequests).set({ status: "cancelled", error: "Stopped by a person", finishedAt: now, updatedAt: now })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run!.agentId), isNull(agentWakeupRequests.runId),
