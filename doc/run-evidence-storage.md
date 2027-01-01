@@ -60,7 +60,7 @@ Raw payload and index objects
 use AES-GCM with a key derived for the particular company/run/trace/channel.
 The bounded head holds only ownership, range, digest, and publication metadata.
 Existing capture opt-in, redaction, instance-admin access, task/company access,
-reveal/download auditing, and the 24-hour capture expiry remain in effect.
+and reveal/download auditing remain in effect. Captures do not expire in this fork.
 
 The provider must enforce `If-None-Match: *` and ETag `If-Match`, return ETags,
 and support prefix-scoped paginated listing. Claiming the first journal performs
