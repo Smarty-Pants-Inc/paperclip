@@ -40,7 +40,7 @@ import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
-  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnRule, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
+  REMOTE_SESSION_ENDED_CODE, REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnRule, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
 import { claimRepeatedWrite, withAgentRequest } from "./repeatable-writes-mark.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
@@ -10985,12 +10985,13 @@ export function createToolGatewayService(
         if (response.status === 401 || response.status === 403) {
           await markCallHealth("error", "Remote MCP server returned an HTTP error.");
         }
+        // Fork: only this answer proves that the call did not run, and its code says so for good.
+        const sessionEnded = sessionExpired && !taskSignals.resumesSentCall && saysSessionEnded(body);
         throw new ToolGatewayHttpError(
           502,
-          sessionExpired
-            ? !taskSignals.resumesSentCall && saysSessionEnded(body) ? REMOTE_SESSION_EXPIRED_MESSAGE : REMOTE_NOT_FOUND_IN_SESSION_MESSAGE
-            : "Remote MCP server returned an HTTP error",
-          "mcp_remote_status",
+          sessionEnded ? REMOTE_SESSION_EXPIRED_MESSAGE
+            : sessionExpired ? REMOTE_NOT_FOUND_IN_SESSION_MESSAGE : "Remote MCP server returned an HTTP error",
+          sessionEnded ? REMOTE_SESSION_ENDED_CODE : "mcp_remote_status",
           {
             status: response.status,
             ...(sessionExpired ? { sessionExpired: true } : {}),
@@ -17095,7 +17096,7 @@ export function createToolGatewayService(
         const retryingUnsentCall = repeatsEarlierCall
           && earlierCallNeverRan(recorded.invocation)
           && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status),
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.status, recorded.invocation.status),
               // A competing retry may already have failed again, this time after sending the write.
               sql`${toolInvocations.errorCode} is not distinct from ${recorded.invocation.errorCode}`,
               sql`${toolInvocations.errorMessage} is not distinct from ${recorded.invocation.errorMessage}`))
@@ -17163,10 +17164,12 @@ export function createToolGatewayService(
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           }
           if (notRepeated) {
-            throw new ToolGatewayHttpError(refusedByOwnRule(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+            // The earlier error was masked when it was saved; the run may have been handed more values since.
+            throw (await scrubToolError(session, effectiveParameters, new ToolGatewayHttpError(refusedByOwnRule(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
               invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
-            });
+            }))).error;
           }
+          if (slackAnswer) slackAnswer.instruction = (await scrubToolError(session, effectiveParameters, new Error(slackAnswer.instruction))).message;
           return {
             invocationId,
             status: "replayed" as const,

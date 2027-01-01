@@ -211,11 +211,11 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     const f = await fixture();
     await f.save("a note");
     const row = () => db.select().from(toolInvocations).where(eq(toolInvocations.companyId, f.companyId));
-    await db.update(toolInvocations).set({ status: "rate_limited", policyDecision: "rate_limited", errorCode: "rate_limited", resultSummary: null });
+    await db.update(toolInvocations).set({ status: "rate_limited", policyDecision: "rate_limited", errorCode: "rate_limited", resultSummary: null }).where(eq(toolInvocations.companyId, f.companyId));
     f.server.state.trouble = "bad gateway";
     await expect(f.save("a note")).rejects.toMatchObject({ status: 502 });
     expect((await row())[0]).toMatchObject({ status: "failed", policyDecision: "allow" });
-    await db.update(toolInvocations).set({ status: "rate_limited" });
+    await db.update(toolInvocations).set({ status: "rate_limited" }).where(eq(toolInvocations.companyId, f.companyId));
     f.server.state.trouble = "none";
     const calls = f.server.state.calls;
     await expect(f.save("a note")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/too many requests.*NOT sent again/s) });
@@ -245,7 +245,7 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
   it("says so when the first call never ended, for example because the server was restarted under it", async () => {
     const f = await fixture();
     await f.save("a note");
-    await db.update(toolInvocations).set({ status: "executing", resultSummary: null, completedAt: null });
+    await db.update(toolInvocations).set({ status: "executing", resultSummary: null, completedAt: null }).where(eq(toolInvocations.companyId, f.companyId));
     await expect(f.save("a note")).rejects.toMatchObject({ status: 409, reasonCode: "failed_call_not_repeated", message: expect.stringContaining("no result yet") });
     expect(f.server.state.saved).toEqual(["a note"]);
   }, 40_000);

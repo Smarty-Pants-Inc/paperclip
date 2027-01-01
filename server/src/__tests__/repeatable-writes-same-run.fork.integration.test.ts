@@ -1,5 +1,6 @@
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { activityLog, createDb, toolInvocations, toolPolicies } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { notesServer, notesTask, type Answer } from "./helpers/repeatable-writes-fixture.js";
@@ -22,7 +23,8 @@ describe.skipIf(!support.supported)("the same save again in the same run", () =>
     db = createDb(temporary.connectionString);
   }, 90_000);
   afterEach(async () => { await notes?.close(); });
-  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
+  beforeAll(() => { vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1"); });
+  afterAll(async () => { vi.unstubAllEnvs(); await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
   async function task(marked: boolean | "by nobody", risk: "write" | "destructive" = "write") {
     notes = await notesServer();
@@ -72,6 +74,36 @@ describe.skipIf(!support.supported)("the same save again in the same run", () =>
     notes.answers("ok");
     await expect(run.call("a note", { requestId: "second" })).resolves.toMatchObject({ status: "completed" });
     expect(notes.arrived).toHaveLength(2);
+  });
+
+  it("goes out ten times at most", async () => {
+    const { run, failed } = await task(true);
+    for (let request = 1; request <= 10; request += 1) await failed("a note", 500, `request ${request}`);
+    for (const callId of ["request 11", "request 12", "request 1"]) expect(await run.asks("a note", callId)).toMatch(NOT_SENT);
+    expect(notes.arrived).toHaveLength(10);
+    expect(await run.asks("a note, changed")).toContain("kept: a note, changed");
+  });
+
+  it.each([true, false])("trusts no 404 that an earlier release saved as an ended session; marked %s", async marked => {
+    const { run, failed } = await task(marked);
+    await failed("a note", 404, "first");
+    expect(notes.saved, "the app has saved it and answered with a 404 of its own").toEqual(["a note"]);
+    // What that release wrote for every 404 in a session, and it kept no request.
+    await db.update(toolInvocations).set({ errorCode: "mcp_remote_status", errorMessage: "Remote MCP session expired. Retry the action explicitly to start a new session.",
+      policyExplanation: sql`${toolInvocations.policyExplanation} - 'agentRequests'` }).where(eq(toolInvocations.runId, run.id));
+    for (const callId of ["first", "second"]) expect(await run.asks("a note", callId)).toMatch(NOT_SENT);
+    expect(notes.saved).toEqual(["a note"]);
+  });
+
+  it("masks in the earlier error what the run has been handed since", async () => {
+    const { run, failed, companyId } = await task(false);
+    await failed("a note", 500, "first");
+    await db.update(toolInvocations).set({ errorMessage: "The app said: made-up-value-4711 is wrong." }).where(eq(toolInvocations.runId, run.id));
+    expect(await run.asks("a note")).toContain("made-up-value-4711");
+    await createRunSecretRedactionRegistry(db).register(companyId, run.id, "made-up-value-4711");
+    const heard = await run.asks("a note");
+    expect(heard).toMatch(NOT_SENT);
+    expect(heard).not.toContain("made-up-value-4711");
   });
 
   it("sends one request once, however often it is delivered, also to a server that has started again", async () => {
@@ -132,7 +164,7 @@ describe.skipIf(!support.supported)("the same save again in the same run", () =>
     await expect.poll(() => notes.arrived.length, { timeout: 20_000 }).toBe(1);
     expect(await run.asks("a note", "second")).toMatch(RUNNING);
     expect(await first).toContain("kept: a note");
-    await db.update(toolInvocations).set({ status: "executing", resultSummary: null, completedAt: null });
+    await db.update(toolInvocations).set({ status: "executing", resultSummary: null, completedAt: null }).where(eq(toolInvocations.runId, run.id));
     await restart();
     expect(await run.asks("a note", "third")).toMatch(RUNNING);
     expect(notes.arrived).toHaveLength(1);
@@ -142,7 +174,7 @@ describe.skipIf(!support.supported)("the same save again in the same run", () =>
     const { run, failed } = await task(true);
     await failed("a note", 500, "first");
     // As the gateway leaves a call whose task at the app is still open, here with nothing left to collect it by.
-    await db.update(toolInvocations).set({ errorCode });
+    await db.update(toolInvocations).set({ errorCode }).where(eq(toolInvocations.runId, run.id));
     expect(await run.asks("a note", "second")).toMatch(NOT_SENT);
     expect(notes.arrived).toHaveLength(1);
   });

@@ -104,6 +104,7 @@ moment one goes out. These are not sent again in the same run, with the mark or 
 - a call that is still running, or that a restart of Paperclip has cut off
 - a request without an id (`POST /api/tool-gateway/tools/call`), unless it has a new `idempotencyKey`
 - a message to Slack, because its own record says whether it arrived
+- a call that has gone out ten times in this run
 
 Whether a tool writes or destroys is its risk level in the connection's catalog.
 

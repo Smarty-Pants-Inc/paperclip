@@ -140,7 +140,6 @@ export async function notesTask(db: ReturnType<typeof createDb>, notes: Awaited<
       /** A client of the gateway's own MCP address, as an agent's program on a computer is one. It gives each request an `id`. */
       mcpClient: async () => {
         const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-        process.env.PAPERCLIP_API_URL ??= "http://127.0.0.1";
         const [server] = await buildPaperclipRuntimeMcpServers({ db, agent: agent!, runId: row!.id });
         const app = express().use(express.json()).use(mcpGatewayProtocolRoutes(gateway)).listen(0, "127.0.0.1");
         await new Promise(resolve => app.once("listening", resolve));

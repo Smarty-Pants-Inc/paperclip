@@ -15,6 +15,11 @@ import { chatActions, type Db } from "@paperclipai/db";
 
 export const REMOTE_SESSION_EXPIRED_MESSAGE = "Remote MCP session expired. Retry the action explicitly to start a new session.";
 /** A 404 that does not name the session: an app may pass on its own "not found" after it did part of the work. */
+/**
+ * Saved with a call only when the server's 404 says in words that the session has ended. The sentence above proves nothing by
+ * itself: an earlier release wrote it, with "mcp_remote_status", for every 404 in a session, also for an app's own after a save.
+ */
+export const REMOTE_SESSION_ENDED_CODE = "mcp_remote_session_ended";
 export const REMOTE_NOT_FOUND_IN_SESSION_MESSAGE = "Remote MCP server returned HTTP 404 to a call in a session. The session may have ended, or the app did not find something.";
 export const REMOTE_CALL_NOT_SENT_MESSAGE = "Remote MCP tool call failed before it was sent. Retry the action explicitly.";
 
@@ -58,7 +63,7 @@ export function remoteCallNeverSent(phase: RemoteCallPhase, error: unknown): boo
 type EarlierCall = { status: string; policyDecision: string | null; approvalState: string; errorCode: string | null; errorMessage: string | null; resultSummary: unknown };
 
 /** The provider refused these before running them, and the message asks for an explicit retry. */
-const REFUSED_BEFORE_RUNNING = new Set(["oauth_refreshed_retry_required", "credentials_refreshed_retry_required"]);
+const REFUSED_BEFORE_RUNNING = new Set(["oauth_refreshed_retry_required", "credentials_refreshed_retry_required", REMOTE_SESSION_ENDED_CODE]);
 
 /**
  * A rule or the rate limit of Paperclip's own refused it, so it never left. `rate_limited` also stands for a provider's
@@ -74,8 +79,7 @@ export function earlierCallNeverRan(call: EarlierCall): boolean {
   if (refusedByOwnRule(call)) return true;
   if (call.status !== "failed") return false;
   if (call.errorCode && REFUSED_BEFORE_RUNNING.has(call.errorCode)) return true;
-  return (call.errorCode === "mcp_remote_status" && call.errorMessage === REMOTE_SESSION_EXPIRED_MESSAGE)
-    || (call.errorCode === "mcp_remote_fetch_failed" && call.errorMessage === REMOTE_CALL_NOT_SENT_MESSAGE);
+  return call.errorCode === "mcp_remote_fetch_failed" && call.errorMessage === REMOTE_CALL_NOT_SENT_MESSAGE;
 }
 
 export const FAILED_CALL_NOT_REPEATED = "failed_call_not_repeated";

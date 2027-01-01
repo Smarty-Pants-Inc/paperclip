@@ -30,15 +30,20 @@ export async function writesAreRepeatable(db: Pick<Db, "select">, connection: Co
   return last !== undefined && last.action !== REPEATABLE_WRITES_REMOVED;
 }
 
+/** So often one exact call may go out in a run. After that the agent reads that it failed and was not sent again. */
+export const MOST_SENDS = 10;
+
 /** The requests that have sent this call, by the hash of the id each came with. */
 function requestsOf(call: Pick<Invocation, "policyExplanation">): string[] {
   const saved = call.policyExplanation?.agentRequests;
   return Array.isArray(saved) ? saved.filter((hash): hash is string => typeof hash === "string") : [];
 }
 
-/** Saved with a call when it starts: which request of the agent sends it. */
-export const withAgentRequest = (requestId: string) => sql<Record<string, unknown>>`jsonb_set(coalesce(${toolInvocations.policyExplanation}, '{}'::jsonb),
-  '{agentRequests}', coalesce(${toolInvocations.policyExplanation}->'agentRequests', '[]'::jsonb) || to_jsonb(${hashToolValue(requestId)}::text))`;
+/** Saved with a call when it starts: which request of the agent sends it. A full list stays as it is, and lets no more repeats through. */
+export const withAgentRequest = (requestId: string) => sql<Record<string, unknown>>`case
+  when jsonb_array_length(coalesce(${toolInvocations.policyExplanation}->'agentRequests', '[]'::jsonb)) >= ${MOST_SENDS}::int then ${toolInvocations.policyExplanation}
+  else jsonb_set(coalesce(${toolInvocations.policyExplanation}, '{}'::jsonb), '{agentRequests}',
+    coalesce(${toolInvocations.policyExplanation}->'agentRequests', '[]'::jsonb) || to_jsonb(${hashToolValue(requestId)}::text)) end`;
 
 /** Ended without a success. A call that has not ended may still be running, and a call that went through is answered from its result. */
 const ENDED_WITHOUT_SUCCESS = ["failed", "timed_out", "rate_limited", "denied"];
@@ -46,21 +51,25 @@ const ENDED_WITHOUT_SUCCESS = ["failed", "timed_out", "rate_limited", "denied"];
 /**
  * The agent asks once more for a write that did not succeed. On a marked connection this claims the call, so that it goes out
  * again; `call` is the row as it is now. Of two requests at the same moment one gets it. A request that has sent the call already
- * is the same one delivered again, and one whose earlier sender nobody knows may be that: neither gets it.
+ * is the same one delivered again, and one whose earlier sender nobody knows may be that: neither gets it. Nor does an agent that
+ * has sent it `MOST_SENDS` times.
  */
 export async function claimRepeatedWrite(db: Db, earlier: Invocation, requestId: string | undefined, policyDecision: Invocation["policyDecision"]) {
   const requests = requestsOf(earlier), neverSent = earlier.status === "denied";
   if (!requestId || !earlier.connectionId || !ENDED_WITHOUT_SUCCESS.includes(earlier.status) || earlier.approvalState !== "not_required"
-    || requests.includes(hashToolValue(requestId)) || (requests.length === 0 && !neverSent)) return { claimed: false, call: earlier };
+    || requests.includes(hashToolValue(requestId)) || (requests.length === 0 && !neverSent) || requests.length >= MOST_SENDS) return { claimed: false, call: earlier };
   const [connection] = await db.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
     .from(toolConnections).where(and(eq(toolConnections.id, earlier.connectionId), eq(toolConnections.companyId, earlier.companyId)));
   if (!await writesAreRepeatable(db, connection)) return { claimed: false, call: earlier };
   const [claimed] = await db.update(toolInvocations)
     .set({ status: "authorized", policyDecision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-    .where(and(eq(toolInvocations.id, earlier.id), eq(toolInvocations.status, earlier.status),
+    .where(and(eq(toolInvocations.id, earlier.id), eq(toolInvocations.companyId, earlier.companyId), eq(toolInvocations.status, earlier.status),
       // Another request may have sent it since this one looked, and have ended the same way.
+      sql`${toolInvocations.errorCode} is not distinct from ${earlier.errorCode}`,
+      sql`${toolInvocations.errorMessage} is not distinct from ${earlier.errorMessage}`,
       sql`coalesce(${toolInvocations.policyExplanation}->'agentRequests', '[]'::jsonb) = ${JSON.stringify(requests)}::jsonb`)).returning();
   if (claimed) return { claimed: true, call: claimed };
-  const [now] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, earlier.id));
+  const [now] = await db.select().from(toolInvocations)
+    .where(and(eq(toolInvocations.id, earlier.id), eq(toolInvocations.companyId, earlier.companyId)));
   return { claimed: false, call: now ?? earlier };
 }
