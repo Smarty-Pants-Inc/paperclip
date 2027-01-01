@@ -71,7 +71,10 @@ import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/shared";
+import { fastResponseHistoryBody, setIssueTitleSchema, withoutSqlStatementText } from "@paperclipai/shared";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
+import { redactSensitiveText } from "../../redaction.js";
+import { scrubGitCredentialText } from "../git-credentials.js";
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -572,6 +575,41 @@ type LockedMutationRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "company
 /** These tools check the chat a file goes to against the run's whole saved wake. */
 const FILE_PREPARATION_TOOLS: ReadonlySet<string> = new Set(["register_deliverable", REUSE_CHAT_ATTACHMENT_TOOL_NAME]);
 
+type ProposalResult = Awaited<ReturnType<typeof executeProposePullRequest>>;
+type PublishedProposal = { state: "published"; payload: PublishedProposalReceiptPayload };
+type UncertainProposal = { state: "uncertain"; payload: UncertainProposalReceiptPayload };
+type ProposalReceipt = (
+  | { state: "started" }
+  | UncertainProposal
+  | PublishedProposal
+  | { state: "completed"; result: ProposalResult }
+  | { state: "failed"; retryable?: boolean }
+) & { error?: string };
+
+const labelFailure = "Failed to apply required low-trust-proposed label.";
+
+// Read only the recovery payload. The prior steps and any concurrent additions come from the row at write time.
+function resumableProposal(receipt: Record<string, unknown>): UncertainProposal | PublishedProposal | null {
+  if (!receipt.payload) return null;
+  if (receipt.state === "uncertain") return { state: "uncertain", payload: receipt.payload as UncertainProposalReceiptPayload };
+  if (receipt.state === "published") return { state: "published", payload: receipt.payload as PublishedProposalReceiptPayload };
+  return null;
+}
+
+// Fork: sanitize once, before copying the diagnostic into the receipt and its history.
+function proposalError(error: unknown) {
+  if (!(error instanceof Error)) return "Pull request proposal failed.";
+  const message = withoutSqlStatementText(error.message, boundedErrorFields(error).errorCode);
+  return redactSensitiveText(scrubGitCredentialText(message)).slice(0, 500);
+}
+
+function proposalStep({ state, error }: ProposalReceipt) {
+  return { state, at: new Date().toISOString(), ...(error === undefined ? {} : { error }) };
+}
+
+type ProposalStep = ReturnType<typeof proposalStep> & { registered?: boolean };
+type SaveProposal = (receipt: ProposalReceipt, steps?: ProposalStep[]) => Promise<boolean>;
+
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
@@ -883,12 +921,9 @@ export class PaperclipRunnerToolAuthority {
       if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) {
         return { result: receipt.result };
       }
-      if (receipt.state === "published" && receipt.payload) {
-        const result = await this.#settlePublishedPullRequestProposal(key, receipt.digest as string, receipt.payload as PublishedProposalReceiptPayload);
-        return { result };
-      }
-      if (receipt.state === "uncertain" && receipt.payload) {
-        const result = await this.#reconcileUncertainPullRequestProposal(key, receipt.digest as string, receipt.payload as UncertainProposalReceiptPayload);
+      const prior = resumableProposal(receipt);
+      if (prior) {
+        const result = await this.#resumeProposal(key, receipt.digest as string, prior);
         return result ? { result } : null;
       }
       return null;
@@ -2210,89 +2245,167 @@ export class PaperclipRunnerToolAuthority {
       && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.extractRemoteGitPatch));
   }
 
+  // Fork: check the claim and append to the latest history in the same row update. Late attempts
+  // still contribute their steps but cannot undo completion or turn a known PR back into a lookup.
   async #writeProposePullRequestReceipt(
     key: string,
     digest: string,
-    receipt: Record<string, unknown>,
-    claim = false,
+    receipt: ProposalReceipt,
+    steps: ProposalStep[],
+    claim: boolean,
   ) {
-    return this.db.update(heartbeatRuns).set({
+    const earlier = sql`(${heartbeatRuns.resultJson} #> array['proposePullRequestReceipts', ${key}::text])`;
+    const keep = sql`${earlier} ->> 'state' = 'completed' or
+      (${earlier} ->> 'state' = 'published' and ${receipt.state}::text not in ('published', 'completed'))`;
+    const rows = await this.db.update(heartbeatRuns).set({
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{proposePullRequestReceipts}',
-        coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { digest, ...receipt } })}::jsonb)`,
+        coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) || jsonb_build_object(${key}::text,
+          case when ${keep} then ${earlier} else ${JSON.stringify({ digest, ...receipt })}::jsonb end
+            || jsonb_build_object('steps', coalesce(${earlier} -> 'steps', '[]'::jsonb) || ${JSON.stringify(steps)}::jsonb)))`,
     }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
-      ...(claim ? [sql`not (coalesce(${heartbeatRuns.resultJson} -> 'proposePullRequestReceipts', '{}'::jsonb) ? ${key})`] : [])))
+      claim
+        ? sql`(${earlier} is null or ${earlier} @> ${JSON.stringify({ digest, state: "failed", retryable: true })}::jsonb)`
+        : sql`${earlier} ->> 'digest' = ${digest}`))
       .returning({ id: heartbeatRuns.id });
+    return rows.length > 0;
   }
 
-  async #settlePublishedPullRequestProposal(
+  /** Fork: execution and recovery share one failure boundary. Only successful saves advance the
+   * local state. A refused write records any error it was carrying as well as the refusal. */
+  async #runProposalAttempt(
     key: string,
     digest: string,
-    payload: PublishedProposalReceiptPayload,
+    prior: PublishedProposal | UncertainProposal | null,
+    attempt: (save: SaveProposal) => Promise<ProposalResult | null>,
   ) {
-    let effectivePayload = payload;
-    if (!effectivePayload.published.labelApplied) {
-      const [ownerFromFullName, repoFromFullName] = effectivePayload.repoFullName.split("/");
-      const hostname = effectivePayload.hostname ?? "github.com";
-      const owner = effectivePayload.owner ?? ownerFromFullName;
-      const repo = effectivePayload.repo ?? repoFromFullName;
-      const repoUrl = effectivePayload.repoUrl ?? (owner && repo ? `https://${hostname}/${owner}/${repo}.git` : null);
-      if (owner && repo && repoUrl) {
-        const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
-          companyId: this.binding.companyId,
-          agentId: this.binding.agentId,
-          runId: this.binding.runId,
-          projectId: effectivePayload.targetProjectId,
-          remoteUrl: repoUrl,
-          projectAuthorized: true,
-        }).catch(() => null);
-        if (credential?.status === "available") {
-          const labelApplier = this.binding.applyDraftPullRequestLabel ?? ensureLowTrustPullRequestLabel;
-          const applied = await labelApplier({
-            hostname,
-            owner,
-            repo,
-            prNumber: effectivePayload.published.number,
-            token: credential.token,
-          }).catch(() => false);
-          if (applied) {
-            effectivePayload = {
-              ...effectivePayload,
-              published: {
-                ...effectivePayload.published,
-                labelApplied: true,
-              },
-            };
-          }
+    let current: ProposalReceipt = prior ?? { state: "started" };
+    let writeFailed = false;
+    const save: SaveProposal = async (next, steps = [proposalStep(next)]) => {
+      const claim = next.state === "started";
+      try {
+        if (!await this.#writeProposePullRequestReceipt(key, digest, next, steps, claim)) {
+          if (claim) return false;
+          throw new Error("Pull request proposal receipt is unavailable.");
+        }
+        current = next;
+        return true;
+      } catch (error) {
+        writeFailed = true;
+        const message = proposalError(error);
+        // Only these writes precede the publisher. Never reclaim a call once it could have run.
+        let failure: ProposalReceipt;
+        if (claim || (next.state === "uncertain" && current.state === "started")) {
+          failure = { state: "failed", retryable: true, error: message };
+        } else {
+          failure = next.state === "failed" ? next : { ...current, error: message };
+        }
+        const kept = steps.filter(step => step.error !== undefined || step.registered);
+        await this.#writeProposePullRequestReceipt(key, digest, failure,
+          [...kept, proposalStep({ ...failure, error: message })], claim).catch(() => undefined);
+        throw error;
+      }
+    };
+
+    // A diagnostic write has its own refusal step above. It must not replace the original
+    // exception, or change an empty lookup into an exception during restart recovery.
+    const recordFailure = async (error: string) => {
+      await save(current.state === "started" ? { state: "failed", error } : { ...current, error })
+        .catch(() => undefined);
+    };
+
+    try {
+      if (!prior && !await save({ state: "started" })) return null;
+      const result = await attempt(save);
+      if (!result) {
+        await recordFailure("No pull request was found for this proposal.");
+        return null;
+      }
+      if (result.pullRequest.labelApplied) {
+        await save({ state: "completed", result });
+        return result;
+      }
+      // On first publication we can now confirm registration, not completion. A label retry
+      // against an already published draft isn't a new registration or a second label error.
+      if (prior?.state !== "published") {
+        await save(current, [{ state: "published", at: new Date().toISOString(), registered: true }]);
+      }
+    } catch (error) {
+      if (!writeFailed) await recordFailure(proposalError(error));
+      throw error;
+    }
+    throw unprocessable(
+      "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
+    );
+  }
+
+  // Both the publisher and the reconciler try the label. Keep that outcome before registration or another try.
+  async #recordPublishedProposal(save: SaveProposal, payload: PublishedProposalReceiptPayload) {
+    const published: PublishedProposal = { state: "published", payload };
+    if (payload.published.labelApplied) {
+      await save(published);
+    } else {
+      const unlabelled = { ...published, error: labelFailure };
+      await save(unlabelled, [proposalStep(published), proposalStep(unlabelled)]);
+    }
+  }
+
+  async #retryProposalLabel(payload: PublishedProposalReceiptPayload) {
+    const [ownerFromFullName, repoFromFullName] = payload.repoFullName.split("/");
+    const hostname = payload.hostname ?? "github.com";
+    const owner = payload.owner ?? ownerFromFullName;
+    const repo = payload.repo ?? repoFromFullName;
+    const repoUrl = payload.repoUrl ?? (owner && repo ? `https://${hostname}/${owner}/${repo}.git` : null);
+    if (!owner || !repo || !repoUrl) return false;
+    const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
+      companyId: this.binding.companyId,
+      agentId: this.binding.agentId,
+      runId: this.binding.runId,
+      projectId: payload.targetProjectId,
+      remoteUrl: repoUrl,
+      projectAuthorized: true,
+    });
+    if (credential.status !== "available") return false;
+    const labelApplier = this.binding.applyDraftPullRequestLabel ?? ensureLowTrustPullRequestLabel;
+    return labelApplier({ hostname, owner, repo, prNumber: payload.published.number, token: credential.token });
+  }
+
+  async #resumeProposal(key: string, digest: string, prior: PublishedProposal | UncertainProposal) {
+    return this.#runProposalAttempt(key, digest, prior, async (save) => {
+      let payload: PublishedProposalReceiptPayload;
+      if (prior.state === "uncertain") {
+        const found = await this.#reconcileUncertainPullRequestProposal(prior.payload);
+        if (!found) return null;
+        await this.#recordPublishedProposal(save, found);
+        payload = found;
+      } else {
+        payload = prior.payload;
+      }
+
+      if (!payload.published.labelApplied) {
+        // Even an unlabelled draft must be registered. Save the failure before registration can fail too.
+        let diagnostic = labelFailure;
+        const applied = await this.#retryProposalLabel(payload).catch(error => {
+          diagnostic = proposalError(error);
+          return false;
+        });
+        if (applied) {
+          payload = { ...payload, published: { ...payload.published, labelApplied: true } };
+        } else {
+          await save({ state: "published", payload, error: diagnostic });
         }
       }
-    }
 
-    const result = await finalizePublishedLowTrustPullRequest(this.db, {
-      companyId: this.binding.companyId,
-      issueId: this.binding.issueId,
-      runId: this.binding.runId,
-      agentId: this.binding.agentId,
-      payload: effectivePayload,
-    });
-    if (!effectivePayload.published.labelApplied) {
-      await this.#writeProposePullRequestReceipt(key, digest, {
-        state: "published",
-        payload: effectivePayload,
-        error: "Failed to apply required low-trust-proposed label.",
+      return finalizePublishedLowTrustPullRequest(this.db, {
+        companyId: this.binding.companyId,
+        issueId: this.binding.issueId,
+        runId: this.binding.runId,
+        agentId: this.binding.agentId,
+        payload,
       });
-      throw unprocessable(
-        "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
-      );
-    }
-    await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
-    return result;
+    });
   }
 
-  async #reconcileUncertainPullRequestProposal(
-    key: string,
-    digest: string,
-    payload: UncertainProposalReceiptPayload,
-  ) {
+  async #reconcileUncertainPullRequestProposal(payload: UncertainProposalReceiptPayload): Promise<PublishedProposalReceiptPayload | null> {
     const credential = await resolveGitHubPullRequestProposalCredentials(this.db, {
       companyId: this.binding.companyId,
       agentId: this.binding.agentId,
@@ -2314,7 +2427,7 @@ export class PaperclipRunnerToolAuthority {
       token: credential.token,
     });
     if (!existing) return null;
-    const publishedPayload: PublishedProposalReceiptPayload = {
+    return {
       published: existing,
       repoFullName: payload.repoFullName,
       targetProjectId: payload.targetProjectId,
@@ -2325,8 +2438,6 @@ export class PaperclipRunnerToolAuthority {
       repo: payload.repo,
       repoUrl: payload.repoUrl,
     };
-    await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload: publishedPayload });
-    return this.#settlePublishedPullRequestProposal(key, digest, publishedPayload);
   }
 
   async #proposePullRequest(callId: string, value: unknown): Promise<unknown> {
@@ -2344,12 +2455,10 @@ export class PaperclipRunnerToolAuthority {
       if (receipt.state === "completed" && Object.hasOwn(receipt, "result")) {
         return { resolved: true, value: receipt.result };
       }
-      if (receipt.state === "published" && receipt.payload) {
-        const settled = await this.#settlePublishedPullRequestProposal(key, digest, receipt.payload as PublishedProposalReceiptPayload);
-        return { resolved: true, value: settled };
-      }
-      if (receipt.state === "uncertain" && receipt.payload) {
-        const reconciled = await this.#reconcileUncertainPullRequestProposal(key, digest, receipt.payload as UncertainProposalReceiptPayload);
+      if (receipt.state === "failed" && receipt.retryable === true) return { resolved: false };
+      const prior = resumableProposal(receipt);
+      if (prior) {
+        const reconciled = await this.#resumeProposal(key, digest, prior);
         if (reconciled) return { resolved: true, value: reconciled };
         throw new SemanticToolOutcomeUnknownError("An earlier attempt of this propose_pull_request call had an uncertain remote outcome and could not be reconciled yet.");
       }
@@ -2395,74 +2504,30 @@ export class PaperclipRunnerToolAuthority {
       }
     };
 
-    if (!(await this.#writeProposePullRequestReceipt(key, digest, { state: "started" }, true)).length) {
-      const [row] = await this.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId));
-      const raced = await resolvePriorReceipt(row?.resultJson);
-      if (raced.resolved) return raced.value;
-      throw new SemanticToolOutcomeUnknownError("This propose_pull_request call is already in progress.");
-    }
+    const result = await this.#runProposalAttempt(key, digest, null, save => executeProposePullRequest(this.db, {
+      companyId: this.binding.companyId,
+      issueId: this.binding.issueId,
+      runId: this.binding.runId,
+      agentId: this.binding.agentId,
+      callId,
+      args: input,
+      workspaceRoot: this.binding.workspaceRoot!,
+      executionTargetKind: this.binding.executionTargetKind ?? "local",
+      extractRemoteGitPatch: this.binding.extractRemoteGitPatch,
+      publishDraftPullRequest: this.binding.publishDraftPullRequest,
+      authorizeProject: async (projectId) => authorize(projectId),
+      authorizeBeforePublish: async () => authorize(input.projectId),
+      onPublishStarted: async payload => { await save({ state: "uncertain", payload }); },
+      onPublished: payload => this.#recordPublishedProposal(save, payload),
+    }));
+    if (result) return result;
 
-    let publishStarted = false;
-    let publishedPayload: PublishedProposalReceiptPayload | null = null;
-    let uncertainPayload: UncertainProposalReceiptPayload | null = null;
-
-    try {
-      const result = await executeProposePullRequest(this.db, {
-        companyId: this.binding.companyId,
-        issueId: this.binding.issueId,
-        runId: this.binding.runId,
-        agentId: this.binding.agentId,
-        callId,
-        args: input,
-        workspaceRoot: this.binding.workspaceRoot!,
-        executionTargetKind: this.binding.executionTargetKind ?? "local",
-        extractRemoteGitPatch: this.binding.extractRemoteGitPatch,
-        publishDraftPullRequest: this.binding.publishDraftPullRequest,
-        authorizeProject: async (projectId) => authorize(projectId),
-        authorizeBeforePublish: async () => authorize(input.projectId),
-        onPublishStarted: async (payload) => {
-          publishStarted = true;
-          uncertainPayload = payload;
-          await this.#writeProposePullRequestReceipt(key, digest, { state: "uncertain", payload });
-        },
-        onPublished: async (payload) => {
-          publishedPayload = payload;
-          await this.#writeProposePullRequestReceipt(key, digest, { state: "published", payload });
-        },
-      });
-      if (!result.pullRequest.labelApplied) {
-        if (publishedPayload) {
-          await this.#writeProposePullRequestReceipt(key, digest, {
-            state: "published",
-            payload: publishedPayload,
-            error: "Failed to apply required low-trust-proposed label.",
-          });
-        }
-        throw unprocessable(
-          "Draft PR was opened and registered, but applying the required low-trust-proposed label failed. Retry propose_pull_request with the same call to apply the label without creating another PR.",
-        );
-      }
-      await this.#writeProposePullRequestReceipt(key, digest, { state: "completed", result });
-      return result;
-    } catch (error) {
-      const message = error instanceof Error ? error.message.slice(0, 500) : "Pull request proposal failed.";
-      if (publishedPayload) {
-        await this.#writeProposePullRequestReceipt(key, digest, {
-          state: "published",
-          payload: publishedPayload,
-          error: message,
-        }).catch(() => undefined);
-      } else if (publishStarted && uncertainPayload) {
-        await this.#writeProposePullRequestReceipt(key, digest, {
-          state: "uncertain",
-          payload: uncertainPayload,
-          error: message,
-        }).catch(() => undefined);
-      } else {
-        await this.#writeProposePullRequestReceipt(key, digest, { state: "failed", error: message }).catch(() => undefined);
-      }
-      throw error;
-    }
+    // Another authority won the claim. Only resolve its receipt; never start another publisher.
+    const [row] = await this.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
+    const raced = await resolvePriorReceipt(row?.resultJson);
+    if (raced.resolved) return raced.value;
+    throw new SemanticToolOutcomeUnknownError("This propose_pull_request call is already in progress.");
   }
 
   /**
