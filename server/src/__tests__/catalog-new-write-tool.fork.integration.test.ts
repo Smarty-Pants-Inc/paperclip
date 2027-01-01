@@ -75,6 +75,35 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
     await expect(decide("get_issue", seat.id)).resolves.toMatchObject({ decision: "allow", reasonCode: "allow_profile" });
   });
 
+  // For Dreamdata a list of reviewed tools says what each one does. A tool that isn't on it counts as a write, whatever the server says.
+  it("holds a tool that Dreamdata adds later and calls read-only, and no agent may use it before a person reviews it", async () => {
+    const seat = await agent();
+    await instanceSettingsService(db).updateExperimental({ enableDreamdataConnector: true });
+    await db.update(toolConnections).set({ config: { url: "https://mcp.example.test/mcp", sourceTemplateKey: "dreamdata", quarantineNewEntries: true } })
+      .where(eq(toolConnections.id, connectionId));
+    const reviewed = [read("list_my_accounts"), write("save_audience")];
+    const service = serviceWithTools(reviewed);
+    const setup = (await service.refreshCatalog(connectionId)).catalog.map(entry => entry.id);
+    await service.finishGalleryAppConnection(companyId, connectionId, { enabledCatalogEntryIds: setup, askFirstCatalogEntryIds: [],
+      reviewedCatalogEntryIds: setup, access: "all_agents" }, { actorType: "user", actorId: "board" });
+    await expect(decide("list_my_accounts", seat.id)).resolves.toMatchObject({ decision: "allow" });
+
+    const later = serviceWithTools([...reviewed, read("unlisted_dreamdata_tool")]);
+    const found = (await later.refreshCatalog(connectionId, { actorType: "user", actorId: "board" }, { enableAllByDefault: true })).catalog;
+    expect(await entries()).toMatchObject({
+      list_my_accounts: { status: "active", risk: "read" }, save_audience: { status: "active", risk: "write" },
+      unlisted_dreamdata_tool: { status: "quarantined", risk: "write", reason: "new_write_tool", quarantined: true },
+    });
+    await expect(decide("unlisted_dreamdata_tool", seat.id)).resolves.toMatchObject({ decision: "deny" });
+    await expect(decide("list_my_accounts", seat.id)).resolves.toMatchObject({ decision: "allow" });
+
+    const held = found.find(entry => entry.toolName === "unlisted_dreamdata_tool")!;
+    await later.finishGalleryAppConnection(companyId, connectionId, { enabledCatalogEntryIds: [held.id], askFirstCatalogEntryIds: [],
+      reviewedCatalogEntryIds: [held.id], access: "all_agents" }, { actorType: "user", actorId: "board" });
+    await expect(decide("unlisted_dreamdata_tool", seat.id)).resolves.toMatchObject({ decision: "allow" });
+    expect(await entries()).toMatchObject({ unlisted_dreamdata_tool: { status: "active", risk: "write", quarantined: false } });
+  });
+
   it("a new read tool stays active and allowed, and a new destructive tool is quarantined", async () => {
     const seat = await agent();
     await serviceWithTools([read("get_issue")]).refreshCatalog(connectionId);
