@@ -38,7 +38,7 @@ describeEmbeddedPostgres("a chat message that waits on a done task, in its first
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
       ownerType: "system", returnOwnerAgentId: agentId, cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${last!.id}`, nextAction: "Recovering saved work…", maxAttempts: 3, evidence: { runId: last!.id } }).returning();
-    f.wakeup.mockImplementation((id, options) => heartbeat.wakeup(id, { ...options, allowRunCoalescing: false }));
+    f.wakeup.mockImplementation(heartbeat.wakeup);
     closeProcessRunAdmission();
     try {
       await say("42702", "please also check the migration");

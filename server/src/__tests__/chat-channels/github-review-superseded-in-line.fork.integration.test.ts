@@ -61,7 +61,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     // The agent is busy, so the older request waits in the line. It stays busy: what is admitted later stays queued.
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
-    f.wakeup.mockImplementation((id, wake) => heartbeat.wakeup(id, options.joins ? wake : { ...wake, allowRunCoalescing: false }));
+    f.wakeup.mockImplementation(heartbeat.wakeup);
     let head = "e".repeat(40);
     const pull = () => ({ number: 418, title: "Review", body: "", state: "open", draft: false,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: head }, user: { id: 42, login: "octocat", type: "User" }, labels: [] });
@@ -105,7 +105,15 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     }
     const mentionId = options.mentionFirst ? await arrival(() => mentioned("41801")) : null;
     const pushes: string[] = [];
-    for (let i = 0; i < options.pushes; i += 1) pushes.push(await deliver("synchronize", String(i + 1).repeat(40)));
+    for (let i = 0; i < options.pushes; i += 1) {
+      // The older run has its runtime by the time something newer already waits. Until then, this push would join that request.
+      if (i === 1 || (i === 0 && mentionId)) {
+        await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", runtimeModeResolvedAt: new Date(), startedAt: new Date(), issueId, nativeIssueId: issueId })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+        await db.update(issues).set({ status: "in_progress", executionRunId: runId }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      }
+      pushes.push(await deliver("synchronize", String(i + 1).repeat(40)));
+    }
     const newestId = pushes.at(-1) ?? null;
     if (options.joins) await arrival(() => options.joins === "a mention" ? mentioned("41802") : pushed("synchronize", "9".repeat(40)));
 
@@ -160,8 +168,9 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       await expect.poll(async () => (await wakes()).filter(wake => wake.status === "deferred_issue_execution" && carries(wake)),
         { timeout: 10_000 }).toHaveLength(1);
     }
+    const otherId = randomUUID();
     if (options.other) {
-      const commentId = randomUUID(), agent = options.other === "an agent's";
+      const commentId = otherId, agent = options.other === "an agent's";
       await db.insert(issueComments).values({ id: commentId, companyId, issueId, body: OTHER_TEXT,
         ...(agent ? { authorType: "agent", authorAgentId: f.replacementAgentId } : { authorType: "user", authorUserId: "second-user" }) });
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -185,7 +194,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const started = async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.issueId, issueId)))).filter(run => run.id !== runId);
     return { db, f, companyId, agentId, heartbeat, busy, olderId, runId, runKey, pushes, newestId, mentionId, issueId, workspaceId, leaseId,
-      providerLeaseId, remoteCwd, remote, contract, source, lease, leased, commentIds, board, retry, wakes, started };
+      providerLeaseId, remoteCwd, remote, contract, source, lease, leased, commentIds, otherId, board, retry, wakes, started };
   }
 
   async function supersededInLine(options: InLine & { form: Form; closed?: "done" | "cancelled" }) {
@@ -598,6 +607,24 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect((runs[0]!.contextSnapshot?.wakeCommentIds as string[]).toSorted()).toEqual([f.commentId!, posted.body.id].toSorted());
   }, 60_000);
 
+  /** The older run is committed and the task is released without a Stop. Only the saved timestamps stand in for elapsed time. */
+  async function olderEnds(f: Awaited<ReturnType<typeof runningInLine>>, status: "backlog" | "done") {
+    const { db, companyId, olderId, runId, runKey, newestId, issueId, leaseId, contract } = f, now = new Date();
+    const key = (id: string) => and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(runKey);
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: now }).where(key(olderId));
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: now })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseId)));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: contract!.id,
+      serverFingerprint: runId, schemaStatus: "accepted", canonicalSha256: randomUUID(),
+      resultJson: { terminal: { runTerminalState: "succeeded", turnTerminalState: "completed" } } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed", resultId: result!.id });
+    await db.update(issues).set({ status, completedAt: status === "done" ? now : null, executionRunId: null,
+      checkoutRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    await db.update(agentWakeupRequests).set({ createdAt: minute(status === "done" ? -61 : -1872) }).where(key(newestId!));
+  }
+
   // The first review finishes normally. Its successor waits with the comments that arrived during the run.
   // A mention on the same provider is a plain chat message, not an automatic review. It closes in the same way.
   type CloseCase = { status: "backlog" | "done"; input: string; people: number; plain?: boolean; separationFails?: number;
@@ -607,9 +634,10 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     { status, input: "a person whose comment reopened the task", people: 1, blocked: true },
     { status, input: "two people and an agent", people: 2, other: "an agent's" },
     { status, input: "two people, two servers", people: 2, servers: 2 },
-    { status, input: "a refused return", people: 2, separationFails: 1 },
+    { status, input: "a refused return", people: 2, separationFails: status === "done" ? 2 : 1 },
     { status, input: "two people, one of them already answered", people: 2, taken: true },
-    { status, input: "a person, and a comment without a request of its own", people: 1, other: "a person's" },
+    { status, input: "a person, and a comment that the system brought", people: 1, other: "a person's" },
+    { status, input: "only a comment that the system brought", people: 0, other: "a person's" },
     { status, input: "an agent only", people: 0, other: "an agent's" },
     { status, input: "a later push that joined it", people: 0, joins: "a later push" },
     { status, input: "a mention that joined it", people: 0, joins: "a mention" },
@@ -621,8 +649,10 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const { status, people } = options;
     const warn = vi.spyOn(logger, "warn");
     onTestFinished(() => warn.mockRestore());
-    const { db, companyId, heartbeat, olderId, runId, runKey, newestId, issueId, leaseId, contract, commentIds,
-      wakes, started } = await runningInLine({ ...options, pushes: 1, files: false });
+    const f = await runningInLine({ ...options, pushes: 1, files: false });
+    const { db, companyId, heartbeat, newestId, issueId, commentIds, wakes, started } = f;
+    // The system brings a person's comment without a request of its author. Only the newer request carries it.
+    const brought = options.other === "a person's" ? [f.otherId] : [];
     const servers = [heartbeat, ...Array.from({ length: (options.servers ?? 1) - 1 }, () => heartbeatService(db))];
     onTestFinished(async () => { for (const server of servers.slice(1)) await server.drainActiveRunExecutions(); });
     const key = (id: string) => and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, id));
@@ -642,22 +672,10 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const taken = options.taken ? [commentIds[0]!] : [], owed = commentIds.filter(id => !taken.includes(id));
     if (taken.length) await db.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload((await waiting()).payload,
       before.filter(id => !taken.includes(id))) }).where(key(newestId!));
-    const retained = before.filter(id => !commentIds.includes(id));
+    const retained = before.filter(id => ![...commentIds, ...brought].includes(id));
     const receipts = (await joined()).filter(row => owed.includes(row.payload!.commentId as string));
 
-    // Commit the old run and release the task without a Stop. Only the saved timestamps stand in for elapsed time.
-    const now = new Date();
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now }).where(runKey);
-    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: now }).where(key(olderId));
-    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: now })
-      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseId)));
-    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: contract!.id,
-      serverFingerprint: runId, schemaStatus: "accepted", canonicalSha256: randomUUID(),
-      resultJson: { terminal: { runTerminalState: "succeeded", turnTerminalState: "completed" } } }).returning();
-    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed", resultId: result!.id });
-    await db.update(issues).set({ status, completedAt: status === "done" ? now : null, executionRunId: null,
-      checkoutRunId: null, executionAgentNameKey: null, executionLockedAt: null }).where(task);
-    await db.update(agentWakeupRequests).set({ createdAt: minute(status === "done" ? -61 : -1872) }).where(key(newestId!));
+    await olderEnds(f, status);
     const close = async () => {
       if (status === "backlog") for (let attempts = 1; attempts <= 5; attempts++) {
         await sweep();
@@ -672,6 +690,14 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       expect(await waiting()).toMatchObject({ status: "deferred_issue_execution", error: "review_comments_not_separated",
         payload: { chatResume: { attempts: 1 } } });
       expect(await joined()).toEqual(receipts);
+      if (status === "done") {
+        // A notice that names the request tries it before the saved time, and is refused as well. That uses up no step.
+        const { chatResume } = (await waiting()).payload!;
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: newestId! });
+        expect(Number((await db.execute<{ last_value: string }>(sql`select last_value from separation_tries`))[0]!.last_value)).toBe(2);
+        expect(await waiting()).toMatchObject({ status: "deferred_issue_execution", error: "review_comments_not_separated", payload: { chatResume } });
+        expect(await joined()).toEqual(receipts);
+      }
       await due();
       await close();
     }
@@ -682,9 +708,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect(early.length).toBeLessThan(servers.length);
     expect.soft(queuedCommentIdsFromWakePayload(closed.payload).toSorted()).toEqual(retained.toSorted());
     expect.soft((await joined()).map(row => row.payload!.commentId)).toEqual(taken);
-    // The log names the request that a comment closes with, and never what somebody wrote.
-    expect.soft(warn.mock.calls.filter(call => call[1] === "a person's comment on a saved chat request has no request of its own").map(call => call[0]))
-      .toEqual(options.other === "a person's" ? [{ requestId: newestId }] : []);
+    // No warning has what somebody wrote.
     expect.soft(warn.mock.calls.map(call => inspect(call, { depth: 12 })).filter(text => text.includes(OTHER_TEXT))).toEqual([]);
     const returned = (await wakes()).filter(wake => receipts.some(row => row.id === wake.id));
     expect.soft(returned).toHaveLength(owed.length);
@@ -695,11 +719,16 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
         requestedAt: original.requestedAt, requestedByActorId: original.requestedByActorId });
       expect.soft(queuedCommentIdsFromWakePayload(row.payload)).toEqual([original.payload!.commentId]);
     }
+    // The comment that the system brought has a request now as well: its author's, from the time it was written.
+    const [written] = await db.select({ at: issueComments.createdAt }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.id, f.otherId)));
+    const made = (await wakes()).filter(wake => wake.id !== newestId && queuedCommentIdsFromWakePayload(wake.payload).includes(f.otherId));
+    expect.soft(made).toEqual(brought.map(() => expect.objectContaining({ reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "second-user",
+      requestedAt: written?.at })));
     // Backlog returns to Todo before the next sweep, or not at all: a comment that never joined gets its run there as well.
     // A done task gets no intervention.
     if (status === "backlog" && !options.staysInBacklog) await db.update(issues).set({ status: "todo" }).where(task);
     // Release each admitted turn so the next sweep can expose a second delivery as well as a missing one.
-    for (let turn = 0; turn <= owed.length; turn++) {
+    for (let turn = 0; turn <= owed.length + brought.length; turn++) {
       await sweep();
       const queued = (await started()).filter(run => run.status === "queued");
       if (!queued.length) break;
@@ -707,11 +736,25 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
       await heartbeat.cancelRun(queued[0]!.id, "Release this turn", { suppressImmediateRecovery: true });
     }
     const runs = await started();
-    expect(runs.flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).toSorted()).toEqual(owed.toSorted());
-    expect(runs).toHaveLength(owed.length);
-    expect(runs.map(run => run.wakeupRequestId).toSorted()).toEqual(receipts.map(row => row.id).toSorted());
+    expect(runs.flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).toSorted()).toEqual([...owed, ...brought].toSorted());
+    expect(runs).toHaveLength(owed.length + brought.length);
+    expect(runs.map(run => run.wakeupRequestId).toSorted()).toEqual([...receipts, ...made].map(row => row.id).toSorted());
     expect((await wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
   }, 90_000);
+
+  it.each(["a run has had it", "another request of its author carries it"])("makes no second request for a comment that the system brought when %s", async other => {
+    const f = await runningInLine({ pushes: 1, files: false, other: "a person's" });
+    const { db, companyId, agentId, issueId, otherId } = f, at = new Date();
+    const contextSnapshot = { issueId, taskId: issueId, wakeCommentId: otherId, wakeCommentIds: [otherId], source: "issue.comment", wakeReason: "issue_commented" };
+    if (other === "a run has had it") await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", startedAt: at, finishedAt: at, contextSnapshot });
+    else await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "second-user", payload: { issueId, commentId: otherId, mutation: "comment", _paperclipWakeContext: contextSnapshot } });
+    await olderEnds(f, "done");
+    const known = (await f.wakes()).map(wake => wake.id);
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    expect((await f.wakes()).find(wake => wake.id === f.newestId)).toMatchObject({ status: "skipped", error: "task_closed" });
+    expect((await f.wakes()).map(wake => wake.id)).toEqual(known);
+  }, 60_000);
 
   // The comments ride with the newer review's saved request. A closed task closes that request, but not what a person wrote.
   it.each([...FORMS.flatMap(form => [1, 2].map(people => ({ form, people, closed: "cancelled" as const }))),
