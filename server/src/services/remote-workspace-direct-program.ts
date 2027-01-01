@@ -67,8 +67,9 @@ const put=(part,bytes)=>new Promise((resolve,reject)=>{const url=new URL(part.ur
  let connected=false,answered=false,wake=()=>{};
  const fail=error=>{wake();reject(Object.assign(Error('send'),{stopped:{ok:false,reason:connected?'interrupted':'unreachable',code:word(error?.code)}}));};
  const request=require(https?'node:https':'node:http').request(url,{method:'PUT',headers:{...part.headers,expect:'100-continue'},agent:false});
- const limit=(ms,code)=>request.setTimeout(ms,()=>request.destroy(Object.assign(Error(code),{code})));limit(CONNECT_MS,'CONNECT_TIMEOUT');
- request.on('socket',socket=>socket.once(https?'secureConnect':'connect',()=>{connected=true;limit(IDLE_MS,'IDLE_TIMEOUT');}));
+ // A request's own timeout starts only once it's connected, and a firewall can swallow the attempt without a word.
+ const end=code=>request.destroy(Object.assign(Error(code),{code})),connecting=setTimeout(end,CONNECT_MS,'CONNECT_TIMEOUT');request.once('close',()=>clearTimeout(connecting));
+ request.on('socket',socket=>socket.once(https?'secureConnect':'connect',()=>{connected=true;clearTimeout(connecting);request.setTimeout(IDLE_MS,()=>end('IDLE_TIMEOUT'));}));
  request.on('error',error=>{if(!answered)fail(error);});request.on('drain',()=>wake());
  request.on('response',response=>{answered=true;wake();let text='';response.setEncoding('utf8');response.on('data',piece=>{if(text.length<4096)text+=piece;});
   const done=()=>{request.destroy();if(response.statusCode===200)return resolve();

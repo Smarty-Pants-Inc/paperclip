@@ -26,6 +26,8 @@ const PERMISSION_SECONDS = 300;
 const SAMPLE = 20;
 const EVERY_SAVE_FOR_MS = 24 * 3_600_000;
 const UNREACHABLE_FOR_MS = 30 * 60_000;
+const SECOND_TRY_WITHIN_MS = 120_000;
+const NO_ANSWER = "no_answer";
 /**
  * The add-ons whose way for a command's standard input has been read: private, in no command text and no history. Another
  * one may write the input into the command itself (one of ours does), and with it the key and the permission.
@@ -193,7 +195,8 @@ export async function directSaveFor(input: {
           unreachable.set(input.computerId, Date.now() + UNREACHABLE_FOR_MS);
           break;
         }
-        if (last?.reason === "archive_changed") break;
+        // A folder that changes, a computer that doesn't answer and a long first try are no reason to make the turn wait again.
+        if (last?.reason === "archive_changed" || last?.code === NO_ANSWER || failures && performance.now() - started > SECOND_TRY_WITHIN_MS) break;
       }
       // What was sent stays named on the row, and the clean-up takes it with the row. Nothing is deleted here: another
       // server can be about to enter it.
@@ -212,7 +215,7 @@ const outlast = <T>(work: () => Promise<T>) => waitOutStorageOutages(() => stora
 function onlyOutages(error: unknown): undefined { if (isStorageUnavailableError(error)) throw error; }
 
 /** A command that gave no answer at all: the provider's own failure. Its text stays out of the log. */
-function unanswered(): DirectStopped { return { ok: false, reason: "failed", code: "no_answer" }; }
+function unanswered(): DirectStopped { return { ok: false, reason: "failed", code: NO_ANSWER }; }
 
 /** The announced parts are the whole file, in order, each of the agreed size. */
 function wholeFile(parts: Array<{ start: number; end: number }>, byteSize: number, partBytes: number) {

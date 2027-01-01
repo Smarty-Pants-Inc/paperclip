@@ -602,7 +602,13 @@ export async function enterDirectUpload(input: { db: Db; storage: StorageService
   signal?: AbortSignal }): Promise<{ saved: WorkspaceSnapshotRef; list: SavedArchiveList } | null> {
   return waitOutStorageOutages(() => storageOutageWaitFor("saving the workspace", async () => {
     const [row] = await input.db.select().from(executionWorkspaceSnapshots).where(scope(input));
-    if (!row || row.status !== "pending") return null;
+    if (!row) return null;
+    // Two servers can work on one save for a moment. The first entry counts for both: they send the same archive.
+    const entered = async () => {
+      const saved = await getWorkspaceSnapshot(input.db, input);
+      return saved && { saved, list: await readSavedArchiveList(input.storage, saved, input.signal) };
+    };
+    if (row.status !== "pending") return directSaveMark(row) ? entered() : null;
     const attempts = Array.isArray(row.metadata?.uploads) ? row.metadata.uploads as UploadAttempt[] : [];
     for (const attempt of attempts) {
       if (!attempt.direct) continue;
@@ -610,17 +616,15 @@ export async function enterDirectUpload(input: { db: Db; storage: StorageService
       validateReference(ref);
       const list = await openDirectUpload(input.storage, ref, attempt.direct, input.signal);
       if (!list) continue;
-      const [entered] = await input.db.transaction(async tx => {
+      const [published] = await input.db.transaction(async tx => {
         await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
         if (attempt.direct!.check) await notifyDeliveryWork(tx, DELIVERY_QUEUES.directSaveChecks, `snapshot:${row.id}`);
         return tx.update(executionWorkspaceSnapshots).set({ ...publishedColumns(attempt), status: "uploaded", updatedAt: new Date() })
           .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning();
       });
-      // Another server was faster. Its entry counts if it is this object; any other is its own save's business.
-      const saved = entered ? reference(entered) : await getWorkspaceSnapshot(input.db, input);
-      if (!saved || saved.objectKey !== ref.objectKey) failure("publication_changed");
-      if (entered) await abortSnapshotAttemptUploads(input.storage, saved!.companyId, snapshotAttemptKeys(entered));
-      return { saved: saved!, list };
+      if (!published) return await entered() ?? failure("publication_changed");
+      await abortSnapshotAttemptUploads(input.storage, published.companyId, snapshotAttemptKeys(published));
+      return { saved: reference(published), list };
     }
     return null;
   }));

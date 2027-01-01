@@ -931,8 +931,8 @@ const DIRECT_SAVE_COMMAND_MAX_MS = 600_000;
 export function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSealInput): Promise<DirectSealed | DirectStopped>;
 export function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSendInput): Promise<DirectSent | DirectStopped>;
 export async function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSealInput | DirectSendInput) {
-  // 60 s, and a second for every 2 MiB: 17 Mbit/s are enough to keep it.
-  const timeoutMs = Math.min(DIRECT_SAVE_COMMAND_MAX_MS, 60_000 + Math.ceil(input.byteSize / (2 * 1024 ** 2)) * 1_000);
+  // 60 s, and a second for every 8 MiB. A slower line loses little against the ordinary way, which then takes over.
+  const timeoutMs = Math.min(DIRECT_SAVE_COMMAND_MAX_MS, 60_000 + Math.ceil(input.byteSize / (8 * 1024 ** 2)) * 1_000);
   const output = await command(target, "direct_save", ["-e", directSaveProgram()], undefined, timeoutMs, JSON.stringify(input));
   return input.step === "seal" ? readDirectAnswer(output, "seal") : readDirectAnswer(output, "send");
 }

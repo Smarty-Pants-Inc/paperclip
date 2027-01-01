@@ -26,7 +26,7 @@ import { directSaveCheckService } from "./remote-workspace-save-check.js";
 import { openSaveApart } from "./remote-workspace-save-opener.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
-import { directSaveMark, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
+import { directSaveMark, enterDirectUpload, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
@@ -65,7 +65,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
   let told: Step[] = [], commandLines: string[] = [], logged: string[] = [];
   /** How the agent's computer is at the moment. */
   let provider = "boat";
-  let computer: { asleep: boolean; offline: boolean; beforeSend?: (step: Step) => Promise<void>; afterSend?: () => Promise<void> };
+  let computer: { asleep: boolean; offline?: "refused" | "silent"; beforeSend?: (step: Step) => Promise<void>; afterSend?: () => Promise<void> };
 
   const newStorage = () => createStorageService(createS3StorageProvider({ bucket: BUCKET, region: "us-east-1", endpoint: store.endpoint, forcePathStyle: true }));
   const directWay = (on: boolean, more: Record<string, string> = {}) => {
@@ -99,7 +99,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
   });
   beforeEach(async () => {
     ids = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), environment: randomUUID() };
-    provider = "boat"; told = []; commandLines = []; logged = []; computer = { asleep: false, offline: false }; store.requests.length = 0; store.onUpload(() => "pass");
+    provider = "boat"; told = []; commandLines = []; logged = []; computer = { asleep: false }; store.requests.length = 0; store.onUpload(() => "pass");
     forgetDirectSaves(db); storage = newStorage(); directWay(true);
     // The checker serves the whole server. What earlier tests left for it isn't this test's business.
     await db.execute(sql`update execution_workspace_snapshots set metadata = jsonb_set(metadata, '{directSave,check}', '{"state":"none"}') where metadata->'directSave'->'check'->>'state' = 'due'`);
@@ -112,8 +112,10 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
 
   /**
    * The agent's computer: the shipped programs run as real processes of their own. The steps of a direct save run with a
-   * disk that takes nothing more (no file may grow by a byte), and offline in a network of their own without any way out.
+   * disk that takes nothing more (no file may grow by a byte), and offline in a network of their own without a way out: it
+   * says so at once, or like many a firewall never says anything.
    */
+  const SILENT = ["sh", "-c", "ip link add away type dummy && ip link set away up && ip addr add 10.9.9.1/24 dev away && ip route add 127.0.0.0/8 dev away && exec \"$@\"", "sh"];
   function commands(remoteCwd: string): CommandManagedRuntimeRunner {
     const awake = () => { if (computer.asleep) throw new Error("the agent's computer sleeps"); };
     const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => { awake(); return { operations: await Promise.all(operations.map(async operation => {
@@ -131,7 +133,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       const step = input.stdin ? JSON.parse(input.stdin) as Step : null, args = input.args ?? [];
       commandLines.push(JSON.stringify([input.command, args, input.env]));
       if (step) { told.push(step); if (step.step === "send") await computer.beforeSend?.(step); }
-      const line = !step ? [input.command, ...args] : ["prlimit", "--fsize=0", ...(computer.offline ? ["unshare", "-rn"] : []), input.command, ...args];
+      const line = !step ? [input.command, ...args] : ["prlimit", "--fsize=0", ...(computer.offline ? ["unshare", "-rn"] : []), ...(computer.offline === "silent" ? SILENT : []), input.command, ...args];
       try {
         const running = exec(line[0]!, line.slice(1), { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
           env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, maxBuffer: 4 * 1024 * 1024 });
@@ -260,9 +262,11 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
 
   it("keeps the ordinary way unless company, store, size and the computer's provider are all right", async () => {
     const other = `${randomUUID()}`;
-    for (const settings of [null, { COMPANIES: other }, { STORES: "another.example/direct-test" }, { MIN_BYTES: String(100 * MB) }, "another provider"] as const) {
-      directWay(settings !== null, typeof settings === "object" && settings ? settings as Record<string, string> : {});
-      provider = settings === "another provider" ? "novita" : "boat";
+    const cases: Array<{ off?: true; settings?: Record<string, string>; provider?: string }> = [{ off: true }, { settings: { COMPANIES: other } },
+      { settings: { STORES: "another.example/direct-test" } }, { settings: { MIN_BYTES: String(100 * MB) } }, { provider: "novita" }];
+    for (const one of cases) {
+      directWay(!one.off, one.settings);
+      provider = one.provider ?? "boat";
       const run = await nextRun();
       await largeFolder(run.root);
       const saved = await run.save();
@@ -374,11 +378,12 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     expect(logged.join("\n")).toContain("direct_save_fallback");
   }, 120_000);
 
-  it("goes the ordinary way when the computer can't reach the store, and doesn't ask again at once", async () => {
+  it.each(["refused", "silent"] as const)("goes the ordinary way when the computer can't reach the store (%s), and doesn't ask again at once", async offline => {
     const run = await nextRun();
     await largeFolder(run.root);
-    computer.offline = true;
-    const saved = await run.save({ boundary: "earlier" });
+    computer.offline = offline;
+    const began = Date.now(), saved = await run.save({ boundary: "earlier" });
+    expect(Date.now() - began).toBeLessThan(25_000);
     expect(saved.status).toBe("committed"); expect(isDirect(saved)).toBe(false);
     expect(told.map(step => step.step)).toEqual(["seal", "send"]);
     await fs.writeFile(path.join(run.root, "code.txt"), "one more turn\n");
@@ -392,6 +397,28 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     const unsigned: StorageService = { ...storage, presignPutObject: async () => { throw new Error("no credentials"); } };
     const saved = await run.save({ storage: unsigned });
     expect(saved.status).toBe("committed"); expect(isDirect(saved)).toBe(false); expect(carried("computer")).toBe(0);
+  }, 120_000);
+
+  it("doesn't ask a computer twice that gives no answer", async () => {
+    const run = await nextRun();
+    await largeFolder(run.root);
+    computer.beforeSend = async () => { throw new Error("the provider lost the command"); };
+    const saved = await run.save();
+    expect(saved.status).toBe("committed"); expect(isDirect(saved)).toBe(false);
+    expect(told.map(step => step.step)).toEqual(["seal", "send"]);
+  }, 120_000);
+
+  it("counts one entry for two servers that work on the same save", async () => {
+    const run = await nextRun();
+    await largeFolder(run.root);
+    // The other server enters it in the moment before this one asks the store.
+    let other: Awaited<ReturnType<typeof enterDirectUpload>> = null;
+    computer.afterSend = async () => { const row = await waitingRow(run.workspaceId);
+      other = await enterDirectUpload({ db, storage: newStorage(), companyId: ids.company, workspaceId: run.workspaceId, snapshotId: row.id }); };
+    const saved = await run.save();
+    expect(other!.saved.objectKey).toBe(saved.objectKey);
+    expect(saved.status).toBe("committed"); expect(isDirect(saved)).toBe(true); expect(carried("server")).toBeLessThan(MB);
+    expect(told.map(step => step.step)).toEqual(["seal", "send"]);
   }, 120_000);
 
   it("waits for a store that is down instead of carrying the folder to the same closed door", async () => {
@@ -420,7 +447,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       expect(await waitingRow(run.workspaceId)).toMatchObject({ status: "pending", objectKey: null });
 
       // In the meantime the computer went to sleep. Nothing may need it.
-      computer = { asleep: true, offline: false }; told = []; store.requests.length = 0; forgetDirectSaves(db);
+      computer = { asleep: true }; told = []; store.requests.length = 0; forgetDirectSaves(db);
       const entered = await run.save({ storage: newStorage() });
       expect(entered.status).toBe("committed"); expect(isDirect(entered)).toBe(true); expect(await current(run.workspaceId)).toBe(entered.id);
       expect(told).toEqual([]); expect(carried("computer") + carried("server")).toBe(0);
@@ -459,7 +486,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     await fs.writeFile(path.join(run.root, "code.txt"), "one more turn\n");
     // Once refused by the store, once cut: both failures have a text of their own.
     let failures = 0;
-    store.onUpload(async () => { await look(); return failures++ ? "cut" : "flip"; });
+    store.onUpload(async (): Promise<OnTheWay> => { await look(); return failures++ ? "cut" : "flip"; });
     await run.save();
     expect(failures).toBe(2);
 
