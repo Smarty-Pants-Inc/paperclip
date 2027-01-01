@@ -568,6 +568,39 @@ exec "${realGit}" "$@"
     }
   }, 120_000);
 
+  it("save a repository although another program writes its index anew during the save, but not if somebody stages a file", async () => {
+    const source = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`), realGit = (await exec("which", ["git"])).stdout.trim();
+    await fs.mkdir(source); await repository(source); await git(source, "config", "uploadpack.allowFilter", "true");
+    await fs.writeFile(path.join(source, "looked-at"), "the same"); await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "One more");
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // As above: the second status comes after the copy, the third once the archive is written.
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case "$*" in *"-C $ROOT status "*) echo asked >> "$STATE/asked"; [ "$(wc -l < "$STATE/asked")" != "$AT" ] || sh -c "$CHANGE" >/dev/null || exit 99 ;; esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    for (const how of ["--no-tags", "--filter=blob:none"]) {
+      const root = path.join(directory, randomUUID()), index = path.join(root, ".git/index");
+      await git(directory, "clone", "--quiet", how, `file://${source}`, root); await git(root, "remote", "set-url", "origin", "https://github.com/example/example.git");
+      const capture = async (at: number, change: string) => {
+        const state = await fs.mkdtemp(path.join(directory, "state-"));
+        // The index doesn't know this time yet. Whoever asks for the status without giving up the lock writes it down.
+        await fs.utimes(path.join(root, "looked-at"), 1_000_000_000 + at, 1_000_000_000 + at);
+        const before = await fs.readFile(index);
+        const outcome = await exec(process.execPath, [helper, "capture", root, path.join(state, "archive.pcws")], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: state,
+          ROOT: root, STATE: state, AT: String(at), CHANGE: change } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
+        return { outcome, written: !(await fs.readFile(index)).equals(before) };
+      };
+      for (const [at, check] of [[2, "git_copy"], [3, "git_recheck"]] as const) {
+        expect(await capture(at, `GIT_OPTIONAL_LOCKS=1 "${realGit}" -C "$ROOT" status`), `${how} ${check}`).toEqual({ outcome: "saved", written: true });
+        expect(await capture(at, `echo $AT | "${realGit}" -C "$ROOT" update-index --add --cacheinfo "100644,$("${realGit}" -C "$ROOT" hash-object -w --stdin),staged-$AT"`), `${how} ${check}`)
+          .toEqual({ outcome: `remote_workspace_archive_changed: check=${check} key=signature`, written: true });
+        expect(await capture(at, `"${realGit}" -C "$ROOT" update-index --assume-unchanged looked-at`), `${how} ${check}`)
+          .toEqual({ outcome: `remote_workspace_archive_changed: check=${check} key=signature`, written: true });
+        await git(root, "update-index", "--no-assume-unchanged", "looked-at"); await git(root, "reset", "--quiet");
+      }
+    }
+  }, 120_000);
+
   it("save a repository that borrows objects with what only its index names, after Git has packed it", async () => {
     const first = await nextRun(), source = path.join(directory, randomUUID()), forms = ["a staged file", "a folder's staged removal", "a split index"];
     await fs.mkdir(source); await repository(source);
