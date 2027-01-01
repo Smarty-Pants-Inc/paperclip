@@ -75,8 +75,8 @@ export class LiveDocs implements DocSource {
           return;
         } catch (err) {
           // No room just now, or no right to write: the edit stays here, counted as not saved, and goes again when that changes.
-          if (!(err instanceof Refused) || !["no-room", "locked", "read-only"].includes(err.code)) throw err;
-          if (err.code === "no-room") this.conn.room$.value = false;
+          if (!(err instanceof Refused) || !["no-room", "too-much", "locked", "read-only"].includes(err.code)) throw err;
+          if (err.code === "no-room" || err.code === "too-much") this.conn.room$.value = false;
           else if (this.conn.may$.peek().write) this.conn.may$.value = { read: true, write: false, why: { code: err.code, say: err.say ?? "You can’t change this document just now." } };
           await this.conn.untilWritable();
         }

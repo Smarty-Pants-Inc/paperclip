@@ -123,6 +123,10 @@ database-datasource-note-renderer { display: none; }
 /* Beside an open panel (340px and its margin), in the middle of what is left. */
 @media (min-width: 768px) { .smarts:is([data-panel='history'], [data-panel='comments'], [data-panel='people']) .oldbar { left: calc((100% - 348px) / 2); } }
 :where(.smarts) .oldbar b { font-weight: 600; }
+/* At the bottom, away from the title. Its words may take two lines, so that they can be read whole beside a conversation and on a phone. */
+.smarts .longbar { top: auto; bottom: 24px; width: max-content; max-width: calc(100% - 20px); white-space: normal; line-height: 1.35; } .smarts .longbar ~ .toast { bottom: 88px; }
+[data-smarts-keyboard] .smarts .longbar { display: none; }
+:where(.smarts) .longbar > span { min-width: 0; overflow-wrap: anywhere; } :where(.smarts) .longbar > button { flex: none; } :where(.smarts) .longbar > button:disabled { opacity: 0.5; cursor: default; }
 :where(.smarts) .primary { background: var(--sm-accent); color: var(--sm-on-accent); border-radius: 16px; height: 32px; padding: 0 15px; font-weight: 500; }
 :where(.smarts) .quiet { color: var(--sm-accent); height: 32px; padding: 0 10px; border-radius: 16px; display: inline-flex; align-items: center; gap: 5px; } :where(.smarts) .quiet:hover { background: var(--sm-bg-hover); }
 

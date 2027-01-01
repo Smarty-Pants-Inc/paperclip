@@ -279,7 +279,13 @@ describe("Paperclip's own documents", () => {
     expect((await ada.ask("GET", `/api/smarts/${id}/files/hash-of-it`)).body.code).toBe("no-file");
     await ada.ok("PUT", `/api/smarts/${id}/files/hash-of-it`, { attachmentId });
 
-    const elsewhere = await upload(await newTask("Another task"));
+    // A second document of the task may begin with the pictures of the first, and one of another task may not.
+    const another = await newTask("Another task");
+    const beside = async (on: string) => (await ada.ok("POST", `/api/issues/${on}/smarts`, { title: "Second part", picturesFrom: id })).id as string;
+    expect((await ben.ask("GET", `/api/smarts/${await beside(task)}/files/hash-of-it`)).headers.get("location")).toBe(led.headers.get("location"));
+    expect((await ben.ask("GET", `/api/smarts/${await beside(another)}/files/hash-of-it`)).body.code).toBe("no-file");
+
+    const elsewhere = await upload(another);
     expect((await ada.ask("PUT", `/api/smarts/${id}/files/other`, { attachmentId: elsewhere })).body.code).toBe("no-file");
     expect((await vera.ask("PUT", `/api/smarts/${id}/files/hers`, { attachmentId })).body.code).toBe("read-only");
     await ada.ok("DELETE", `/api/attachments/${attachmentId}`);

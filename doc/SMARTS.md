@@ -150,6 +150,13 @@ dashboard shows.
 - **The server's own load is no figure here.** Where several organizations share a
   machine, it would show everybody's.
 
+## Long documents
+
+The editor goes through all lines for each new one. At 1,000 lines the page says so and
+offers to put the second part into a new Smart on the same task. The new one has its
+part, saved, before anything is taken from the old one, and only if nobody has changed
+that part meanwhile. Comments stay with the old one, in its list.
+
 ## How the tables grow
 
 Each saved letter takes about 440 bytes with its indexes, and nothing removes them. A

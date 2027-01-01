@@ -10,7 +10,7 @@ type YMap<T> = Y.Map<T>;
 type YText = Y.Text;
 type Doc = Y.Doc;
 
-type Block = YMap<unknown>;
+export type Block = YMap<unknown>;
 const plain = (v: unknown) => (v instanceof AbstractType ? v.toJSON() : v);
 const same = (a: unknown, b: unknown): boolean =>
   a === b || (typeof a === 'object' && typeof b === 'object' && !!a && !!b && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => k in b && same(a[k as never], b[k as never])));
@@ -60,15 +60,15 @@ function map(now: YMap<unknown>, old: YMap<unknown>) {
   }
 }
 
-const children = (b: Block) => (b.get('sys:children') as YArray<string>).toArray();
+export const children = (b: Block) => (b.get('sys:children') as YArray<string>).toArray();
 /** The page's own block, the note that holds its lines, and every block in there. */
-function parts(doc: Doc) {
+export function parts(doc: Doc) {
   const blocks = doc.getMap<Block>('blocks');
   const page = [...blocks.values()].find(b => b.get('sys:flavour') === 'affine:page');
   const note = page && children(page).map(id => blocks.get(id)).find(b => b?.get('sys:flavour') === 'affine:note');
   if (!page || !note) throw new Error('That version could not be read.');
   const within = (b: Block): string[] => children(b).flatMap(id => (blocks.has(id) ? [id, ...within(blocks.get(id)!)] : []));
-  return { blocks, page, note, ids: new Set(within(note)) };
+  return { blocks, page, note, within, ids: new Set(within(note)) };
 }
 
 /** The one edit that makes `now` say what `old` says. It is worked out on a copy. */

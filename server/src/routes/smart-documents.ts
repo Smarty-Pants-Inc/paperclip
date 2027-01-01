@@ -258,7 +258,7 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     }
     const title: string = req.body.title;
     const actor = getActorInfo(req);
-    const { document } = await makeSmart(db, { issueId: issue.id, companyId: issue.companyId, title, userId: req.actor.userId! });
+    const { document } = await makeSmart(db, { issueId: issue.id, companyId: issue.companyId, title, userId: req.actor.userId!, picturesFrom: req.body.picturesFrom });
     const smart = { id: document.id, title: document.title, lockedAt: null, key: document.key, issueId: issue.id };
     await logActivity(db, {
       companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,

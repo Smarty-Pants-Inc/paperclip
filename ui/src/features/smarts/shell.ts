@@ -8,6 +8,7 @@ import { effect, type EditorElement, html, nothing, type ReadonlySignal, render,
 import type { Comments } from "./comments";
 import { finishEditor } from "./editor";
 import { icon } from "./icons";
+import type { Place } from "./long";
 import { hue, isAgent, nameOf } from "./people";
 import type { May, Person, Version } from "./smarts-api";
 
@@ -36,6 +37,11 @@ export type Page = {
   history: () => Promise<Version[]>;
   openVersion: (seq: string) => Promise<{ store: Store; editor: EditorElement }>;
   restore: (old: Store) => Promise<void>;
+  /** Set while the document is so long that it opens slowly: where its second part begins. */
+  long$: ReadonlySignal<Place | null>;
+  /** Puts the second part into a document of its own, and says what that is called. */
+  split: (at: Place) => Promise<string>;
+  splitLater: () => void;
 };
 
 const avatar = (p: Person) =>
@@ -71,6 +77,7 @@ export class Shell {
   private readonly versions$ = signal<Version[] | null>(null);
   private readonly old$ = signal<{ version: Version; store: Store; editor: EditorElement } | null>(null);
   private readonly note$ = signal("");
+  private readonly splitting$ = signal(false);
   private readonly offs: (() => void)[] = [];
   private readonly gone = new AbortController();
   private page: Page | null = null;
@@ -139,6 +146,20 @@ export class Shell {
     setTimeout(() => { if (this.note$.peek() === text) this.note$.value = ""; }, ms);
   }
 
+  /** What was said is no longer so. */
+  unsay(text: string) { if (text && this.note$.peek() === text) this.note$.value = ""; }
+
+  private async split(at: Place) {
+    this.splitting$.value = true;
+    try {
+      this.say(`The second part is in “${await this.page!.split(at)}” now. A link leads there.`, 8_000);
+    } catch (err) {
+      this.say((err as Error).message, 8_000);
+    } finally {
+      this.splitting$.value = false;
+    }
+  }
+
   /**
    * Escape closes what is open, one thing at a time, and then the whole screen, also while somebody types. It is
    * looked at before the editor hears of it, because the editor closes its menus on the same key.
@@ -193,13 +214,15 @@ export class Shell {
   }
 
   private frame(): TemplateResult {
-    const { title$, people$, save$, may$, comments } = this.page!;
+    const { title$, people$, save$, may$, long$, comments } = this.page!;
     const full = this.view$.value === "full";
     const old = this.old$.value;
     const people = people$.value;
     const may = may$.value;
     const count = comments.open$.value.length;
     const save = save$.value;
+    const long = may.write && !old ? long$.value : null;
+    const splitting = this.splitting$.value;
     return html`
         <header class="bar docbar" data-scrolled=${this.scrolled$.value || !!old}>
           <div class="left">
@@ -224,6 +247,11 @@ export class Shell {
           <span><b>${ago(old.version.to)}</b> ${old.version.people.map(nameOf).join(", ")}</span>
           <button class="quiet" @click=${() => this.look(null)}>Back to now</button>
           ${may.write ? html`<button class="primary" data-testid="smart-restore" @click=${() => this.page!.restore(old.store).then(() => { this.old$.value = null; this.say("Restored. The version before it is still in the history."); }, (err: Error) => this.say(err.message))}>Restore</button>` : nothing}
+        </div>` : nothing}
+        ${long ? html`<div class="oldbar longbar" role="status" data-testid="smart-long">
+          <span>${splitting ? "Splitting…" : long.heading ? html`This document is getting long, and long ones are slow. Split it at <b>${long.heading}</b>?` : "This document is getting long, and long ones are slow. Split it in the middle?"}</span>
+          <button class="quiet" ?disabled=${splitting} @click=${() => this.page!.splitLater()}>Not now</button>
+          <button class="primary" data-testid="smart-split" ?disabled=${splitting} @click=${() => this.split(long)}>Split</button>
         </div>` : nothing}
         <div class="stage"><div class="live" ?hidden=${!!old}></div><div class="past" ?hidden=${!old}></div></div>
         ${this.panel$.value ? this.panel() : nothing}

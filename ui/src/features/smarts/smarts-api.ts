@@ -38,6 +38,10 @@ const at = (id: string, rest = "") => `/smarts/${encodeURIComponent(id)}${rest}`
 
 export const smartsApi = {
   get: async (id: string, signal?: AbortSignal) => (await call(at(id), { signal })).json() as Promise<Smart>,
+  /** A new one on the same task. It may show the pictures of this one. */
+  makeBeside: async (smart: Smart, title: string) => (await call(`/issues/${smart.task.id}/smarts`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title, picturesFrom: smart.id }),
+  })).json() as Promise<Smart>,
   history: async (id: string) => ((await (await call(at(id, "/history"))).json()) as { versions: Version[] }).versions,
   version: async (id: string, seq: string) => new Uint8Array(await (await call(at(id, `/at/${encodeURIComponent(seq)}`))).arrayBuffer()),
   picture: async (id: string, key: string) => (await call(at(id, `/files/${encodeURIComponent(key)}`))).blob(),
