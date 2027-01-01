@@ -124,5 +124,6 @@
   "server/src/services/native-runtime/second-start-on-another-server.fork.integration.test.ts",
   "server/src/services/native-runtime/unreadable-file-in-home.fork.integration.test.ts",
   "server/src/services/native-runtime/start-without-runner-keeps-conversation.fork.integration.test.ts",
-  "server/src/services/native-runtime/killed-while-uploading.fork.integration.test.ts"
+  "server/src/services/native-runtime/killed-while-uploading.fork.integration.test.ts",
+  "server/src/services/native-runtime/unopened-save-retry.fork.integration.test.ts"
 ]
