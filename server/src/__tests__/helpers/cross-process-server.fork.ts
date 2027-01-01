@@ -16,7 +16,7 @@ import { createRunStartHandover, registerRunStartHandover } from "../../services
 export async function crossProcessServer(db: Db, url: string, heartbeat: ReturnType<typeof heartbeatService>): Promise<() => Promise<void>> {
   if (!crossProcessWorkEnabled()) return async () => undefined;
   const work = createDeliveryWorkCoordinator({ owner: db as object, crossProcessQueues: true, canRun: () => true,
-    onError: (error, queue) => process.stdout.write(`work ${String(queue)}: ${String(error).slice(0, 160)}\n`) });
+    onError: (_error, queue) => process.stdout.write(`work ${String(queue)} failed\n`) });
   await provisionProcessWorkClaims(db);
   registerControllerInstanceDb(db);
   await registerControllerInstanceLeaseWork(db, work).ready;
