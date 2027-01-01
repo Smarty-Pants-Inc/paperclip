@@ -552,6 +552,7 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
 import { homeExcludeEntries, isExactExcludeName, measureHome, piHomeDirectory, type HomeLeftOut } from "./native-home-limit.fork.js";
 import { holdSandboxForHome, homeLeftOutMark, homeSavedWhole } from "../home-left-out.fork.js";
+import { answerAbsentWarmOwner } from "../unsaved-session-box.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -2670,6 +2671,18 @@ async function warmOwnerRunsWaitedOn(db: Db) {
           .where(and(conversation, eq(heartbeatRuns.id, nativeRunFinalizations.runId))))))));
 }
 
+// A busy, reserved or closing session is not an absent one. Check again
+// after reading the held lease. An absence is never reported as a close.
+function answerIfWarmOwnerAbsent(db: Db, owner: { companyId: string; runId: string }): void {
+  const present = () => activeNativeSessions.has(owner.runId) || nativeSessionStartups.has(owner.runId)
+    || [...warmNativeSessions.values()].some(entry => entry.companyId === owner.companyId && entry.runId === owner.runId);
+  if (present()) return;
+  void answerAbsentWarmOwner(db, owner, box => !present() && !!box.issueId
+    && nativeSessionCleanupBlock({ companyId: box.companyId, issueId: box.issueId }) !== "pending"
+    && !warmNativeSessionHeldOnSandbox({ environmentId: box.environmentId!, providerLeaseId: box.providerLeaseId! }))
+    .catch(error => logger.warn(boundedErrorFields(error), "could not answer a borrowed sandbox hand-over"));
+}
+
 const warmOwnerHandoverScopes = new WeakSet<object>();
 
 /** Hear hand-over requests on this database for as long as the process may hold warm sessions on it. */
@@ -2688,7 +2701,10 @@ function listenForWarmOwnerHandover(db: Db): void {
       const named = [];
       for (const hint of hints ?? []) {
         const owner = readWarmOwnerHandoverHint(hint);
-        if (owner?.controllerBootId === bootId) named.push(owner);
+        if (owner?.controllerBootId === bootId) {
+          named.push(owner);
+          answerIfWarmOwnerAbsent(db, owner);
+        }
       }
       if (named.length > 0) {
         handOverIdleWarmNativeSessions(scope, named);
@@ -16095,6 +16111,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     },
   ) => Promise<unknown>;
 }): Promise<AdapterExecutionResult> {
+  // The session may end before it reaches the idle registry. The owner must
+  // still be able to answer a later hand-over request in that case.
+  if (input.db) listenForWarmOwnerHandover(input.db);
   if (input.agySignIn) assertAgyTarget(input.agySignIn, input.runnerExecutionTarget);
   const agentKeyId = input.runnerEnvironment?.PAPERCLIP_AGENT_KEY_ID;
   if (agentKeyId) {
@@ -20590,7 +20609,6 @@ async function executePaperclipNativeSessionAttempt(
                     idleTimer: null,
                     lastActivityAt: new Date().toISOString(),
                   });
-                listenForWarmOwnerHandover(input.db);
                 const owner = warmNativeSessions.get(warmSessionId);
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
