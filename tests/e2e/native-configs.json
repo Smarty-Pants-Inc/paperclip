@@ -82,6 +82,10 @@
       "journeys": true, "seconds": 140
     },
     {
+      "config": "playwright-project-without-sandbox.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
