@@ -522,7 +522,8 @@ async function seedNext(request: APIRequestContext, dir: string) {
   await json(await request.fetch(`/api/issues/${blocker.id}`, { method: "PATCH", data: { status: "done" },
     headers: { Authorization: `Bearer ${saverKey.token}`, "x-paperclip-run-id": savingRun } }));
 
-  await card(of("19"), QUESTION);
+  // A comment ends only a question that says so; any other stays in the Inbox until it is settled.
+  await card(of("19"), { ...QUESTION, payload: { ...QUESTION.payload, supersedeOnUserComment: true } });
   await patch(of("19"), { status: "in_review" });
   await card(of("20"), { ...confirm, payload: { version: 1, prompt: "Send the invitations?" }, addresseeAgentId: quiet.id });
   await patch(of("20"), { status: "in_review" });
@@ -1376,8 +1377,17 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await patch(tasks.cleaner, boardWaits("Book the cleaner"));
     const count = await create({ title: "Count the guests" });
     await patch(tasks.order, boardWaits("Sign the order", { blockedByIssueIds: [count.id] }));
-    await post(`/api/issues/${tasks.day.id}/interactions`, QUESTION);
+    const dayQuestion = await post(`/api/issues/${tasks.day.id}/interactions`, QUESTION);
     await patch(tasks.day, { status: "blocked" });
+    // A question saved without `supersedeOnUserComment`, as older ones are: a comment takes it off the Inbox, and
+    // deleting that comment brings it back. No request writes such a question now.
+    const sql = await database();
+    try {
+      await sql`update issue_thread_interactions set payload = payload - 'supersedeOnUserComment'
+        where company_id = ${company.id} and id = ${dayQuestion.id}`;
+    } finally {
+      await sql.end();
+    }
     const stage = await create({ title: "Set up the stage" });
     await patch(tasks.lights, { parentId: stage.id });
     await patch(tasks.lights, { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
