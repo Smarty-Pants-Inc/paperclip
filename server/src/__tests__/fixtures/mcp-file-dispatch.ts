@@ -10,7 +10,7 @@ type Input = {
   toolActionSigningSecret: string;
   binding: { companyId: string; issueId: string; agentId: string; runId: string };
   workspaceRoot: string;
-  approval?: { id: string; tool: string; server: boolean };
+  approval?: { id: string };
   args: Record<string, unknown>;
   answering: boolean;
 };
@@ -25,11 +25,8 @@ process.once("message", async (input: Input) => {
   });
   async function execute(answering: boolean) {
     try {
-      if (approval?.server && !answering) {
+      if (approval && !answering) {
         await gateway.approveActionRequest({ companyId: binding.companyId, actionRequestId: approval.id, actor: { userId: "board-user" } });
-      } else if (approval && !approval.server) {
-        const session = await gateway.createSession(binding);
-        await gateway.executeTool({ sessionToken: session.token, tool: approval.tool, approvedActionRequestId: approval.id, parameters: args });
       } else {
         const result = await tools.execute({ tool: "paperclip_search_assigned_tools", callId: randomUUID(), arguments: { query: "save_clip" } }) as
           { tools: Array<{ name: string; ref: string }> };

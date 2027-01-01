@@ -25,6 +25,7 @@ import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assi
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { streamRemoteWorkspaceFileToTemp } from "../services/native-runtime/remote-deliverable-file.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { commitToolActionReview } from "../services/tool-action-review.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { getStorageService } from "../storage/index.js";
 
@@ -676,13 +677,14 @@ const support = await getEmbeddedPostgresTestSupport();
   ];
   // Each row is an end-to-end trace: first result, repeat result, actions at the app, approval cards on the task.
   // A signed approval outlives the requesting run: Stop is a live-run event, not a revocation of that approval.
-  const paths = ["allowed", "server", "agent"] as const;
+  const paths = ["allowed", "server"] as const;
   type Way = typeof paths[number];
   type Outcome = "refused" | "store" | "stop-before" | "deadline-before" | "stop" | "deadline" | "lost" |
     "rpc" | "action" | "broken" | "blocked" | "save" | "interrupted" |
     "http-400" | "http-401" | "http-403" | "http-503" | "broken-offer" | "size-change" | "expired" | "unsigned" |
     "corrected" | "ask-while-waiting" | "paused" | "unlisted" | "lapsed" | "mark-refused" | "crash-before" | "crash-after-answer" |
-    "receipt-lost" | "receipt-active" | "receipt-error" | "receipt-refused";
+    "receipt-lost" | "receipt-active" | "receipt-error" | "receipt-refused" | "delayed" | "late-offer" | "explicit-answer" |
+    "explicit-pending" | "explicit-approved" | "explicit-failed" | "explicit-finished";
   type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap" | "answers" | "retry-state";
   type Trace = { way: Way; outcome: Outcome; repeat: Repeat; question: boolean };
   const traces: Trace[] = [];
@@ -715,6 +717,15 @@ const support = await getEmbeddedPostgresTestSupport();
     row("crash-after-answer", "restart", true);
     if (way !== "allowed") {
       for (const later of ["receipt-lost", "receipt-active", "receipt-error", "receipt-refused"] as const) row(later, "handover");
+    }
+    for (const question of [false, true]) {
+      row("delayed", "same", question);
+      row("delayed", "policy-now", question);
+    }
+    row("late-offer");
+    if (way === "server") {
+      row("explicit-answer", "same", true);
+      for (const state of ["explicit-pending", "explicit-approved", "explicit-failed", "explicit-finished"] as const) row(state);
     }
     row("broken-offer");
     row("corrected");
@@ -770,13 +781,6 @@ const support = await getEmbeddedPostgresTestSupport();
       } finally { tools.close(); }
     };
     const approve = async (card: typeof toolActionRequests.$inferSelect, continuing = false) => {
-      if (way !== "server" && !continuing) await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
-        .where(eq(issueThreadInteractions.id, card.interactionId!));
-      const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, card.invocationId));
-      if (way === "agent" || way === "allowed") {
-        const session = await gateway.createSession({ companyId, agentId: invocation!.agentId!, runId: invocation!.runId!, issueId });
-        return read(gateway.executeTool({ sessionToken: session.token, tool: invocation!.toolName, approvedActionRequestId: card.id, parameters: args }));
-      }
       if (continuing) return first();
       await gateway.approveActionRequest({ companyId, actionRequestId: card.id, actor: { userId: "board-user" } });
       // The server returns the acceptance to the board. The agent gets the execution on the accepted interaction.
@@ -802,6 +806,137 @@ const support = await getEmbeddedPostgresTestSupport();
       expect.soft(pending).toBeDefined();
       return pending ? approve(pending) : reply;
     };
+    const accept = () => commitToolActionReview(db, { companyId, actionRequestId: card!.id,
+      decision: "approved", actor: { userId: "board-user" } });
+    if (outcome.startsWith("explicit-")) {
+      if (outcome === "explicit-approved") await accept();
+      if (outcome === "explicit-failed" || outcome === "explicit-finished") {
+        app.behaviour.dropsTheAnswer = outcome === "explicit-failed";
+        await start();
+        app.behaviour.dropsTheAnswer = false;
+      }
+      const snapshot = async () => {
+        const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, card!.invocationId));
+        const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.interactionId!));
+        // Compare records without printing signed arguments or the contents of the interaction.
+        return { tool: invocation!.toolName, digest: sha256(Buffer.from(JSON.stringify([await cards(), invocation, interaction]))) };
+      };
+      const before = await snapshot();
+      const count = app.calls.length;
+      const other = await db.insert(heartbeatRuns).values({ companyId, agentId: run.agentId, status: "running",
+        contextSnapshot: { issueId, projectId: run.projectId } }).returning();
+      const explicit = async (runId: string) => {
+        const session = await gateway.createSession({ companyId, agentId: run.agentId, runId, issueId });
+        return gateway.executeTool({ sessionToken: session.token, tool: before.tool, approvedActionRequestId: card!.id, parameters: args });
+      };
+      await expect(explicit(other[0]!.id)).rejects.toMatchObject({ reasonCode: "action_scope_mismatch" });
+      // A caller cannot use the ID even when a person really did approve. Nothing is consumed or changed.
+      const refusal = await explicit(run.runId).then(() => "executed", (error: Error & { reasonCode: string }) =>
+        error.reasonCode + ": " + error.message);
+      expect.soft(refusal).toMatch(/^mcp_file_server_approval_required: .*file.*without approvedActionRequestId/i);
+      expect.soft(await snapshot()).toEqual(before);
+      expect.soft(app.calls).toHaveLength(count);
+      expect.soft(await cards()).toHaveLength(1);
+      const normal = await first();
+      if (outcome === "explicit-pending") expect(normal).toMatch(/approval_required/);
+      else if (outcome === "explicit-failed") expect(normal).toMatch(/NOT sent again.*may have run/);
+      else expect(normal).toBe("success");
+      expect(app.ran).toHaveLength(outcome === "explicit-pending" ? 0 : 1);
+      expect(await cards()).toHaveLength(1);
+      return;
+    }
+    if (outcome === "late-offer") {
+      // The first metadata request reached the app, but its upload target arrives
+      // only after the interrupted call has been retired and replaced.
+      const offered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      app.behaviour.onOffer = async () => { offered.resolve(); await release.promise; };
+      const late = start();
+      try {
+        await Promise.race([offered.promise, late]);
+        expect(app.calls).toHaveLength(1);
+        app.behaviour.onOffer = undefined;
+        if (approved) await gateway.settleInterruptedActionReviews(new Date(Date.now() + 601_000));
+        else await db.update(toolInvocations).set({ updatedAt: new Date(Date.now() - 601_000) }).where(eq(toolInvocations.issueId, issueId));
+        expect(await (approved ? fresh() : first())).toBe("success");
+      } finally { release.resolve(); }
+      expect(await late).not.toBe("success");
+      expect.soft(app.stored.size).toBe(1);
+      expect(app.ran).toEqual([sha256(clip)]);
+      expect(await cards()).toHaveLength(approved ? 2 : 0);
+      return;
+    }
+    if (outcome === "delayed") {
+      // Delay, don't kill, a real caller after its claim commits. Retire it and let
+      // the replacement finish before releasing the first caller's database lock.
+      if (approved && !question) await accept();
+      const claimed = Promise.withResolvers<string>();
+      const retired = Promise.withResolvers<void>();
+      const events = await db.$client.listen("file_claim_phase", value => {
+        if (value === "failed") retired.resolve();
+        else claimed.resolve(value);
+      });
+      const table = approved ? "tool_action_requests" : "tool_invocations";
+      await db.execute(sql.raw(`create function file_claim_phase() returns trigger language plpgsql as $$ begin
+        if new.company_id='${companyId}' then
+          if new.status='executing' then perform pg_notify('file_claim_phase',new.${approved ? "invocation_id" : "id"}::text);
+          elsif new.status='failed' then perform pg_notify('file_claim_phase','failed'); end if;
+        end if; return new; end $$`));
+      await db.execute(sql.raw(`create trigger file_claim_phase after update of status on ${table}
+        for each row execute function file_claim_phase()`));
+      if (!approved) {
+        // A direct call has no review card. Hold only its first allowed-audit insert,
+        // which follows the executing commit and precedes contact with the app.
+        await db.execute(sql.raw(`create function hold_file_audit() returns trigger language plpgsql as $$ begin
+          if new.company_id='${companyId}' and new.details->>'source'='tool_gateway.call_allowed'
+            and new.details->>'invocationId'=(select id::text from tool_invocations where company_id=new.company_id order by created_at limit 1)
+          then perform pg_advisory_xact_lock(hashtextextended(new.company_id::text, 1)); end if; return new; end $$`));
+        await db.execute(sql`create trigger hold_file_audit before insert on tool_access_audit_events for each row execute function hold_file_audit()`);
+      }
+      let late!: Promise<string>;
+      let sweep: Promise<unknown> | undefined;
+      try {
+        const oldId = await db.transaction(async tx => {
+          if (approved) await tx.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.interactionId!)).for("update");
+          else await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${companyId}::text, 1))`);
+          late = first();
+          const id = await Promise.race([claimed.promise, late]);
+          expect(id).toMatch(/^[a-f0-9-]{36}$/);
+          expect(app.calls).toHaveLength(question ? 2 : 0);
+          if (approved) {
+            sweep = gateway.settleInterruptedActionReviews(new Date(Date.now() + 601_000));
+            expect(await Promise.race([retired.promise.then(() => "retired"), sweep])).toBe("retired");
+          } else {
+            await db.update(toolInvocations).set({ updatedAt: new Date(Date.now() - 601_000) }).where(eq(toolInvocations.id, id));
+          }
+          if (repeat === "policy-now") {
+            if (approved) await allowNewWrites(companyId, connectionId);
+            else await ask();
+          }
+          const needsReview = repeat === "policy-now" ? !approved : approved;
+          expect(await (needsReview ? fresh() : first())).toBe("success");
+          expect(app.ran).toEqual([sha256(clip)]);
+          return id;
+        });
+        const [reply] = await Promise.all([late, sweep]);
+        expect.soft(reply).not.toBe("success");
+        const [old] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, oldId));
+        expect.soft(old).toMatchObject({ status: "failed", errorCode: "mcp_file_dispatch_interrupted" });
+        expect.soft(app.calls).toHaveLength(question ? 3 : 2);
+        expect.soft(app.stored.size).toBe(1);
+        expect(app.ran).toEqual([sha256(clip)]);
+        expect(await cards()).toHaveLength(repeat === "policy-now" ? 1 : 2 * Number(approved));
+      } finally {
+        await events.unlisten();
+        await db.execute(sql.raw(`drop trigger file_claim_phase on ${table}`));
+        await db.execute(sql`drop function file_claim_phase()`);
+        if (!approved) {
+          await db.execute(sql`drop trigger hold_file_audit on tool_access_audit_events`);
+          await db.execute(sql`drop function hold_file_audit()`);
+        }
+      }
+      return;
+    }
     const disableConnection = "update tool_connections set enabled=false where company_id=new.company_id and id=new.connection_id;";
     const restore = async () => {
       await db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, connectionId));
@@ -884,11 +1019,6 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     if (outcome === "crash-before" || outcome === "crash-after-answer") {
       const after = outcome === "crash-after-answer";
-      const [record] = await db.select().from(toolInvocations).where(eq(toolInvocations.issueId, issueId));
-      if (way === "agent" && (!question || after)) {
-        await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
-          .where(eq(issueThreadInteractions.id, card!.interactionId!));
-      }
       // Run the same sources even on a test machine with no built Runner package.
       const config = join(run.workspaceRoot, "worker.json");
       const runner = fileURLToPath(new URL("../../../packages/paperclip-runner/src/index.ts", import.meta.url));
@@ -906,7 +1036,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const send = () => child.send({
         connectionString: temp.connectionString, toolActionSigningSecret: run.toolActionSigningSecret, workspaceRoot: run.workspaceRoot,
         binding: { companyId, issueId, agentId: run.agentId, runId: run.runId }, args, answering: question && !after,
-        approval: approved ? { id: card!.id, tool: record!.toolName, server: way === "server" } : undefined,
+        approval: approved ? { id: card!.id } : undefined,
       });
       try {
         const reply = new Promise<string>(resolve => child.once("message", (m: { result: string }) => resolve(m.result)));
@@ -1108,11 +1238,6 @@ const support = await getEmbeddedPostgresTestSupport();
       else await ask();
     }
     const needsCard = policyChanged ? !approved : approved;
-    // Re-presenting the same accepted ID must not consume another answer or hide the uncertainty.
-    if (way === "agent" && !before && repeat === "same") {
-      expect.soft(await approve(card!, true)).toMatch(/NOT sent again.*may have run/i);
-      expect((await cards())[0]?.status).toBe("failed");
-    }
     const again = () => repeat === "reordered" ? read(run.use("save_clip", { file, folder: "songs" }))
       : ["later", "continuation", "handover", "policy"].includes(repeat) ? later(repeat === "handover") : first();
     const answers = overlap !== undefined ? [overlap] : repeat === "together" ? await Promise.all([again(), again()]) : [await again()];
