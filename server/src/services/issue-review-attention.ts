@@ -84,8 +84,8 @@ export type PreloadedReviewAttentionIssue = SelectedReviewIssue & {
 };
 
 export type ListReviewAttentionOptions = {
-  /** A deferred card response cannot cover its own review while it waits for a person. */
-  heldWakeId?: string;
+  /** Receipts waiting on the same refusal are not independent review paths. */
+  heldWakeIds?: ReadonlySet<string>;
   readExternalReviewWaits?: ExternalReviewWaitReader;
   traceSubPhase?: AttentionReviewLivenessTracer;
   /**
@@ -567,8 +567,9 @@ export async function listIssueReviewAttentionMap(
     const activeWakes = preloaded?.activeWakes !== undefined
       ? preloaded.activeWakes.filter((row) => row.companyId === companyId)
       : bundle.activeWakes;
-    const resolvedActiveWakes = options.heldWakeId
-      ? activeWakes.filter(wake => wake.id !== options.heldWakeId)
+    const { heldWakeIds } = options;
+    const resolvedActiveWakes = heldWakeIds?.size
+      ? activeWakes.filter(wake => !heldWakeIds.has(wake.id))
       : activeWakes;
 
     const lateExternalWaitsPromise =

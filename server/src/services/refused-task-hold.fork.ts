@@ -49,7 +49,32 @@ export async function holdAnsweredReview(db: Db, task: Pick<typeof issues.$infer
   "id" | "companyId" | "status" | "conversationAgentId" | "assigneeAgentId" | "blockedTransitionAt">, heldWakeId?: string) {
   if (task.status !== "in_review" || task.conversationAgentId) return;
   const { listIssueReviewAttentionMap } = await import("./issue-review-attention.js");
-  const review = await listIssueReviewAttentionMap(db, task.companyId, [task], { heldWakeId });
+  // At admission the new answer isn't stored yet. At release it may already
+  // have siblings in the queue. None can cover another while the same hold
+  // applies, but a person's later request (even a merged one) still can.
+  const heldWakeIds = new Set<string>(heldWakeId ? [heldWakeId] : []);
+  if (task.assigneeAgentId) {
+    const w = agentWakeupRequests;
+    const waiting = await db.select({
+      id: w.id, agentId: w.agentId, reason: w.reason, payload: w.payload,
+      requestedByActorId: w.requestedByActorId, requestedByActorType: w.requestedByActorType,
+    }).from(w).where(and(
+      eq(w.companyId, task.companyId), eq(w.agentId, task.assigneeAgentId),
+      sql`${w.payload}->>'issueId' = ${task.id}`,
+      eq(w.status, "deferred_issue_execution"), isNull(w.runId),
+      heldWakeId ? ne(w.id, heldWakeId) : undefined,
+    ));
+    if (waiting.length) {
+      const last = await lastTurnRefused(db, { companyId: task.companyId, issueId: task.id });
+      for (const wake of waiting) {
+        const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+        if (last && !await personRequestedStart(db, task, { ...wake, wakeReason: context?.wakeReason }, last)) {
+          heldWakeIds.add(wake.id);
+        }
+      }
+    }
+  }
+  const review = await listIssueReviewAttentionMap(db, task.companyId, [task], { heldWakeIds });
   if (review.get(task.id)?.state !== "stalled") return;
   const { holdRefusedTaskAgain } = await import("./native-runtime/refused-conversation.fork.js");
   await holdRefusedTaskAgain(db, task, "A card of this task is answered");

@@ -210,19 +210,51 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
       expect(turns(t)).toHaveLength(count);
     }, 120_000);
 
-    it.each(WHEN)("an independent review wake still covers the task when a card is answered %s", async when => {
-      let card = "";
+    it.each(WHEN.flatMap(when => [1, 2].map(count => [when, count] as const)))("an independent review wake still covers the task %s (held answers: %i)", async (when, count) => {
+      let first = "", second = "";
+      const respond = async (task: Seeded) => {
+        await answers(task, first, "a confirmation");
+        if (second) await answers(task, second, "a question");
+      };
       const { t } = await refused({ status: "in_review", before: async task => {
-        card = await asks(task, "a confirmation");
+        first = await asks(task, "a confirmation");
+        if (count === 2) second = await asks(task, "a question", "Is the report good?");
       }, during: async task => {
         await task.db.insert(agentWakeupRequests).values({ companyId: task.companyId, agentId: task.agentId,
           source: "automation", reason: "issue_review_path_lost", status: "queued",
           payload: { issueId: task.issueId }, idempotencyKey: `review:${randomUUID()}` });
-        if (when !== "after it") await answers(task, card, "a confirmation");
+        if (when !== "after it") await respond(task);
       } });
-      if (when === "after it") await answers(t, card, "a confirmation");
+      if (when === "after it") await respond(t);
       expect(await task(t)).toMatchObject({ status: "in_review", unblockDescriptor: null });
       expect(models(t)).toEqual([SOL, SOL]);
+    }, 120_000);
+
+    it.each(["during", "split", "after"])("two answers held by the same refusal are not reviewers: %s", async timing => {
+      let first = "", second = "";
+      const { t } = await refused({ status: "in_review", before: async task => {
+        first = await asks(task, "a confirmation");
+        second = await asks(task, "a question", "Is the report good?");
+      }, during: async task => {
+        if (timing !== "after") await answers(task, first, "a confirmation");
+        if (timing === "during") await answers(task, second, "a question");
+      } });
+      if (timing === "after") await answers(t, first, "a confirmation");
+      if (timing !== "during") {
+        expect((await task(t)).status, "a card is still open").toBe("in_review");
+        await answers(t, second, "a question");
+      }
+      const immediate = (await task(t)).status;
+      await settles(t);
+      const settled = (await task(t)).status;
+      expect(models(t)).toEqual([SOL, SOL]);
+      for (const id of [first, second]) expect(await wakesOf(t, id)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      await t.message("Here is another text.");
+      await settles(t);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(toldOf(t, 2).sort()).toEqual([[first, "accepted"], [second, "answered"]].sort());
+      for (const id of [first, second]) expect(await wakesOf(t, id)).toMatchObject([{ status: "coalesced", runId: turns(t)[2]!.runId }]);
+      expect({ immediate, settled }).toEqual({ immediate: "blocked", settled: "blocked" });
     }, 120_000);
 
     it("somebody else still has its review: it stays there", async () => {
