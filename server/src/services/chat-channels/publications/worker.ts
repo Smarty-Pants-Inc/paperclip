@@ -417,13 +417,13 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
     if (await tryProcessTeamsFilePublication(publication)) return;
     await withPublicationAttemptLease(publication, async (publicationLease) => {
       let providerAccepted = false;
+      let providerInvocation: "not_started" | "possible" = "not_started";
       let publicationRuntimeContext: RuntimeContext | null = null;
       let failureHandledWithinCredentialLease = false;
       let slackFileReceiptActionId: string | null = null;
       const settlePublicationFailure = async (
         error: unknown,
         credentialLease?: CredentialMutationLeaseGuard,
-        providerInvocation: "possible" | "not_started" = "possible",
         preparationWait?: ChatPublicationPreparationWait,
       ) => {
         try {
@@ -789,19 +789,15 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                       runtimeContext: currentPublicationRuntimeContext,
                     })
                   : null;
-              let stageSlackForm: Exclude<Awaited<ReturnType<NonNullable<PublicationWorkerOptions["prepareSlackFormPublication"]>>>, ChatPublicationPreparationWait> | undefined;
-              try {
-                const preparation = await options.prepareSlackFormPublication?.(authorizationClaim.endpoint, publication);
-                if (preparation == null || typeof preparation === "function") {
-                  stageSlackForm = preparation;
-                } else {
-                  await settlePublicationFailure(new Error(preparation.reason), credentialLease, "not_started", preparation);
-                  return;
-                }
-              } catch (error) {
-                await settlePublicationFailure(error, credentialLease, "not_started");
+              const stageSlackForm = await options.prepareSlackFormPublication?.(authorizationClaim.endpoint, publication);
+              if (stageSlackForm != null && typeof stageSlackForm !== "function") {
+                await settlePublicationFailure(new Error(stageSlackForm.reason), credentialLease, stageSlackForm);
                 return;
               }
+              // The checks, replacement lookup and draft reservation above
+              // cannot send this publication. From here even a thrown call
+              // may have delivered it. Never reset this on lease cleanup.
+              providerInvocation = "possible";
               const sent = await postSafePublication({
                 endpoint: authorizationClaim.endpoint,
                 conversation: authorizationClaim.conversation,

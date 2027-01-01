@@ -5,13 +5,14 @@ import { fileTransferProjectionColumns } from "../microsoft-teams/file-transfer-
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { assets, chatActions, chatConversations, chatPublications, chatTeamsFileTransfers, issueComments, issueAttachments } from "@paperclipai/db";
+import { assets, chatActions, chatConversations, chatPublications, chatTeamsFileTransfers, issues, issueComments, issueAttachments } from "@paperclipai/db";
 import type { ChatPublicationBatchStatus } from "@paperclipai/shared";
 import { isUuidLike } from "@paperclipai/shared";
 import { projectChatFileTransfer, projectChatPublicationBatch } from "../../chat-publication-batches.js";
 import { badRequest, HttpError, conflict, notFound } from "../../../errors.js";
 import { logActivity } from "../../activity-log.js";
 import { issueService } from "../../issues.js";
+import { retryDeadlockVictim } from "../../transient-lock-contention.js";
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import type { EndpointRecord } from "../runtime-types.js";
 import type { createTeamsFileAuthority } from "../microsoft-teams/file-transfer-authority.js";
@@ -205,7 +206,15 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
       value.every((id) => typeof id === "string" && isUuidLike(id)) &&
       new Set(value).size === value.length;
     if (attachmentIds.length > 0) { await prepareTeamsBoardSend(endpointId, conversationId, idempotencyKey, rejectionActionId); }
-    const publication = await db.transaction(async (tx) => {
+    const save = () => db.transaction(async (tx) => {
+      // Run setup locks the task before the conversation. Use the first read
+      // only to locate the task; the binding can change while we wait.
+      const [binding] = await tx.select({ companyId: chatConversations.companyId, issueId: chatConversations.issueId })
+        .from(chatConversations)
+        .where(and(eq(chatConversations.id, conversationId), eq(chatConversations.endpointId, endpointId)));
+      if (!binding) throw notFound("Conversation not found");
+      const [task] = await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.companyId, binding.companyId), eq(issues.id, binding.issueId))).for("update");
       const conversation = await tx
         .select()
         .from(chatConversations)
@@ -218,6 +227,8 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
         .for("update")
         .then((rows) => rows[0] ?? null);
       if (!conversation) throw notFound("Conversation not found");
+      if (conversation.issueId !== binding.issueId || conversation.companyId !== binding.companyId) return null;
+      if (!task) throw notFound("Issue not found");
 
       const existing = await tx
         .select()
@@ -430,6 +441,10 @@ export function createChatPublicationRequests(db: Db, options: RequestOptions) {
       });
       return terminalPublication;
     });
+    // Release the old task before following a changed binding. Both the
+    // positive and negative receipts are checked anew on every attempt.
+    let publication = await retryDeadlockVictim(save);
+    while (!publication) publication = await retryDeadlockVictim(save);
     if ("rejection" in publication) {
       throw conflict(
         "Selected attachments are already bound to another comment",

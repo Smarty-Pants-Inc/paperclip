@@ -124,6 +124,11 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
       endpoint.provider === "github" ? "removed" : "unavailable";
     await db.transaction(async (tx) => {
       await credentialLease.assertOwned(tx);
+      // A run checks the conversation before the channel. Serialize on
+      // their endpoint, only for the database work after discovery.
+      await tx.select({ id: chatEndpoints.id }).from(chatEndpoints)
+        .where(and(eq(chatEndpoints.companyId, endpoint.companyId), eq(chatEndpoints.id, endpoint.id)))
+        .for("no key update");
       for (const item of inventory.resources) {
         const resource = await upsertProviderResourceRow(tx, endpoint, item);
         if (resource) {
@@ -438,6 +443,11 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
             return;
           }
           if (effect.kind === "resource") {
+            // Take the endpoint before changing a channel or its conversations.
+            await tx
+              .update(chatEndpoints)
+              .set({ lastEventAt: now, updatedAt: now })
+              .where(eq(chatEndpoints.id, currentEndpoint.id));
             const providerResourceId =
               currentEndpoint.provider === "microsoft-teams"
                 ? baseTeamsConversationId(effect.providerResourceId)
@@ -513,10 +523,6 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
             if (resource) {
               await setResourceConversationAvailability(tx, currentEndpoint, resource.id, effect.availability === "available", now);
             }
-            await tx
-              .update(chatEndpoints)
-              .set({ lastEventAt: now, updatedAt: now })
-              .where(eq(chatEndpoints.id, currentEndpoint.id));
           } else {
             const reason = redactSensitiveText(effect.reason).slice(
               0,

@@ -590,6 +590,10 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
               );
           }
           if (resolution === "mark_delivered") {
+            await tx
+              .update(chatEndpoints)
+              .set({ lastEventAt: now, updatedAt: now })
+              .where(eq(chatEndpoints.id, endpointId));
             if (payload.completeConversationId) {
               await tx
                 .update(chatConversations)
@@ -601,10 +605,6 @@ export function createChatPublicationResolution(db: Db, options: ResolutionOptio
                   ),
                 );
             }
-            await tx
-              .update(chatEndpoints)
-              .set({ lastEventAt: now, updatedAt: now })
-              .where(eq(chatEndpoints.id, endpointId));
           }
           await logActivity(tx as unknown as Db, {
             companyId: action.companyId,
