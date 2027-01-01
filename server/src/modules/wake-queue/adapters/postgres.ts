@@ -954,7 +954,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .update(agentWakeupRequests)
         .set({
           status: "queued",
-          reason: "issue_execution_promoted",
+          // Preserve a saved check's original receipt for verifyIssueMonitorWake.
+          // The controller still checks the exact key, time, issue, agent and wake ID.
+          reason: sql`case when ${agentWakeupRequests.reason} = 'issue_monitor_due'
+            and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'steered_task_wait'
+            and ${agentWakeupRequests.payload}#>>'{executionWait,monitorNextCheckAt}' = ${agentWakeupRequests.payload}->>'nextCheckAt'
+            then ${agentWakeupRequests.reason} else 'issue_execution_promoted' end`,
           payload: sql`case when ${afterStop} and ${agentWakeupRequests.requestedByActorType} = 'user'
             and ${agentWakeupRequests.requestedByActorId} <> ${afterStop ? stop.userId : null}::text
             then ${agentWakeupRequests.payload} || jsonb_build_object('promotedAfterPersonStopRunId', ${run.id}::text)

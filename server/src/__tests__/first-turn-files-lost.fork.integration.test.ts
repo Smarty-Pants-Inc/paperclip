@@ -507,6 +507,85 @@ const support = await getEmbeddedPostgresTestSupport();
       : { wakeReason: "issue_blockers_resolved", resolvedBlockerIssueId: id };
   }
 
+  async function bookCheck(issueId: string) {
+    const at = new Date(Date.now() - 1000);
+    await db.update(issues).set({ monitorNextCheckAt: at, monitorNotes: "Check again", monitorScheduledBy: "assignee",
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [],
+        monitor: { nextCheckAt: at.toISOString(), notes: "Check again", scheduledBy: "assignee" } } }).where(eq(issues.id, issueId));
+    return at;
+  }
+
+  it.each(["blocked", "wrong key", "failed clear", "already promoted", "scheduler lost"])(
+    "a saved task monitor starts once with its own booking proof: %s", async fault => {
+      const f = await finishedTaskTurn();
+      const { companyId, taskId: issueId, agentId, heartbeat } = f;
+      if (fault === "blocked" || fault === "wrong key") {
+        const [blocker] = await db.insert(issues).values({ companyId, title: "Still waiting", status: "todo" }).returning();
+        await db.insert(issueRelations).values({ companyId, issueId: blocker!.id, relatedIssueId: issueId, type: "blocks" });
+      }
+      const at = await bookCheck(issueId);
+      const key = `issue-monitor:${issueId}:${at.toISOString()}`;
+      const checks = async () => (await f.receipts()).filter(row => row.idempotencyKey === key && row.status !== "skipped");
+      const retry = fault !== "blocked" && fault !== "wrong key";
+      if (!retry) {
+        await heartbeat.tickIssueMonitors();
+      } else {
+        // Stop just the consumption write, after admission has committed.
+        const crash = fault === "scheduler lost";
+        await db.execute(sql`create function interrupt_clear() returns trigger language plpgsql as $$
+          begin if new.monitor_next_check_at is null and old.monitor_next_check_at is not null then
+            ${crash ? sql`perform pg_advisory_xact_lock(74061);` : sql`raise exception 'test interrupted monitor clear';`}
+          end if; return new; end $$`);
+        await db.execute(sql`create trigger interrupt_clear before update of monitor_next_check_at on issues
+          for each row execute function interrupt_clear()`);
+        try {
+          if (!crash) await heartbeat.tickIssueMonitors();
+          else await db.transaction(async lock => {
+            await lock.execute(sql`select pg_advisory_xact_lock(74061)`);
+            const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+              import { createDb } from "@paperclipai/db";
+              import { heartbeatService } from "./services/heartbeat.ts";
+              const db = createDb(process.env.TEST_DATABASE);
+              await heartbeatService(db).tickIssueMonitors();
+              await db.$client.end();
+            `], { cwd: join(import.meta.dirname, ".."), env: { ...process.env, TEST_DATABASE: temporary.connectionString }, stdio: "inherit" });
+            const exit = once(child, "exit");
+            try {
+              await waitForCondition("the scheduler to reach the clear after committing the check", async () =>
+                (await checks()).length === 1 && (await db.execute(sql`select 1 from pg_locks
+                  where locktype = 'advisory' and objid = 74061 and not granted`)).length === 1, 90_000);
+            } finally {
+              child.kill("SIGKILL");
+              expect((await exit)[1]).toBe("SIGKILL");
+            }
+          });
+        } finally {
+          await db.execute(sql`drop trigger interrupt_clear on issues`);
+          await db.execute(sql`drop function interrupt_clear()`);
+        }
+      }
+      const saved = await checks();
+      expect(saved.map(row => row.status)).toEqual(["deferred_issue_execution"]);
+      if (fault === "wrong key") await db.update(agentWakeupRequests).set({ idempotencyKey: randomUUID() })
+        .where(eq(agentWakeupRequests.id, saved[0]!.id));
+      if (fault === "already promoted") await sweep(companyId);
+      if (retry) await heartbeat.tickIssueMonitors(new Date(Date.now() + (fault === "scheduler lost" ? 360_000 : 60_000)));
+      await sweep(companyId);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.monitorNextCheckAt).toBeNull();
+      vi.unstubAllEnvs();
+      const controller = heartbeatService(db);
+      await controller.resumeQueuedRunsForAgent(companyId, agentId);
+      await controller.drainActiveRunExecutions();
+      const runs = (await f.next()).filter(row => row.context?.nextCheckAt === at.toISOString());
+      console.log("OBS monitor", fault, runs.map(run => [run.status, !!run.startedAt]));
+      if (fault === "wrong key") {
+        expect(runs).toMatchObject([{ status: "cancelled", startedAt: null }]);
+      } else {
+        expect(runs).toMatchObject([{ wake: saved[0]!.id, status: "succeeded", startedAt: expect.any(Date) }]);
+        expect((await checks()).map(row => row.id)).toEqual([saved[0]!.id]);
+      }
+    }, 120_000);
+
   it.each(["child", "blocker", "monitor", "assignment", "approval", "decision", "automation"])(
     "a task file hold saves a start without a comment exactly once: %s", async source => {
       const f = await finishedTaskTurn();
@@ -523,10 +602,7 @@ const support = await getEmbeddedPostgresTestSupport();
         expect(response.status, response.body.error).toBe(200);
         expected = { wakeReason: "approval_approved", approvalId: approval!.id, reviewPathLost: true };
       } else if (source === "monitor") {
-        const at = new Date(Date.now() - 1000);
-        await db.update(issues).set({ monitorNextCheckAt: at, monitorNotes: "Check again", monitorScheduledBy: "assignee",
-          executionPolicy: { mode: "normal", commentRequired: true, stages: [],
-            monitor: { nextCheckAt: at.toISOString(), notes: "Check again", scheduledBy: "assignee" } } }).where(eq(issues.id, issueId));
+        const at = await bookCheck(issueId);
         await heartbeat.tickIssueMonitors(new Date());
         expected = { wakeReason: "issue_monitor_due", nextCheckAt: at.toISOString() };
       } else {

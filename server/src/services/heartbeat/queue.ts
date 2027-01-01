@@ -6441,7 +6441,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
-              condition: { recoveryActionId: executionBlocker.recoveryActionId, ...(continuationWait ?? unnamedExecutionWait(executionBlocker.recoveryActionId)) },
+              condition: {
+                recoveryActionId: executionBlocker.recoveryActionId,
+                ...(continuationWait ?? unnamedExecutionWait(executionBlocker.recoveryActionId)),
+                // Only the scheduler's claim, already checked under the task lock, can
+                // identify a saved booking. Never derive it from the wake's context.
+                ...(continuationWait?.reason === "steered_task_wait" && issueStateGuard?.monitorNextCheckAt
+                  ? { monitorNextCheckAt: issueStateGuard.monitorNextCheckAt } : {}),
+              },
               nextAction: executionBlocker.nextAction,
               coalesce: coalesceExecutionWait,
               publications: issueActivityPublications,

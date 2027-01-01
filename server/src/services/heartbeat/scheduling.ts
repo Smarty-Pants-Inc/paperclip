@@ -445,7 +445,8 @@ export function createHeartbeatScheduling(
         sql`${agentWakeupRequests.payload}->>'issueId' = ${input.claimed.id}`,
         sql`${agentWakeupRequests.status} <> 'skipped'`)).limit(1);
     let saved = false;
-    const wake = accepted ?? await enqueueWakeup(input.claimed.assigneeAgentId!, {
+    const prior = accepted ?? await savedMonitorStart(input.claimed, input.claimed.assigneeAgentId!, input.scheduledAtIso, recoveryKey);
+    const wake = prior ?? await enqueueWakeup(input.claimed.assigneeAgentId!, {
       onDeferredIssueWake: reason => { saved = reason === "steered_task_wait"; },
       issueStateGuard: { statuses: [input.claimed.status], assigneeAgentId: input.claimed.assigneeAgentId!,
         monitorNextCheckAt: input.scheduledAtIso,
@@ -733,6 +734,20 @@ export function createHeartbeatScheduling(
     }
   }
 
+  // A scheduler can die after committing a deferred start and before consuming its
+  // booking. Reclaiming the issue row serializes with admission. The saved request
+  // still owns that check, even if the release worker has already promoted it.
+  async function savedMonitorStart(claimed: IssueMonitorDispatchRow, agentId: string, at: string, key: string) {
+    const [saved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.agentId, agentId),
+      eq(agentWakeupRequests.idempotencyKey, key), sql`${agentWakeupRequests.payload}->>'issueId' = ${claimed.id}`,
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'steered_task_wait'`,
+      sql`${agentWakeupRequests.payload}#>>'{executionWait,monitorNextCheckAt}' = ${at}`,
+      or(eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.runId} is not null`),
+    )).limit(1);
+    return saved;
+  }
+
   async function dispatchClaimedIssueMonitor(
     claimed: IssueMonitorDispatchRow,
     input: {
@@ -807,7 +822,11 @@ export function createHeartbeatScheduling(
         }
       : {};
 
-    if (clearReason) {
+    const bookingKey = `issue-monitor:${claimed.id}:${scheduledAtIso}`;
+    const savedStart = await savedMonitorStart(claimed, targetAgentId, scheduledAtIso, bookingKey);
+    // A retry may already be past the timeout. Do not issue a second, recovery
+    // wake for a check that was accepted before that deadline.
+    if (clearReason && !savedStart) {
       // A closed project takes no recovery task, so the owner is woken on the task itself.
       const closed = recoveryPolicy === "create_recovery_issue"
         && await closedPlace(db, claimed.companyId, { taskIds: [claimed.id] });
@@ -833,7 +852,7 @@ export function createHeartbeatScheduling(
       // spent, so its retry is usually exhausted too; it then wakes the target
       // like any other monitor instead of being consumed with nothing queued.
       let wakeTarget = monitor?.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
-      if (!wakeTarget) {
+      if (!savedStart && !wakeTarget) {
         // Normalized monitor projections redact externalRef. Read the claimed
         // persisted policy only on this server-owned quota recovery path.
         const sourceRunId = readNonEmptyString(
@@ -891,7 +910,7 @@ export function createHeartbeatScheduling(
           if (scheduled.outcome === "retry_exhausted") wakeTarget = true;
         }
       }
-      if (wakeTarget) {
+      if (!savedStart && wakeTarget) {
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
         // The file hold saved this exact check in the issue queue. Consume
@@ -908,7 +927,7 @@ export function createHeartbeatScheduling(
           source: input.source,
           triggerDetail: input.triggerDetail,
           reason: wakeReason,
-          idempotencyKey: `issue-monitor:${claimed.id}:${scheduledAtIso}`,
+          idempotencyKey: bookingKey,
           payload: {
             issueId: claimed.id,
             nextCheckAt: scheduledAtIso,
