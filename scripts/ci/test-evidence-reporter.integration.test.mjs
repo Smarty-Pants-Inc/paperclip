@@ -126,6 +126,46 @@ test("absent, empty and unusual details never share a hash, and one that can't b
   assert.deepEqual([unknown.cases[0].errors[0].detailSha256, unknown.end.incomplete], [undefined, ["unreadable-detail"]]);
 });
 
+test("a property that the log hides is named, and one of a cause is in the hash", (t) => {
+  const source = (status) => `import { AssertionError } from "node:assert";
+import { expect, test } from "vitest";
+const rejected = () => Object.assign(new AssertionError({ message: "rejected" }), { statusCode: ${status} });
+${status ? 'test("itself", () => { throw rejected(); });' : 'test("plain", () => { throw new AssertionError({ message: "rejected", actual: 1, expected: 2 }); }); test("matcher", () => expect(1).toBe(2));'}
+test("cause", () => { throw new Error("no", { cause: rejected() }); });`;
+  const read = (status, name) => run(plant(t, { "pkg/src/a.test.mjs": source(status) }), { args: ["-t", name] }).records[0];
+  assert.deepEqual(read(503, "itself").end.incomplete, ["unprinted-property"]);
+  assert.deepEqual(read(0, "plain|matcher").end.incomplete, []);
+  const [one, two] = [503, 409].map((status) => read(status, "cause"));
+  assert.deepEqual([one.end.complete, two.end.complete], [true, true]);
+  assert.notEqual(one.cases.at(-1).errors[0].detailSha256, two.cases.at(-1).errors[0].detailSha256);
+});
+
+test("a stack that was cut before the caller is not whole, and a whole one of the same length is", (t) => {
+  // A library and a helper of ours, each deep enough to push the caller out of the ten lines that Node keeps.
+  const root = plant(t, { "pkg/node_modules/walk/package.json": '{ "name": "walk", "type": "module", "main": "index.js" }',
+    "pkg/node_modules/walk/index.js": "export const walk = (depth, visit) => (depth ? walk(depth - 1, visit) : visit());",
+    "pkg/src/list.mjs": "export const list = (depth, visit) => (depth ? list(depth - 1, visit) : visit());",
+    "pkg/src/cut.test.mjs": `import { test, vi } from "vitest";
+import { walk } from "walk";
+import { list } from "./list.mjs";
+const fail = () => { throw new Error("request rejected"); };
+const settled = async (depth) => { if (depth) return await settled(depth - 1); await null; fail(); };
+test("short", () => fail());
+test("library short", () => walk(3, fail));
+test("mock short", () => list(3, vi.fn(fail)));
+test("async short", async () => { await settled(3); });
+test("no answer", async () => { await new Promise(() => {}); }, 50);
+test("timer", async () => { await new Promise((_, reject) => setTimeout(() => { try { list(5, fail); } catch (error) { reject(error); } }, 1)); });
+test("library deep", () => walk(12, fail));
+test("helper deep", () => list(12, fail));
+test("mock deep", () => list(12, vi.fn(fail)));
+test("async deep", async () => { await settled(12); });
+test("cause deep", () => { try { walk(12, fail); } catch (cause) { throw new Error("outer", { cause }); } });` });
+  const reasons = (name) => run(root, { args: ["-t", name] }).records[0].end.incomplete;
+  assert.deepEqual(reasons("short|no answer|timer"), []);
+  for (const name of ["library deep", "helper deep", "mock deep", "async deep", "cause deep"]) assert.deepEqual(reasons(name), ["cut-stack"], name);
+});
+
 test("a file that breaks off is never whole, and none of its cases passed", (t) => {
   const source = `import { test } from "vitest";
 test("first", () => {});

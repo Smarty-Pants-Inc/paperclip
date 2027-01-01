@@ -20,10 +20,18 @@ function checkoutOf(start) {
   }
 }
 
-// What Vitest's own log leaves out when it prints an error's remaining properties. Nothing else may enter the hash.
+// What Vitest's own log leaves out when it prints an error's remaining properties. None of it may enter the hash.
 const unprinted = new Set(["cause", "stacks", "stack", "type", "showDiff", "ok", "operator", "diff", "codeFrame", "actual", "expected",
   "diffOptions", "runnerError", "sourceURL", "column", "line", "fileName", "lineNumber", "columnNumber", "message", "name", "constructor",
   "toString", "VITEST_TEST_NAME", "VITEST_TEST_PATH", "__vitest_rollup_error__", "__vitest_error_context__", "__vitest_test_syntax_error__"]);
+// The log names no property of an AssertionError. These say nothing that its message and diff don't.
+const assertionOwn = new Set(["generatedMessage", "code"]);
+
+// Node keeps ten lines of a stack. Below the last place of ours a whole one goes on into Vitest's runner, or it ends
+// where a timer, a socket or a child process called. Vitest's mocks and matchers stand in other files of its own.
+const stackLimit = 10;
+const runnerLine = /\/vitest\/dist\/(?:chunks\/run\.[^/]+\.js|module-evaluator\.js):/;
+const eventLine = /\bnode:internal\/(?:timers|stream_base_commons|child_process):/;
 
 export class EvidenceWriter {
   constructor(root) {
@@ -50,12 +58,18 @@ export class EvidenceWriter {
     });
   }
 
-  rawSites(stack) {
+  rawSites(stack, reasons) {
     if (typeof stack !== "string") return [];
-    return this.ownSites(stack.split("\n").flatMap((entry) => {
+    const lines = stack.split("\n").filter((entry) => /^\s*at /.test(entry));
+    const sites = lines.map((entry) => {
       const hit = /^\s*at (?:.*\()?(?:async )?(?:file:\/\/)?(\/.+?):(\d+):(\d+)\)?$/.exec(entry);
-      return hit ? [{ file: hit[1], line: Number(hit[2]), column: Number(hit[3]) }] : [];
-    }));
+      return hit ? this.ownSites([{ file: hit[1], line: Number(hit[2]), column: Number(hit[3]) }])[0] : undefined;
+    });
+    const last = sites.findLastIndex(Boolean);
+    const whole = lines.length < stackLimit || eventLine.test(lines.at(-1))
+      || (last >= 0 && lines.slice(last + 1).some((entry) => runnerLine.test(entry)));
+    if (!whole) reasons.add("cut-stack");
+    return sites.filter(Boolean);
   }
 
   /** A value for the hash: sorted keys, and nothing that JSON would drop or turn into something else. */
@@ -73,15 +87,20 @@ export class EvidenceWriter {
   }
 
   /** What the log prints beside the message: the diff, further properties and the cause. What is absent has no key. */
-  detail(error) {
-    const properties = error.name === "AssertionError" ? []
-      : Object.entries(error).filter(([key]) => !unprinted.has(key));
+  detail(error, reasons, isCause = false) {
+    let properties = Object.entries(error).filter(([key]) => !unprinted.has(key));
+    // Vitest prints them for a cause, but not for the error itself. The log can't tell two such errors apart then.
+    if (error.name === "AssertionError" && !isCause) {
+      if (properties.some(([key]) => !assertionOwn.has(key))) reasons.add("unprinted-property");
+      properties = [];
+    }
+    if (error.type !== undefined) reasons.add("unprinted-property");
     const { cause } = error;
     return {
       ...(error.diff === undefined ? {} : { diff: error.diff }),
       ...(properties.length ? { properties: Object.fromEntries(properties) } : {}),
       ...(cause == null ? {} : { cause: typeof cause !== "object" ? { value: cause }
-        : { name: cause.name, message: cause.message, sites: this.rawSites(cause.stack), ...this.detail(cause) } }),
+        : { name: cause.name, message: cause.message, sites: this.rawSites(cause.stack, reasons), ...this.detail(cause, reasons, true) } }),
     };
   }
 
@@ -89,14 +108,14 @@ export class EvidenceWriter {
     if (error === null || typeof error !== "object") error = { message: String(error) };
     let sites = this.ownSites(error.stacks ?? []);
     // Vitest drops frames by patterns such as /packages/<name>/dist/, which can be ours. Show the unmapped ones then.
-    const raw = this.rawSites(error.stack);
+    const raw = this.rawSites(error.stack, reasons);
     if (raw.length !== sites.length) {
       sites = raw.length > sites.length ? raw : sites;
       reasons.add("unmapped-sites");
     }
     const entry = { name: error.name || "Unknown Error", message: this.text(error.message ?? ""), sites };
     try {
-      const detail = this.detail(error);
+      const detail = this.detail(error, reasons);
       if (Object.keys(detail).length) entry.detailSha256 = createHash("sha256").update(JSON.stringify(this.exact(detail))).digest("hex");
     } catch {
       reasons.add("unreadable-detail");

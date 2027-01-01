@@ -542,8 +542,10 @@ the log. Green files print nothing. Every line is `PAPERCLIP_TEST_EVIDENCE ` and
 - **Whole or not:** use a record only with an `end` whose `count` is `collected` and the number of `case` lines. A cut-off
   record has no `end`. `complete` is `false` for `case-without-result` (also behind a failed `beforeAll`),
   `file-not-finished`, `not-collected`, `cancelled`, `repeated-case` (the errors of all tries stand in one list),
-  `unmapped-sites` (Vitest's own list of places was shorter) and `unreadable-detail`.
-- **An error** has `name`, `message` and `sites`: every place in the checkout, innermost first, each with `file`, `line` and
+  `cut-stack` (Node keeps ten lines of a stack, and the caller may stand below them), `unmapped-sites` (Vitest's own list
+  of places was shorter), `unprinted-property` (the error has one that the log hides, as with an `AssertionError`) and
+  `unreadable-detail`.
+- **An error** has `name`, `message` and `sites`: every place in the checkout that the stack names, innermost first, each with `file`, `line` and
   `column`, counted from 1. Paths start at the root of the repository. Places in libraries are left out, so the first site
   is the innermost one of ours, not always where the error was thrown. In a message, `<root>` stands for the folder of the
   checkout, and colours are taken out.
@@ -552,8 +554,11 @@ the log. Green files print nothing. Every line is `PAPERCLIP_TEST_EVIDENCE ` and
   has no key, so it differs from what is empty. `properties` are those that Vitest prints under "Serialized Error".
   `cause` holds `name`, `message`, `sites` and the same three keys again, or `value` if it is no object. All keys are
   sorted, all texts are treated like a message, and what JSON can't hold stands as `{"$undefined":"undefined"}` or
-  `{"$number":"NaN"}`. If a value can't be told exactly, there is no hash, and the record isn't `complete`. Ids and times
-  in a diff change the hash.
+  `{"$number":"NaN"}`. If a value isn't plain data, there is no hash, and the record isn't `complete`. Ids and times in a
+  diff change the hash.
+- **What Vitest shortens is short here too,** and `complete` says nothing about it: the content of a `Map`, a `Set` or a
+  `Buffer` in a property, the outer text of an `AggregateError`, and the position fields of an error, such as `line`. A
+  test that returns the promise of an async helper without `await` has no place of its own in the stack.
 - **Two cases can have the same title.** `index` numbers the lines and is no identity.
 - **Not in it:** errors outside any file's own run, such as an unhandled rejection. Vitest lists them at the end of the log.
   A test can print such a line too, so this is evidence and no signature.
