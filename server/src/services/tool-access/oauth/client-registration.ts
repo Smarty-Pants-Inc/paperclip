@@ -13,6 +13,7 @@ import { conflict, notFound, unprocessable } from "../../../errors.js";
 import { type RemoteHttpEndpointLookup } from "../../remote-http-endpoint-guard.js";
 
 import type { OAuthCredentialStore } from "./credential-store.js";
+import { withOwnRefs } from "../connections/own-credential-paths.js";
 import { singleFlight } from "../single-flight.js";
 import { configuredOAuthClientForConnection, manualOAuthClientRequiredError, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
 import { addOAuthProviderFailureConnector } from "./provider-failure-diagnostics.js";
@@ -78,30 +79,18 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
       addOAuthProviderFailureConnector(error, oauthProviderFailureConnector(input.connection.config.sourceTemplateKey));
       throw error;
     });
-    const existingClientSecretRef = oauthSecretRef(
-      input.connection,
-      "oauth.client_secret",
-    );
-    const nextCredentialSecretRefs =
-      input.connection.credentialSecretRefs.filter(
-        (ref) => ref.configPath !== "oauth.client_secret",
-      );
-    if (clientSecret) {
-      const clientSecretRef = await createOrRotateOAuthSecret({
-        companyId: input.connection.companyId,
-        connection: input.connection,
-        configPath: "oauth.client_secret",
-        label: "OAuth client secret",
-        value: clientSecret,
-        actor: input.actor,
-      });
-      nextCredentialSecretRefs.push(clientSecretRef);
-    } else if (
-      existingClientSecretRef &&
-      oauthConfig(input.connection).clientId === clientId
-    ) {
-      nextCredentialSecretRefs.push(existingClientSecretRef);
-    }
+    const clientSecretRef = clientSecret
+      ? await createOrRotateOAuthSecret({
+          companyId: input.connection.companyId,
+          connection: input.connection,
+          configPath: "oauth.client_secret",
+          label: "OAuth client secret",
+          value: clientSecret,
+          actor: input.actor,
+        })
+      : null;
+    // The same client without a new secret goes on with the one it has.
+    const keepsClientSecret = !clientSecretRef && oauthConfig(input.connection).clientId === clientId;
 
     const oauth = oauthConfig(input.connection);
     const nextConfig = {
@@ -137,16 +126,16 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
         clientSecretExpiresAt,
       },
     };
-    const [updated] = await db.transaction(async (tx) => {
-      await lockConnectionAddress(tx, input.connection);
-      return tx
+    const updated = await db.transaction(async (tx) => {
+      const current = (await lockConnectionAddress(tx, input.connection)) ?? input.connection;
+      const [registered] = await tx
         .update(toolConnections)
         .set({
           ownership: "dcr",
           config: withStoredRepeatableWrites(nextConfig),
           transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
-          credentialSecretRefs: nextCredentialSecretRefs,
+          credentialSecretRefs: withOwnRefs(current.credentialSecretRefs, keepsClientSecret ? {} : { "oauth.client_secret": clientSecretRef }),
           updatedAt: now(),
         })
         .where(
@@ -156,9 +145,10 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
           ),
         )
         .returning();
+      if (registered) await syncCredentialBindings(registered, [], tx);
+      return registered;
     });
     if (!updated) throw notFound("Tool connection not found");
-    await syncCredentialBindings(updated);
     return updated;
   }
 
@@ -205,22 +195,18 @@ async function adoptClientIdMetadataDocument(input: {
         clientCompanyId: input.connection.companyId,
       },
     };
-    // A CIMD client has no secret. Drop any leftover one so a stale credential
-    // from an earlier registration can never be replayed against a new issuer.
-    const nextCredentialSecretRefs =
-      input.connection.credentialSecretRefs.filter(
-        (ref) => ref.configPath !== "oauth.client_secret",
-      );
-    const [updated] = await db.transaction(async (tx) => {
-      await lockConnectionAddress(tx, input.connection);
-      return tx
+    const updated = await db.transaction(async (tx) => {
+      const current = (await lockConnectionAddress(tx, input.connection)) ?? input.connection;
+      const [adopted] = await tx
         .update(toolConnections)
         .set({
           authKind: "oauth",
           config: withStoredRepeatableWrites(nextConfig),
           transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
-          credentialSecretRefs: nextCredentialSecretRefs,
+          // A CIMD client has no secret. Drop any leftover one so a stale credential
+          // from an earlier registration can never be replayed against a new issuer.
+          credentialSecretRefs: withOwnRefs(current.credentialSecretRefs, { "oauth.client_secret": null }),
           updatedAt: now(),
         })
         .where(
@@ -230,9 +216,10 @@ async function adoptClientIdMetadataDocument(input: {
           ),
         )
         .returning();
+      if (adopted) await syncCredentialBindings(adopted, [], tx);
+      return adopted;
     });
     if (!updated) throw notFound("Tool connection not found");
-    await syncCredentialBindings(updated);
     return updated;
   }
 

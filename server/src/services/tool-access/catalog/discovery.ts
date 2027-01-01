@@ -19,7 +19,7 @@ import { BROWSER_USE_TOOLS, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared"
 import { browserUseClient, isBrowserUseConnection } from "../../browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl } from "../../cognee-connection.js";
 import { isMemoryConnectorId } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, getConnectableAppDefinition } from "@paperclipai/shared";
@@ -61,6 +61,7 @@ import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-conne
 
 import type { ToolAccessAudit } from "../audit.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
+import { ConnectionEditedDuringCheck } from "./matching-read.js";
 import type { VercelCredentialService } from "../vercel-credentials.js";
 import type { OAuthCredentialStore } from "../oauth/credential-store.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
@@ -70,7 +71,6 @@ import { listPluginConnectionTools, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "..
 import { findPluginWorkerUnavailableError } from "../../plugin-worker-unavailable-error.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { googleWorkspaceServicesUnavailable, unsupportedToolConnectionTransport } from "./failures.js";
-import { withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 
 const URL_CREDENTIAL_PARAMETER = /token|secret|passw|api[-_]?key|^key$|auth|signature|^sig$|session|credential/i;
 
@@ -186,6 +186,9 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         })
           .filter((tool) => isGoogleWorkspaceToolGranted(tool.name, scopes));
       }));
+      // An edit is no service's failure: the whole check starts again.
+      const edited = catalogs.find((catalog) => catalog.status === "rejected" && catalog.reason instanceof ConnectionEditedDuringCheck);
+      if (edited?.status === "rejected") throw edited.reason;
       for (const [index, catalog] of catalogs.entries()) {
         if (catalog.status === "fulfilled") continue;
         const service = services[index]!;
@@ -194,7 +197,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           action: "tool_connection.catalog_refresh", outcome: "failure", actor,
           reasonCode: "google_workspace_service_unavailable", details: { service } });
       }
-      const currentGrant = await vaultGrantForConnection(connection, actor);
+      const currentGrant = await credentials.readVaultGrant(connection, actor);
       if (!currentGrant) throw unprocessable("OAuth authorization must be reconnected", { code: "oauth_reauthorization_required" });
       if (catalogs.length > 0 && catalogs.every((catalog) => catalog.status === "rejected")) {
         throw googleWorkspaceServicesUnavailable(unavailableServices,
@@ -381,9 +384,9 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       vercelConnect?.evict(request);
       headers = {
         ...projectedConnectionHeaders(connection),
-        ...(await resolveVercelCredentialHeaders(connection, grant, {
+        ...(await credentials.whileCurrent(() => resolveVercelCredentialHeaders(connection, grant, {
           forceRefresh: true,
-        })),
+        }))),
       };
       response = await relistAfterCredentialRefresh();
     }
@@ -580,10 +583,13 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     // API interoperability is verified with the actual credential; the presence
     // of an OAuth token alone never enables the additional capability surface.
     if (connection.config.railwayApiStatus !== apiStatus || connection.config.railwayApiMessage !== apiMessage) {
-      const nextConfig = { ...connection.config, railwayApiStatus: apiStatus, railwayApiMessage: apiMessage };
-      await db.update(toolConnections).set({ config: withStoredRepeatableWrites(nextConfig), transportConfig: withStoredRepeatableWrites(nextConfig), updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
-      connection.config = nextConfig;
-      connection.transportConfig = nextConfig;
+      const status = { railwayApiStatus: apiStatus, railwayApiMessage: apiMessage };
+      const merged = JSON.stringify(status);
+      await db.update(toolConnections).set({
+        config: sql`${toolConnections.config} || ${merged}::jsonb`, transportConfig: sql`${toolConnections.transportConfig} || ${merged}::jsonb`, updatedAt: now(),
+      }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+      connection.config = { ...connection.config, ...status };
+      connection.transportConfig = { ...connection.transportConfig, ...status };
     }
     return apiStatus === "available" ? [...descriptors, ...RAILWAY_TOOLS] : descriptors;
   }
@@ -592,17 +598,23 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     if (connection.config.templateId !== "paperclip.cognee-cloud") return;
     const grant = await vaultGrantForConnection(connection, actor);
     const refs = grant?.credentialSecretRefs ?? connection.credentialSecretRefs;
-    const values: Record<string, string> = {};
-    for (const key of COGNEE_STDIO_TEMPLATE.envKeys) {
-      const ref = refs.find((candidate) => candidate.configPath === `env.${key}`);
-      if (!ref) throw unprocessable("Reconnect Cognee to restore its Cloud credentials", { code: "missing_secret" });
-      values[key] = grant
-        ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
-        : await secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
-            consumerType: "tool_connection", consumerId: connection.id, configPath: ref.configPath,
-            actorType: "system", actorId: null,
-          });
-    }
+    const values = await credentials.whileCurrent(async () => {
+      const read = async (key: string) => {
+        const ref = refs.find((candidate) => candidate.configPath === `env.${key}`);
+        if (!ref) throw unprocessable("Reconnect Cognee to restore its Cloud credentials", { code: "missing_secret" });
+        return grant
+          ? (await resolveOAuthGrantSecret(connection, grant, ref, actor, undefined)).value
+          : await secrets.resolveSecretValue(connection.companyId, ref.secretId, ref.versionSelector ?? "latest", {
+              consumerType: "tool_connection", consumerId: connection.id, configPath: ref.configPath,
+              actorType: "system", actorId: null,
+            });
+      };
+      const resolved: Record<string, string> = {};
+      for (const key of COGNEE_STDIO_TEMPLATE.envKeys) resolved[key] = await read(key);
+      // The address is a saved value too, and a reconnect replaces it together with the key.
+      if (await read("COGNEE_BASE_URL") !== resolved.COGNEE_BASE_URL) throw new ConnectionEditedDuringCheck();
+      return resolved;
+    });
     let base: URL;
     try { base = cogneeCloudUrl(values.COGNEE_BASE_URL!); }
     catch { throw badRequest("Copy the tenant API Base URL from Cognee’s API Keys page."); }
@@ -630,7 +642,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         code: "missing_secret",
       });
     }
-    const key = await secrets.resolveSecretValue(
+    const key = await credentials.whileCurrent(() => secrets.resolveSecretValue(
       connection.companyId,
       ref.secretId,
       ref.versionSelector ?? "latest",
@@ -641,7 +653,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
         actorType: "system",
         actorId: null,
       },
-    );
+    ));
     await agentmailApi(key).whoami();
   }
 
@@ -656,11 +668,11 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     const grant = await credentials.vaultGrantForConnection(connection, actor);
     const ref = grant?.credentialSecretRefs.find((candidate) => candidate.configPath.startsWith("credentials."));
     if (!grant || !ref) return undefined;
-    const { value } = await resolveConnectionGrantSecret(db, connection, grant, ref, {
+    const { value } = await credentials.whileCurrent(() => resolveConnectionGrantSecret(db, connection, grant, ref, {
       consumerType: "tool_connection", consumerId: connection.id,
       actorType: actor?.actorType === "agent" ? "agent" : actor?.actorType === "user" ? "user" : "system",
       actorId: actor?.actorId ?? null, responsibleUserId: grant.subjectUserId,
-    });
+    }));
     return { kind: "api_key" as const, value };
   }
 

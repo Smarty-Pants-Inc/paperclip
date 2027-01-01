@@ -21,6 +21,7 @@ import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@papercl
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { takeRepeatableWritesAway, withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
+import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
@@ -254,32 +255,31 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         : personalCredential
           ? "user"
           : "organization";
-      const [existingCredentialGrant] = await tx
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.companyId, connection.companyId),
-            eq(connectionGrants.connectionId, connection.id),
-            eq(connectionGrants.kind, grantKind),
-            agentCredential
-              ? eq(connectionGrants.subjectAgentId, subjectAgentId!)
-              : personalCredential
-                ? eq(connectionGrants.subjectUserId, subjectUserId!)
-                : eq(connectionGrants.isDefault, true),
-          ),
-        )
-        .limit(1)
-        .for("update");
+      const credentialGrant = and(
+        eq(connectionGrants.companyId, connection.companyId),
+        eq(connectionGrants.connectionId, connection.id),
+        eq(connectionGrants.kind, grantKind),
+        agentCredential
+          ? eq(connectionGrants.subjectAgentId, subjectAgentId!)
+          : personalCredential
+            ? eq(connectionGrants.subjectUserId, subjectUserId!)
+            : eq(connectionGrants.isDefault, true),
+      );
+      await tx.select({ id: connectionGrants.id }).from(connectionGrants).where(credentialGrant).for("update");
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
-      await lockConnectionForSignIn(tx, connection);
-      const existingRefs =
-        existingCredentialGrant?.credentialSecretRefs ??
-        (personalCredential || agentCredential
-          ? []
-          : connection.credentialSecretRefs);
+      const current = await lockConnectionForSignIn(tx, connection);
+      // With no grant to lock before, one may have been added since. None can
+      // be now. A held one is not waited for: the whole step runs again.
+      const [existingCredentialGrant] = await tx.select().from(connectionGrants).where(credentialGrant).limit(1).for("update", { noWait: true });
+      // Edits keep only an active shared grant in line with the connection, so
+      // one that has ended takes the connection's refs.
+      const existingRefs = personalCredential || agentCredential
+        ? existingCredentialGrant?.credentialSecretRefs ?? []
+        : existingCredentialGrant?.status === "active"
+          ? existingCredentialGrant.credentialSecretRefs
+          : current.credentialSecretRefs;
       const accessRef = await createOrRotateOAuthSecret(
         {
           companyId: connection.companyId,
@@ -308,15 +308,8 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
             txSecretContext,
           )
         : null;
-      const credentialSecretRefs = [
-        ...existingRefs.filter(
-          (ref) =>
-            ref.configPath !== "oauth.access_token" &&
-            ref.configPath !== "oauth.refresh_token",
-        ),
-        accessRef,
-        ...(refreshRef ? [refreshRef] : []),
-      ];
+      const ownRefs = { "oauth.access_token": accessRef, "oauth.refresh_token": refreshRef };
+      const credentialSecretRefs = withOwnRefs(existingRefs, ownRefs);
       await notifyGitHubCredentialChange(tx, connection);
       await notifyToolConnectionHealth(tx, connection);
       const resolvedBrokerId = cloudConnector.brokerId
@@ -369,7 +362,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         await tx
           .update(connectionGrants)
           .set({ ...grantValues, ...authorizer })
-          .where(eq(connectionGrants.id, existingCredentialGrant.id));
+          .where(and(eq(connectionGrants.id, existingCredentialGrant.id), eq(connectionGrants.companyId, connection.companyId)));
       } else {
         await tx.insert(connectionGrants).values({
           companyId: connection.companyId,
@@ -406,33 +399,15 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialRefs:
             personalCredential || agentCredential
-              ? connection.credentialRefs.filter(
-                  (ref) => ref.name !== "oauth.access_token",
-                )
-              : [
-                  ...connection.credentialRefs.filter(
-                    (ref) => ref.name !== "oauth.access_token",
-                  ),
-                  {
-                    name: "oauth.access_token",
-                    secretId: accessRef.secretId,
-                    version: "latest" as const,
-                    placement: "header" as const,
-                    key: "Authorization",
-                    prefix: "Bearer ",
-                  },
-                ],
-          credentialSecretRefs:
+              ? withAccessTokenHeader(current.credentialRefs, null)
+              : withAccessTokenHeader(current.credentialRefs, accessRef),
+          credentialSecretRefs: withOwnRefs(current.credentialSecretRefs,
             personalCredential || agentCredential
-              ? connection.credentialSecretRefs.filter(
-                  (ref) =>
-                    ref.configPath !== "oauth.access_token" &&
-                    ref.configPath !== "oauth.refresh_token",
-                )
-              : credentialSecretRefs,
+              ? { "oauth.access_token": null, "oauth.refresh_token": null }
+              : ownRefs),
           updatedAt: now(),
         })
-        .where(eq(toolConnections.id, connection.id))
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
         .returning();
       const updatedConnection = personalCredential ? signedIn : await takeRepeatableWritesAway(tx, signedIn, "new_sign_in", input.actor);
       if (!updatedConnection)
@@ -483,11 +458,12 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
     emitConnectionUpdated(connection, preCloudCallbackLifecycle, "oauth_callback");
     // Binding registration is saved above before Cloud I/O. The continuity
     // worker drains it after activation, including after a callback/server crash.
-    const refresh = await refreshCatalog(connection.id, input.actor, {
+    const refresh = await refreshCatalog(connection, input.actor, {
       enableAllByDefault: false,
       quarantineManagedOAuthDraft: shouldFinalizeManagedDefaults,
       skipDefaultProfileSync: true,
       credentialHeaders: { Authorization: `Bearer ${credentials.accessToken}` },
+      credentialHeadersFor: connection,
     });
     const recommended = recommendedDefaultsForApp(galleryEntry!, method.key);
     const suggestedDefaults = subjectAgentId

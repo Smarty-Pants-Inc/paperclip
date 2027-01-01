@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { toolConnections, type Db } from "@paperclipai/db";
 import type { UpdateToolConnection } from "@paperclipai/shared";
 import { forbidden } from "../../errors.js";
@@ -62,20 +62,20 @@ export function newConnectionIsMarked(context: ConnectionManagementContext | und
   return settings.config.repeatableWrites === true;
 }
 
-/** What a settings change saves, judged by the row as it is now. The caller has locked it. */
-export async function settingsWithRepeatableWrites(tx: Transaction, connection: Pick<Row, "id" | "companyId">, next: Settings,
-  input: UpdateToolConnection, managementContext: ConnectionManagementContext | undefined): Promise<Settings> {
-  const [stored] = await tx.select().from(toolConnections).where(eq(toolConnections.id, connection.id));
-  if (!stored) return next;
+/** What a settings change saves, judged by the row as it is now; the caller has locked it. `next` is left out when the request names no settings. */
+export async function settingsWithRepeatableWrites(tx: Transaction, connection: Pick<Row, "id" | "companyId">, next: Settings | undefined,
+  input: UpdateToolConnection, managementContext: ConnectionManagementContext | undefined): Promise<Partial<Settings>> {
+  const [stored] = await tx.select().from(toolConnections).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+  if (!stored) return next ?? {};
   const marked = await writesAreRepeatable(tx, stored), byPerson = isPersonAtTheBoard(managementContext?.actor), asked = input.repeatableWrites;
-  // A request that doesn't speak of the settings writes them back as it read them before the lock. The mark is the row's own.
-  let after = input.config !== undefined || input.transportConfig !== undefined ? next
-    : asked === undefined ? withRepeatableWritesOf(stored, next) : { config: stored.config, transportConfig: stored.transportConfig };
-  if (asked !== undefined) after = { config: withMark(after.config, asked || undefined), transportConfig: withMark(after.transportConfig, asked || undefined) };
-  if (!byPerson) assertRepeatableWritesByPerson(stored, after, marked, asked);
   const key = (ref: { secretId: string; version?: unknown; versionSelector?: unknown }) => `${ref.secretId}:${ref.versionSelector ?? ref.version ?? "latest"}`;
   const held = new Set([...stored.credentialRefs, ...stored.credentialSecretRefs].map(key));
   const newKey = marked && [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])].some(ref => !held.has(key(ref)));
+  // A request that speaks neither of the settings nor of the mark leaves both as the row has them.
+  if (!next && asked === undefined && !newKey) return {};
+  let after: Settings = next ?? { config: stored.config, transportConfig: stored.transportConfig };
+  if (asked !== undefined) after = { config: withMark(after.config, asked || undefined), transportConfig: withMark(after.transportConfig, asked || undefined) };
+  if (!byPerson) assertRepeatableWritesByPerson(stored, after, marked, asked);
   if (newKey) after = { config: withMark(after.config, undefined), transportConfig: withMark(after.transportConfig, undefined) };
   // A person who sends back a setting that no person has made doesn't make it theirs: they may never have seen it.
   const set = after.config.repeatableWrites === true && (marked || (byPerson && (asked === true || stored.config.repeatableWrites !== true)));
@@ -96,6 +96,6 @@ export async function takeRepeatableWritesAway<T extends Row | undefined>(tx: Tr
   const [taken] = await tx.update(toolConnections).set({
     config: sql`${toolConnections.config} - 'repeatableWrites'`,
     transportConfig: sql`${toolConnections.transportConfig} - 'repeatableWrites'`,
-  }).where(eq(toolConnections.id, row.id)).returning();
+  }).where(and(eq(toolConnections.id, row.id), eq(toolConnections.companyId, row.companyId))).returning();
   return taken as T;
 }

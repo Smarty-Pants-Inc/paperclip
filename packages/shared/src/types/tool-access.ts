@@ -114,6 +114,13 @@ export interface ToolCredentialSecretRef {
   projectionAllowlistKey?: string | null;
   keyScope?: string;
   expiresAt?: string;
+  /**
+   * Set by the server, never by a request, when this connection's own setup or
+   * reconnect wrote the secret for it. A reconnect rotates a company secret in
+   * place only when its ref carries this mark; any other secret is left alone
+   * and the connection gets a new one.
+   */
+  madeByConnection?: true;
 }
 
 export interface ToolRedactedValueSummary {
@@ -1691,6 +1698,7 @@ export type ToolAccessReasonCode =
   | "deny_missing_tool"
   | "deny_policy_block"
   | "deny_ask_first_secret_read"
+  | "deny_private_thread_memory"
   | "deny_run_context_mismatch"
   | "deny_missing_agent"
   | "github_repo_outside_app_installations"
