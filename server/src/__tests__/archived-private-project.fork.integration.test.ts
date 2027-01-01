@@ -261,12 +261,12 @@ describe("an archived private project, on the running server", () => {
       expect((await plan(project.open)).status).toBe(200);
     });
 
-    it("gives a plugin the same 403", async () => {
+    it("refuses a plugin, which hears that there is no such project", async () => {
       await installWriter(ada, home, "example.filer", "create");
       const title = "Filed by a plugin";
       const result = await ada("POST", "/plugins/example.filer/actions/file",
         { companyId, params: { companyId, actorUserId: person.id, title, projectId: project.closed } });
-      expectRefused(result);
+      expect(result).toMatchObject({ status: 502, body: { message: "Project not found" } });
       expect(await titled(title)).toHaveLength(0);
     });
 
