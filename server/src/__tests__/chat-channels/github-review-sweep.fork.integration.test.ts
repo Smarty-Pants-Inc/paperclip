@@ -754,6 +754,11 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     /** As if a sweep had first passed over the connection three days ago. */
     const sweptForDays = (f: Fixture) => db.update(chatActions).set({ createdAt: sql`${chatActions.createdAt} - interval '72 hours'` })
       .where(and(eq(chatActions.endpointId, f.endpoint.id), sql`${chatActions.payload}->>'deliveryId' = 'review-sweep-first-on'`));
+    /** A head's reviews after the delivery worker has run: a message can wait there behind an earlier one on its pull request. */
+    const taken = async (f: Fixture, number: number, head: string) => {
+      await f.service.processPendingDeliveries();
+      return (await f.reviewsOf(number, head)).length;
+    };
     /** Runs every check that is due now, as its worker does. */
     const publishChecks = async (f: Fixture) => {
       await db.update(chatActions).set({ result: sql`${chatActions.result} - 'retryAt'` }).where(and(
@@ -819,14 +824,14 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       // A delivery that comes late for a head the sweep has started asks for no second review.
       await f.queuedWake();
       await f.deliver("synchronize", pulls[2]!);
-      const counts = async () => (await Promise.all([[401, opened!], [402, updated!], [403, undelivered!], [404, old!], [405, assessed!]]
-        .map(([number, head]) => f.reviewsOf(number as number, head as string)))).map(rows => rows.length);
+      const counts = () => Promise.all([[401, opened!], [402, updated!], [403, undelivered!], [404, old!], [405, assessed!]]
+        .map(([number, head]) => taken(f, number as number, head as string)));
       await expect.poll(counts, { timeout: 10_000 }).toEqual([1, 1, 1, 0, 1]);
       expect((await f.sweepLines()).map(row => row.payload.headSha).sort()).toEqual([opened, updated, undelivered]);
       // A new push starts its review at once again.
       const next = pull(401, "47".repeat(20));
       await f.deliver("synchronize", next);
-      await expect.poll(async () => (await f.reviewsOf(401, next.head.sha)).length, { timeout: 10_000 }).toBe(1);
+      await expect.poll(() => taken(f, 401, next.head.sha), { timeout: 10_000 }).toBe(1);
     }, 120_000);
 
     it("counts a pause that began before the first sweep as time the sweep was on", async () => {
@@ -840,7 +845,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       await pause(f, false);
       expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 0 });
       expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
-      await expect.poll(async () => (await f.reviewsOf(407, head)).length, { timeout: 10_000 }).toBe(1);
+      await expect.poll(() => taken(f, 407, head), { timeout: 10_000 }).toBe(1);
     });
 
     it("promises no start after the pause where the rules start none for a pushed commit", async () => {
@@ -873,7 +878,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       const head = "4c".repeat(20), value = pull(410, head);
       f.setOpen([value]);
       await f.deliver("synchronize", value);
-      await expect.poll(async () => (await f.reviewsOf(410, head)).length, { timeout: 10_000 }).toBe(1);
+      await expect.poll(() => taken(f, 410, head), { timeout: 10_000 }).toBe(1);
       await f.queuedWake();
       const [review] = await f.reviewsOf(410, head);
       const [link] = await db.select().from(chatMessageLinks).where(eq(chatMessageLinks.deliveryId, review!.deliveryId));
@@ -891,7 +896,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       const value = pull(418, head);
       f.setOpen([value]);
       await f.deliver("synchronize", value);
-      await expect.poll(async () => (await f.reviewsOf(418, head)).length, { timeout: 10_000 }).toBe(1);
+      await expect.poll(() => taken(f, 418, head), { timeout: 10_000 }).toBe(1);
       await f.queuedWake();
       const [review] = await f.reviewsOf(418, head);
       const [link] = await db.select().from(chatMessageLinks).where(eq(chatMessageLinks.deliveryId, review!.deliveryId));
