@@ -79,6 +79,7 @@ import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
+  createContext,
   lazy,
   memo,
   Suspense,
@@ -3991,6 +3992,10 @@ export function retainedRecoveryDisplay(executionBlocker: ExecutionBlocker | nul
 }
 
 export function IssueDetail({ tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"] }) { return <TaskDetailSurface tasksTab={tasksTab} />; }
+
+// The thread replaces its empty header when the first activity arrives.
+// Keep the privacy check and dialogs on the task, not in that transient header.
+const PrivacyMenuItems = createContext<ReactNode>(null);
 
 /** One controller and surface for both task URLs and agent conversations. */
 export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskSidePanelProps["tasksTab"]; conversation?: {
@@ -9568,14 +9573,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               <SlidersHorizontal className="h-4 w-4" />
             </Button>
           ) : null}
-          <IssuePrivacyActions
-                issue={issue}
-                companyId={issue.companyId}
-                canManage={canManagePrivacy}
-                closeMenu={() => setMoreOpen(false)}
-                implicitPrincipals={privacyImplicitPrincipals}
->
-                {(privacyMenuItems) => (
             <Popover open={moreOpen} onOpenChange={setMoreOpen}>
               <PopoverTrigger asChild>
                 <Button
@@ -9649,7 +9646,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     ) : null}
                   </>
                 ) : null}
-                {privacyMenuItems}
+                <PrivacyMenuItems.Consumer>{(items) => items}</PrivacyMenuItems.Consumer>
                 <TaskTreeControlMenuItems
                   scope={treeControlScope}
                   {...(pauseScopeChanged ? { scope: "subtree" as const } : {})}
@@ -9711,8 +9708,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 </button>
               </PopoverContent>
             </Popover>
-                )}
-              </IssuePrivacyActions>
         </div>
       </div>
 
@@ -9935,7 +9930,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return rawTouchAt ?? rawExternalAt;
   })();
 
-  return (
+  const detail = (
     <TaskChatStatusProvider taskId={issue.id} draftTaskId={draftIssue?.id} canRetry={!issue.interruption?.retryRefusal && (issue.interruption?.canRetry === true || issue.executionBlocker?.canRetry === true)}>
     <FileViewerProvider issueId={conversation && !conversation.issue ? "" : issue.id} enabled={fileViewerEnabled}>
       <AgentChatReadProvider
@@ -11027,6 +11022,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       </AgentChatReadProvider>
     </FileViewerProvider>
     </TaskChatStatusProvider>
+  );
+
+  if (!issueHeaderBlock) return detail;
+  return (
+    <IssuePrivacyActions
+      key={issue.id}
+      issue={issue}
+      companyId={issue.companyId}
+      canManage={canManagePrivacy}
+      closeMenu={() => setMoreOpen(false)}
+      implicitPrincipals={privacyImplicitPrincipals}
+    >
+      {(items) => <PrivacyMenuItems.Provider value={items}>{detail}</PrivacyMenuItems.Provider>}
+    </IssuePrivacyActions>
   );
 }
 

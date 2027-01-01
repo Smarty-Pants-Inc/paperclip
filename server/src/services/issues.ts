@@ -8615,6 +8615,19 @@ export async function assertPublicPeerCommentSource(tx: Db | DbTransaction, comp
   }
 }
 
+// Traverse through private rows too. UNION visits a task only once even when
+// both its structural and provenance links lead back to the source.
+function privacyDescendants(companyId: string, issueId: string) {
+  return sql`with recursive descendants as (
+    select i.id, i.visibility <> 'private' as was_open, i.channel_id is not null as in_channel
+      from issues i where i.id = ${issueId} and i.company_id = ${companyId}
+    union
+    select i.id, i.visibility <> 'private', i.channel_id is not null
+      from issues i join descendants p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
+      where i.company_id = ${companyId}
+  )`;
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -10856,6 +10869,12 @@ export function issueService(db: Db) {
             : null,
         status: String(first.status),
       };
+    },
+
+    countOpenPrivacyDescendants: async (companyId: string, issueId: string) => {
+      const [row] = await db.execute<{ count: number }>(sql`${privacyDescendants(companyId, issueId)}
+        select count(*)::int as count from descendants where id <> ${issueId} and was_open`);
+      return row.count;
     },
 
     getById: async (raw: string) => {
@@ -14468,21 +14487,18 @@ export function issueService(db: Db) {
         }
         if (issueData.description !== undefined) await attachOwnedDraftImages(tx, updated, updated.description,
           { userId: actorUserId, agentId: actorAgentId });
+        let madeDescendantsPrivate = false;
         if (changesPrivacy && updated.visibility === "private") {
           // Creation and tree changes hold the same company lock. No child can
           // slip into the tree between discovering descendants and protecting them.
-          const protectedRows = await tx.execute(sql`with recursive descendants as (
-            select i.id, i.channel_id is not null and i.visibility <> 'private' as withdraw_path from issues i
-              where i.id = ${updated.id} and i.company_id = ${updated.companyId}
-            union
-            select i.id, i.channel_id is not null and i.visibility <> 'private' from issues i join descendants p
-              on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
-              where i.company_id = ${updated.companyId}
-          ) update issues i set visibility = 'private',
+          const protectedRows = await tx.execute(sql`${privacyDescendants(updated.companyId, updated.id)}
+            update issues i set visibility = 'private',
               privacy_root_issue_id = ${updated.privacyRootIssueId ?? updated.id},
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id, d.withdraw_path`);
+            from descendants d where i.id = d.id and i.id <> ${updated.id}
+            returning i.id, d.was_open, d.in_channel and d.was_open as withdraw_path`);
           if (protectedRows.length) {
+            madeDescendantsPrivate = protectedRows.some((row: { was_open: boolean }) => row.was_open);
             await recordTaskContentWithdrawn(tx, { companyId: updated.companyId,
               issueIds: protectedRows.map((row: { id: string; withdraw_path: boolean }) => row.withdraw_path ? row.id : null) });
             const descendants = await tx.select().from(issues).where(inArray(issues.id, protectedRows.map((row: { id: string }) => row.id)));
@@ -14867,6 +14883,7 @@ export function issueService(db: Db) {
         }
         return {
           ...enriched,
+          ...(issueData.visibility === "private" ? { madeDescendantsPrivate } : {}),
           ...(nextBlockedByIssueIds !== undefined
             ? { blockedByIssueIds: nextBlockedByIssueIds }
             : {}),

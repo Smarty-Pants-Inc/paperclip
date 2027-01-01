@@ -208,6 +208,7 @@ export type IssueCreateResponse = Issue & {
 };
 
 export type IssueUpdateResponse = Issue & {
+  madeDescendantsPrivate?: boolean;
   comment?: IssueComment | null;
   changes: IssueChanges;
   blockedByIssueIds?: string[];
@@ -897,7 +898,9 @@ export const issuesApi = {
   // Enriched grants for the share sheet: implicit-by-source rows (assignment /
   // project) plus explicit grants, each carrying subjectDisplayName / avatar /
   // agentVisibility from the server enrichment pass.
-  privacyConstraints: (id: string) => api.get<IssuePrivacyConstraints>(`/issues/${id}/privacy-constraints`),
+  privacyConstraints: (id: string) => api.get<IssuePrivacyConstraints>(`/issues/${id}/privacy-constraints`, {
+    fresh: true, cache: "no-store", timeoutMs: 10_000,
+  }),
   listAccessGrants: (id: string, options?: RequestOptions) =>
     options
       ? api.get<IssueAccessGrant[]>(`/issues/${id}/access-grants`, options)

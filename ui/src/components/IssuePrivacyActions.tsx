@@ -32,17 +32,27 @@ const MENU_ITEM_CLASS =
 const NON_SETTER_TOOLTIP =
   "Only the task owner or an admin can change who can see this task.";
 
+function privateWarning(count?: number) {
+  if (count === 1) {
+    return "1 other task becomes private too: a subtask, or a task created from this one. If you make this task public again later, that one stays private until it is made public too.";
+  }
+  const scope = count && Number.isSafeInteger(count) && count > 0
+    ? `${count} other tasks become private too: its subtasks and the tasks created from it, at every level.`
+    : "Its subtasks, and tasks created from it, become private too, at every level.";
+  return `${scope} If you make this task public again later, they stay private until each one is made public.`;
+}
+
 /**
  * Privacy actions for the task `⋯` menu. Renders the menu buttons plus the
- * two dialogs. The render prop keeps this component outside the menu's
+ * dialogs. The render prop keeps this component outside the menu's
  * unmounting content, so dialogs survive the menu closing. `closeMenu` collapses the parent popover when an item that
  * opens a dialog is clicked.
  *
  * Setter rules (locked decision, server-gated via
  * `resolveManagedIssueForPrivacy`): only the responsible user + admins can
  * change visibility or grants. Non-setters see the items disabled with a
- * tooltip. Make-**public** always confirms (one-way disclosure); make-private
- * never does.
+ * tooltip. Make public always confirms; Make private skips confirmation only
+ * when a fresh check shows that no other task will become private.
  */
 export function IssuePrivacyActions({
   issue,
@@ -63,6 +73,8 @@ export function IssuePrivacyActions({
   const { pushToast } = useToastActions();
   const [shareOpen, setShareOpen] = useState(false);
   const [makePublicOpen, setMakePublicOpen] = useState(false);
+  const [privatePrompt, setPrivatePrompt] = useState<string | null>(null);
+  const preview = useMutation({ mutationFn: issuesApi.privacyConstraints, networkMode: "always" });
   const isPrivate = issue.visibility === "private";
   const privateControls = !useHiddenSettings().hidden.has("tasks.privacy");
   const constraintsQuery = useQuery({
@@ -83,7 +95,7 @@ export function IssuePrivacyActions({
 
   const visibilityMutation = useMutation({
     mutationFn: (visibility: IssueVisibility) => issuesApi.setVisibility(issue.id, visibility),
-    onSuccess: (_result, visibility) => {
+    onSuccess: (result, visibility) => {
       // Privacy can change descendants and remove a task from a private project.
       queryClient.invalidateQueries({ queryKey: ["issues"] });
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
@@ -92,8 +104,12 @@ export function IssuePrivacyActions({
       }
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.accessGrants(issue.id) });
       setMakePublicOpen(false);
+      setPrivatePrompt(null);
       pushToast({
-        title: visibility === "private" ? "Task is now private" : "Task is now public",
+        title: visibility === "open" ? "Task is now public"
+          : result.madeDescendantsPrivate
+            ? "Task is now private. So are its subtasks and the tasks created from it."
+            : "Task is now private",
         tone: "success",
       });
     },
@@ -156,10 +172,16 @@ export function IssuePrivacyActions({
           <button
             type="button"
             className={MENU_ITEM_CLASS}
-            disabled={!canManage || visibilityMutation.isPending}
+            disabled={!canManage || preview.isPending || visibilityMutation.isPending}
             onClick={() => {
               closeMenu();
-              visibilityMutation.mutate("private");
+              preview.mutate(issue.id, {
+                onSuccess: (constraints) => {
+                  if (constraints?.openDescendantCount === 0) visibilityMutation.mutate("private");
+                  else setPrivatePrompt(privateWarning(constraints?.openDescendantCount));
+                },
+                onError: () => setPrivatePrompt(privateWarning()),
+              });
             }}
           >
             <Lock className="h-4 w-4" aria-hidden="true" /> Make private
@@ -179,6 +201,29 @@ export function IssuePrivacyActions({
           />
         </Suspense>
       ) : null}
+
+      <AlertDialog open={privatePrompt !== null} onOpenChange={(open) => {
+        if (!open && !visibilityMutation.isPending) setPrivatePrompt(null);
+      }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Make this task private?</AlertDialogTitle>
+            <AlertDialogDescription>{privatePrompt}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={visibilityMutation.isPending}>Keep public</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                visibilityMutation.mutate("private");
+              }}
+              disabled={!canManage || !privateControls || isPrivate || visibilityMutation.isPending}
+            >
+              {visibilityMutation.isPending ? "Making private…" : "Make private"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={makePublicOpen} onOpenChange={setMakePublicOpen}>
         <AlertDialogContent>
