@@ -15,7 +15,6 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
-import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "./heartbeat.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "./heartbeat/queue.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "./heartbeat/run-preparation.js";
@@ -37,9 +36,10 @@ describe.skipIf(!support.supported)("a person's answer beside an open question, 
   let companyId = "", agentId = "", userId = "";
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("answer-beside-question-");
-    db = createDb(temporary.connectionString);
   }, 60_000);
   beforeEach(async () => {
+    // A new client for each case, as after a start of the server: recovery paces its continuations for each client.
+    db = createDb(temporary.connectionString);
     companyId = randomUUID(); agentId = randomUUID(); userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Garden", issuePrefix: `G${companyId.slice(0, 5)}`, requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: userId });
@@ -49,10 +49,10 @@ describe.skipIf(!support.supported)("a person's answer beside an open question, 
   });
   afterEach(async () => {
     await heartbeatService(db).drainActiveRunExecutions();
-    resetBacklogContinuationPacingForTests(db);
     await db.execute(sql`truncate companies cascade`);
+    await db.$client.end();
   });
-  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+  afterAll(async () => { await temporary?.cleanup(); });
 
   type Task = { issueId: string; runId: string };
   const ask = async (f: Task, values: Card = {}) => (await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",

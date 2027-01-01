@@ -12,6 +12,7 @@ import { registerEnvironmentCleanupWork } from "../services/environment-cleanup-
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { registerWorkspaceRecoveryWork } from "../services/workspace-recovery-work.js";
+import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "./helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "./helpers/server-background-work.fork.js";
@@ -82,12 +83,16 @@ describeEmbeddedPostgres("one of two open questions is answered after a cut-off 
       await serverWorksUntil(t, isBlocked, 100_000);
       expect(await isBlocked()).toBe(true);
 
+      // The server tries again by itself, up to five minutes later. That time passes at once here.
+      const fiveMinutesPass = () => advanceStoredTime(t.db, 5 * 60_000 + 1_000);
       refused = 0;
       await answer(lunch);
+      await fiveMinutesPass();
       await serverWorksUntil(t, async () => refused > 0, 30_000);
       expect([refused > 0, await after()]).toEqual([true, []]);
       t.provider.refuse = () => false;
       t.provider.stop = undefined;
+      await fiveMinutesPass();
       await serverWorksUntil(t, () => ended(lunch), 60_000);
       expect(await after()).toEqual([[lunch, "succeeded"]]);
       expect([await t.heard("Tomato soup"), await t.heard("Plum stew")]).toEqual([1, 0]);
