@@ -22,7 +22,6 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
-import { READ_PREVIOUS_SESSION } from "../services/native-runtime/previous-session-tool.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { ENV_KEY, settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -477,49 +476,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(row.contextSnapshot).not.toHaveProperty("aiConnection");
   }, 120_000);
 
-  // A connection can answer the name of one provider's model with another provider's. The provider reports for each run which one it was, or nothing.
-  it.each([
-    ["another provider's model answered the earlier turn", "gpt-sample", "claude-sample", null, "not_yours"],
-    ["a model whose name does not say its provider answered the earlier turn", "gpt-sample", "sample-dated", null, "not_yours"],
-    ["another provider's model answers the turn that asks", "gpt-sample", "gpt-sample-dated", "claude-sample", "not_yours"],
-    ["only the turn that asks names a model, and it is another provider's", "gpt-sample", null, "claude-sample", "not_yours"],
-    ["the same for a Claude name", "claude-sample", null, "gpt-sample", "not_yours"],
-    ["models of the same provider answered both", "gpt-sample", "gpt-sample-dated", "gpt-sample-dated", "no_backup"],
-    ["a Claude model answered a Gemini name", "gemini-sample", "claude-sample", null, "not_yours"],
-    ["a DeepSeek model answered a Gemini name", "gemini-sample", "deepseek-sample", null, "not_yours"],
-    ["a Claude model answers a Gemini name in the turn that asks", "gemini-sample", null, "claude-sample", "not_yours"],
-    ["the model of a Gemini name answered under its dated name", "gemini-sample", "gemini-sample-dated", "gemini-sample-dated", "no_backup"],
-    ["a name that any provider's model can answer goes on after the asked one", "claude", "claude-fable-5-dd-sample", null, "not_yours"],
-  ] as const)("a new conversation counts the earlier one as its own only where no answer is known to be another provider's: %s", async (_, asked, earlier, asking, code) => {
-    const t = await seed({ model: `gateway/${asked}` });
-    await connect(t);
-    const report = async (answer: string | null, run: number) => {
-      const { runnerProfileJson } = (await t.runs())[run]!;
-      expect((runnerProfileJson?.nativeExecutionInput as { provider: { model: string } }).provider.model).toBe(`paperclip/gateway/${asked}`);
-      expect((runnerProfileJson?.providerResponseModel as { name: string } | undefined)?.name ?? null).toBe(answer);
-    };
-    t.gate.answers = () => earlier;
-    const first = await t.run();
-    expectStarted(first, t.first);
-    await report(earlier, 0);
-    await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
-    t.gate.answers = () => asking;
-    // The turn itself asks, through the server's own authority: it checks the run, its person and the task as for each call of an agent.
-    let read: unknown;
-    t.gate.afterAnswer = async () => {
-      const { companyId, agentId, issueId, runId } = t.programs.at(-1)!.launch.binding;
-      await expect.poll(async () => ((await t.runs())[1]?.runnerProfileJson?.providerResponseModel as { name: string } | undefined)?.name ?? null, { timeout: 20_000 }).toBe(asking);
-      const authority = new PaperclipRunnerToolAuthority(t.db, { companyId, agentId, issueId, runId, previousSessionOffered: true });
-      try { read = await authority.execute({ tool: READ_PREVIOUS_SESSION, callId: randomUUID(), arguments: {} }); } finally { authority.close(); }
-    };
-    const next = await t.run();
-    expectNewConversation(first, next, t.first);
-    await report(asking, 1);
-    // This provider seals no copy. So the reader's answer tells whether the session counts as the agent's own.
-    expect(read).toMatchObject({ outcome: "failed", code });
-    // The opening says the same, as far as it can: no model has answered the new conversation yet.
-    expect(next.turn!.message.includes("No previous session is available to this run."), "told that there is none").toBe(code === "not_yours" && asking === null);
-  }, 120_000);
+  // The eleven response-model cases run in previous-session.fork.integration.test.ts: only the real Runner sees the server's tool list.
 
   it("a conversation lost only when the program starts: the message is answered in a new one, and nobody is told that a turn was not saved", async () => {
     const t = await seed({ warm: true });

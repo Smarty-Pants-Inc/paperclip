@@ -60,8 +60,6 @@ export function settingsChangeFixture() {
       olderDriver?: boolean;
       /** The model that really answers this launch, as the provider names it with its token counts. */
       answers?: (launch: Execution) => string | null;
-      /** The same turn, after the provider has named that model. */
-      afterAnswer?: () => Promise<void>;
       /** The model makes a call again although its message names it as finished. */
       callsAgain?: boolean;
       /** A refusal comes without token counts. */
@@ -127,7 +125,6 @@ export function settingsChangeFixture() {
             const refused = gate.refuses?.(current) ?? null, answering = gate.answers?.(current);
             if (answering && !(refused !== null && gate.refusesUncounted)) yield event(seq++, "usage.reported", { provider: "pi_rpc", model: answering,
               runDeltaAvailable: true, runDelta: { requests: 1, inputTokens: 10, outputTokens: 0 } });
-            await gate.afterAnswer?.();
             refusal = typeof refused === "string" ? refused : refused?.words ?? null;
             if (refusal !== null) {
               turn = Promise.withResolvers<string>();

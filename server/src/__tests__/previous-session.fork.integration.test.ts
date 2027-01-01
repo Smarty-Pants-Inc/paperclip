@@ -122,6 +122,12 @@ async function turn(input) {
     return settle('failed', { code, message, providerFailure: { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'turn',
       category: 'invalid_request', message, providerCode: code, retryability: 'requires_action' } });
   }
+  const answering = left('answering');
+  if (answering) {
+    const usage = { requests: 1, inputTokens: 10, outputTokens: 1 };
+    send({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, model: answering,
+      tokenUsage: { total: usage, last: usage, runDelta: usage, runDeltaAvailable: true } } });
+  }
   // A card or a button can start the turn without a comment. Ask even if the catalog omits the tool.
   if (left('read-once')) {
     await gate('before-read');
@@ -186,7 +192,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
     tools = (params?.dynamicTools ?? []).map(tool => tool.name);
     const restored = method === 'thread/resume' && sessionDir && existsSync(sessionDir + '/session.jsonl')
       ? readFileSync(sessionDir + '/session.jsonl', 'utf8') : undefined;
-    record({ kind: 'open', method, threadId, tools, offered: tools.includes('read_previous_session'), restored });
+    const settingMatches = existsSync(root + '/expected-setting') && process.env.DEPLOY_TOKEN === readFileSync(root + '/expected-setting', 'utf8');
+    record({ kind: 'open', method, threadId, tools, offered: tools.includes('read_previous_session'), restored, settingMatches });
     await gate('open');
     if (!existsSync(root + '/transcripts/' + threadId + '.jsonl')) transcript({ type: 'session', id: threadId });
     send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? 'stand-in', modelProvider: 'stand-in' } });
@@ -435,7 +442,7 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     for (const name of ["silent", "full", "away"]) await rm(join(root, "boxes", name), { force: true });
-    for (const name of ["refuses", "raises", "says", "unheard", "unwilling", "read-once", "measure", "whole-page"]) await rm(join(root, name), { force: true });
+    for (const name of ["refuses", "raises", "says", "unheard", "unwilling", "answering", "expected-setting", "read-once", "measure", "whole-page"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn", "review", "ending",
       "before-read", "page-0", "page-1", "page-2", "page-3"]) {
@@ -649,25 +656,32 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     rows.flatMap(row => histories.map(history => ({ name: row[0], history, row })));
   const notYours = { outcome: "failed", code: "not_yours", message: refusal };
 
+  const noBackup = { outcome: "failed", code: "no_backup", message: "Your previous session exists but cannot be opened because there is no sealed backup." };
+  const responseModel = (run: Run) => (run.runnerProfileJson?.providerResponseModel as { name: string } | undefined)?.name ?? null;
+
   // Repeat refusals on independent tasks. Normally the catalog stops Pi. If the handoff can't load
   // history the server offers the reader, so the same facts have to stop the call inside the reader.
   // Restore the database before the call: a failed lookup there must never pass for a refusal.
-  async function askInTurn(c: Company, history: History | undefined, startTurn: () => Promise<unknown>) {
+  async function askInTurn(c: Company, history: History | undefined, startTurn: () => Promise<unknown>, answering: string | null = null) {
     if (!history) return startTurn(); // The first person's control reads the ordinary two pages.
     const ask = await gate("before-read");
     await writeFile(join(root, "read-once"), "true");
+    if (answering) await writeFile(join(root, "answering"), JSON.stringify(answering));
     const restore = history === "unread" ? await failHandoffReads(db, 99) : undefined;
     try {
       await startTurn();
       await ask.reached;
-      expect((await c.runs(c.issueId)).at(-1)?.status).toBe("running");
+      const live = async () => (await c.runs(c.issueId)).at(-1)!;
+      if (answering) await waitForCondition("the server records Pi's response model", async () => responseModel(await live()) === answering, STEP_MS);
+      expect((await live()).status).toBe("running");
     } finally {
       await restore?.();
     }
     await ask.remove();
   }
 
-  async function verifyRead(c: Company, next: Run, offered: boolean) {
+  async function verifyRead(c: Company, next: Run, expected: typeof notYours | typeof noBackup | null) {
+    const offered = expected !== null;
     const { opens, inputs, requests, reads } = await records(next.id);
     expect(opens.map(open => [open.method, open.tools!.includes(tool)])).toEqual([["thread/start", offered]]);
     expect(inputs.map(input => input.offered)).toEqual([offered]);
@@ -675,7 +689,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(reads.map(read => read.callId)).toEqual([requests[0]!.callId]);
     if (offered) {
       expect(next.runnerProfileJson?.previousSessionRead).toEqual({ schema: "paperclip.previous-session-read.v1", runId: next.id });
-      expect(reads[0]!.result).toEqual(notYours);
+      expect(reads[0]!.result).toEqual(expected);
     } else {
       expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
       expect(reads[0]!.result).toMatchObject({ success: false });
@@ -688,7 +702,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     if (history === "normal") await verifyRefused(c, next, earlier);
     // Only the fallback text here: the wake itself can carry a decision's originRunId.
     else expectHandoff(handoffOf((await records(next.id)).inputs[0]!.text!), earlier.map(run => run.id), "the task's history couldn't be read just now");
-    await verifyRead(c, next, history === "unread");
+    await verifyRead(c, next, history === "unread" ? notYours : null);
   }
 
   it.each(["pi_rpc", "legacy"] as const)("another person's first input after %s", async provider => {
@@ -1484,6 +1498,62 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     return JSON.parse(line!.slice("RESULT ".length)) as T;
   }
 
+  // A connection can answer the name of one provider's model with another provider's. The provider reports for each run which one it was, or nothing.
+  const models = [
+    ["another provider's model answered the earlier turn", "gpt-sample", "claude-sample", null, "not_yours"],
+    ["a model whose name does not say its provider answered the earlier turn", "gpt-sample", "sample-dated", null, "not_yours"],
+    ["another provider's model answers the turn that asks", "gpt-sample", "gpt-sample-dated", "claude-sample", "not_yours"],
+    ["only the turn that asks names a model, and it is another provider's", "gpt-sample", null, "claude-sample", "not_yours"],
+    ["the same for a Claude name", "claude-sample", null, "gpt-sample", "not_yours"],
+    ["models of the same provider answered both", "gpt-sample", "gpt-sample-dated", "gpt-sample-dated", "no_backup"],
+    ["a Claude model answered a Gemini name", "gemini-sample", "claude-sample", null, "not_yours"],
+    ["a DeepSeek model answered a Gemini name", "gemini-sample", "deepseek-sample", null, "not_yours"],
+    ["a Claude model answers a Gemini name in the turn that asks", "gemini-sample", null, "claude-sample", "not_yours"],
+    ["the model of a Gemini name answered under its dated name", "gemini-sample", "gemini-sample-dated", "gemini-sample-dated", "no_backup"],
+    ["a name that any provider's model can answer goes on after the asked one", "claude", "claude-fable-5-dd-sample", null, "not_yours"],
+  ] as const;
+  // A mismatched earlier answer already prevents the ordinary offer. A mismatch on this turn
+  // can only be known after the open, so the ordinary offer itself exercises the reader there.
+  const modelCases = models.flatMap(([name, asked, earlier, asking, code]) =>
+    histories.filter(history => history === "normal" || asking === null)
+      .map(history => ({ name, asked, earlier, asking, code, history })));
+  it.each(modelCases)("counts the previous session only for the provider asked: $name ($history history)", async ({
+    history, asked, earlier, asking, code,
+  }) => {
+    const c = await company(), model = "gateway/" + asked;
+    // As in the settings case, the same environment value must reach both new processes.
+    const marker = randomUUID();
+    const secret = await api("POST", "/companies/" + c.companyId + "/secrets", { name: "Settings marker", key: "DEPLOY_TOKEN", value: marker });
+    await api("PATCH", "/agents/" + c.agentId, { adapterConfig: { ...c.native("pi_rpc").adapterConfig, model,
+      env: { DEPLOY_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } } } });
+    await writeFile(join(root, "expected-setting"), marker);
+    const check = async (run: Run, answer: string | null) => {
+      expect(run.runtimeMode).toBe("native");
+      expect(run.runnerProfileJson?.nativeExecutionInput).toMatchObject({ provider: { model: "paperclip/" + model } });
+      expect(responseModel(run)).toBe(answer);
+      expect((await records(run.id)).opens).toMatchObject([{ method: "thread/start", settingMatches: true }]);
+    };
+    // Keep the no-backup control: refuse the store's PUT rather than replacing the session backend.
+    if (code === "no_backup") fault = "refuse";
+    if (earlier) await writeFile(join(root, "answering"), JSON.stringify(earlier));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    await check(first, earlier);
+    if (code === "no_backup") expect(faultCount).toBeGreaterThan(0);
+    expect((await c.backups(first.id)).filter(row => row.status === "current")).toHaveLength(code === "no_backup" ? 0 : 1);
+    fault = undefined;
+    await c.reset();
+    await askInTurn(c, history, () => c.comment("Check the second span."), asking);
+    const next = await c.ended(c.issueId, 2);
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    await check(next, asking);
+    if (asking === null) return verifyDenied(c, next, [first], history);
+    const input = (await records(next.id)).inputs[0]!.raw!;
+    expect(input).not.toContain(refusal);
+    expectHandoff(input, [first.id], code === "no_backup" ? noBackup.message : instruction);
+    await verifyRead(c, next, code === "not_yours" ? notYours : noBackup);
+  }, CASE_MS);
+
   it.each(withHistories([
     ["another provider on another login", "example/claude-sample", true],
     ["Gemini on another login, where both connections say the same provider", "example/gemini-sample", true],
@@ -1741,7 +1811,7 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(inputs[0]!.raw!.split(refusal)).toHaveLength(2);
     expect(inputs[0]!.raw!.includes(tool)).toBe(false);
     expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
-    await verifyRead(c, next, false);
+    await verifyRead(c, next, null);
   }, CASE_MS);
 
   it.each(each)("a question mark on a remark in a document, set by %s", async (_, who, history) => {
