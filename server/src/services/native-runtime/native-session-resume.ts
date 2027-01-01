@@ -1,3 +1,4 @@
+import { TOLD_DECISIONS_KEY } from "./new-decision.fork.js";
 import { LIVE_APP_CONTRACT, liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -868,6 +869,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         failedBeforeProviderTurn?: unknown;
         nativeProviderStateUnsaved?: unknown;
         nativeDeliveredAssignmentDigest?: unknown;
+        nativeToldDecisions?: unknown;
       }>`jsonb_build_object(
         'nativeToolContractFingerprint', ${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint',
         'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
@@ -877,7 +879,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ) || jsonb_strip_nulls(jsonb_build_object(
         'driverKind', ${heartbeatRuns.driverKind},
         'failedBeforeProviderTurn', ${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn',
-        'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest'
+        'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest',
+        '${sql.raw(TOLD_DECISIONS_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(TOLD_DECISIONS_KEY)}'
       ))`,
       // The wake, the canonical brief, and a session control run's markers only when present (it submitted no brief).
       contextSnapshot: sql<{

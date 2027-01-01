@@ -38,6 +38,7 @@ import {
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { decisionDigests, hasNewDecision, TOLD_DECISIONS_KEY, toldDecisionsToRecord } from "../native-runtime/new-decision.fork.js";
 import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
@@ -193,10 +194,14 @@ export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyI
  */
 export function previousNativeTurn(
   previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
-  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean },
+  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean;
+    onRefused?: (reason: string) => void },
 ) {
+  const refused = (reason: string) => { input.onRefused?.(reason); return null; };
   const recordedDigest = readNonEmptyString(parseObject(previousNativeRun.runnerProfileJson).nativeDeliveredAssignmentDigest);
-  if (!input.previousSubmitted || !recordedDigest || recordedDigest !== input.assignmentDigest) return null;
+  if (!input.previousSubmitted) return refused("previous_run_sent_no_turn");
+  if (!recordedDigest) return refused("previous_run_recorded_no_assignment");
+  if (recordedDigest !== input.assignmentDigest) return refused("assignment_changed");
   try {
     const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
     const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
@@ -208,7 +213,7 @@ export function previousNativeTurn(
       // not repeated as a change, while genuine edits still arrive.
       const savedIssue = parseObject(parseObject(previousNativeRun.contextSnapshot).paperclipIssue);
       if (savedIssue.id !== input.issueId || typeof savedIssue.title !== "string" ||
-        (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
+        (savedIssue.description !== null && typeof savedIssue.description !== "string")) return refused("previous_input_unreadable");
       return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description as string | null },
         githubReviewConfigurationKeys, nativeExecutionInput: previousInput, deliveredNoBrief };
     }
@@ -216,7 +221,7 @@ export function previousNativeTurn(
       deliveredNoBrief };
   } catch {
     // An invalid prior snapshot must use the fresh bootstrap.
-    return null;
+    return refused("previous_input_unreadable");
   }
 }
 
@@ -606,6 +611,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
+  // Fork: the decisions each built opening was prepared with (new-decision.fork.ts).
+  const toldDecisionsByPrompt = new Map<string, string[] | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let piLegacyMcpDigest: string | undefined;
@@ -1353,7 +1360,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Fork: the names of the calls that refused turns had finished stay with that conversation (refused-conversation.fork.ts).
       const finishedCallsIn = parseObject(context.paperclipWake).finishedCalls
         ? await refusedTurnGoesOn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id }, run) : null;
+      // Fork: why the kept conversation gets the full framing, if it does, in a fixed word.
+      let longWakeReason = "";
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+            if (resumedSession) longWakeReason = nativeReviewRequest ? "review_request" : executionMode === "plan" ? "planning_turn" : "other";
             const taskMarkdownText =
                 nativeReviewRequest ?? readNonEmptyString(maskForProvider(
                   selectPaperclipTaskMarkdown(context, {
@@ -1399,7 +1409,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               previousBrief = nativeAssignmentDigest({ ...assignmentInput,
                 wakeDecisions: otherCards(assignmentInput.wakeDecisions), wakeOutcomes: otherCards(assignmentInput.wakeOutcomes) });
             }
+            const decisions = decisionDigests(normalizePaperclipWakePayload(maskedWake)?.executionContinuation?.recoveryOutcomes ?? []);
             const built = buildNativeExecutionInput({
+              newDecision: resumedSession && previousNativeRun !== null && hasNewDecision(decisions, previousNativeRun),
+              onLongWake: reason => { longWakeReason = reason; },
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
               agentKeyId: agentIdentity?.keyId,
@@ -1416,7 +1429,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               resumedSession,
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
-                assignmentDigest: previousBrief, previousSubmitted: previousTurnSubmitted,
+                assignmentDigest: previousBrief, previousSubmitted: previousTurnSubmitted, onRefused: reason => { if (resumedSession) longWakeReason = reason; },
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,
@@ -1464,6 +1477,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               },
               runtimeContext: nativeRuntimeContext,
             });
+            toldDecisionsByPrompt.set(built.task.prompt, toldDecisionsToRecord(decisions, submitsNoTaskOpening(context), previousNativeRun));
             deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
               previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
             return built;
@@ -1563,8 +1577,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // fingerprint takes the new instructions when this run settles.
       if ((settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
-        // Fork: the settings line has a field of its own. The compact turn carries it; an instructions edit still takes
-        // the full turn framing, whose history gives the conversation its answered messages again.
+        // Fork: each has a field of its own, and the compact turn carries both.
         context.paperclipWake = { ...parseObject(context.paperclipWake),
           ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
           ...(instructionsUpdateNotice ? { agentInstructionsUpdate: instructionsUpdateNotice } : {}) };
@@ -1592,6 +1605,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           message: "The kept session takes this release's runtime prompt.",
           payload: { priorRunId: previousNativeRun.id, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
             fromPromptRevision: savedExecution.runtimeContext.prompt.revision, toPromptRevision: nativeExecution.runtimeContext.prompt.revision } });
+      }
+      // Fork: each such message costs the task's whole history again, so the run says why it was prepared.
+      if (nativeResumeCheckpoint && context.conversationMode !== true && !submitsNoTaskOpening(context) && "task" in nativeExecution
+        && !("continuationPrompt" in nativeExecution && nativeExecution.continuationPrompt) && !("resumedTaskPrompt" in nativeExecution && nativeExecution.resumedTaskPrompt)) {
+        await onAdapterEvent({ eventType: "native.long_wake_message", stream: "system", level: "info",
+          message: `The kept conversation gets the full wake message (${longWakeReason}).`,
+          payload: { reason: longWakeReason, promptChars: nativeExecution.task.prompt.length } });
       }
       if (
         nativeSessionId !==
@@ -1801,6 +1821,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
                 : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
+              [TOLD_DECISIONS_KEY]: lockedProfile.nativeExecutionInput
+                ? lockedProfile[TOLD_DECISIONS_KEY] ?? null
+                : toldDecisionsByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
               nativeOpeningHumanResponses: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeOpeningHumanResponses ?? null
                 : openingWitness,
