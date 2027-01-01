@@ -1056,6 +1056,8 @@ export function documentService(db: Db) {
     deleteIssueDocument: async (issueId: string, rawKey: string, actorAgentId?: string | null) => {
       const key = normalizeDocumentKey(rawKey);
       return db.transaction(async (tx) => {
+        // The task first, like whoever saves a Smart's finished version: that one goes on to the document, and this to the version.
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("no key update");
         const existing = await tx
           .select(issueDocumentSelect)
           .from(issueDocuments)

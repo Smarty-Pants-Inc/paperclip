@@ -682,6 +682,32 @@ test("who loses access while the connection is down is out too: removed, signed 
   await closed(ada, "This document doesn't exist");
 });
 
+test("a document can be deleted just as its last finished version is being saved", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("The last words.");
+  await saved(ada);
+  await ada.close();
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(world.databaseUrl, { max: 2 });
+  try {
+    await expect.poll(async () => (await sql`select id from smart_versions where document_id = ${smart.id} and revision_id is not null`).length, { timeout: 30_000 }).toBeGreaterThan(0);
+    let deleting!: Promise<unknown>;
+    // What saving a version locks, in its order: the task, the version, the document. The delete comes in between.
+    await sql.begin(async (tx: typeof sql) => {
+      await tx`select id from issues where id = ${smart.task.id} for no key update`;
+      await tx`select id from smart_versions where document_id = ${smart.id} for update`;
+      deleting = ask(world.api, world.origin, "DELETE", `issues/${smart.task.id}/documents/${smart.key}`);
+      deleting.catch(() => {});
+      await expect.poll(async () => (await sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`).length, { timeout: 15_000 }).toBeGreaterThan(0);
+      await tx`update documents set updated_at = updated_at where id = ${smart.id}`;
+    });
+    await deleting;
+  } finally {
+    await sql.end();
+  }
+});
+
 test("without a connection, and with the database away for a moment, nobody is thrown out", async ({ world, smart, open }) => {
   const ben = await open(world.ben);
   await openSmart(ben, smart);
