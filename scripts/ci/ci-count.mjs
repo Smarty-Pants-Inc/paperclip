@@ -30,6 +30,26 @@ const SELF = /^Count of own reds/;
 const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native)?$/;
 const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-configs.json', import.meta.url), 'utf8'))
   .configs.filter(entry => entry.journeys).map(entry => entry.config);
+const GATE = /^(?:suite \/ )?Full-suite plan$/;
+const BROWSER = /^tests\/e2e\/.+\.(?:spec|journey|config)\.ts$/;
+const PLAN = 'ci-count: browser plan ';
+
+// The base gate and the trusted reader independently compute this exact line. A change to the gate itself runs full.
+export function browserPlan(pr) {
+  if (!pr || pr.fullCi !== false || ![pr.base, pr.head].every(sha => /^[0-9a-f]{40}$/.test(sha))
+    || !Array.isArray(pr.files) || pr.files.some(file => /^\.github\/workflows\/(?:count-start|fix-line-ci|e2e-native)\.yml$/.test(file))) return null;
+  const files = pr.files.filter(file => BROWSER.test(file)).sort();
+  return { base: pr.base, head: pr.head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files };
+}
+
+function confirmedPlan(jobs, pr) {
+  const plan = browserPlan(pr);
+  const gates = jobs.filter(job => GATE.test(job.name));
+  if (!plan || gates.length !== 1 || gates[0].conclusion !== 'success') return null;
+  const lines = strip(gates[0].log ?? '').split(/\r?\n/).filter(line => line.startsWith(PLAN));
+  return lines.length === 1 && lines[0] === PLAN + JSON.stringify(plan) ? plan : null;
+}
+
 const ENDED = /^ci-count: (.+) ended with (\d+)$/gm;
 const strip = (text) => text.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, '');
 /** One spelling for a title: single spaces, no line numbers, no durations. */
@@ -201,25 +221,35 @@ export function checkKnown(known) {
 }
 
 /**
- * @param {{ jobs: { name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string> }} input
+ * @param {{ jobs: { name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string>, pr?: {base:string, head:string, files:string[], fullCi:boolean} }} input
  */
-export function judge({ jobs, known, ownTests = [], dirs = {} }) {
+export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   const standing = new Map((known.standing ?? []).map((entry) => [plain(entry.title), entry.error]));
   const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0 };
   const seen = new Map();
   const ran = new Set();
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
-  const full = process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped');
+  const full = !!pr || (process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped'));
+  const plan = confirmedPlan(jobs, pr);
+  const changed = Array.isArray(pr?.files) ? pr.files.filter(file => BROWSER.test(file)) : [];
+  const finished = new Set();
+  if (pr && !jobs.some(job => GATE.test(job.name) && job.conclusion === 'success')) verdict.unread.push('Missing or unsuccessful suite plan');
   if (full && !jobs.some(job => JOURNEYS.test(job.name))) verdict.unread.push('fork journeys (own server): missing job');
   for (const job of jobs) {
     // Without a log that was asked for there's no evidence, in a green job neither.
     if (job.logError) { verdict.unread.push(`${job.name}: no log (${job.logError})`); continue; }
+    if (full && !plan && /(?:^| \/ )e2e shard(?: |$)/.test(job.name) && job.conclusion === 'skipped') verdict.unread.push(`${job.name}: skipped`);
     if (full && JOURNEYS.test(job.name)) {
-      if (job.conclusion === 'skipped') verdict.unread.push(`${job.name}: skipped`);
+      if (job.conclusion === 'skipped' && plan?.journeys !== 'skip') verdict.unread.push(`${job.name}: skipped`);
       // A known red only accounts for its own exit. A killed script may never reach the remaining configs.
       if (job.conclusion === 'success' || job.conclusion === 'failure') {
-        const finished = new Set([...strip(job.log ?? '').matchAll(ENDED)].map(mark => mark[1]));
-        for (const config of JOURNEY_CONFIGS) if (!finished.has(config)) verdict.notRun.push(config);
+        for (const mark of strip(job.log ?? '').matchAll(ENDED)) finished.add(mark[1]);
+        if (!plan) for (const config of JOURNEY_CONFIGS) {
+          if (finished.has(config)) continue;
+          verdict.notRun.push(config);
+          // A reported failure to start is already red. Silence about a config gives no verdict.
+          if (!job.log?.includes(`##[error]${config} failed:`)) verdict.unread.push(`${job.name}: no end for ${config}`);
+        }
       }
     }
     if (job.log) for (const file of filesRun(job.log, dirs)) ran.add(file);
@@ -265,7 +295,10 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
     // Beside a known error the new one is what a person has to read.
     verdict.own.push({ ...failure, error: [...new Set(failure.errors.map((shown) => shown.error))].join(' ; also: ').slice(0, 600) });
   }
-  for (const file of ownTests) if (!didRun(file)) verdict.notRun.push(file);
+  for (const file of new Set([...ownTests, ...changed])) {
+    const config = BROWSER.test(file) && file.endsWith('.config.ts');
+    if (!(config ? finished.has(file.slice('tests/e2e/'.length)) : didRun(file))) verdict.notRun.push(file);
+  }
   verdict.state = verdict.unread.length ? 'pending' : verdict.own.length || verdict.notRun.length ? 'failure' : 'success';
   return verdict;
 }
@@ -320,10 +353,20 @@ async function main() {
   const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion}|@json']))
     .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name));
   const files = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate', '--jq', '.[]|select(.status!="removed")|.filename'])).trim().split('\n') : [];
-  const ownTests = files.filter(holdsTests);
+  const ownTests = files.filter(file => holdsTests(file) || BROWSER.test(file));
+  let pr;
+  if (values.pr) {
+    const info = JSON.parse(await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '{event,path,pull_requests}']));
+    const match = info.pull_requests?.find(p => String(p.number) === values.pr && p.base.ref === values.line);
+    if (info.event === 'pull_request' && info.path === '.github/workflows/count-start.yml' && match) {
+      const live = JSON.parse(await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '{head:{sha:.head.sha},labels,changed_files}']));
+      if (match.head.sha === live.head.sha) pr = { base: match.base.sha, head: match.head.sha, files,
+        fullCi: live.changed_files >= 3000 || live.labels.some(label => label.name === 'full-ci') };
+    }
+  }
   // The journeys log must account for every marked config, even on a green job.
   const wanted = listed.filter((job) => job.conclusion === 'failure' ||
-    (job.conclusion === 'success' && (JOURNEYS.test(job.name) || ownTests.length || known.byDesign?.length)));
+    (job.conclusion === 'success' && (JOURNEYS.test(job.name) || (pr && GATE.test(job.name)) || ownTests.length || known.byDesign?.length)));
   for (let index = 0; index < wanted.length; index += 6) {
     await Promise.all(wanted.slice(index, index + 6).map(async (job) => {
       job.log = await jobLog(`repos/${repo}/actions/jobs/${job.id}/logs`).catch((error) => { job.logError = String(error.stderr || error.message).trim().slice(0, 120); return ''; });
@@ -340,7 +383,7 @@ async function main() {
     console.log(`${standing.length} standing titles; jobs without a title: ${learned.own.filter((entry) => entry.title.startsWith('job ')).map((entry) => `${entry.job}: ${entry.error}`).join(' | ') || 'none'}`);
     return;
   }
-  const verdict = judge({ jobs: listed, known, ownTests, dirs });
+  const verdict = judge({ jobs: listed, known, ownTests, dirs, pr });
   // The status names the commit of the line that the run stands on, so that a reader sees whether the line has moved since.
   const commit = (await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '.head_sha'])).trim();
   // A run speaks only for a head that is part of the commit it tested; a late start can name another one.
