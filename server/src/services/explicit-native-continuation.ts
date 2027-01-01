@@ -990,8 +990,9 @@ export async function admitExplicitNativeContinuation(input: {
       authorType: "system",
       presentation: { ...systemNoticePresentation({ tone: "warning", title: "Some files were not recovered" }),
         detailsDefaultOpen: true },
-      metadata: { version: 1, kind: UNRECOVERED_FILES_NOTICE_KIND,
-        sourceRunId: String(unrecoverableSource!.evidence.runId), successorRunId: input.successorRunId,
+      // No metadata.sourceRunId: the page hides a notice about a run once a newer run exists, and this
+      // one is for the person to read after the Retry. The stopped run stays linked below.
+      metadata: { version: 1, kind: UNRECOVERED_FILES_NOTICE_KIND, successorRunId: input.successorRunId,
         sections: [{ title: "Recovery", rows: [
           { type: "run_link", label: "Stopped run", runId: String(unrecoverableSource!.evidence.runId), title: "Earlier work" },
           { type: "run_link", label: "Continuing run", runId: input.successorRunId, title: "New workspace" },
