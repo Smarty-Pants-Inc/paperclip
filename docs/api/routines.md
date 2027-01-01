@@ -25,7 +25,7 @@ Optional query parameter:
 GET /api/routines/{routineId}
 ```
 
-Returns routine details including triggers. For `low_trust_review` agents, routines assigned to another agent or outside the resolved project boundary return `404 Not Found` (same as missing or cross-company routines). Agents with `denied` trust resolution also receive `404 Not Found`.
+Returns routine details including triggers. `low_trust_review` agents may read any routine of their company by its full ID. Agents with `denied` trust resolution receive `404 Not Found`.
 
 Routine and trigger resource IDs must be complete UUIDs from the API response.
 Short prefixes and malformed IDs return the same `404` as a missing resource.
