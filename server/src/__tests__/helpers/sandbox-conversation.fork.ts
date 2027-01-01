@@ -113,6 +113,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/interrupt" && modelArgs?.includes("--silent-on-stop")) process.kill(process.pid, "SIGSTOP");
   if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
   folder = params?.cwd ?? folder;
   if (method === "turn/start") {
