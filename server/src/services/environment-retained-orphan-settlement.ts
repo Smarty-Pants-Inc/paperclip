@@ -1,6 +1,7 @@
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { leaseBackupSavedThroughSql } from "./native-runtime/native-backup-saved-through.fork.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql } from "./remote-workspace-abandoned-files-hold.js";
 import type { OwnerProof } from "./owner-proof.js";
@@ -169,8 +170,7 @@ function alwaysHeldSql() {
     -- Fork: a replaced sandbox without a save from after its run's end stays stopped (replacedSandboxUnsaved). Listed
     -- here, each destroy would only become the next stop.
     or (${reusableSandboxRetiredSql()} and coalesce((select run.finished_at is null
-        or not coalesce(case when ${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
-          then (${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
+        or not coalesce(${leaseBackupSavedThroughSql()} >= date_trunc('milliseconds', run.finished_at), false)
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
     or exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
@@ -205,8 +205,16 @@ function onlyForRetainedOrphans(
   return and(
     retainedOrphanCandidateCondition(),
     preFilter,
-    sql`not ${localAlwaysHeldSql()}`,
-    sql`(case when ${candidate} then ${condition} else false end)`,
+    // Except for failed and ephemeral leases, both warm paths require a moved task
+    // and no remaining binding. Reject bound workspaces before opening lease metadata.
+    // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
+    sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
+      or (${environmentLeases.executionWorkspaceId} is not null and
+        (${environmentLeases.companyId}, ${environmentLeases.executionWorkspaceId}) not in
+          (select company_id, execution_workspace_id from issues
+           where company_id is not null and execution_workspace_id is not null))
+      then not ${localAlwaysHeldSql()} and (case when ${candidate} then ${condition} else false end)
+      else false end`,
   );
 }
 

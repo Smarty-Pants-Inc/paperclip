@@ -27,6 +27,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/terminal-status.js";
 import { callersLinkThread, loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
@@ -552,8 +553,10 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
+      // A run's key ends with the run, for reads too: by then a newer turn may be at work on the task.
+      const runIsActive = !identityRun || isHeartbeatRunRuntimeStatusActive(identityRun.status);
       if (agentRunWritesRevoked(identityRun)
-        && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+        && (!runIsActive || !["GET", "HEAD", "OPTIONS"].includes(req.method))) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;
         if (agentRunSupersededByFreshContinuation(identityRun)) {
           _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
@@ -561,6 +564,10 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         }
         _res.status(403).json({ error: conversation ? "This conversation turn was cancelled" : "This run was cancelled",
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
+        return;
+      }
+      if (!runIsActive) {
+        next(unauthorized("Agent run is no longer active; obtain fresh credentials and retry"));
         return;
       }
       if (identityRun) {

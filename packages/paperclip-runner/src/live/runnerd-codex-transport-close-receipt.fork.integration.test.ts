@@ -13,6 +13,7 @@ import { defaultCapabilityRunnerdBinary, expectTurnStarted, fakeCodex, fakeCodex
 // is a fixture. A close without it may still say that the Runner is gone (onRunnerGone), unless its checkpoint can be saved again.
 const closes = {
   "after a completed turn": { provider: [], receipts: 1, gone: 0 },
+  "after a Runner that confirmed its last events only once it was asked to suspend": { provider: [], receipts: 1, gone: 0 },
   "after a failed turn": { provider: ["--fail-turn-immediately"], receipts: 1, gone: 0 },
   "after a checkpoint that was saved only the second time": { provider: [], receipts: 1, gone: 0 },
   "after a checkpoint that was never saved": { provider: [], receipts: 0, gone: 0 },
@@ -24,12 +25,14 @@ const closes = {
   "that keeps the state only in its own temporary directory, which it removes": { provider: [], receipts: 0, gone: 1 },
 } as const;
 const refusedRelease = "that could not release its route";
+const lateAnswer: keyof typeof closes = "after a Runner that confirmed its last events only once it was asked to suspend";
 const refusedStop: keyof typeof closes = "after a Runner that stopped answering, whose stop was refused";
 
 it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeof closes)[])("gives a close its receipt only with a suspended Runner and a saved checkpoint: %s", async close => {
   const checkpoints = !close.startsWith("that keeps the state");
   const root = await mkdtemp(join(tmpdir(), "runner-close-receipt-"));
   const steps: string[] = [];
+  let commands = () => [] as readonly { type: string }[];
   let refusedSaves = close === "after a checkpoint that was saved only the second time" ? 1
     : close === "after a checkpoint that was never saved" ? Number.POSITIVE_INFINITY : 0;
   const bundle = createCapabilityRunnerdCodexTransport({
@@ -37,6 +40,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
     stateDirectory: close === "that keeps the state only in its own temporary directory, which it removes" ? undefined : root,
     controlPlaneRegistration: !checkpoints ? undefined : async authority => {
       await authority.start();
+      commands = () => authority.store.state.commands;
       return {
         release: async () => {
           if (!close.startsWith(refusedRelease)) return;
@@ -78,7 +82,13 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
     }
     expect(steps).toEqual([]);
     if (close === refusedStop) process.kill(runnerPid!, "SIGSTOP");
-    const first = await transport.close().then(() => "closed", error => String(error));
+    if (close === lateAnswer) process.kill(runnerPid!, "SIGSTOP");
+    const closing = transport.close().then(() => "closed", error => String(error));
+    if (close === lateAnswer) {
+      await vi.waitFor(() => expect(commands().some(command => command.type === "runner.suspend")).toBe(true), { timeout: 20_000, interval: 5 });
+      process.kill(runnerPid!, "SIGCONT");
+    }
+    const first = await closing;
     if (refusedSaves > 0 || close === "after a checkpoint that was saved only the second time") {
       expect(first).toContain("fixture: checkpoint storage unavailable");
       expect(receipts()).toBe(0);
@@ -104,6 +114,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
     if (close === refusedStop) expect(bundle.evidence().runnerExited).toBe(false);
   } finally {
     refusedSaves = 0;
+    if (close === lateAnswer && runnerPid) try { process.kill(runnerPid, "SIGCONT"); } catch { /* already gone */ }
     if (close === refusedStop && runnerPid) { process.kill(runnerPid, "SIGCONT"); process.kill(runnerPid, "SIGTERM"); }
     await transport.close().catch(() => {});
     await rm(root, { recursive: true, force: true });

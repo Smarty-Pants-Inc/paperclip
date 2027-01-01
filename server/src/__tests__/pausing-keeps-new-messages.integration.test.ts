@@ -5,6 +5,8 @@ import { agents, agentWakeupRequests, authUsers, chatActions, chatConversations,
   companyMemberships, createDb, heartbeatRuns, issueComments, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { prepareConversationTurn } from "../services/agent-conversations.js";
+import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { configureAgentLifecycle, createAgentLifecycle, createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
@@ -368,6 +370,38 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     const noTask = await personCommentWake(f, null, "issue_commented");
     await cancelledAsBefore(f, [mention, noTask]);
     expect((await wake(mention.wakeId)).error).toBe("Agent lifecycle stop requested");
+  }, 120_000);
+
+  it("leaves a failed start's unread input for the next turn without making it a new request", async () => {
+    const f = await pausingAgent();
+    const { companyId, agentId, userId } = f;
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" } }).where(eq(agents.id, agentId));
+    const [chat] = await db.insert(issues).values({ companyId, title: "Notes", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: userId, conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }).returning();
+    const issueId = chat!.id;
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Still waiting" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      responsibleUserId: userId, status: "failed", errorCode: "setup_failed", finishedAt: new Date(),
+      contextSnapshot: { issueId, wakeReason: "issue_commented", conversationSessionGeneration: chat!.conversationSessionGeneration,
+        wakeCommentId: message!.id }, resultJson: { nativePreDispatchFailure: { version: 1, providerWorkStarted: false } } }).returning();
+    await requeueNativePreDispatchInput(db, run!);
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${run!.id}`));
+    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { preDispatchInputOnly: true } });
+    await retryPass(f);
+    await settlePause(f);
+    await resume(f);
+    expect(await wake(saved!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: saved!.payload });
+    expect(await runsCarrying(f, message!.id)).toEqual([]);
+
+    // The user changes chats instead of continuing this one. No future opening can take that receipt.
+    const [reset] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "/new" }).returning();
+    const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      responsibleUserId: userId, status: "running", contextSnapshot: { issueId, wakeCommentId: reset!.id } }).returning();
+    await db.update(issues).set({ executionRunId: next!.id }).where(eq(issues.id, issueId));
+    expect((await prepareConversationTurn(db, next!)).reset).toBe(true);
+    expect(await wake(saved!.id)).toMatchObject({ status: "cancelled", runId: null });
   }, 120_000);
 
   it("cancels a timer, an automation, another agent's hand-over with a wait, and a run's input-only receipt, as before", async () => {

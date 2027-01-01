@@ -4,6 +4,7 @@ import { pendingTaskRepository } from "../task-workspace-tools.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { eligibleIssueMonitorWait } from "../issue-monitors.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
+import { ownAnswerOnTheWay } from "../answers-not-brought.fork.js";
 import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -482,6 +483,9 @@ export async function nativeCompletionFeedback(
     if (chatWait === "not_applicable") {
       const repository = await pendingTaskRepository(db, { companyId: run.companyId, issueId: issue.id, workspaceId: issue.executionWorkspaceId });
       if (repository) throw new Error(repositoryYieldCorrection);
+      // Ours: the wait was real when the turn asked. The person has answered since, and the answer starts the next turn.
+      const answered = await ownAnswerOnTheWay(db, { companyId: run.companyId, issueId: issue.id, runId });
+      if (answered) return `Completion report accepted. The person has answered your question in the meantime (${answered.id}). The answer comes to you by itself and starts your next turn; leave what depends on it to that turn. End this turn now, and don't say the task is done.`;
       throw new Error(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
     }
   }

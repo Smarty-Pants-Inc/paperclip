@@ -23,7 +23,7 @@ import {
   principalPermissionGrants,
   projects as projectsTable,
 } from "@paperclipai/db";
-import { eq, and, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { eq, and, like, desc, getTableColumns, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import type {
   HostServices,
   Company,
@@ -84,6 +84,7 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
+import { activityColumns } from "./activity-issue-queries.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -93,6 +94,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
+import { taskSettingsRefusal } from "./main-agent-task-settings.fork.js";
 import {
   authorizationService,
   canActorReadIssuePrivacy,
@@ -1002,6 +1004,15 @@ export function buildHostServices(
     for (const actor of await pluginCallActors(companyId, actorUserId)) {
       const denial = await authorization.decidePrimaryAgentControl({ actor, action, companyId, agentId });
       if (denial) throw primaryAgentRefusal(denial);
+    }
+  };
+  /** The settings a plugin gives a task, asked for everyone the call acts as (see assertPluginOriginMayControlAgent). */
+  const assertPluginTaskSettings = async (
+    reader: Db, input: Omit<Parameters<typeof taskSettingsRefusal>[1], "actor">, actorUserId?: string | null,
+  ) => {
+    for (const actor of await pluginCallActors(input.companyId, actorUserId)) {
+      const refusal = await taskSettingsRefusal(reader, { ...input, actor });
+      if (refusal) throw primaryAgentRefusal({ explanation: refusal.message, reason: "deny_primary_agent_owner" });
     }
   };
   /**
@@ -2194,6 +2205,7 @@ export function buildHostServices(
         }
         await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
         await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        await assertPluginTaskSettings(db, { companyId, agentId: issueInput.assigneeAgentId, settings: issueInput.assigneeAdapterOverrides }, actorUserId);
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           originKind: normalizedOriginKind,
@@ -2203,6 +2215,10 @@ export function buildHostServices(
           createdByUserId: actorUserId ?? null,
           actorResponsibleUserId: actorUserId ?? null,
           trustExplicitResponsibleUserId: true,
+          ...(issueInput.assigneeAdapterOverrides ? {
+            assertCanCreateIssue: (tx: unknown) => assertPluginTaskSettings(tx as Db,
+              { companyId, agentId: issueInput.assigneeAgentId, settings: issueInput.assigneeAdapterOverrides }, actorUserId),
+          } : {}),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2251,6 +2267,11 @@ export function buildHostServices(
           ...(patch as any),
           actorAgentId,
           actorUserId,
+          ...(patch.assigneeAdapterOverrides === undefined ? {} : {
+            beforeLockedUpdate: (tx: Db, task: typeof issuesTable.$inferSelect, locked: Partial<typeof issuesTable.$inferInsert>) =>
+              assertPluginTaskSettings(tx, { companyId, task, settings: patch.assigneeAdapterOverrides,
+                agentId: locked.assigneeAgentId === undefined ? task.assigneeAgentId : locked.assigneeAgentId }, actorUserId),
+          }),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2265,6 +2286,7 @@ export function buildHostServices(
               status: existing.status,
               assigneeAgentId: existing.assigneeAgentId,
               assigneeUserId: existing.assigneeUserId,
+              ...(patch.description !== undefined ? { description: existing.description } : {}), // Fork: whole.
             },
           },
         });
@@ -3127,7 +3149,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         await assertPluginMayWriteConversation(issue);
-        await documents.deleteIssueDocument(params.issueId, params.key);
+        const removed = await documents.deleteIssueDocument(params.issueId, params.key);
         await logPluginActivity({
           companyId,
           action: "issue.document_deleted",
@@ -3138,6 +3160,10 @@ export function buildHostServices(
             documentKey: params.key,
           },
         });
+        const expired = removed ? await interactions.expireStaleRequestConfirmationsForIssueDocument(issue,
+          { id: removed.id, key: removed.key, latestRevisionId: null, latestRevisionNumber: null }, {}) : [];
+        for (const card of expired) await logPluginActivity({ companyId, action: "issue.thread_interaction_expired", entityType: "issue", entityId: issue.id,
+          details: { identifier: issue.identifier, interactionId: card.id, interactionKind: card.kind, interactionStatus: card.status, source: "issue.document_deleted", result: card.result ?? null } });
       },
     },
 
@@ -3597,13 +3623,15 @@ export function buildHostServices(
           params.entityId ? eq(activityLog.entityId, params.entityId) : undefined,
           decisionFilter ? authorizationAuditDecisionCondition(decisionFilter) : undefined,
         ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
-        const rows = await db
-          .select()
+        const page = db
+          .select(getTableColumns(activityLog))
           .from(activityLog)
           .where(and(...conditions))
           .orderBy(desc(activityLog.createdAt))
           .limit(limit)
-          .offset(offset);
+          .offset(offset)
+          .as("activity_log");
+        const rows = await db.select(activityColumns).from(page).orderBy(desc(page.createdAt));
         return rows.map((row) => ({
           ...row,
           details: row.details && typeof row.details === "object"

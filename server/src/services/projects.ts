@@ -40,7 +40,8 @@ import {
   type PluginManagedProjectDeclaration,
   type PluginManagedProjectResolution,
 } from "@paperclipai/shared";
-import { conflict, unprocessable } from "../errors.js";
+import { isDeepStrictEqual } from "node:util";
+import { conflict, forbidden, unprocessable } from "../errors.js";
 import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
@@ -658,7 +659,7 @@ async function ensureSinglePrimaryWorkspace(
     );
 }
 
-export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean; companyId?: string } = {}) {
+export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean; companyId?: string; byAgent?: boolean } = {}) {
   const createProject = async (
     companyId: string,
     data: Omit<typeof projects.$inferInsert, "companyId"> & { goalIds?: string[] },
@@ -1060,6 +1061,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         .then((rows) => rows[0] ?? null);
       if (!existingProject) return null;
       if (projectData.visibility === "private" && existingProject.visibility !== "private") assertNewPrivateRootAllowed("project");
+      // Upstream #27055: what a project allows its agents is set by people. Asked while this update holds the project's row.
+      if (options.byAgent && projectData.executionWorkspacePolicy !== undefined) {
+        const rules = (policy: unknown) => (policy as { authorizationPolicy?: unknown } | null | undefined)?.authorizationPolicy ?? null;
+        if (!isDeepStrictEqual(rules(projectData.executionWorkspacePolicy), rules(existingProject.executionWorkspacePolicy))) {
+          throw forbidden("Agents cannot configure project workspace authorization policies");
+        }
+      }
       projectData.executionWorkspacePolicy = withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy);
       const currentStorage = parseProjectExecutionWorkspacePolicy(existingProject.executionWorkspacePolicy)?.storageProviderPluginId;
       if (projectData.executionWorkspacePolicy !== undefined) {
@@ -1099,6 +1107,11 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       }
 
       const row = await db.transaction(async (tx) => {
+        // A recovery deadline parked in an archived private project can
+        // become actionable with no change to its task or the run holding it.
+        if (updates.archivedAt !== undefined || updates.visibility !== undefined) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        }
         if (updates.visibility !== undefined) {
           await notifyStatusCardIssueChange(tx, existingProject.companyId);
           await notifyChatInboundWakeNotices(tx, { companyId: existingProject.companyId });

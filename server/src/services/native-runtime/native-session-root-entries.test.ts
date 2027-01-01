@@ -52,6 +52,11 @@ function writtenRootEntries(): { names: Set<string>; unresolved: string[] } {
         names.add(constant[1]!);
         continue;
       }
+      // The executor imports the archive name from the root contract itself.
+      if (writer.file === "./native-session-executor.ts" && identifier === "NATIVE_CONTINUITY_ARCHIVE_ENTRY") {
+        names.add(NATIVE_CONTINUITY_ARCHIVE_ENTRY);
+        continue;
+      }
       if (identifier && writer.dynamic?.includes(identifier.split(".")[0]!)) continue;
       unresolved.push(`${writer.file}: ${argument}`);
     }

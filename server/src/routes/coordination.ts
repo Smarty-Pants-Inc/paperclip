@@ -47,8 +47,13 @@ import {
   upsertRoutineEventTrigger,
 } from "../services/coordination/index.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
-import { agentPersonInCompany } from "./agent-person-authz.js";
+import {
+  agentPersonInCompany,
+  assertAgentCanMutateRoutines,
+  isRoutineReadableByRequest,
+} from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { withoutUnreadableTasks } from "./task-reader-gate.fork.js";
 
 const listRequirementsQuerySchema = z.object({
   responsibilityId: z.string().uuid().optional(),
@@ -98,6 +103,7 @@ export function coordinationRoutes(
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertAgentCanMutateRoutines(db, req, routine.companyId);
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
       !(await agentActsForRoutinePerson(req, routine))
@@ -431,7 +437,7 @@ export function coordinationRoutes(
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const overview = await getResponsibilityCoordinationOverview(db, id, actor);
-    res.json(overview);
+    res.json(await withoutUnreadableTasks(db, req, overview));
   });
 
   router.put("/responsibilities/:id/standards", async (req, res) => {
@@ -554,23 +560,33 @@ export function coordinationRoutes(
   // Routine Record & Review Event Triggers
   // ---------------------------------------------------------------------------
 
-  async function resolveRoutineCompanyId(routineId: string): Promise<string> {
+  async function resolveRoutineForEventTriggers(routineId: string) {
     const [row] = await db
-      .select({ companyId: routines.companyId })
+      .select({
+        companyId: routines.companyId,
+        assigneeAgentId: routines.assigneeAgentId,
+        projectId: routines.projectId,
+      })
       .from(routines)
       .where(eq(routines.id, routineId))
       .limit(1);
     if (!row) throw notFound("Routine not found");
-    return row.companyId;
+    return row;
   }
 
   router.get("/routines/:routineId/event-triggers", async (req, res) => {
     assertAuthenticated(req);
     const routineId = req.params.routineId as string;
-    const companyId = await resolveRoutineCompanyId(routineId);
-    assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
-    const map = await listRoutineEventTriggersForRoutinesInTx(db, companyId, [routineId], actor);
+    const routine = await resolveRoutineForEventTriggers(routineId);
+    if (!hasCompanyAccess(req, routine.companyId)) {
+      throw notFound("Routine not found");
+    }
+    assertCompanyAccess(req, routine.companyId);
+    if (!(await isRoutineReadableByRequest(db, req, routine))) {
+      throw notFound("Routine not found");
+    }
+    const actor = await resolveRecordServiceActor(db, req, routine.companyId);
+    const map = await listRoutineEventTriggersForRoutinesInTx(db, routine.companyId, [routineId], actor);
     const list = map.get(routineId) ?? [];
     res.json({ eventTriggers: list, triggers: list });
   });

@@ -136,6 +136,7 @@ export function registerCostAccountingWork(
     },
     nextRunAt: () => nextDeadline,
   });
+  const stopScan = scanLease?.subscribe(worker.wake);
   accountingWakes.set(db, worker.wake);
   // The existing heartbeat terminal event is published after its persisted
   // transition. Receipt writes have transaction-aware accounting signals too.
@@ -149,6 +150,7 @@ export function registerCostAccountingWork(
     .map(queue => subscribeDeliveryWork(db, queue, worker.wake));
   const stop = () => {
     unsubscribe();
+    stopScan?.();
     for (const unsubscribeLease of unsubscribeLeases) unsubscribeLease();
     if (accountingWakes.get(db) === worker.wake) accountingWakes.delete(db);
   };

@@ -22,9 +22,12 @@ export async function setup(
   request: APIRequestContext,
   options: { agentCount?: number } = {},
 ) {
+  // A company's short name comes from its first three letters, and each further one of the same letters gets one more. Past
+  // 32 letters (about thirty chats on one server) the page's early read is refused, and `networkidle` never comes.
+  const letters = Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
   const company = await json(
     await request.post("/api/companies", {
-      data: { name: `Agent Chat ${Date.now()}` },
+      data: { name: `${letters} Agent Chat ${Date.now()}` },
     }),
   );
   const original = await json(

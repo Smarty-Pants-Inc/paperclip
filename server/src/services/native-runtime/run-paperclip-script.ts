@@ -70,6 +70,7 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
     "Execute an async JavaScript function body in an isolated Node sandbox with `paperclip`, `args`, and `console` in scope to orchestrate multiple Paperclip or assigned app tools in one turn without inflating context. "
     + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
+    + "A large read inside a script can wait up to 30 seconds, and that wait counts toward the script's own time limit. "
     + "Return a compact JSON-serializable summary.",
   inputSchema: {
     type: "object",

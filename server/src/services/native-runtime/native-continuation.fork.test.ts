@@ -37,3 +37,9 @@ it("delivers the one-time agent-files notice through the full framing of a resum
   }, { resumedSession: true, nativeWakeReaderAvailable: true });
   expect(wakePrompt).toContain(REFUSED_AGENT_FILES_NOTICE);
 });
+
+it("takes the full framing for other agents' answers that waited out a refusal", () => {
+  const messages = [message("m-1", "Go on with the current report.")];
+  expect(prompt(messages, { savedInteractionIds: [] })).not.toBeNull();
+  expect(prompt(messages, { savedInteractionIds: ["card-1"] })).toBeNull();
+});

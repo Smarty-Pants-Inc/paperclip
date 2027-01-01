@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -43,6 +43,13 @@ export function isAgentDirectoryPreparationWait(run: Pick<typeof heartbeatRuns.$
   return run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "agent_directory_busy"
     && evidence?.kind === "agent_directory_wait" && evidence.providerWorkStarted === false
     && cancellation?.source === "control_plane" && cancellation.expected === true;
+}
+
+/** Fork: the same for a run that found the task's folder still held. */
+export function isWorkspacePreparationWait(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "runtimeMode" | "status" | "errorCode" | "resultJson">): boolean {
+  const cancellation = run.resultJson?.cancellation as Record<string, unknown> | undefined;
+  return run.errorCode === "workspace_busy" && isPreDispatchResourceWait(run) && cancellation?.source === "control_plane" && cancellation.expected === true;
 }
 
 export function agentDirectoryPreparationWaitPredicate() {
@@ -117,10 +124,39 @@ export function unclaimedControlPlaneCancellationPredicate() {
     and ${settledRetryPredecessorPredicate()})`;
 }
 
+/** Evidence of a provider turn, not just a request to start its process. Keep
+ * the checkpoint and event checks: a later failure may replace result_json. */
+export function nativeTurnWorkSql(alias: "heartbeat_runs" | "answer_run"): SQL<boolean> {
+  const run = sql.identifier(alias);
+  return sql<boolean>`coalesce(${run}.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
+    or ${run}.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
+    or ${run}.runner_profile_json#>>'{sessionCheckpoint,semanticResult}' is not null
+    or ${run}.runner_profile_json#>>'{sessionCheckpoint,terminal}' is not null
+    or coalesce(${run}.runner_profile_json#>>'{sessionCheckpoint,terminalTurns}', '[]') <> '[]'
+    or coalesce(${run}.runner_profile_json#>>'{sessionCheckpoint,pendingRuntimeRequests}', '[]') <> '[]'
+    -- Keep these probes correlated: otherwise a long chat can make Postgres
+    -- hash the whole event history instead of looking up the candidate run.
+    or exists (select 1 from native_run_results r where r.company_id = ${run}.company_id and r.run_id = ${run}.id offset 0)
+    or exists (select 1 from heartbeat_run_events e where e.company_id = ${run}.company_id and e.run_id = ${run}.id
+      and (e.event_type like 'turn.%' or e.event_type like 'tool.%' or e.event_type like 'item.%'
+        or e.event_type in ('provider.event', 'provider.rpc_result')) offset 0)`;
+}
+
 export function executionStartedEventPredicate() {
   return or(isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType,
     ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, "harness.ready", "session.started",
       "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"]));
+}
+
+/** Fork: the claim on the run is still the one the server's own retry (native-finalization-reconciler.ts, ":resume:") took before
+ * it is prepared. An executor that takes it over counts the attempt in the same write, and refuses to under a recorded Stop. Any
+ * trace of a Runner on the run says no. The caller has committed the Stop's intent, or holds the coordinator's lock. */
+export function retryStillPreparedCondition() {
+  return sql`(coalesce(${nativeRunFinalizations.attempt} = 0 and ${nativeRunFinalizations.leaseOwner} like '%:resume:%', false)
+    and not exists (select 1 from ${heartbeatRunEvents} where ${and(eq(heartbeatRunEvents.companyId, nativeRunFinalizations.companyId),
+      eq(heartbeatRunEvents.runId, nativeRunFinalizations.runId), executionStartedEventPredicate())})
+    and not exists (select 1 from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.companyId} = ${nativeRunFinalizations.companyId}
+      and ${nativeRunnerCheckpoints.runId} = ${nativeRunFinalizations.runId}))`;
 }
 
 /** Both dispatch cancellation policies require this same retained-evidence
