@@ -158,6 +158,9 @@ export const githubReviewThreadId = (event: Pick<GitHubReviewEventContext, "repo
 
 type Review = typeof chatGitHubReviews.$inferSelect;
 
+// Match the exact-head lookup in githubPreviousAssessment, including under the claim lock.
+const hasStandingAssessment = (review: Review) => review.state !== "superseded" && review.assessment != null;
+
 /**
  * Work that waits on the task goes on with a review whose run has finished: a
  * wake or an asked-for retry that names one of the review's own runs, or the
@@ -249,7 +252,7 @@ async function headHold(db: DbOrTransaction, endpoint: EndpointRow, event: GitHu
   )).orderBy(desc(chatActions.createdAt)).limit(GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS + 10);
   const reviews = (await reviewsOfHead(db, endpoint, event)).filter(review => review.event.deliveryId !== event.deliveryId);
   const hold = (): HeadHold | null => {
-    if (reviews.some(review => review.assessment)) return { reason: "head_already_assessed" };
+    if (reviews.some(hasStandingAssessment)) return { reason: "head_already_assessed" };
     const review = reviews.findLast(row => !ended.has(row.id));
     if (review) return { reason: "review_in_progress", deliveryId: review.event.deliveryId };
     const request = requests.find(row => !reviews.some(one => one.event.deliveryId === row.deliveryId) &&
@@ -419,7 +422,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     const attempt = { attempt: counted + 1, prefix,
       id: Math.max(0, ...attempts.map(row => Number(row.providerActionId.slice(prefix.length)) || 0)) + 1 };
     const reviews = await reviewsOfHead(db, endpoint, event);
-    if (reviews.some(review => review.assessment)) return null;
+    if (reviews.some(hasStandingAssessment)) return null;
     for (const issueId of new Set(reviews.map(review => review.issueId)))
       if (await taskBusy(db, endpoint.companyId, issueId)) return null;
     // The rule its start goes by, read first: a refused start would cost one of the three tries.

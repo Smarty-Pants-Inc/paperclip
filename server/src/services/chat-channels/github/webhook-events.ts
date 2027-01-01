@@ -152,7 +152,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", reason, runtimeContext);
       return false;
     };
-    // No event changes the code of an assessed head: its review and check stand as they are.
+    // A superseded assessment never reached this commit. Only a standing one blocks admission.
     if (await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha))
       return skip("head_already_assessed");
     const admission = await githubAutomaticAdmission(db, endpoint, event);

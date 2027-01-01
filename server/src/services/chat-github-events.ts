@@ -379,7 +379,9 @@ export async function githubPreviousAssessment(
         eq(chatGitHubReviews.endpointId, endpoint.id),
         eq(chatGitHubReviews.repositoryId, repositoryId),
         eq(chatGitHubReviews.pullNumber, pullNumber),
-        ...(headSha ? [eq(chatGitHubReviews.headSha, headSha)] : []),
+        // A head change can cancel publication after submit_review saved the assessment.
+        // Keep it in the PR's history, but it cannot settle that exact commit.
+        ...(headSha ? [eq(chatGitHubReviews.headSha, headSha), ne(chatGitHubReviews.state, "superseded")] : []),
         isNotNull(chatGitHubReviews.assessment),
       ),
     )
