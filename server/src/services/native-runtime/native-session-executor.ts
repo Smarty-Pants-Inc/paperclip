@@ -11122,6 +11122,9 @@ async function ownStartNeverReachedRunner(input: {
     && await nativeRunStartNeverReachedRunner(input.db, input.execution.binding, nativeSessionKey(input.execution));
 }
 
+/** Fork: how long the same try takes to open the saved conversation once more. After that a new one begins, as before. */
+const UNANSWERED_CONVERSATION_REOPEN_LIMIT_MS = 60_000;
+
 /** Fork: how long a second try waits for the saved conversation's files. Without them it begins a new one, as before. */
 const SAVED_CONVERSATION_DOWNLOAD_LIMITS = { idleMs: 10_000, totalMs: 30_000 };
 
@@ -15870,6 +15873,8 @@ async function executePaperclipNativeSessionAttempt(
   const onUnsentAttachProven = (proof: UnsentAttachProof) => { unsentAttachProof = proof; };
   // Fork: see returnToSavedConversation.
   let returnsToSavedConversation = false;
+  // Fork: see reopenUnansweredConversation.
+  let reopenedUnanswered = false;
   const leaveRetiredRunner = async (forStop = cleanupOnly) => {
     const claim = input.restartRecovery;
     if (claim?.kind !== "reattach_remote_runner" || !claim.retiredRunner) return;
@@ -18976,6 +18981,8 @@ async function executePaperclipNativeSessionAttempt(
             },
             // Fork: a Runner that never authenticated cannot have rejected Pi state.
             retryRunnerSignIn: async (failure, saved, retried) => {
+              // The saved conversation did not open the second time either: it goes on as it did after the first time.
+              if (reopenedUnanswered) return false;
               if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
               const signIn = failedRunnerSignIn(failure.cause);
               // The monitor can report an exit before sign-in fails. Spend the second try's replacement launch
@@ -18987,6 +18994,22 @@ async function executePaperclipNativeSessionAttempt(
                 && target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask
                 && target.reusableLeaseConfigured === true && target.sandboxLeaseAcquisition?.outcome === "resumed"
                 ? runnerdBackend?.exitedRunnerAuthority?.() : undefined;
+              // Fork: no answer to run.attach is no word about the saved conversation. Before it is put aside, this try opens it once more
+              // with a new Runner, in the same computer and only when the first Runner's end is proven. Off unless switched on.
+              if (process.env.PAPERCLIP_REOPEN_UNANSWERED_CONVERSATION === "true"
+                && !signIn && !retried && attempt === 1 && !input.restartRecovery && !remoteWarmRecovery && !retainedTransition && !claimedStopCleanup
+                && saved.activeTurnId == null && saved.providerRecoveryPolicy !== "same_session_only"
+                && target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask
+                && target.reusableLeaseConfigured === true && target.sandboxLeaseAcquisition?.outcome === "resumed") {
+                if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
+                if (await runnerdBackend?.reopenUnansweredConversation?.()) {
+                  assertControllerActive();
+                  executionContext?.assertOpen();
+                  if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
+                  reopenedUnanswered = true;
+                  return true;
+                }
+              }
               const authority = signIn ?? exited;
               // A second unclassified launch failure (e.g. acquiring the endpoint)
               // is not a provider rejection either. Never fall through to a third launch.
@@ -24916,6 +24939,8 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   providerAdmissionRequired?(): boolean;
   providerTurnNeverIssued?(): boolean;
   exitedRunnerAuthority?(): DurablePrpControlPlane | undefined;
+  /** Fork: the Runner never answered whether the saved conversation opens. True: it is gone, and the same try may open it once more. */
+  reopenUnansweredConversation?(): Promise<boolean>;
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
   warmAttachState?: WarmAttachReusableState;
 };
@@ -26940,6 +26965,8 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   // Fork: until the saved conversation is back in the computer, or a new one takes its place (archiveContinuityState).
   let savedConversationDue = input.returnsToSavedConversation === true;
+  // Fork: this try has opened the saved conversation once more (reopenUnansweredConversation). Whatever comes of it, there is no third time.
+  let reopenedUnanswered = false;
   const loadBackupAndClearInterruptedStart = async (): Promise<VerifiedHarnessBackup | null> => {
     if (savedConversationDue) {
       // The folder holds only what the last try's Runner left: it had no turn and is gone. It is kept beside the new one.
@@ -29322,6 +29349,23 @@ async function createRunnerdBackendWithinSessionClaim(
       ? replacementBackend.bindManagedSession(session, options) : wrapManagedSession(session),
     // A staging failure also reports confirmed exit, but has no launched PID. An adopted Runner has no handle here.
     exitedRunnerAuthority: () => remoteLaunch?.child.pid && remoteLaunch.isExitConfirmed?.() ? runnerControlPlane : undefined,
+    reopenUnansweredConversation: async () => {
+      const journal = runnerControlPlane?.store.state;
+      const attach = journal?.commands.findLast(command => command.type === "run.attach");
+      if (reopenedUnanswered || !journal || journal.identity.runId !== input.execution.binding.runId || attach?.status !== "pending" || attach.result != null
+        || !runnerdStateHasNoTurnCommand(journal as unknown as Record<string, unknown>)) return false;
+      // Two Runners on one conversation would be worse than a new conversation: without proof of the first one's end nothing is opened again.
+      const stopped = await stopStaleRemoteRunnerBeforeBootstrap({ execution: input.execution, runnerExecutionTarget: input.runnerExecutionTarget,
+        identity: journal.identity as unknown as Record<string, unknown>, onLog: input.onLog });
+      const reopens = (stopped === "absent_confirmed" || stopped === "stopped" || stopped === "killed") && await returnToSavedConversation(input, root);
+      logger.info({ runId: input.execution.binding.runId, stopped, reopens }, "The Runner did not say whether the saved conversation opens");
+      if (!reopens) return false;
+      reopenedUnanswered = true;
+      savedConversationDue = true;
+      remotePrepared = false;
+      remoteHarnessStatePrepared = false;
+      return true;
+    },
     providerTurnNeverIssued: () => replacementBackend?.providerTurnNeverIssued
       ? replacementBackend.providerTurnNeverIssued()
       : runnerControlPlane !== undefined && runnerdStateHasNoProviderTurn(runnerControlPlane.store.state as unknown as Record<string, unknown>),
@@ -29463,13 +29507,24 @@ async function createRunnerdBackendWithinSessionClaim(
       try {
         openingSaved = input.execution.provider.kind === "pi_rpc" && (!input.restartRecovery || input.returnsToSavedConversation === true) && !input.remoteWarmRecovery && !input.unsentAttachAfterRetiredRunnerExit
           && (durableNativeHarnessStorage() !== null || conversationsGoBack() && !!await readLastSavedTurnPin(input.db, input.execution.binding));
-        const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        const limit = reopenedUnanswered ? AbortSignal.timeout(UNANSWERED_CONVERSATION_REOPEN_LIMIT_MS) : null;
+        // Where no answer would have led to a new conversation, no other failure of the second opening ends the run instead. Elsewhere, as in
+        // a chat whose agent kept its settings, the run falls and keeps the conversation, as before.
+        const beginsNew = reopenedUnanswered && snapshot.providerRecoveryPolicy === "allow_replacement_after_resume_failure";
+        const result = !backend.recoverSession ? { recovered: false, reason: "driver does not support recovery" }
+          : limit === null ? await backend.recoverSession(snapshot, options)
+          : await backend.recoverSession(snapshot, { ...options, signal: AbortSignal.any([options.signal, limit]) }).catch((error: unknown) => {
+            if (!limit.aborted || options.signal.aborted) throw error;
+            return { recovered: false, reason: "the saved conversation did not open again in time" };
+          });
+        if (limit !== null && !result.recovered) logger.warn({ runId: input.execution.binding.runId, failureClass: result.failureClass ?? null,
+          reason: redactSensitiveText(String(result.reason)).slice(0, 400) }, "The saved conversation did not open the second time either");
         if (result.recovered) openingSaved = false;
         // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
         // the run here, before the runtime may archive the saved state and open a replacement.
         const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
         // Fork: a second try that went back to this conversation begins a new one instead, as it did before it could go back.
-        if (checkpointRefusal && !input.returnsToSavedConversation) throw checkpointRefusal;
+        if (checkpointRefusal && !input.returnsToSavedConversation && !beginsNew) throw checkpointRefusal;
         // The reason says only "Provider request failed" for a typed refusal:
         // name it in the server log whether the run then fails or replaces.
         const refusal = result.recovered ? null
@@ -29503,7 +29558,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // conversation shows nobody the old one.
           const secondForPerson = !!saved?.runId && await unansweredPiStart(input.db, { ...input.execution.binding, runId: saved.runId }) !== null;
           // Fork: the same for a run's second try that went back to the saved conversation.
-          const repeated = (secondForPerson || crashesBefore >= allowed || input.returnsToSavedConversation === true) && snapshot.providerRecoveryPolicy !== "same_session_only";
+          const repeated = (secondForPerson || crashesBefore >= allowed || input.returnsToSavedConversation === true || beginsNew) && snapshot.providerRecoveryPolicy !== "same_session_only";
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
             providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
             providerFailedStage: result.providerFailedStage ?? null,
@@ -29514,7 +29569,7 @@ async function createRunnerdBackendWithinSessionClaim(
               : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
           if (repeated) return { ...result, repeatedProviderCrash: true as const };
         }
-        if (!result.recovered && transientResumeProviderStateReadFailure) {
+        if (!result.recovered && transientResumeProviderStateReadFailure && !beginsNew) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
         }
         // An unsent attachment admitted after its retired Runner's exit is never replaced: any failure before its first
@@ -29525,7 +29580,7 @@ async function createRunnerdBackendWithinSessionClaim(
         // Any other Boat command of this recovery (the Runner's stage, its
         // launch) whose result the add-on could not confirm is no proof either:
         // the run fails and keeps the saved conversation. Nothing is re-run.
-        if (!result.recovered && !result.failureClass && isBoatCommandUnconfirmedReason(result.reason)) {
+        if (!result.recovered && !result.failureClass && !beginsNew && isBoatCommandUnconfirmedReason(result.reason)) {
           throw new Error(`native_session_recovery_failed: ${result.reason}`);
         }
         const session = result.session ? wrapManagedSession(result.session) : undefined;
