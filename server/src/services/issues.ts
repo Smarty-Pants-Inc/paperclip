@@ -1,3 +1,4 @@
+import { writtenViaMcp } from "../lib/request-attribution.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
@@ -16752,7 +16753,9 @@ export function issueService(db: Db) {
           } : {}),
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
-          metadata,
+          metadata: writtenViaMcp(actor.userId)
+            ? { version: 1, sections: [], ...metadata, mcpAuthor: true }
+            : metadata,
           chatDeliveryIntent: options?.chatDeliveryIntent ?? null,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),

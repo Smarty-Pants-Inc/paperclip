@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createMcpApiDispatch, createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
+import { createPublicMcpOAuth } from "../services/public-mcp/oauth.js";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -202,6 +204,80 @@ describe("a person writes on a task", () => {
     expect(now!.id).toBe(retry!.id);
     expect(now!.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
     expect((await db.select().from(issues).where(eq(issues.id, id)))[0]!.status).toBe(status);
+  });
+
+  async function assistant(t: Awaited<ReturnType<typeof setup>>) {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    const { companyId, responsibleUserId: userId } = t.work;
+    const config = { origin: "https://paperclip.example", resource: "https://paperclip.example/mcp/paperclip" };
+    const oauth = createPublicMcpOAuth(db, config);
+    const redirect = "https://client.example/callback", verifier = randomBytes(32).toString("base64url");
+    const client = await oauth.register({ client_name: "Test assistant", redirect_uris: [redirect] }, randomUUID());
+    const connection = { client_id: client.client_id, redirect_uri: redirect, resource: config.resource };
+    const url = await oauth.authorize({ ...connection, scope: "paperclip:read paperclip:write", response_type: "code",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
+    const consent = await oauth.consent(url.split("/").at(-1)!, { type: "board", source: "session", userId },
+      { decision: "approve", companyId, allowWrites: true });
+    const token = await oauth.token({ ...connection, grant_type: "authorization_code", code_verifier: verifier,
+      code: new URL(consent.redirectUrl).searchParams.get("code")! });
+    const principal = await oauth.authenticate(token.access_token);
+    expect(principal.actor.source).toBe("mcp_oauth");
+    const api = createMcpApiDispatch(issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    const execute = createPublicMcpExecutor(db, oauth, api);
+    return {
+      comment: (taskId: string) => execute(token.access_token, "paperclip_add_comment",
+        { companyId, taskId, requestId: randomUUID(), body: "From my assistant" }),
+      // Exercise the same authenticated request boundary for routes not offered as named tools.
+      dispatch: (method: "POST" | "GET" | "PATCH", path: string, body?: unknown) => api(principal, method, "/issues/" + path, body),
+    };
+  }
+
+  it.each(["comment", "answer", "restore", "assign", "send now"])(
+    "MCP %s keeps its place in line; the person's own words still start the task", async way => {
+      const t = await setup();
+      const mcp = await assistant(t);
+      await t.fill();
+      const item = await t.issue(way === "restore" ? "cancelled" : "todo");
+      const { id } = item;
+      if (way === "answer") {
+        const card = await issueThreadInteractionService(db).create(item, { kind: "ask_user_questions", resolverPolicy: "anyone",
+          continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which?",
+            selectionMode: "single", required: true, options: [{ id: "one", label: "One" }, { id: "all", label: "All" }] }] } },
+          { agentId: t.work.agentId });
+        await mcp.dispatch("POST", id + "/interactions/" + card.id + "/respond", { answers: [{ questionId: "scope", optionIds: ["one"] }] });
+      } else if (way === "send now") {
+        const [busy] = await db.insert(heartbeatRuns).values({ ...t.work, issueId: id, status: "running", startedAt: new Date(),
+          contextSnapshot: { issueId: id } }).returning();
+        await db.update(issues).set({ executionRunId: busy!.id }).where(eq(issues.id, id));
+        await mcp.comment(id);
+        const queue = async () => mcp.dispatch("GET", id + "/queued-comments") as Promise<{ queueId: string; revision: string }>;
+        await expect.poll(async () => (await queue()).queueId).toBeTruthy();
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, id));
+        const { queueId, revision } = await queue();
+        await mcp.dispatch("POST", id + "/queued-comments/interrupt", { queueId, revision, targetRunId: null });
+      } else {
+        if (way === "assign") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, id));
+        await mcp.comment(id);
+        if (way === "restore") await mcp.dispatch("PATCH", id, { status: "todo" });
+        if (way === "assign") await mcp.dispatch("PATCH", id, { assigneeAgentId: t.work.agentId });
+      }
+      const turns = async () => (await t.runs(id)).filter(r => r.invocationSource !== "automation" || r.contextSnapshot?.wakeReason);
+      await expect.poll(async () => (await turns()).length).toBeGreaterThan(0);
+      const heartbeat = heartbeatService(db);
+      await heartbeat.resumeQueuedRunsAfterDrain();
+      await heartbeat.drainActiveRunExecutions();
+      expect((await turns()).map(r => r.status)).toEqual(["queued"]);
+      await t.comment(id);
+      await expect.poll(async () => (await turns()).filter(r => r.startedAt).length, { timeout: 10_000 }).toBe(1);
+    }, 30_000);
+
+  it("does not let a sender set the assistant marker", async () => {
+    const t = await setup();
+    const { id } = await t.issue();
+    const attempt = await t.post(id + "/comments").send({ body: "Test", metadata: { version: 1, sections: [], mcpAuthor: true } });
+    expect([400, 422]).toContain(attempt.status);
+    expect(await t.runs(id)).toHaveLength(0);
   });
 
   it("keeps the agent's daily cost stop", async () => {

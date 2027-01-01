@@ -1,3 +1,4 @@
+import { writtenViaMcp } from "../lib/request-attribution.js";
 import { randomUUID } from "node:crypto";
 import { parseObject } from "../adapters/utils.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
@@ -793,6 +794,12 @@ function parseStoredInteractionResult<S extends z.ZodTypeAny>(
     parsed.error.issues,
   );
   return null;
+}
+
+// Private storage evidence, not a field of the client response schemas. Keep
+// it on the exact resolution, including when an outbox delivers it later.
+function resolutionSource(userId: string | null | undefined) {
+  return writtenViaMcp(userId) ? { mcpAuthor: true } : {};
 }
 
 // Older internal writers persisted custom identity and display text without the
@@ -3299,6 +3306,7 @@ export function issueThreadInteractionService(
         .set({
           status: "accepted",
           result: {
+            ...resolutionSource(args.actor.userId),
             version: 1,
             outcome: "accepted",
             ...(selectedOptionIds ? { selectedOptionIds } : {}),
@@ -3655,6 +3663,7 @@ export function issueThreadInteractionService(
         .set({
           status: "rejected",
           result: {
+            ...resolutionSource(args.actor.userId),
             version: 1,
             outcome: "rejected",
             reason: reason || null,
@@ -6550,6 +6559,7 @@ export function issueThreadInteractionService(
           .set({
             result: {
               version: 1,
+              ...resolutionSource(actor.userId),
               createdTasks: [...createdByClientKey.values()],
               ...(skippedClientKeys.length > 0 ? { skippedClientKeys } : {}),
             },
@@ -6731,7 +6741,7 @@ export function issueThreadInteractionService(
           .update(issueThreadInteractions)
           .set({
             status: complete ? "answered" : "pending",
-            result,
+            result: { ...result, ...resolutionSource(actor.userId) },
             resolvedByAgentId: complete ? (actor.agentId ?? null) : null,
             resolvedByRunId: complete ? (actor.runId ?? null) : null,
             resolvedByUserId: complete ? (actor.userId ?? null) : null,
@@ -6857,7 +6867,7 @@ export function issueThreadInteractionService(
           .update(issueThreadInteractions)
           .set({
             status: "answered",
-            result,
+            result: { ...result, ...resolutionSource(actor.userId) },
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
@@ -7797,6 +7807,7 @@ export function issueThreadInteractionService(
             status: "answered",
             result: {
               version: 1,
+              ...resolutionSource(actor.userId),
               answers: normalizedAnswers,
               summaryMarkdown: input.summaryMarkdown ?? null,
             },
@@ -8010,7 +8021,7 @@ export function issueThreadInteractionService(
           .update(issueThreadInteractions)
           .set({
             status: "cancelled",
-            result: buildSkippedOutcomeResult(current, reason),
+            result: { ...buildSkippedOutcomeResult(current, reason), ...resolutionSource(actor.userId) },
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
@@ -8091,7 +8102,7 @@ export function issueThreadInteractionService(
           .update(issueThreadInteractions)
           .set({
             status: "cancelled",
-            result: cancelResult,
+            result: { ...cancelResult, ...resolutionSource(actor.userId) },
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,

@@ -1367,6 +1367,8 @@ export const issueCommentMetadataSchema = z
       senderUserId: z.string().min(1).max(200).optional(),
       senderAgentId: z.string().max(200).nullable().optional(),
     }).strict().optional(),
+    /** Set only on the server, from the authenticated assistant connection. */
+    mcpAuthor: z.literal(true).optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),
     successorRunId: z.string().guid().nullable().optional(),
@@ -1395,7 +1397,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.primaryAgentLink !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.mcpAuthor === true || metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.primaryAgentLink !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1426,6 +1428,7 @@ export const addIssueCommentSchema = z.object({
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
   metadata: issueCommentMetadataSchema.nullable().optional()
+    .refine(metadata => metadata?.mcpAuthor === undefined, { message: "Only the server records an assistant connection" })
     .refine(metadata => metadata?.primaryAgentLink === undefined, { message: "Only the server marks a primary agent link message" }),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),

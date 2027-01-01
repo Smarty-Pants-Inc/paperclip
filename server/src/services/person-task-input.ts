@@ -35,11 +35,12 @@ function personInput(company: SQL, issue: SQL, user: SQL, comment: SQL, card: SQ
       and ${user} is not null and not (${user} = any(org.service_account_user_ids)))
     and (exists (select 1 from ${c} where ${c.id} = ${comment}
       and ${c.companyId} = ${company} and ${c.issueId} = ${issue}
-      and ${c.authorUserId} = ${user} and ${c.deletedAt} is null and ${directHumanCommentCondition()})
+      and ${c.authorUserId} = ${user} and ${c.deletedAt} is null
+      and ${c.metadata}->>'mcpAuthor' is null and ${directHumanCommentCondition()})
     or exists (select 1 from issue_thread_interactions answer where answer.id = ${card}
       and answer.company_id = ${company} and answer.issue_id = ${issue}
       and answer.resolved_by_user_id = ${user} and answer.resolved_by_run_id is null
-      and answer.resolved_by_agent_id is null and answer.resolved_at is not null
+      and answer.resolved_by_agent_id is null and answer.resolved_at is not null and answer.result->>'mcpAuthor' is null
       and answer.status in ('answered', 'accepted', 'rejected', 'cancelled'))))`;
 }
 
@@ -59,7 +60,7 @@ export async function pendingTaskNote(db: Pick<Db, "select">, companyId: string,
   const c = issueComments;
   const [note] = await db.select({ id: c.id }).from(c).where(and(
     eq(c.companyId, companyId), eq(c.issueId, issueId), eq(c.authorUserId, userId),
-    isNull(c.deletedAt), directHumanCommentCondition(),
+    isNull(c.deletedAt), sql`${c.metadata}->>'mcpAuthor' is null`, directHumanCommentCondition(),
     cancelledAt ? sql`${c.createdAt} >= ${cancelledAt.toISOString()}::timestamptz` : undefined,
     sql`not exists (select 1 from heartbeat_runs prior where prior.company_id = ${c.companyId}
       and prior.issue_id = ${c.issueId} and prior.started_at >= ${c.createdAt})`,

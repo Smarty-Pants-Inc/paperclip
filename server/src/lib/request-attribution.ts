@@ -10,7 +10,7 @@ import type { NextFunction, Request, Response } from "express";
  * - `instanceAdmin`: allows an import to rename primary agents, not a signed-in admin's ordinary requests.
  * - `nameAuthorizedFor`: a server-verified owner exception, including the implicit board in local trusted mode.
  */
-export type RequestAttribution = { personUserId: string | null; instanceAdmin: boolean; nameAuthorizedFor?: string; importRename?: boolean };
+export type RequestAttribution = { mcpUserId?: string; personUserId: string | null; instanceAdmin: boolean; nameAuthorizedFor?: string; importRename?: boolean };
 
 const store = new AsyncLocalStorage<RequestAttribution>();
 const SIGNED_IN_SOURCES = new Set(["session", "cloud_tenant", "local_implicit"]);
@@ -66,10 +66,17 @@ export function runWithAttribution<T>(attribution: RequestAttribution, work: () 
 export function attributionOf(actor: Express.Request["actor"] | undefined): RequestAttribution {
   const board = actor?.type === "board";
   return {
+    ...(board && actor.source === "mcp_oauth" && actor.userId ? { mcpUserId: actor.userId } : {}),
     personUserId: board && actor.userId && actor.source && SIGNED_IN_SOURCES.has(actor.source) ? actor.userId : null,
     instanceAdmin: board && (actor.isInstanceAdmin === true || actor.source === "local_implicit"),
     nameAuthorizedFor: board && actor.source === "local_implicit" ? actor.userId : undefined,
   };
+}
+
+// A personal API key is not an assistant connection. Match the actual
+// writer, not other work a request might dispatch for a different user.
+export function writtenViaMcp(userId: string | null | undefined): boolean {
+  return !!userId && store.getStore()?.mcpUserId === userId;
 }
 
 /** Mount after the actor middleware. */
