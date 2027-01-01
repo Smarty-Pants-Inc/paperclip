@@ -2319,7 +2319,11 @@ async function retireWarmPredecessorSteps(
 function closeNeverReachedRunner(error: unknown): boolean {
   if (!(error instanceof NativeSessionCloseUnrecoverableError)) return false;
   const { runnerSuspended, runnerRetained, suspensionState } = error.settlement ?? {};
-  return runnerRetained === true && runnerSuspended === false && record(suspensionState).commandStatus === "pending";
+  if (runnerRetained !== true || runnerSuspended !== false || !suspensionState) return false;
+  // A close ends at once when the sandbox is known to be off. Its order is then not even in the journal: null. A retained Runner is not
+  // one that was lost, so no order has reached it in that case either.
+  const order = record(suspensionState).commandStatus;
+  return order === "pending" || order === null;
 }
 
 type RunWaitingForSave = { db?: Db; companyId: string; agentId: string; runId: string; /** The conversation it waits for is not its own. */ quiet?: boolean };
