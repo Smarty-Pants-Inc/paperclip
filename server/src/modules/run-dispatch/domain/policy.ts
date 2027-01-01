@@ -123,7 +123,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_review_participant_changed"
   | "issue_continuation_waiting_on_review"
   | "issue_in_backlog"
-  | "interaction_addressee_cannot_run";
+  | "interaction_addressee_cannot_run"
+  | "confirmation_start_ended";
 
 export type StalenessDecision =
   | { stale: false }

@@ -98,7 +98,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { confirmationsAfterLostStop, isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import { reopenForAnswerInTransaction } from "../question-answer-reopens.fork.js";
 import { blockedAnswerReadiness, listUnresolvedBlockerSummaries, turnThatHeardAnswer } from "../waiting-answer-on-blocked-task.fork.js";
 import {
@@ -8074,12 +8074,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const authorizedRetryRunId = failedChatRetry ? durableRequest!.failedRunRetry!.failedRunId : opts.failedRunId;
           const runContext = savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
             : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot;
-          if (wakeCommentId && isUuidLike(wakeCommentId) && (reason === "issue_commented" || reason === "issue_reopened_via_comment") &&
-              opts.requestedByActorType === "user" && opts.requestedByActorId && issue.assigneeAgentId === agentId &&
-              !runContext.interactionId && !runContext.interactionIds) {
-            const ids = await confirmationsAfterLostStop(tx, issue.companyId, issue.id, agentId, opts.requestedByActorId, wakeCommentId);
-            if (ids.length) runContext.interactionIds = ids;
-          }
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,

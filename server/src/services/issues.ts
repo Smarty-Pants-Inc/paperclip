@@ -14545,9 +14545,10 @@ export function issueService(db: Db) {
           // A person's closure supersedes an earlier waiting yes. Settle it
           // under the issue lock, before a releasing run can reopen the task.
           const { CANCELLED_BY_PERSON, CLOSED_BY_PERSON, wakeBearingConfirmation } = await import("./queued-interaction-response.js");
-          // Cancelled is the person's last word on every yes so far, also on one whose start has failed already.
-          if (issueData.status === "cancelled") await tx.update(agentWakeupRequests).set({
-            payload: sql`${agentWakeupRequests.payload} || '{"calledOffByPerson":true}'::jsonb`, updatedAt: new Date() }).where(and(
+          // Also on a yes whose start has failed already: Cancelled calls it off for good, and after Done the server doesn't start it by itself.
+          const closed = { closedByPersonAt: new Date().toISOString(), ...(issueData.status === "cancelled" ? { calledOffByPerson: true } : {}) };
+          await tx.update(agentWakeupRequests).set({
+            payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify(closed)}::jsonb`, updatedAt: new Date() }).where(and(
             eq(agentWakeupRequests.companyId, updated.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${id}
               AND ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'`));
           await tx.update(agentWakeupRequests).set({ status: "cancelled", error: issueData.status === "cancelled" ? CANCELLED_BY_PERSON : CLOSED_BY_PERSON,

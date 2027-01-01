@@ -199,7 +199,9 @@ export interface WakeQueueTransaction {
    * A verified annotation question behind a quota retry reopens like a person's comment, not an answer continuation.
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;
-    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "while_blocked" | "question" | "confirmation" | null>;
+    payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "while_blocked" | "question" | "confirmation" | "overtaken" | null>;
+  /** The person wrote after the yes, and the task was then completed: the yes's start ends, and one line on the task says so. */
+  leaveOvertakenConfirmation?(input: { companyId: string; issueId: string; wakeId: string; agentId: string; interactionId: string; now: Date }): Promise<void>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;

@@ -75,14 +75,14 @@ import {
   documentAnnotationCommentReactions,
   documentAnnotationComments,
   heartbeatRuns,
-  issueComments,
+  issueComments, issueThreadInteractions,
   issueRecoveryActions,
   issueRelations,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { OVERTAKEN_BY_PERSON, confirmationOfOlderPlan, confirmationWrittenAfter, hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
 import { heardBlockedQuestion, scopeWaitingAnswer, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
@@ -434,7 +434,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .orderBy(sql`case when ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,resumeIntent}' = 'true'::jsonb
             and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_commented'
             and (${agentWakeupRequests.requestedByActorType} = 'agent' or ${task?.status === "done"})
-            and ${nonPersonTaskWake(companyId, issueId)} then 1 else 0 end`, ...wakeDispatchOrder)
+            and ${nonPersonTaskWake(companyId, issueId)} then 1 else 0 end`,
+          // A yes waits behind the message that its person wrote after it: that message's turn takes the yes along, and has the last word.
+          sql`case when ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'
+            and ${agentWakeupRequests.payload}->>'interactionKind' in ('request_confirmation', 'request_checkbox_confirmation')
+            and exists (select 1 from agent_wakeup_requests written where written.company_id = ${companyId} and written.agent_id = ${agentWakeupRequests.agentId}
+              and written.status = ${DEFERRED_WAKE_STATUS} and written.payload->>'issueId' = ${issueId} and written.payload->>'mutation' is distinct from 'interaction'
+              and written.requested_by_actor_type = 'user' and written.requested_by_actor_id = ${agentWakeupRequests.requestedByActorId}
+              and coalesce(written.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+              and written.requested_at > ${agentWakeupRequests.requestedAt}) then 1 else 0 end`, ...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -817,6 +825,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
       const confirmation = payload.interactionStatus === "accepted" && ["request_confirmation", "request_checkbox_confirmation"].includes(response.source.interactionKind);
       if (confirmation) {
+        const [card] = await tx.select({ older: confirmationOfOlderPlan, overtaken: confirmationWrittenAfter }).from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, response.source.interactionId)));
+        if (card?.older) return null;
+        if (card?.overtaken) return "overtaken";
         // The system line is also the once-only receipt. Read it under the same
         // issue lock as the promotion, even if a later run has since failed.
         const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -947,6 +959,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Match answer-continuation admission without reclaiming a terminal run.
       const updated = await issuesSvc.checkout(issueId, agentId, ["in_review"], null);
       return toIssueSnapshot(updated as unknown as IssueRow);
+    },
+
+    async leaveOvertakenConfirmation({ companyId, issueId, wakeId, agentId, interactionId, now }) {
+      if (!await this.cancelDeferredWake({ companyId, wakeId, agentId, reason: OVERTAKEN_BY_PERSON, now })) return;
+      await issuesSvc.addComment(issueId, "Your yes wasn't carried out: you wrote after it, and the task was then completed. Write here if it should still be done.", {},
+        { authorType: "system", clientRequestId: `confirmation-overtaken:${interactionId}` }, tx);
     },
 
     async reopenIssue({ companyId, issueId, status = "todo", confirmationId }) {
