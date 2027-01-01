@@ -23,6 +23,7 @@ import { recoveryService } from "../recovery/service.js";
 import { buildImmediateExecutionPathRecoveryNoticeSeed } from "../recovery/stranded-notice.js";
 import { recordedUserStop } from "../run-cancellation.js";
 import { registerNativeCleanupReleaseWake } from "./native-cleanup-release-wake.js";
+import { subscribeNativeCommandOwnerAttachment } from "./native-command-delivery.js";
 
 const first = "Please check April.";
 const next = "Only May, please.";
@@ -80,11 +81,19 @@ describe("messages after a stopped start in a kept conversation", () => {
     await t.heartbeat.drainActiveRunExecutions();
   }
 
-  it.each(["another message", "no more input", "immediate recovery suppressed", "question withdrawn"])(
+  it.each(["another message", "no more input", "immediate recovery suppressed", "question withdrawn", "session open, first turn not sent"])(
     "answers once without a hold: %s", async how => {
       const { t, start } = await startingInKeptConversation();
-      const quiet = how === "immediate recovery suppressed";
-      if (how === "question withdrawn") {
+      const quiet = how === "immediate recovery suppressed", open = how === "session open, first turn not sent";
+      if (open) {
+        // Startup has handed the open session over. Only the Runner's journal shows now that no turn followed.
+        await new Promise<void>((resolve, reject) => {
+          const unsubscribe = subscribeNativeCommandOwnerAttachment(() => {
+            unsubscribe?.();
+            t.heartbeat.cancelRun(start.id, reason).then(() => resolve(), reject);
+          });
+        });
+      } else if (how === "question withdrawn") {
         await t.heartbeat.cancelRun(start.id, "Question withdrawn while waiting for operator input", {
           resultJson: { withdrawnInteractionId: randomUUID(), withdrawnByActorType: "agent", withdrawnByActorId: t.agentId },
         });
@@ -94,7 +103,7 @@ describe("messages after a stopped start in a kept conversation", () => {
       const stopped = runs[1]!;
       expect(stopped.status).toBe("cancelled");
       expect(hasAcknowledgedNativeRunStopReceipt(stopped)).toBe(true);
-      expect(stopped.resultJson?.nativeCancellation).toMatchObject({ beforeProviderTurn: true });
+      expect((stopped.resultJson?.nativeCancellation as Record<string, unknown>).beforeProviderTurn).toBe(open ? undefined : true);
       expect(stopped.resultJson?.firstTurnDispatchCommitted).not.toBe(true);
       expect(await t.heard(first)).toBe(0);
       if (quiet) expect(runs).toHaveLength(2);
