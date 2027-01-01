@@ -1809,21 +1809,22 @@ function StandardConnectionSetupFlow({
   useEffect(() => {
     if (effectiveGrantKind === "agent" && installChoice !== "specific") setInstallChoice("specific");
   }, [effectiveGrantKind, installChoice]);
-  // A person's own sign-in starts with their own primary agent in the list.
-  // Without one the list stays empty and the primary action waits for a choice.
+  // A person's own sign-in starts with one agent in the list: the one whose task
+  // asks for the app, or else the person's own primary agent. Without either the
+  // list stays empty and the primary action waits for a choice.
   const savedConnection = identityConnection ?? existingOAuthConnection;
   const startsWithOwnAgent = Boolean(entry) && !entry?.methods.some((method) => method.ai) && !requestedAgentId
     && (!savedConnection || (savedConnection.status === "draft" && !savedConnection.installs?.length))
     && effectiveGrantKind === "user" && installChoice === "specific";
-  const primaryAgent = usePrimaryAgent(startsWithOwnAgent ? selectedCompanyId : null);
-  const primaryAgentId = primaryAgent.data?.primaryAgentId ?? null;
+  const primaryAgent = usePrimaryAgent(startsWithOwnAgent && !requiredAgentId ? selectedCompanyId : null);
+  const firstAgentId = requiredAgentId ?? primaryAgent.data?.primaryAgentId ?? null;
   // Still pending between the answer and the render that puts the agent in the list.
-  const primaryAgentPending = startsWithOwnAgent && !agentChoiceTouched && installAgentIds.size === 0
-    && (primaryAgent.loading || primaryAgentId !== null);
+  const firstAgentPending = startsWithOwnAgent && !agentChoiceTouched && installAgentIds.size === 0
+    && (primaryAgent.loading || firstAgentId !== null);
   useEffect(() => {
-    if (!startsWithOwnAgent || agentChoiceTouched || !primaryAgentId || installAgentIds.size > 0) return;
-    setInstallAgentIds(new Set([primaryAgentId]));
-  }, [startsWithOwnAgent, agentChoiceTouched, primaryAgentId, installAgentIds]);
+    if (!startsWithOwnAgent || agentChoiceTouched || !firstAgentId || installAgentIds.size > 0) return;
+    setInstallAgentIds(new Set([firstAgentId]));
+  }, [startsWithOwnAgent, agentChoiceTouched, firstAgentId, installAgentIds]);
   // Setting up an existing own sign-in again keeps the agents it already has.
   const seededOwnInstalls = useRef<string | null>(null);
   useEffect(() => {
@@ -2780,8 +2781,8 @@ function StandardConnectionSetupFlow({
     <ConnectionAccessDefaults
       key="connection-defaults"
       extra={extra}
-      forceOpen={forceOpen || dedicatedAgentMissing || (ownAgentMissing && !primaryAgentPending)}
-      staysOpen={ownAgentMissing && !primaryAgentPending}
+      forceOpen={forceOpen || dedicatedAgentMissing || (ownAgentMissing && !firstAgentPending)}
+      staysOpen={ownAgentMissing && !firstAgentPending}
       companyId={selectedCompanyId}
       sentence={connectionDefaultSummarySentence({
         grantKind: effectiveGrantKind,
@@ -2801,7 +2802,7 @@ function StandardConnectionSetupFlow({
             ?? "Only someone who can configure this connection can give every agent access."
           : null,
         requestedAgentId ? "This task grants access only to the agent that asked for it." : null,
-        ownAgentMissing && !primaryAgentPending ? "Pick at least one agent to continue." : null,
+        ownAgentMissing && !firstAgentPending ? "Pick at least one agent to continue." : null,
         requiredAgentId ? "Include the requesting agent when choosing specific agents." : null,
       ].filter((reason): reason is string => Boolean(reason))}
       authKind={accessStepAuthKind}
@@ -2989,7 +2990,7 @@ function StandardConnectionSetupFlow({
       }
     }
   };
-  if (entry && !directOAuthLookupPending && !primaryAgentPending) {
+  if (entry && !directOAuthLookupPending && !firstAgentPending) {
     oneClickRef.current = {
       eligible: Boolean(
         showCuratedOAuthState

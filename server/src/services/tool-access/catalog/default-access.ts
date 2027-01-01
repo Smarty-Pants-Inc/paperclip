@@ -5,7 +5,7 @@ import { CONNECTION_INTENT_POLICY_TYPES, deleteOrphanedConnectionIntentPolicies 
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolPolicy } from "@paperclipai/shared";
 import { defaultConnectionProfileBindingTargets } from "../connection-access-boundary.js";
 import { ownSignInAccess } from "../oauth/own-sign-in-access.fork.js";
@@ -77,14 +77,13 @@ export function createCatalogDefaultAccess(db: Db) {
     const resetToRecommendedDefaults = !profile || profile.status !== "active";
     if (resetToRecommendedDefaults) await lockToolAssignmentAgents(dbClient, input.connection.companyId, [{ targetType: "company", targetId: input.connection.companyId }]);
     const defaultBindingTargets = async () => {
-      const targets = await defaultConnectionProfileBindingTargets(dbClient, input.connection);
-      // A person's own sign-in that is set up again starts with that person's primary agent, not with every agent.
-      if (!input.restoreDraftDefaults || input.connection.credentialPolicy !== "per_user" || targets.some((target) => target.targetType !== "company")) return targets;
-      const [companyInstall] = await dbClient.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls)
-        .where(and(eq(toolConnectionInstalls.connectionId, input.connection.id), eq(toolConnectionInstalls.targetType, "company"))).limit(1);
-      if (companyInstall) return targets;
-      const own = await ownSignInAccess(dbClient as unknown as Db, input.connection.companyId, connectionActorUserId(input.actor));
-      return own.agentIds.map((targetId) => ({ targetType: "agent" as const, targetId }));
+      // Fork: a person's own sign-in that is set up again keeps the choice saved for it, or starts with that person's primary agent.
+      const own = input.restoreDraftDefaults && input.connection.credentialPolicy === "per_user"
+        ? await ownSignInAccess(dbClient, input.connection, connectionActorUserId(input.actor))
+        : "all_agents";
+      return own === "all_agents"
+        ? await defaultConnectionProfileBindingTargets(dbClient, input.connection)
+        : own.agentIds.map((targetId) => ({ targetType: "agent" as const, targetId }));
     };
 
     if (!profile) {

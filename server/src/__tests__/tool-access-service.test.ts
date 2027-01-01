@@ -64,7 +64,6 @@ import {
   toolStdioCommandTemplates,
   userSecretDefinitions,
   userSecretDeclarations,
-  userCompanyPreferences,
 } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
@@ -9573,7 +9572,7 @@ describeEmbeddedPostgres("tool access service", () => {
               eq(toolConnectionInstalls.targetType, "company"),
             ),
           ),
-      ).resolves.toHaveLength(0);
+      ).resolves.toHaveLength(1);
 
       const [grant] = await db
         .select()
@@ -9907,7 +9906,7 @@ describeEmbeddedPostgres("tool access service", () => {
               eq(toolConnectionInstalls.targetType, "company"),
             ),
           ),
-      ).resolves.toHaveLength(0);
+      ).resolves.toHaveLength(1);
 
       const agent = await createAgent(db, company.id);
       await db
@@ -10189,7 +10188,12 @@ describeEmbeddedPostgres("tool access service", () => {
           .select()
           .from(toolProfileBindings)
           .where(eq(toolProfileBindings.profileId, profileRow!.id)),
-      ).resolves.toEqual([]);
+      ).resolves.toEqual([
+        expect.objectContaining({
+          targetType: "company",
+          targetId: company.id,
+        }),
+      ]);
       await expect(
         db
           .select()
@@ -10211,7 +10215,7 @@ describeEmbeddedPostgres("tool access service", () => {
               eq(toolConnectionInstalls.targetType, "company"),
             ),
           ),
-      ).resolves.toHaveLength(0);
+      ).resolves.toHaveLength(1);
       await expect(
         db
           .select()
@@ -10412,7 +10416,12 @@ describeEmbeddedPostgres("tool access service", () => {
           .select()
           .from(toolProfileBindings)
           .where(eq(toolProfileBindings.profileId, retainedProfile!.id)),
-      ).resolves.toEqual([]);
+      ).resolves.toEqual([
+        expect.objectContaining({
+          targetType: "company",
+          targetId: company.id,
+        }),
+      ]);
       await expect(
         db
           .select()
@@ -11357,11 +11366,6 @@ describeEmbeddedPostgres("tool access service", () => {
       await grantBoardUser(db, company.id, userId, [], "owner");
       const agent = await createAgent(db, company.id);
       const otherAgent = await createAgent(db, company.id);
-      if (host === "page") {
-        // With no agents chosen, a person's own sign-in starts with that person's primary agent.
-        await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
-        await db.insert(userCompanyPreferences).values({ companyId: company.id, userId, primaryAgentId: agent.id, primaryAgentInitialized: true });
-      }
       const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
       const interaction =
         host !== "page"
@@ -11568,7 +11572,7 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(finished.profileEntries).toHaveLength(2);
       expect(finished.profileBindings).toEqual([
         expect.objectContaining(
-          host !== "task-all-agents"
+          host === "task"
             ? { targetType: "agent", targetId: agent.id }
             : { targetType: "company", targetId: company.id },
         ),
@@ -11583,7 +11587,7 @@ describeEmbeddedPostgres("tool access service", () => {
               eq(toolConnectionInstalls.targetType, "company"),
             ),
           ),
-      ).resolves.toHaveLength(host === "task-all-agents" ? 1 : 0);
+      ).resolves.toHaveLength(host === "task" ? 0 : 1);
       if (host === "task-all-agents") {
         await expect(decide(searchMessagesEntry, otherAgent.id)).resolves.toMatchObject({ decision: "allow" });
         expect((await service.getEffectiveToolAssignmentsForAgent(company.id, otherAgent.id)).installedConnections)

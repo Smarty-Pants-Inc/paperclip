@@ -118,6 +118,49 @@ test("with an own agent, one click on the card still starts sign-in, for that ag
   } finally { await f.restore(); }
 });
 
+/** An agent at work on a task asks for Granola, the way a real run does. */
+const ASKS_FOR_GRANOLA = `
+const response = await fetch(process.env.PAPERCLIP_RUNTIME_TOOLS_CONNECTION_REQUEST_URL, {
+  method: "POST",
+  headers: { authorization: "Bearer " + process.env.PAPERCLIP_RUNTIME_TOOLS_TOKEN, "content-type": "application/json" },
+  body: JSON.stringify({ service: "granola" }),
+});
+if (!response.ok) throw new Error(response.status + ": " + await response.text());
+`;
+
+test("an app another agent asks for starts with that agent alone, not with the person's own", async ({ page, request }, info) => {
+  const f = await setup(request, { agentCount: 2 });
+  try {
+    await choosePrimary(request, f.company.id, f.agents[0].id);
+    const asking = f.agents[1];
+    const changed = await request.patch(`/api/agents/${asking.id}`, { data: {
+      adapterType: "process", adapterConfig: { command: process.execPath, args: ["--input-type=module", "-e", ASKS_FOR_GRANOLA] }, replaceAdapterConfig: true,
+    } });
+    expect(changed.ok(), await changed.text()).toBe(true);
+    const created = await request.post(`/api/companies/${f.company.id}/issues`, { data: { title: "Read the meeting notes", status: "in_progress", assigneeAgentId: asking.id } });
+    const issue = await created.json();
+    await page.goto(`/${f.company.issuePrefix}/issues/${issue.identifier}`);
+    await page.getByRole("button", { name: /^Connect/ }).first().click({ timeout: 60_000 });
+    const dialog = page.getByRole("dialog");
+    const proceed = dialog.getByRole("button", { name: "Continue to Granola" });
+    await expect(proceed).toBeEnabled({ timeout: 30_000 });
+    await expect(dialog.getByText("Connects as you, available to 1 selected agent.")).toBeVisible();
+    await dialog.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(dialog.getByRole("button", { name: "1 agent selected" }).or(dialog.getByRole("button", { name: asking.name }))).toBeVisible();
+    await dialog.getByRole("button", { name: "1 agent selected" }).or(dialog.getByRole("button", { name: asking.name })).click();
+    const picker = page.getByRole("dialog").last();
+    await expect(picker.getByRole("checkbox", { checked: true })).toHaveCount(1);
+    await expect(picker.locator("label").filter({ hasText: asking.name }).getByRole("checkbox")).toBeChecked();
+    await picture(page, info, "granola-asked-for");
+    await picker.getByRole("button", { name: "Done" }).click();
+    // The sign-in starts. Before, the page refused it here: the asking agent was not in the list.
+    const connect = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/tools/apps/connect"), { timeout: 30_000 });
+    await proceed.click();
+    expect((await connect).postDataJSON()).toMatchObject({ galleryKey: "granola", grantKind: "user" });
+    await expect(page.getByText("Include the requesting agent")).toHaveCount(0);
+  } finally { await f.restore(); }
+});
+
 test("an app with a person's own meetings starts with \"Just me\" and that person's own agent", async ({ page, request }, info) => {
   const f = await setup(request, { agentCount: 2 });
   try {

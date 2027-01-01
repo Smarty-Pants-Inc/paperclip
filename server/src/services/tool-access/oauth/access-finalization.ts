@@ -1,5 +1,5 @@
-import { hasAgentAccessConfiguredMarker } from "../connection-access-boundary.js";
-import { ownSignInAccess } from "./own-sign-in-access.fork.js";
+import { ownSignInAccess, savedOwnAccess } from "./own-sign-in-access.fork.js";
+import { savedAccessResult } from "./saved-access-result.fork.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectionActorUserId } from "../actor.js";
@@ -60,6 +60,12 @@ async function finalizeOAuthAccess(
     const actorUserId = connectionActorUserId(actor);
     if (!actorUserId)
       throw badRequest("Finishing browser sign-in requires a signed-in user");
+    // Fork: a person's own sign-in stays as it was saved, and never turns back on what was taken away. Checked before
+    // anything is written.
+    const ownFinish = !requestingAgentId && input.grantKind === "user";
+    const savedAccess = ownFinish ? await savedOwnAccess(db, connection) : "never_saved";
+    if (savedAccess === "taken_away")
+      throw conflict("Access to this app was taken away. Give it back on the app's Permissions page.");
 
     const [personalGrant] = await db
       .select()
@@ -383,6 +389,8 @@ async function finalizeOAuthAccess(
     // access-finalization step of the same gallery setup flow (Apps and inline
     // task cards both reach it), hence `gallery`.
     emitConnectionUpdated(connection, preFinalizeLifecycle, "gallery");
+    if (ownFinish && savedAccess === "in_force") return await savedAccessResult(db, connection);
+    const ownAccess = ownFinish ? await ownSignInAccess(db, connection, actorUserId) : null;
     const catalog = await db
       .select()
       .from(toolCatalogEntries)
@@ -413,20 +421,6 @@ async function finalizeOAuthAccess(
           )
         : [],
     );
-    // With no choice sent, a person's own sign-in keeps the choice already saved, "no agents" included, or starts with that person's primary agent.
-    const ownInstalls = !setupAccess && !requestingAgentId && input.grantKind === "user"
-      ? await db.select().from(toolConnectionInstalls).where(and(
-          eq(toolConnectionInstalls.companyId, companyId),
-          eq(toolConnectionInstalls.connectionId, connection.id),
-        ))
-      : null;
-    const ownAccess: FinishToolApp["access"] | null = !ownInstalls
-      ? null
-      : ownInstalls.some((install) => install.targetType === "company")
-        ? "all_agents"
-        : ownInstalls.length > 0
-          ? { agentIds: ownInstalls.filter((install) => install.targetType === "agent").map((install) => install.targetId) }
-          : hasAgentAccessConfiguredMarker(connection.config) ? { agentIds: [] } : await ownSignInAccess(db, companyId, actorUserId);
     const finished = await finishGalleryAppConnection(
       companyId,
       connection.id,
@@ -442,17 +436,16 @@ async function finalizeOAuthAccess(
       },
       actor,
     );
-    const installTargets = ownAccess && ownAccess !== "all_agents"
-      ? ownAccess.agentIds.map((agentId) => ({ targetType: "agent" as const, targetId: agentId }))
-      : [{ targetType: requestingAgentId ? "agent" as const : "company" as const, targetId: requestingAgentId ?? companyId }];
-    if (!setupAccess && installTargets.length > 0) await db
+    // A person's own sign-in: the finish above has saved exactly its agents.
+    if (!setupAccess && !ownAccess) await db
       .insert(toolConnectionInstalls)
-      .values(installTargets.map((target) => ({
+      .values({
         companyId,
         connectionId: connection.id,
-        ...target,
+        targetType: requestingAgentId ? "agent" : "company",
+        targetId: requestingAgentId ?? companyId,
         createdByUserId: actorUserId,
-      })))
+      })
       .onConflictDoNothing();
     return finished;
   }

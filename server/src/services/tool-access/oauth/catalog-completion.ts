@@ -97,7 +97,7 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
       || hasAgentAccessConfiguredMarker(input.connection.config);
     // A person's own sign-in is never opened to every agent by default, whatever the app recommends.
     const ownAccess = !deferTaskAccess && !preserveEmptyInstalls && installs.length === 0 && input.connection.credentialPolicy === "per_user"
-      ? await ownSignInAccess(db, input.connection.companyId, input.signedInUserId)
+      ? await ownSignInAccess(db, input.connection, input.signedInUserId)
       : null;
     const access: FinishToolApp["access"] = deferTaskAccess
       ? { agentIds: [] }
@@ -171,7 +171,8 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
           .onConflictDoNothing();
       }
     }
-    return { ...finished, ownAccess };
+    // What a person's own sign-in really got, so that no answer suggests every agent for it.
+    return { ...finished, ownAccess: input.connection.credentialPolicy === "per_user" ? access : null };
   }
   return finishOAuthCatalogWithRecommendedDefaults;
 }

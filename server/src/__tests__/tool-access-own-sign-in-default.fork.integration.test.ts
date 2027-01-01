@@ -7,10 +7,14 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, toolConnectionInstalls, toolProfileBindings, toolProfiles, userCompanyPreferences } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, toolCatalogEntries, toolConnectionInstalls, toolProfileBindings, toolProfiles, userCompanyPreferences } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { toolAccessService } from "../services/tool-access.js";
+import { cloudBrokerFixture } from "./helpers/cloud-broker-fixture.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // Who may use a connection when the page (or an API caller) sends no choice of agents. A person's own sign-in used to be
@@ -55,7 +59,8 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
         if (rpc.method === "notifications/initialized") return void res.writeHead(202).end();
         return json({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "initialize"
           ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
-          : { tools: [{ name: "list_meetings", description: "Lists meetings", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] } });
+          : { tools: [{ name: "list_meetings", description: "Lists meetings", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+            { name: "share_notes", description: "Shares notes", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } }] } });
       }
       json({}, 404);
     });
@@ -90,20 +95,35 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
     });
     app.use("/api", toolAccessRoutes(db, { deploymentMode: "local_trusted", deploymentExposure: "private", paperclipCloudConnector: null }));
     app.use(errorHandler);
-    return { app, companyId: company!.id, own: own!.id, other: other!.id };
+    return { app, userId, companyId: company!.id, own: own!.id, other: other!.id };
   }
 
   /** Connect and come back from the provider, without ever sending which agents may use it. */
-  async function signIn(p: Awaited<ReturnType<typeof person>>, grantKind: "user" | "organization") {
+  async function signIn(p: Awaited<ReturnType<typeof person>>, grantKind: "user" | "organization", options: { reconnectConnectionId?: string; beforeCallback?: (connectionId: string) => Promise<unknown> } = {}) {
     const connected = await request(p.app).post(`/api/companies/${p.companyId}/tools/apps/connect`)
-      .send({ link: `${origin}/mcp`, name: "Meetings", grantKind }).expect(201);
+      .send({ link: `${origin}/mcp`, name: "Meetings", grantKind, ...(options.reconnectConnectionId ? { reconnectConnectionId: options.reconnectConnectionId } : {}) }).expect(201);
+    const connectionId = connected.body.connectionId as string;
+    await options.beforeCallback?.(connectionId);
+    // An app whose sign-in still works is added again without a new one.
+    if (!connected.body.auth) return { connectionId, catalog: connected.body.catalog as Array<{ id: string; toolName: string }>, suggested: [connected.body.suggestedDefaults.access] };
     const state = new URL(connected.body.auth.startUrl).searchParams.get("state")!;
     const completed = await request(p.app).get("/api/tools/oauth/callback").query({ state, code: "fixture-code", iss: origin }).expect(200);
-    return { connectionId: connected.body.connectionId as string, suggested: [connected.body.suggestedDefaults.access, completed.body.suggestedDefaults.access] };
+    return { connectionId, catalog: completed.body.catalog as Array<{ id: string; toolName: string }>, suggested: [connected.body.suggestedDefaults.access, completed.body.suggestedDefaults.access] };
   }
 
-  const finalize = (p: Awaited<ReturnType<typeof person>>, connectionId: string) => request(p.app)
-    .post(`/api/companies/${p.companyId}/tools/apps/${connectionId}/finalize-oauth-access`).send({ grantKind: "user" }).expect(200);
+  const finalize = (p: Awaited<ReturnType<typeof person>>, connectionId: string, status = 200) => request(p.app)
+    .post(`/api/companies/${p.companyId}/tools/apps/${connectionId}/finalize-oauth-access`).send({ grantKind: "user" }).expect(status);
+  const putInstalls = (p: Awaited<ReturnType<typeof person>>, connectionId: string, installs: Array<{ targetType: string; targetId: string }>, status = 200) =>
+    request(p.app).put(`/api/tool-connections/${connectionId}/installs`).send({ installs }).expect(status);
+
+  /** What a run of this agent may do with each action. */
+  async function decisions(p: Awaited<ReturnType<typeof person>>, connectionId: string, agentId: string) {
+    const catalog = await db.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connectionId));
+    return Object.fromEntries(await Promise.all(catalog.map(async (entry) => [entry.toolName, (await toolAccessPolicyService(db).decide({
+      companyId: p.companyId, actor: { actorType: "agent", actorId: agentId, agentId },
+      request: { connectionId, catalogEntryId: entry.id, toolName: entry.toolName, arguments: {} },
+    })).decision])));
+  }
 
   /** Both halves of an agent's access: where the app is installed, and whom its access profile names. */
   async function reach(connectionId: string) {
@@ -136,24 +156,87 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
     expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
   });
 
-  it("an existing choice stays as it is, the wide one included", async () => {
-    for (const choice of ["company", "agent"] as const) {
-      const p = await person({ primaryAgent: true });
-      const { connectionId } = await signIn(p, "user");
-      const target = { type: choice, id: choice === "company" ? p.companyId : p.other };
-      await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connectionId));
-      await db.insert(toolConnectionInstalls).values({ companyId: p.companyId, connectionId, targetType: target.type, targetId: target.id });
-      await finalize(p, connectionId);
-      expect(await reach(connectionId)).toEqual({ installs: [target], bindings: [target] });
-    }
+  it.each(["every agent", "another agent", "no agents"] as const)("a saved choice of %s stays exactly as it is, actions included", async (choice) => {
+    const p = await person({ primaryAgent: true });
+    const { connectionId, catalog } = await signIn(p, "user");
+    const agentIds = choice === "another agent" ? [p.other] : [];
+    // What the page saves: reading allowed, sharing only after a question.
+    await request(p.app).post(`/api/companies/${p.companyId}/tools/apps/${connectionId}/finish`).send({
+      enabledCatalogEntryIds: catalog.map((entry) => entry.id), askFirstCatalogEntryIds: catalog.filter((entry) => entry.toolName === "share_notes").map((entry) => entry.id),
+      access: choice === "every agent" ? "all_agents" : { agentIds },
+    }).expect(200);
+    await putInstalls(p, connectionId, choice === "every agent" ? [{ targetType: "company", targetId: p.companyId }] : agentIds.map((targetId) => ({ targetType: "agent", targetId })));
+    const before = [await reach(connectionId), await decisions(p, connectionId, p.own), await decisions(p, connectionId, p.other)];
+    expect(before[2]).toEqual(choice === "no agents" ? { list_meetings: "deny", share_notes: "deny" } : { list_meetings: "allow", share_notes: "require_approval" });
+
+    const finished = await finalize(p, connectionId);
+    expect(finished.body.policies).toHaveLength(1);
+    expect([await reach(connectionId), await decisions(p, connectionId, p.own), await decisions(p, connectionId, p.other)]).toEqual(before);
   });
 
-  it("a saved choice of no agents stays as it is", async () => {
+  it("\"no agents\", saved before the sign-in comes back, is what the sign-in gets and what it answers", async () => {
+    const p = await person({ primaryAgent: true });
+    const { connectionId, suggested } = await signIn(p, "user", { beforeCallback: (id) => putInstalls(p, id, []) });
+    expect(suggested[1]).toEqual({ agentIds: [] });
+    expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
+  });
+
+  it.each(["archived", "deleted"] as const)("access that a person took away (%s) is refused here and stays off", async (kind) => {
     const p = await person({ primaryAgent: true });
     const { connectionId } = await signIn(p, "user");
-    await request(p.app).put(`/api/tool-connections/${connectionId}/installs`).send({ installs: [] }).expect(200);
-    await finalize(p, connectionId);
+    expect(await decisions(p, connectionId, p.own)).toEqual({ list_meetings: "allow", share_notes: "allow" });
+    const [profile] = await db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connectionId}`));
+    if (kind === "archived") await request(p.app).patch(`/api/tool-profiles/${profile!.id}`).send({ status: "archived" }).expect(200);
+    else await request(p.app).delete(`/api/tool-profiles/${profile!.id}`).send({}).expect(200);
+    const off = { list_meetings: "deny", share_notes: "deny" };
+    expect(await decisions(p, connectionId, p.own)).toEqual(off);
+
+    await finalize(p, connectionId, 409);
+    expect(await decisions(p, connectionId, p.own)).toEqual(off);
+    expect((await reach(connectionId)).bindings).toEqual([]);
+  });
+
+  it("an own app that is added again keeps \"no agents\"", async () => {
+    const p = await person({ primaryAgent: true });
+    const { connectionId } = await signIn(p, "user", { beforeCallback: (id) => putInstalls(p, id, []) });
+    const [profile] = await db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connectionId}`));
+    await request(p.app).patch(`/api/tool-profiles/${profile!.id}`).send({ status: "archived" }).expect(200);
+    const again = await signIn(p, "user", { reconnectConnectionId: connectionId });
+    expect(again.connectionId).toBe(connectionId);
+    expect(again.suggested).toEqual([{ agentIds: [] }]);
     expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
+  });
+
+  it("Gmail through the managed sign-in goes to the person's primary agent only, also when it was removed and is added again", async () => {
+    const p = await person({ primaryAgent: true });
+    await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
+    // The real connector client against the boundary fixture of the cloud broker.
+    const service = toolAccessService(db, {
+      paperclipCloudConnector: cloudBrokerFixture().connector(),
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      remoteHttpRequest: async (_url, init) => {
+        const rpc = JSON.parse(String(init?.body));
+        if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "initialize" ? { protocolVersion: "2025-06-18" }
+          : { tools: [{ name: "get_message", description: "Reads a mail", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] } });
+      },
+    });
+    const actor = { actorType: "user" as const, actorId: p.userId };
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
+    try {
+      const own = [{ type: "agent", id: p.own }];
+      let connectionId: string | undefined;
+      for (const claimId of ["first-setup", "added-again"]) {
+        const connected = await service.connectGalleryApp(p.companyId, { galleryKey: "gmail", connectionMethodKey: "paperclip-draft", grantKind: "user", name: "Gmail",
+          ...(connectionId ? { reconnectConnectionId: connectionId } : {}) }, actor);
+        connectionId = connected.connectionId;
+        const started = await service.startOAuth(p.companyId, connectionId, { redirectUri: "https://paperclip.example/api/tools/oauth/cloud-connector/callback", actor });
+        const completed = await service.completePaperclipCloudConnectorCallback({ state: new URL(started.authorizationUrl).searchParams.get("state")!, claimId, actor });
+        expect(await reach(connectionId)).toEqual({ installs: own, bindings: own });
+        expect(completed.suggestedDefaults.access).toEqual({ agentIds: [p.own] });
+        if (claimId === "first-setup") await service.archiveConnection(connectionId, p.companyId, actor);
+      }
+    } finally { vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", ""); }
   });
 
   it("an ordinary member's own sign-in goes to that member's primary agent only", async () => {
