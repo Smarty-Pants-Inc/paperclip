@@ -6,7 +6,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { serverRunLimit } from "./server-run-limit.js";
 
 let wrongValue: string | undefined;
-/** PAPERCLIP_RUN_SLOTS_BY_PRIORITY: every how many places one goes to the longest wait at the best rank. Null, and places go
+/** PAPERCLIP_RUN_SLOTS_BY_PRIORITY: every how many places one goes to the run that has waited longest. Null, and places go
  * as they do without the setting, for anything but a whole number from 1. */
 export function runSlotsByPriority(): number | null {
   const value = process.env.PAPERCLIP_RUN_SLOTS_BY_PRIORITY?.trim() ?? "";

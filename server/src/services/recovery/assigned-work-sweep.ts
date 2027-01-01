@@ -45,8 +45,6 @@ import { personInputAwaitsContinuation } from "./person-input-awaiting-continuat
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
-import { runSlotShare } from "../heartbeat/run-slot-settings.js";
-import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
@@ -198,7 +196,7 @@ export type AssignedWorkCheck = {
   verdict: AssignedWorkVerdict;
   outcome: "ok" | "settling" | "repaired" | "settled_lost_run" | "deferred_rate_limit" | "deferred_cap" | "deferred_reattach_phase" | "stale_reported" | "left_to_hold_owner" | "left_to_native_recovery" | "changed" | "enqueue_refused"
     | "waiting_on_recovery" | "started_saved_work_recovery" | "saved_work_recovery_busy"
-    | "redispatched_queued_run" | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged";
+    | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged";
   retryAt: Date | null;
 };
 
@@ -1043,14 +1041,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       return { verdict, outcome: "settled_lost_run", retryAt: new Date(at.getTime() + 90_000) };
     }
     if (verdict.reason === "queued_run_stalled") {
-      // Today's dependencies cannot tell us a past start's rank, and each
-      // controller counts its own age slots. Treat the history as a hint,
-      // not proof that a run should be cancelled. The normal claim keeps
-      // its identity, receipts and age even if several controllers wake.
-      if (runSlotShare() !== null) {
-        await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: issue.companyId, runId: verdict.runId }));
-        return { verdict, outcome: "redispatched_queued_run", retryAt: new Date(at.getTime() + CONTINUATION_BASE_BACKOFF_MS) };
-      }
       const stall = facts.activeRuns.find(run => run.id === verdict.runId)?.queuedStall ?? null;
       if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun) {
         reportStalledRun(issue, verdict.runId!, stall, at);
@@ -1376,8 +1366,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         || leftToWorkspaceWriterHold(current.status, fresh, verdict)
         || leftToSucceededContinuationOwner(current.status, fresh, verdict)) return { kind: "changed" as const };
       if (verdict.reason === "queued_run_stalled") {
-        // A different violation can become a suspected stall during the claim.
-        if (runSlotShare() !== null) return { kind: "changed" as const };
         const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
         const fence = fences.find(row => row.id === verdict.runId);
         if (!stall || stall.personWork || stall.replacement || !deps.cancelStalledQueuedRun || !fence) return { kind: "changed" as const };

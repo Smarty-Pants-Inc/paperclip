@@ -3,14 +3,13 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, connectionGrants, createDb,
-  heartbeatRuns, issueComments, issues, toolApplications, toolConnectionInstalls, toolConnections,
+  heartbeatRuns, issues, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRemoteMcpToolFixture } from "../../__tests__/helpers/tool-gateway-service-harness.js";
 import { secretService } from "../secrets.js";
 import { heartbeatService } from "../heartbeat.js";
-import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory } from "../heartbeat/run-slot-priority.js";
 import { issueService } from "../issues.js";
 import { startMonitorWorker } from "../../__tests__/helpers/monitor-process.fork.js";
 import { registerGitHubWatches } from "../github-wake.fork.js";
@@ -19,7 +18,6 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 
 const sha = "1a2b3c4" + "0".repeat(33);
 const check = `widget@${sha}:agent-tests abc`;
-const count = `widget@${sha}:ci-count`;
 const minute = 60_000;
 
 describe("GitHub events on native one-shot monitors", () => {
@@ -31,11 +29,6 @@ describe("GitHub events on native one-shot monitors", () => {
   let run: CheckRun | null, otherRun: CheckRun | null;
   type Request = { url: URL; headers: Headers };
   let checks: Request[], answer: ((signal: AbortSignal, request: Request) => Promise<Response>) | undefined;
-  let statuses: Request[], statusAnswer: typeof answer;
-  function marks(states: Record<string, string>, headers?: HeadersInit) {
-    const statuses = Object.entries(states).map(([context, state]) => ({ context, state }));
-    return Response.json({ total_count: statuses.length, statuses }, { headers });
-  }
   const completed = { status: "completed", conclusion: "success" };
   const running = { status: "in_progress" };
 
@@ -68,7 +61,7 @@ describe("GitHub events on native one-shot monitors", () => {
       sourceTemplateKey: "github", connectionMethodKey: "app-installation",
       methodConfig: { appId: "1234", installationId: installation,
         repositories: `${owner}/widget`, permissionProfile: "custom",
-        customPermissions: JSON.stringify({ contents: "read", checks: "read", statuses: "read", pull_requests: "read" }) },
+        customPermissions: JSON.stringify({ contents: "read", checks: "read", pull_requests: "read" }) },
     } }).where(eq(toolConnections.id, connection.id));
     await db.update(connectionGrants).set({
       credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.privateKey" }],
@@ -86,7 +79,6 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "active" });
     connectionId = await install("acme");
     calls = 0; requests = []; pulls = new Map(); run = null; otherRun = null; checks = []; answer = undefined;
-    statuses = []; statusAnswer = undefined;
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls++;
       const path = new URL(url).pathname;
@@ -97,14 +89,6 @@ describe("GitHub events on native one-shot monitors", () => {
       if (path.startsWith("/app/installations/")) return Response.json({ account: { login: owner }, repository_selection: "selected" });
       const request = { url: new URL(url), headers: new Headers(init.headers) };
       const auth = request.headers.get("authorization");
-      if (path.endsWith("/status")) {
-        requests.push(url); statuses.push(request);
-        if ((init.method ?? "GET") !== "GET" || !/^\/repos\/acme\/widget\/commits\/[0-9a-f]{40}\/status$/.test(path)
-          || request.url.search !== "?per_page=100" || !["Bearer fixture-acme", "Bearer fixture-other"].includes(auth ?? "")) {
-          return new Response(null, { status: 400 });
-        }
-        return statusAnswer ? statusAnswer(init.signal!, request) : marks({});
-      }
       if (path.endsWith("/check-runs")) {
         const { searchParams } = request.url;
         const name = searchParams.get("check_name");
@@ -133,15 +117,15 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
   });
 
-  async function waiter(worker = agentId, client = db) {
+  async function waiter(worker = agentId) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Check CI", status: "in_progress", assigneeAgentId: worker });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: worker, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", contextSnapshot: { issueId } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-    const authority = new PaperclipRunnerToolAuthority(client, { companyId, issueId, agentId: worker, runId });
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId: worker, runId });
     const date = new Date(now + 120 * minute);
-    const book = (wakeWhen?: string[], idempotencyKey = randomUUID()) => authority.execute({
+    const book = (wakeWhen: string[], idempotencyKey = randomUUID()) => authority.execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey,
         monitor: { nextCheckAt: date.toISOString(), notes: "Inspect the result.", wakeWhen } },
     });
@@ -161,177 +145,6 @@ describe("GitHub events on native one-shot monitors", () => {
     const { pollGitHubWatches } = await import("../github-wake.fork.js");
     return pollGitHubWatches(client, new Date(now + minutes * minute));
   }
-
-  describe("the queue after a GitHub check", () => {
-    let worker: Awaited<ReturnType<typeof startMonitorWorker>>;
-    beforeAll(async () => { worker = await startMonitorWorker(db); });
-    afterAll(() => { worker.close(); });
-    afterEach(() => { vi.unstubAllEnvs(); });
-
-    // Fill the server before any timers fire. The other three tasks wake by
-    // date alone and have already been waiting when the GitHub answer arrives.
-    async function fullServer() {
-      vi.useRealTimers();
-      now = Date.now();
-      vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
-      runSlotMemory(db).given.clear(); // Each case starts with place one, not the previous case’s tenth.
-      const user = randomUUID(), busy = randomUUID();
-      await db.insert(authUsers).values({ id: user, name: "Owner", email: user + "@example.test", createdAt: new Date(), updatedAt: new Date() });
-      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, membershipRole: "owner" });
-      await db.update(companies).set({ defaultResponsibleUserId: user }).where(eq(companies.id, companyId));
-      const processAgent = { adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", worker.worker], cwd: process.cwd() },
-        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } };
-      await db.update(agents).set(processAgent).where(eq(agents.id, agentId));
-      async function addAgent() {
-        const id = randomUUID();
-        await db.insert(agents).values({ id, companyId, name: id, status: "active", ...processAgent });
-        return id;
-      }
-      await db.insert(heartbeatRuns).values({ companyId, agentId: await addAgent(), id: busy, status: "running", startedAt: new Date() });
-      const full = await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"));
-      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", String(full));
-      const starts: string[] = [];
-      const scheduler = heartbeatService(db, { beforeRunAttempt: async id => { starts.push(id); } });
-      for (const priority of ["medium", "high", "critical"]) {
-        const other = await waiter(await addAgent());
-        await db.update(issues).set({ priority }).where(eq(issues.id, other.issueId));
-        await other.book();
-        await other.release();
-      }
-      await scheduler.tickIssueMonitors(new Date(now + 121 * minute));
-      const w = await waiter();
-      const waiting = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
-      const free = async () => {
-        await scheduler.drainActiveRunExecutions();
-        expect(starts).toEqual([]);
-        expect(await waiting()).toHaveLength(4);
-        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy));
-        return lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set());
-      };
-      return { w, scheduler, starts, waiting, free };
-    }
-
-    it.each(["SUCCESS", "FAILURE", "CANCELLED", "commit status", "critical", "MERGED", "CLOSED", "task", "absent", "clock", "manual", "older server"])(
-      "orders the actual monitor wake: %s", async outcome => {
-        const { w, scheduler, starts, free } = await fullServer();
-        const critical = outcome === "critical";
-        if (critical) await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, w.issueId));
-        const ended = critical || ["SUCCESS", "FAILURE", "CANCELLED", "commit status"].includes(outcome);
-        const identifier = "T" + companyId.slice(0, 7).toUpperCase() + "-1";
-        const [task] = await db.insert(issues).values({ companyId, title: "Source", identifier, status: "in_progress" }).returning();
-        await w.book(["widget#4", identifier, check]);
-        await w.release();
-        if (outcome === "task") await issueService(db).update(task!.id, { status: "done" });
-        if (outcome === "MERGED" || outcome === "CLOSED") pulls.set(4, outcome);
-        if (outcome === "commit status") statusAnswer = async () => marks({ "agent-tests abc": "failure" });
-        else if (ended || outcome === "older server" || outcome === "manual") {
-          run = ended && !critical ? { ...completed, conclusion: outcome.toLowerCase() } : completed;
-        }
-        await tick(outcome === "absent" ? 32 : 2);
-        if (outcome === "older server") {
-          // An older writer parses the booking but drops the unfamiliar field.
-          await db.update(issues).set({ executionPolicy: sql`${issues.executionPolicy} #- '{monitor,wakeBooking,checkEnded}'` })
-            .where(eq(issues.id, w.issueId));
-        }
-        const moved = await w.read();
-        if (outcome === "clock") expect(moved.monitorNextCheckAt).toEqual(w.date);
-        else expect(event(moved)).toContain(outcome === "absent" ? "after 30 minutes" : outcome === "task" ? identifier
-          : ["MERGED", "CLOSED"].includes(outcome) ? "widget#4" : "is done:");
-        if (outcome === "manual") await scheduler.triggerIssueMonitor(w.issueId, { actorType: "agent", actorId: agentId, agentId });
-        else await scheduler.tickIssueMonitors(new Date(now + (outcome === "clock" ? 121 : 33) * minute));
-        const line = await free();
-        // Follow the first open place through real claims and processes.
-        for (let i = 0; i < line.length && starts.length < line.length; i++) {
-          await scheduler.resumeQueuedRunsAfterDrain();
-          await scheduler.drainActiveRunExecutions();
-        }
-        expect(starts).toEqual(line.map(r => r.id));
-        expect((await w.read()).status).toBe("done");
-        const returning = line.find(r => r.issueId === w.issueId)!;
-        if (critical) {
-          // The other critical task has waited longer. This return starts first.
-          expect(starts[0]).toBe(returning.id);
-          expect(line[1]).toMatchObject({ priority: "critical", age: expect.any(Number) });
-          expect(line[1]!.age).toBeLessThan(returning.age);
-          expect(returning).toMatchObject({ rank: 1, lift: 3 });
-        } else {
-          expect(line.map(r => r.issueId === w.issueId ? "return" : r.priority)).toEqual(ended
-            ? ["critical", "return", "high", "medium"] : ["critical", "high", "medium", "return"]);
-          expect(returning).toMatchObject(ended ? { rank: 1.5, lift: 3 } : { rank: 3, lift: 1 });
-        }
-      }, 60_000);
-
-    it("keeps a critical return critical, but gives it no lift without agent room", async () => {
-      const { w, scheduler, free } = await fullServer();
-      await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, w.issueId));
-      await w.book([check]); await w.release();
-      run = completed;
-      await tick();
-      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
-      expect((await free())[0]).toMatchObject({ issueId: w.issueId, rank: 1, lift: 3 });
-      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "100");
-      await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() });
-      const line = lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set());
-      expect(line.find(row => row.issueId === w.issueId)).toMatchObject({ rank: 1, agentRoom: 0, lift: 0 });
-    });
-
-    it("starts the next booking on the same task without the lift", async () => {
-      const { w, scheduler, waiting, free } = await fullServer();
-      await w.book([check]); await w.release();
-      run = completed;
-      await tick();
-      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
-      const first = (await waiting()).find(row => row.agentId === agentId)!;
-      expect(first.contextSnapshot?.monitorCheckEnded).toBe(true);
-      expect((await w.read()).monitorNextCheckAt).toBeNull();
-      // The returning agent books a date for a different job.
-      await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: w.issueId }).where(eq(heartbeatRuns.id, first.id));
-      await db.update(issues).set({ executionRunId: first.id }).where(eq(issues.id, w.issueId));
-      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: w.issueId, runId: first.id });
-      await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(),
-        monitor: { nextCheckAt: w.date.toISOString(), notes: "Read the next result." } } });
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.id));
-      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, first.wakeupRequestId!));
-      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, w.issueId));
-      await scheduler.tickIssueMonitors(new Date(now + 121 * minute));
-      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 1 });
-    });
-
-    it("keeps the place through the server's start retry, including its changed wake reason", async () => {
-      const { w, scheduler, waiting, free } = await fullServer();
-      await w.book([check]); await w.release();
-      run = { ...completed, conclusion: "failure" };
-      await tick();
-      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
-      const first = (await waiting()).find(row => row.agentId === agentId)!;
-      const at = new Date();
-      await db.update(heartbeatRuns).set({ status: "failed", startedAt: at, finishedAt: at, errorCode: "adapter_failed",
-        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, first.id));
-      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: at }).where(eq(agentWakeupRequests.id, first.wakeupRequestId!));
-      const plan = await scheduler.scheduleBoundedRetry(first.id, { delayMs: minute, maxAttempts: 1, retryReason: "transient_failure" });
-      expect(plan.outcome).toBe("scheduled");
-      await scheduler.promoteDueScheduledRetries(new Date(now + 3 * minute));
-      const next = (await waiting()).find(row => row.agentId === agentId)!;
-      expect(next.retryOfRunId).toBe(first.id);
-      expect(next.contextSnapshot?.wakeReason).not.toBe("issue_monitor_due");
-      expect((await free())[1]).toMatchObject({ id: next.id, rank: 1.5, lift: 3 });
-    });
-
-    it("does not take the marker from a booking input, an agent setting, a wake or a comment", async () => {
-      const { w, scheduler, free } = await fullServer();
-      const fields = { monitorCheckEnded: true, checkEnded: true, monitorEvent: "agent-tests abc on 1a2b3c4 is done: success" };
-      await expect(w.authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(),
-        monitor: { nextCheckAt: w.date.toISOString(), notes: "Check", wakeBooking: { agentId, userIds: [], checkEnded: true } } } })).rejects.toThrow();
-      await w.release();
-      await db.update(agents).set({ metadata: fields }).where(eq(agents.id, agentId));
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: w.issueId, authorType: "agent", authorAgentId: agentId,
-        body: JSON.stringify(fields) }).returning();
-      const context = { issueId: w.issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", commentId: comment!.id, ...fields };
-      await scheduler.wakeup(agentId, { reason: "issue_monitor_due", source: "automation", triggerDetail: "system",
-        requestedByActorType: "agent", requestedByActorId: agentId, contextSnapshot: context, payload: context });
-      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 1 });
-    });
-  });
 
   it("offers at most one task and one pull from notes, never looking up or booking the pull", async () => {
     const w = await waiter();
@@ -605,155 +418,7 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(checks.at(-1)?.headers.has("if-none-match")).toBe(false);
   });
 
-  it("remembers a pending commit status through disappearance, then reports success, failure and error", async () => {
-    const w = await waiter();
-    statusAnswer = async () => marks({ "ci-count": "pending" });
-    await w.book([count]); await w.release();
-    statusAnswer = async () => marks({});
-    await tick(32, peer);
-    expect(event(await w.read())).toBeUndefined();
-    statusAnswer = async () => marks({ "ci-count": "success" });
-    await tick(34);
-    expect(event(await w.read())).toBe("ci-count on 1a2b3c4 is done: success");
-    for (const state of ["failure", "error"]) {
-      statusAnswer = async () => marks({ "ci-count": state });
-      expect(await (await waiter()).book([count])).toMatchObject({
-        notices: ["ci-count on 1a2b3c4 is done: " + state, "Nothing was booked."],
-      });
-    }
-  });
-
-  it("prefers even an unfinished check to a commit status and reads only for missing checks", async () => {
-    const w = await waiter();
-    statusAnswer = async () => marks({ "agent-tests abc": "failure", review: "pending" });
-    run = running;
-    await w.book([check]);
-    expect(statuses).toHaveLength(0);
-    await w.book([check, `widget@${sha}:review`]); await w.release();
-    expect(statuses).toHaveLength(1);
-    run = completed;
-    await tick();
-    expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
-  });
-
-  it.each([403, 404])("still waits for a check that hasn't begun if the login may not read statuses (%i)", async status => {
-    statusAnswer = async () => new Response(null, { status });
-    const w = await waiter(), named = await waiter();
-    expect(await w.book([check])).not.toHaveProperty("notices");
-    await named.book([count]);
-    await w.release(); await named.release();
-    await tick(28);
-    run = completed;
-    await tick(30);
-    expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
-    expect(event(await named.read())).toBe("GitHub doesn't show ci-count on 1a2b3c4 after 30 minutes");
-  });
-
-  it("shares one commit status page across three names and keeps each answer on 304", async () => {
-    const names = [count, `acme/widget@${sha}:review`, `widget@${sha}:Review`];
-    const jobs = [await waiter(), await waiter(), await waiter()];
-    answer = async (_, r) => result(r.url.searchParams.get("check_name")!, [], { etag: '"checks"' });
-    statusAnswer = async () => marks({ "ci-count": "pending", review: "pending" }, { etag: '"marks"' });
-    for (const [i, w] of jobs.entries()) { await w.book([names[i]!]); await w.release(); }
-    statuses = []; checks = [];
-    answer = async () => new Response(null, { status: 304 });
-    statusAnswer = async () => new Response(null, { status: 304 });
-    await tick(28);
-    expect(statuses).toHaveLength(1);
-    expect(statuses[0]?.headers.get("if-none-match")).toBe('"marks"');
-    expect(checks.map(r => r.headers.get("if-none-match"))).toEqual(Array(3).fill('"checks"'));
-    await tick(30);
-    expect(event(await jobs[2]!.read())).toBe("GitHub doesn't show Review on 1a2b3c4 after 30 minutes");
-    expect(event(await jobs[0]!.read())).toBeUndefined();
-    expect(event(await jobs[1]!.read())).toBeUndefined();
-    statusAnswer = async () => marks({ "ci-count": "success", review: "error" });
-    await tick(32);
-    expect(statuses).toHaveLength(3);
-    expect(event(await jobs[0]!.read())).toBe("ci-count on 1a2b3c4 is done: success");
-    expect(event(await jobs[1]!.read())).toBe("review on 1a2b3c4 is done: error");
-  });
-
-  it("never calls an incomplete commit status page, an outage or a cold 304 a missing name", async () => {
-    const w = await waiter();
-    await w.book([count]); await w.release();
-    statusAnswer = async () => Response.json({ total_count: 101,
-      statuses: Array.from({ length: 100 }, (_, i) => ({ context: "other-" + i, state: "success" })) });
-    await tick(32);
-    expect(event(await w.read())).toBeUndefined();
-    statusAnswer = async () => new Response(null, { status: 304 });
-    await tick(34, peer);
-    expect(event(await w.read())).toBeUndefined();
-    statusAnswer = async () => new Response(null, { status: 503 });
-    await tick(36);
-    expect(event(await w.read())).toBeUndefined();
-    statusAnswer = async () => marks({});
-    await tick(38);
-    expect(event(await w.read())).toBe("GitHub doesn't show ci-count on 1a2b3c4 after 30 minutes");
-  });
-
-  it("respects the shared REST reserve before and after the commit status request", async () => {
-    const w = await waiter();
-    const reserve = (minutes: number) => ({ "x-ratelimit-remaining": "2999",
-      "x-ratelimit-reset": String(Math.floor((now + minutes * minute) / 1000)) });
-    answer = async () => result("ci-count", [], reserve(10));
-    await w.book([count]); await w.release();
-    expect(statuses).toHaveLength(0);
-    answer = undefined;
-    statusAnswer = async () => marks({ "ci-count": "pending" }, reserve(20));
-    await tick(10);
-    expect(statuses).toHaveLength(1);
-    await tick(12, peer);
-    expect(checks).toHaveLength(2);
-    statusAnswer = async () => marks({ "ci-count": "success" });
-    await tick(20, peer);
-    expect(event(await w.read())).toBe("ci-count on 1a2b3c4 is done: success");
-  });
-
-  it.each([[1, 10], [30, 10], [30, 24]])("leaves room during thirty bookings by %i agents on a pool of %i", async (agentCount, pool) => {
-    const workers = Array.from({ length: agentCount }, () => randomUUID());
-    await db.insert(agents).values(workers.map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", status: "idle" })));
-    const client = createDb(database.connectionString, { maxConnections: pool });
-    const jobs = await Promise.all(Array.from({ length: 30 }, (_, i) => waiter(workers[i % agentCount], client)));
-    function gate() {
-      let resolve!: () => void;
-      const promise = new Promise<void>(done => { resolve = done; });
-      return { resolve, promise };
-    }
-    const looking = gate(), twenty = gate(), release = gate();
-    let booked = 0;
-    answer = async signal => {
-      looking.resolve();
-      await Promise.race([release.promise, stall(signal)]);
-      return result("ci-count", []);
-    };
-    const start = performance.now();
-    const all = Promise.all(jobs.map(async w => {
-      await w.book([count]);
-      if (++booked === 20) twenty.resolve();
-    }));
-    try {
-      // At least twenty bookings and an unrelated transaction finish while
-      // GitHub hasn't answered even the first request. Don't rely on sleeps.
-      await Promise.race([Promise.all([looking.promise, twenty.promise]), all]);
-      await client.transaction(tx => tx.execute(sql`select 1`));
-      const elapsed = performance.now() - start;
-      console.info("GitHub monitor: 30 bookings", { agentCount, pool, booked, elapsed, reads: checks.length });
-      expect(elapsed).toBeLessThan(4_500);
-      if (agentCount === 30) expect(checks.length).toBeGreaterThan(0);
-    } finally {
-      release.resolve();
-      await all.finally(() => client.$client.end());
-    }
-    expect(checks.length).toBeLessThanOrEqual(10);
-    for (const w of jobs) await w.release();
-    statusAnswer = async () => marks({ "ci-count": "success" });
-    statuses = [];
-    await tick();
-    expect(statuses).toHaveLength(1);
-    for (const w of jobs) expect(event(await w.read())).toBe("ci-count on 1a2b3c4 is done: success");
-  }, 45_000);
-
-  it.each(["check", "commit status"])("shares one %s read per login, never its validator or answer with the other login", async kind => {
+  it("shares one read per login, never its validator or answer with the other login for the same test", async () => {
     const other = randomUUID(), shared = randomUUID();
     await db.insert(agents).values([other, shared].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", status: "idle" })));
     const second = await install("acme", "999");
@@ -762,18 +427,14 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: shared });
     const a = await waiter(), b = await waiter(shared), c = await waiter(other);
     const secondLogin = (r: Request) => r.headers.get("authorization") === "Bearer fixture-other";
-    const headers = (r: Request) => ({ etag: secondLogin(r) ? '"two"' : '"one"' });
-    if (kind === "check") answer = async (_, r) => result("agent-tests abc", [running], headers(r));
-    else statusAnswer = async (_, r) => marks({ "agent-tests abc": "pending" }, headers(r));
+    answer = async (_, r) => result("agent-tests abc", [running], { etag: secondLogin(r) ? '"two"' : '"one"' });
     for (const w of [a, b, c]) { await w.book([check]); await w.release(); }
-    checks = []; statuses = [];
-    if (kind === "check") answer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : result("agent-tests abc", [completed]);
-    else statusAnswer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : marks({ "agent-tests abc": "success" });
+    checks = [];
+    answer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : result("agent-tests abc", [completed]);
     await tick();
-    const reads = kind === "check" ? checks : statuses;
-    expect(reads).toHaveLength(2);
-    expect(reads.find(secondLogin)?.headers.get("if-none-match")).toBe('"two"');
-    expect(reads.find(r => !secondLogin(r))?.headers.get("if-none-match")).toBe('"one"');
+    expect(checks).toHaveLength(2);
+    expect(checks.find(secondLogin)?.headers.get("if-none-match")).toBe('"two"');
+    expect(checks.find(r => !secondLogin(r))?.headers.get("if-none-match")).toBe('"one"');
     expect(event(await a.read())).toContain("is done: success");
     expect(event(await b.read())).toBe(event(await a.read()));
     expect(event(await c.read())).toBeUndefined();
@@ -829,7 +490,6 @@ describe("GitHub events on native one-shot monitors", () => {
     const w = await waiter();
     const tool = w.authority.definitions().find(t => t.name === "set_task_monitor")!;
     expect(tool.inputSchema).toMatchObject({ properties: { monitor: { properties: { wakeWhen: { maxItems: 10 } } } } });
-    expect(JSON.stringify(tool.inputSchema)).toContain("check or commit status");
     await expect(w.book(["widget@abc:job"])).rejects.toThrow();
     await expect(w.book(Array(11).fill("widget#1"))).rejects.toThrow();
     expect(calls).toBe(0);
@@ -1012,7 +672,7 @@ describe("GitHub events on native one-shot monitors", () => {
     }
   }, 30_000);
 
-  it.each([true, false])("wakes the resting reader on every server for the next slot (immediate lookup: %s)", async immediate => {
+  it("rests without a booked watch; a booking sets its clock on every server and it looks at the next slot", async () => {
     type Work = { run: (signal: AbortSignal) => Promise<unknown>; nextRunAt: () => number | null };
     const server = (own: typeof db) => {
       let work!: Work;
@@ -1029,24 +689,15 @@ describe("GitHub events on native one-shot monitors", () => {
     expect([first.at, second.at]).toEqual([null, null]);
 
     let wakes = 0;
-    // A one-connection pool has room for the booking, but not an immediate look.
-    const client = immediate ? db : createDb(database.connectionString, { maxConnections: 1 });
-    const stop = subscribeDeliveryWork(client, DELIVERY_QUEUES.githubMonitors, () => { wakes++; });
-    const task = await waiter(agentId, client);
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.githubMonitors, () => { wakes++; });
+    const task = await waiter();
     try {
       await task.authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
         idempotencyKey: randomUUID(), monitor: { nextCheckAt: task.date.toISOString(), notes: "Only a date." } } });
       expect(wakes).toBe(0);
-      const start = performance.now();
       await task.book(["acme/widget#7"]);
-      if (!immediate) expect(performance.now() - start).toBeLessThan(4_500);
       expect(wakes).toBe(1);
-      expect(requests).toHaveLength(immediate ? 1 : 0);
-      if (!immediate) expect(calls).toBe(0);
-    } finally {
-      stop();
-      if (!immediate) await client.$client.end();
-    }
+    } finally { stop(); }
 
     // The turn still runs: nothing is due, but the clock is set for when it ends.
     const slot = Math.floor(now / (2 * minute)) * 2 * minute + 2 * minute, before = calls;

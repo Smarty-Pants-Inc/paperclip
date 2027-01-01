@@ -90,7 +90,7 @@ export async function bookWakeWhen(tx: Db, actor: AuthorizationActor, companyId:
  * No run creation here: the normal monitor queue owns claims, limits and delivery. */
 export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
   companyId: string; names: string[]; message: string;
-} & ({ taskId: string; waitingIssueId?: never; checkEnded?: never } | { taskId?: never; waitingIssueId: string; checkEnded: boolean })) {
+} & ({ taskId: string; waitingIssueId?: never } | { taskId?: never; waitingIssueId: string })) {
   if (!input.names.length) return 0;
   const now = new Date().toISOString();
   const booking = sql`w.execution_policy #> '{monitor,wakeBooking}'`;
@@ -123,8 +123,7 @@ export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
     update issues w set monitor_next_check_at = ${now}::timestamptz,
       execution_policy = jsonb_set(jsonb_set(w.execution_policy, '{monitor,nextCheckAt}', to_jsonb(${now}::text)),
         '{monitor,wakeBooking}', ${booking} || jsonb_build_object('event', ${input.message}::text,
-          'bookedFor', w.execution_policy #>> '{monitor,nextCheckAt}'
-          ${input.checkEnded ? sql`, 'checkEnded', true` : sql.empty()})),
+          'bookedFor', w.execution_policy #>> '{monitor,nextCheckAt}')),
       execution_state = jsonb_set(w.execution_state - 'monitorDeferral', '{monitor,nextCheckAt}', to_jsonb(${now}::text))
     from matched where w.id = matched.id returning w.id`);
   if (moved.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);

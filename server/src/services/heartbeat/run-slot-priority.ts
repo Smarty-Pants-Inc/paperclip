@@ -1,5 +1,5 @@
-import { agents, companies, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
-import { and, eq, gte, or, sql, type SQLWrapper } from "drizzle-orm";
+import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, eq, gte, or, sql } from "drizzle-orm";
 import { RESTART_CLASS_FAILURE_CODES } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
@@ -8,7 +8,7 @@ import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
 import { engineerRoleSql, modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
-import { HOLDS_MANY, waitingPriorities } from "./run-priority.js";
+import { waitingPriorities } from "./run-priority.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 /** How long the line waits for the answer of a run it gave a place to. */
@@ -76,38 +76,6 @@ const cutOffSql = () => sql<boolean | null>`(select (array_agg(last.cut order by
       and before.agent_id = ${heartbeatRuns.agentId} and before.started_at is not null and before.id <> ${heartbeatRuns.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
 
-/** From how many blocked tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
- * each hour it waits, all of them wait. Those that wait behind a waiting one count, too: a chain of four has one that can
- * start, and it blocks only the next one itself. */
-export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<boolean>`(with recursive waits_for_it(id) as (
-    select edge.related_issue_id from ${issueRelations} edge join ${issues} held on held.company_id = edge.company_id and held.id = edge.related_issue_id and held.status = 'blocked'
-    where edge.company_id = ${companyId} and edge.issue_id = ${issueId} and edge.type = 'blocks'
-    union select edge.related_issue_id from waits_for_it join ${issueRelations} edge on edge.company_id = ${companyId}
-      and edge.issue_id = waits_for_it.id and edge.type = 'blocks'
-    join ${issues} held on held.company_id = edge.company_id and held.id = edge.related_issue_id and held.status = 'blocked')
-  select count(*) >= ${HOLDS_MANY} from (select 1 from waits_for_it limit ${HOLDS_MANY}) counted)`;
-
-// Start retries copy the original context, but can have a different wake reason.
-export const checkEndedSql = (context: SQLWrapper) =>
-  sql<boolean>`coalesce(${context}->'monitorCheckEnded' = 'true'::jsonb, false)`;
-
-/** Whoever others report to, or a role that decides for others. Their people wait for their word. */
-const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'pm', 'security') or exists (select 1 from ${agents} report
-  where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
-
-/** Recheck only the lift that determined the candidate's rank. A blocker
- * can lose its third waiter without losing any borrowed priority. Use the
- * bounded walk for that lift, including terminal roots outside the batch. */
-export async function stillHasSlotRank(db: Db, run: RunWaitingForSlot) {
-  if (run.person || !run.issueId) return true;
-  if (run.holdsMany && run.priority !== "critical") {
-    const [current] = await db.execute<{ many: boolean }>(sql`select
-      ${holdsManySql(sql`${run.companyId}::uuid`, sql`${run.issueId}::uuid`)} as many`);
-    return current?.many === true;
-  }
-  return !run.borrowed || (await waitingPriorities(db, [run.issueId])).get(run.issueId) === run.priority;
-}
-
 /** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
@@ -131,10 +99,6 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       - coalesce(${work.runs}, 0) else 0 end)::int`,
     agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
     cutOff: cutOffSql(),
-    checkEnded: checkEndedSql(r.contextSnapshot),
-    leads: leadsSql,
-    // Terminal roots cannot inherit a priority, so they are absent from the shared walk below.
-    holdsMany: sql<boolean>`case when ${i.status} in ('done','cancelled') then ${holdsManySql(r.companyId, i.id)} else false end`,
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -146,12 +110,11 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
   const eligible = rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
     || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));
-  const many = new Set<string>();
-  const ranks = await waitingPriorities(db, eligible.flatMap(run => run.issueId ? [run.issueId] : []), many);
+  const ranks = await waitingPriorities(db, eligible.flatMap(run => run.issueId ? [run.issueId] : []));
   return eligible.map(run => {
     const rank = run.issueId && ranks.get(run.issueId);
     const borrowed = !!rank && priorityRank(rank) < priorityRank(run.priority);
-    return { ...run, priority: borrowed ? rank : run.priority, borrowed, holdsMany: run.holdsMany || (!!run.issueId && many.has(run.issueId)) };
+    return { ...run, priority: borrowed ? rank : run.priority, borrowed };
   });
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
@@ -159,49 +122,29 @@ type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[numb
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
 /** The line at a free place: what a person asked for, then by the best of the task's priority and those waiting for it.
- * Three or more blocked tasks, or a return from a finished check, lift it to at least the place right behind the critical ones.
- * Within one priority, first such a return or what a lost machine or this server cut off: both had their place already. Then what a
- * reader of finished work has to read; then one
+ * Within one priority, first what a lost
+ * machine or this server cut off, as it had its place already; then what a reader of finished work has to read; then one
  * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
- * longest wait. Who leads others and has nothing at work comes with its best run right behind those that many wait for, but never
- * with a low one: a low task takes no place from a high one. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
+ * longest wait. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
  * `waiting` comes longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
-  const line = waiting.map((run, age) => ({
-    ...run, age, checked: false,
-    rank: run.person ? 0 : run.holdsMany || run.checkEnded ? Math.min(priorityRank(run.priority), 1.5) : priorityRank(run.priority),
-    lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff || run.checkEnded ? 3 : run.readsFinishedWork ? 2 : 0,
-  }))
+  const line = waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority),
+    lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff ? 3 : run.readsFinishedWork ? 2 : 0 }))
     .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || b.lift - a.lift || a.age - b.age);
   // Only its best run, whatever the rest of its queue: with that one it is at work.
   const served = new Set<string>();
   for (const run of line) {
-    if (run.agentIdle && run.agentRoom > 0 && !served.has(run.agentId) && !run.person) {
-      run.lift ||= 1;
-      if (run.leads && run.priority !== "low") run.rank = Math.min(run.rank, 1.6);
-    }
+    if (run.agentIdle && run.agentRoom > 0 && !served.has(run.agentId) && !run.person) run.lift ||= 1;
     served.add(run.agentId);
   }
   return line.sort((a, b) => a.rank - b.rank || b.lift - a.lift || (a.rank === 0 ? 0 : a.age - b.age));
 }
 type SlotLine = ReturnType<typeof lineUpForSlots>;
 
-/** After repeated refusals try the other ranks first, without putting low
- * work ahead of high or better work that hasn't been tried. */
-export function tryAnotherRank(line: SlotLine, refused: number) {
-  const order = (rank: number) => {
-    if (refused <= priorityRank("high") && rank === priorityRank("low")) return 2;
-    return rank === refused ? 1 : 0;
-  };
-  line.sort((a, b) => order(a.rank) - order(b.rank));
-}
-
-/** On the age slot, age beats the usual lifts, never a better effective
- * rank. Scan the remaining line: refusals can move a whole rank to the back. */
+/** Takes the next run out of the line. Every `share`th place given goes to the longest wait, whoever took the others. */
 export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: number) {
   const longestWait = memory.given.size >= share - 1;
-  const next = longestWait ? line.reduce((best, run) =>
-    run.rank < best.rank || (run.rank === best.rank && run.age < best.age) ? run : best) : line[0]!;
+  const next = longestWait ? line.reduce((oldest, run) => run.age < oldest.age ? run : oldest) : line[0]!;
   line.splice(line.indexOf(next), 1);
   return { ...next, longestWait };
 }

@@ -162,8 +162,8 @@ describe("free run slots by model maker", () => {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "2");
     await limits({ claude: 1 });
     const first = await turn(claude, { priority: "critical" });
-    await turn(claude, { priority: "high" });
-    const longest = await turn(gpt, { priority: "high" }), s = server();
+    await turn(claude, { priority: "low" });
+    const longest = await turn(gpt, { priority: "low" }), s = server();
     await turn(gpt, { priority: "high" });
     await s.drain();
     expect(s.started).toEqual([first.id, longest.id]);
@@ -173,21 +173,21 @@ describe("free run slots by model maker", () => {
   it("keeps a capped run's age for the next tenth place, taking the oldest eligible wait this time", async () => {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "2");
     await limits({ claude: 1 });
-    const busy = await turn(claude, { running: true }), oldest = await turn(claude, { priority: "high" });
-    const eligible = await turn(gpt, { priority: "high" }), s = server();
+    const busy = await turn(claude, { running: true }), oldest = await turn(claude, { priority: "low" });
+    const eligible = await turn(gpt, { priority: "low" }), s = server();
     const created = async () => (await db.select({ at: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, oldest.id)))[0]!.at;
     const age = await created();
     for (let n = 1; n <= 20; n++) {
-      const reader = await turn(gpt, { priority: "high", agent: { metadata: { readsFinishedWork: true } } });
+      const critical = await turn(gpt, { priority: "critical" });
       if (n === 20) await finish(busy.id);
       // On the last look there is still just one free server place.
       if (n === 20) vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "1");
       await s.drain();
-      expect(s.started.at(-1)).toBe(n === 10 ? eligible.id : n === 20 ? oldest.id : reader.id);
+      expect(s.started.at(-1)).toBe(n === 10 ? eligible.id : n === 20 ? oldest.id : critical.id);
       expect(runSlotMemory(db).resting.has(oldest.id)).toBe(false);
       expect(await created()).toEqual(age);
       await finish(s.started.at(-1)!);
-      if (n === 10) await finish(reader.id);
+      if (n === 10) await finish(critical.id);
     }
   });
 
@@ -290,8 +290,7 @@ describe("free run slots by model maker", () => {
     await db.update(agents).set({ reportsTo: first.agentId }).where(eq(agents.id, held.agentId));
     const s = server();
     await s.drain();
-    // The first one leads the held one, and a leading agent with nothing at work goes ahead.
-    expect(s.started).toEqual([mine.id, first.id, design.id, review.id, next.id]);
+    expect(s.started).toEqual([mine.id, design.id, first.id, review.id, next.id]);
     await finish(design.id);
     await s.drain();
     expect(s.deps.getAgent.mock.calls.flat()).not.toContain(held.agentId);
@@ -370,10 +369,9 @@ describe("free run slots by model maker", () => {
 
   it("serializes two different claims for the last place; the loser stays first and can give GPT a place", async () => {
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
-    const oldest = await turn(claude, { priority: "high" }), other = await turn(gpt);
-    const reader = await turn(claude, { priority: "high", agent: { metadata: { readsFinishedWork: true } } });
+    const oldest = await turn(claude, { priority: "low" }), critical = await turn(claude, { priority: "critical" }), other = await turn(gpt);
     const pool = createDb(database.connectionString, { maxConnections: 6 }), a = server(), b = server(pool);
-    runSlotMemory(pool).given.add(randomUUID()); // one line will pick the oldest and the other the reader
+    runSlotMemory(pool).given.add(randomUUID()); // one line will pick the oldest and the other the critical one
     let drains: Promise<void[]> | undefined;
     try {
       await db.transaction(async tx => {
@@ -390,7 +388,7 @@ describe("free run slots by model maker", () => {
       expect(started).toHaveLength(2);
       expect(started).toContain(other.id);
       expect(runSlotMemory(db).resting.size + runSlotMemory(pool).resting.size).toBe(0);
-      const [won, lost] = started.includes(reader.id) ? [reader, oldest] : [oldest, reader];
+      const [won, lost] = started.includes(critical.id) ? [critical, oldest] : [oldest, critical];
       await finish(won.id);
       await a.drain();
       expect(a.started.at(-1)).toBe(lost.id);
@@ -464,8 +462,7 @@ describe("free run slots by model maker", () => {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", undefined);
     await turn(claude, { running: true });
     const held = await turn(claude);
-    // These unassigned starts tie the held task at medium. Supply a full age-slot interval.
-    await db.insert(heartbeatRuns).values(Array.from({ length: 10 }, () => ({ companyId, agentId: held.agentId, status: "succeeded",
+    await db.insert(heartbeatRuns).values(Array.from({ length: 6 }, () => ({ companyId, agentId: held.agentId, status: "succeeded",
       invocationSource: "automation", startedAt: new Date(), finishedAt: new Date() })));
     const stalled = async () => (await db.select({ is: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()), version: sql<string>`xmin::text` })
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, held.id)))[0]!;

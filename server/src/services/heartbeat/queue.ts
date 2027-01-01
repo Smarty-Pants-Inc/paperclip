@@ -50,7 +50,7 @@ import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { askedByPersonSql, queuedRunDispatchFacts } from "./queued-run-line.js";
-import { rankQueuedIssues } from "./run-priority.js";
+import { rankQueuedIssues, waitingPriorities } from "./run-priority.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -273,7 +273,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, stillHasSlotRank, takeNextForSlot, tryAnotherRank, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
+import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
 import { chooseCodingProvider, readCoders } from "./coding-provider-choice.js";
 import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
@@ -4194,7 +4194,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A full agent may have hundreds of waiting runs. Check a borrowed rank
       // only if the run can take a place, possibly with a different provider.
       // A withdrawal can change many ranks and the idle-agent tie break at once.
-      if ((run.borrowed || run.holdsMany) && !await stillHasSlotRank(db, run)) return giveRunSlots(asks);
+      if (run.borrowed && !run.person && !run.longestWait && run.issueId
+        && (await waitingPriorities(db, [run.issueId])).get(run.issueId) !== run.priority) {
+        return giveRunSlots(asks);
+      }
       // A start that answers late has its place, too.
       const isRun = ({ id }: { id: string }) => id === run.id;
       const claimed = await offer(run.agentId, new Set([run.id]), answer => { if (answer.some(isRun)) gaveSlot(memory, run); });
@@ -4212,7 +4215,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A run that another look at the line has just started was not refused.
       if (started || claimed === NOT_ASKED || claimed === GONE || await readRunForSlot(db, run.id) === "gone") continue;
       passOver(memory, run);
-      if (++refused % 20 === 0 && !run.person) tryAnotherRank(line, run.rank);
+      // Twenty refusals before one place: it goes to the next priority now. The others keep their rank for the next place. What
+      // persons asked for never goes behind.
+      if (++refused % 20 === 0 && !run.person) line.sort((a, b) => Number(a.rank === run.rank) - Number(b.rank === run.rank));
     }
     // An unrestricted pass for a coder could also pick up a held or refused transfer.
     if (isRunAdmissionClosed() || memory.open.size >= RUN_SLOT_OPEN_STARTS) return;
@@ -4807,13 +4812,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     delete contextSnapshot.primaryAgentLinkResponsibleUserId;
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
-    // Only the scheduler's claimed timer can bring a check back. Strip caller
-    // fields before saving, deferring or merging a wake into a waiting run.
-    if (!opts.issueStateGuard?.monitorWakeRequestedAt || opts.requestedByActorType !== "system" ||
-        opts.requestedByActorId !== "heartbeat_scheduler" || reason !== "issue_monitor_due" || source !== "automation") {
-      delete contextSnapshot.monitorCheckEnded;
-      if (payload) delete payload.monitorCheckEnded;
-    }
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
