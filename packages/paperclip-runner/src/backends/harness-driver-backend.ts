@@ -671,7 +671,12 @@ class HarnessNativeSession implements NativeSession {
         // Accounting for work already performed survives cancellation. It grants
         // no tool, message, semantic-result, or continuation authority.
         const isUsageReceipt = event.eventType === "item.completed" && event.payload.kind === "usage";
-        if (this.#explicitlyCancelled && !isCancellationEvent && !isUsageReceipt) continue;
+        // Fork: a history save that failed is a fact about the saved copy, and it is only known after the cancel. A run
+        // that drops it looks saved. The driver's line holds codes, ids and numbers; one that holds anything else stays out.
+        const isHistoryFailure = event.eventType === "provider.notice.recorded"
+          && event.payload.category === "pi_history_failure"
+          && /^pi_history_[\w:]+(?: \w+=[\w.:-]+)*$/.test(String(event.payload.summary));
+        if (this.#explicitlyCancelled && !isCancellationEvent && !isUsageReceipt && !isHistoryFailure) continue;
         sourceInstanceId = event.sourceInstanceId;
         lastSourceSequence = Math.max(lastSourceSequence, event.sourceSeq);
         if (event.eventType === "runtime_request.created") {
