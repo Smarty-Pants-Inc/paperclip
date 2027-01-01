@@ -7,12 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { eq } from "drizzle-orm";
+import { symbols } from "pino";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { logger } from "../middleware/logger.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
@@ -465,6 +467,29 @@ describe("parallel remote workspace repository preparation", () => {
     expect(error).toBe(lost);
     expect(fixture.gate.starts().map(event => event.name)).toEqual(["one"]);
     await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("starts the task and logs only the error's name when the provider refuses to remove the staging folder", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[1]!] });
+    const setting = `made-up-setting-${randomUUID()}`, runner = fixture.target.runner!, execute = runner.execute;
+    // A provider's own error can repeat its settings.
+    runner.execute = async input => {
+      if (input.args?.some(arg => arg.includes("remote_workspace_repository_staging_cleanup_failed"))) {
+        throw Object.assign(new Error(`refused for ${setting}`), { name: "ProviderError", config: { note: setting } });
+      }
+      return execute(input);
+    };
+    const logged: string[] = [];
+    const log = (logger as unknown as Record<symbol, { write(line: string): unknown }>)[symbols.streamSym]!, write = log.write;
+    log.write = function (line) { logged.push(line); return write.call(this, line); };
+    try {
+      fixture.gate.open();
+      expect(await outcome(fixture)).toBeNull();
+    } finally { log.write = write; }
+    const lines = logged.filter(line => line.includes("Repository staging folder could not be removed"));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ reason: "ProviderError", runId: fixture.input.runId });
+    expect(logged.filter(line => line.includes(setting))).toEqual([]);
   }, 120_000);
 
   it("overlaps the primary with three clones and publishes all six clean at their configured commits", async () => {
