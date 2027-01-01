@@ -29,7 +29,9 @@ describeEmbeddedPostgres("a message while the answered turn's files are being re
   /** One case on a task of its own. With files of its own the agent's warm session is put away while the run is still being
    * prepared, before its executor. It ends here and not in a hook: the fixture closes the database before any hook of ours. */
   async function onTask(agentFiles: boolean, body: () => Promise<void>) {
-    t = await refusingSandboxTask(fixture, { agentFiles });
+    // As a provider's sandbox: without a process table of its own it also sees what other test files leave running on this machine, and the
+    // server then can't prove that the last Runner's processes are gone. It rightly begins a new conversation, and the case is red.
+    t = await refusingSandboxTask(fixture, { agentFiles, ownProcesses: true });
     t.provider.reopenRecordedFolder = true;
     try { await body(); }
     finally {
