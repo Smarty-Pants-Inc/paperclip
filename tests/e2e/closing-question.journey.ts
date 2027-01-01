@@ -1,0 +1,174 @@
+import fs from "node:fs";
+import path from "node:path";
+import { expect, test, type APIRequestContext } from "@playwright/test";
+import { json } from "./agent-chat.shared";
+
+const out = process.env.CQ_OUT!;
+const post = async (r: APIRequestContext, url: string, data: unknown) => json(await r.post(url, { data }));
+const get = async (r: APIRequestContext, url: string) => json(await r.get(url));
+
+const cases = [
+  "CARD", "APPROVAL", "NONE", "SAME", "OWN", "CHAT", "RACE", "BUSY", "PROGRESS", "EARLIER", "INLINE", "NOTE",
+  "SEPARATE", "CHATPROGRESS", "OWNNOTE", "BOTHINLINE", "ANSWERINLINE", "POSTINLINE", "LINK", "SUMMARY", "CHATINLINE",
+  "COMMENT", "SUMMARYONLY", "REPEAT", "TWO", "PAIR", "TRAIL", "CHATREPEAT", "CHATCOMMENT",
+  "INLINEONLY", "CHATONLY", "QUESTIONFIRST", "ONELINE", "JOIN", "CHATOFFSET",
+  "WRAP", "CONTEXT", "CHATCONTEXT", "ABBREV", "MARKDOWN", "PREVIEW", "CHATPREVIEW",
+];
+for (const kind of cases) {
+  test(`closing reply: ${kind}`, async ({ request, page }) => {
+    await json(await request.patch("/api/instance/settings/experimental", {
+      data: { enableNativeRunner: true, enableAgentChat: true, enableClassicTaskInterface: false },
+    }));
+    const tag = `${kind}-${Date.now()}`;
+    const company = await post(request, "/api/companies", { name: `Reports ${tag}` });
+    const root = `/api/companies/${company.id}`;
+    const agent = await post(request, `${root}/agents`, {
+      name: "Report writer", role: "engineer", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    });
+    const chat = kind.startsWith("CHAT");
+    const priorCard = !chat && !["APPROVAL", "NONE", "OWN", "OWNNOTE", "BUSY"].includes(kind);
+    const approval = kind === "APPROVAL" || chat;
+    const issue = chat ? await post(request, `${root}/chats/${agent.id}`, {}) :
+      await post(request, `${root}/issues`, {
+        title: "Prepare a report", status: "todo", description: `SETUP-${priorCard ? "CARD" : kind}`,
+        ...(!approval && { assigneeAgentId: agent.id }),
+      });
+    const url = `/api/issues/${issue.id}`;
+    const cards = () => get(request, `${url}/interactions`);
+    const approvals = () => get(request, `${url}/approvals`);
+    const runs = async (): Promise<{ id: string; status: string }[]> => {
+      const rows = await get(request, `${root}/heartbeat-runs?agentId=${agent.id}`);
+      return (rows.items ?? rows).slice().reverse();
+    };
+    const ended = async (count: number) => {
+      await expect.poll(async () => {
+        const current = await runs();
+        const failed = current.find(run => run.status === "failed");
+        if (failed) {
+          const detail = await get(request, `/api/heartbeat-runs/${failed.id}`);
+          throw new Error(`Run ${failed.id}: ${detail.errorCode}`);
+        }
+        return current.map(run => run.status);
+      }, { timeout: 60_000 }).toEqual(Array(count).fill("succeeded"));
+    };
+    if (approval) {
+      await post(request, `${root}/approvals`, {
+        type: "request_board_approval", requestedByAgentId: agent.id, issueIds: [issue.id],
+        payload: { title: "Buy the data set", summary: "The report needs it." },
+      });
+      if (!chat) await json(await request.patch(url, { data: { assigneeAgentId: agent.id } }));
+    }
+    if (!chat) await ended(1);
+    const before = await runs();
+    const [card] = await cards();
+    if (priorCard) expect(card?.status).toBe("pending");
+    if (approval) expect((await approvals())[0]?.status).toBe("pending");
+    const answers = [{ questionId: "title", optionIds: ["short"] }];
+    const answerCard = (id: string) => post(request, `${url}/interactions/${id}/respond`, { answers });
+
+    await post(request, `${url}/comments`, { body: `Is it ready? FOLLOWUP-${tag} task=${issue.id}`, clientRequestId: crypto.randomUUID() });
+    if (kind === "RACE" || kind === "BUSY") {
+      await expect.poll(() => fs.existsSync(path.join(out, tag + ".ready")), { timeout: 45_000 }).toBe(true);
+      try {
+        expect((await runs()).at(-1)?.status).toBe("running");
+        if (kind === "RACE") await answerCard(card.id);
+        else await post(request, `${url}/comments`, { body: "Please add a chart. ADD-CHART" });
+      } finally {
+        fs.writeFileSync(path.join(out, tag + ".resume"), "");
+      }
+    }
+    const chart = "Updated the report.";
+    let chartInReply = false;
+    if (kind === "BUSY") {
+      // A comment can reach the running turn or a successor. Require an
+      // actual answer to it in either case, not just a steering ACK.
+      const answering = (await runs())[before.length]!;
+      await expect.poll(async () => {
+        const rows = await get(request, `${url}/comments?order=asc`);
+        const update = rows.find((row: { body: string }) => row.body === chart);
+        chartInReply = update?.createdByRunId === answering.id;
+        return update?.createdByRunId;
+      }, { timeout: 60_000 }).toBeTruthy();
+    }
+    await ended(before.length + (kind === "RACE" || (kind === "BUSY" && !chartInReply) ? 2 : 1));
+    const all = await runs();
+    // Success is recorded before the reply transaction. Wait for its receipt,
+    // then read the comments once, including when the reply reuses a post.
+    const runUrl = `/api/heartbeat-runs/${all[before.length]!.id}`;
+    await expect.poll(async () => (await get(request, runUrl)).resultJson?.presentationDecision?.commentId,
+      { timeout: 15_000 }).toBeTruthy();
+    const run = await get(request, runUrl);
+    const comments = await get(request, `${url}/comments?order=asc`);
+    const replies = comments.filter((row: { createdByRunId: string }) => row.createdByRunId === run.id)
+      .map((row: { body: string }) => row.body);
+    const [after] = await cards();
+    console.log(JSON.stringify({ kind, reason: run.resultJson.finalizationReasonCode, summary: run.resultJson.nativeResult?.summary, replies,
+      runs: all.length, card: after?.status, approval: (await approvals())[0]?.status }));
+    if (approval) expect((await approvals())[0]?.status).toBe("pending");
+    if (priorCard || kind === "OWN" || kind === "OWNNOTE") {
+      expect(after).toMatchObject({ status: kind === "RACE" ? "answered" : "pending",
+        ...(priorCard ? { id: card.id } : { sourceRunId: run.id }) });
+    }
+    if (kind === "RACE") expect(after.result.answers).toEqual(answers);
+    if (kind === "BUSY") {
+      const updates = comments.filter((row: { body: string }) => row.body === chart);
+      expect(updates).toMatchObject([{ createdByRunId: all.at(-1)!.id }]);
+    }
+    const context = new Map([
+      ["WRAP", ["No", "No\nchanges needed."]],
+      ["CONTEXT", ["Is the draft public? No.\n\nCan I share it? No."]],
+      ["CHATCONTEXT", ["Is the draft public? No.\n\nCan I share it? No."]],
+      ["ABBREV", ["The reviewer is Dr. Smith.\n\nPlease send it to Dr. Smith."]],
+      ["PREVIEW", ["Send a PDF?"]],
+      ["CHATPREVIEW", ["Send a PDF?"]],
+      ["MARKDOWN", ["The report is ready. **Send a PDF?** The charts are attached."]],
+    ]).get(kind);
+    const answer = `Report ready: ${tag}.`;
+    const question = `PDF or spreadsheet? (${tag})`;
+    const note = "The charts are attached.";
+    const same = ["SAME", "OWN", "NOTE", "OWNNOTE"].includes(kind);
+    const expected = ["PROGRESS", "CHATPROGRESS", "SEPARATE", "BOTHINLINE", "ANSWERINLINE", "CHATINLINE",
+      "COMMENT", "CHATCOMMENT", "REPEAT", "CHATREPEAT", "TWO", "PAIR"].includes(kind)
+      ? [answer, question]
+      : kind === "LINK" ? [answer + " [report](/api/attachments/29ddbfd9-3dfc-4798-87d4-84fb99e68764/content)", question]
+      : kind === "SUMMARYONLY" ? [question]
+      : kind === "QUESTIONFIRST" ? [question + " " + note]
+      : kind === "ONELINE" ? [answer + " " + question + " " + note]
+      : kind === "JOIN" || kind === "CHATOFFSET" ? [answer, question + "\n\n" + note]
+      : kind === "TRAIL" ? [answer + " " + question + "\n\n" + note]
+      : kind === "EARLIER" ? [answer, note, question]
+      : kind === "NOTE" || kind === "OWNNOTE" ? [note, answer]
+      : ["INLINE", "POSTINLINE", "INLINEONLY", "CHATONLY"].includes(kind) ? [answer + " " + question]
+      : [same ? answer : answer + "\n\n" + question];
+    expect.soft(replies).toEqual(context ?? (chartInReply ? [chart, ...expected] : expected));
+    expect(comments.find((row: { id: string }) => row.id === run.resultJson.presentationDecision.commentId)?.createdByRunId).toBe(run.id);
+    const hasAnswer = kind !== "SUMMARYONLY" && kind !== "QUESTIONFIRST";
+
+    // Check the persisted reply in both layouts, not a transient streaming item.
+    const route = chat ? `chats/${agent.id}` : `issues/${issue.identifier}`;
+    await page.goto(`/${company.issuePrefix}/${route}`);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 850 });
+      const feed = page.locator("main").first();
+      if (context) {
+        for (const body of context) {
+          await expect(feed).toContainText(body.replaceAll("**", ""), { useInnerText: true });
+        }
+        if (kind === "MARKDOWN") expect((await feed.innerText()).split("Send a PDF?")).toHaveLength(2);
+        continue;
+      }
+      if (hasAnswer) await expect(feed).toContainText(answer, { useInnerText: true });
+      if (!same) await expect(feed).toContainText(question, { useInnerText: true });
+      const visible = await feed.innerText();
+      expect.soft(visible.split(answer).length - 1, `answer at ${width}px`).toBe(hasAnswer ? 1 : 0);
+      expect.soft(visible.split(question).length - 1, `question at ${width}px`).toBe(same ? 0 : 1);
+    }
+    if (kind === "CARD" || kind === "OWN") {
+      await answerCard(after.id);
+      await ended(before.length + 2);
+      expect((await cards())[0]).toMatchObject({ id: after.id, status: "answered", result: { answers } });
+    }
+  });
+}

@@ -123,8 +123,8 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
-import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { boardResponseWaitPresentation, conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { findHeartbeatRunCompletionComment, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
@@ -1224,14 +1224,31 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             companyId: livenessRun.companyId, runId: livenessRun.id, agentId: livenessRun.agentId, sessionId, resultJson: livenessRun.resultJson,
           }));
         }
-        const existingRunComment = issueId
-          ? await measureRunPhase("response.resolve", () => findRunIssueComment(
-              livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
-            ))
+        // Keep the same snapshot for selecting a completion and checking which
+        // parts were already visible, even when the run posted only progress.
+        const runComments = issueId && livenessRun.runtimeMode === "native" &&
+          (finalAgentMessage || parseObject(responseResultJson?.nativeResult).reportedWorkDisposition === "yielded")
+          ? await measureRunPhase("response.resolve", () => db.select({
+              id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+              clientRequestId: issueComments.clientRequestId,
+            }).from(issueComments).where(and(
+              eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
+              eq(issueComments.createdByRunId, livenessRun.id))).orderBy(sql`${issueComments.createdAt} desc`, sql`${issueComments.id} desc`))
           : null;
+        const existingRunComment = runComments
+          ? findHeartbeatRunCompletionComment(runComments, persistedResultJson, finalAgentMessage?.replyKey)
+          : issueId ? await measureRunPhase("response.resolve", () => findRunIssueComment(
+              livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
+            )) : null;
+        const boardResponse = issueId && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+          ? await measureRunPhase("response.resolve", () => boardResponseWaitPresentation({
+              db, companyId: livenessRun.companyId, issueId, runId: livenessRun.id, agentId: livenessRun.agentId,
+              finalizationPhase: persistedResultJson?.finalizationPhase,
+              finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+            })) : null;
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
-          interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
+          interactionOwnsResponse: boardResponse === "own_card" || Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
             await hasChatRunOwnedProviderInteraction(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id })),
           conversationTurnFinished: Boolean(issueId) && isConversation(issueContext) && livenessRun.status === "succeeded"
             && await measureRunPhase("response.resolve", () => conversationTurnPresentsAnswer({
@@ -1239,23 +1256,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationPhase: persistedResultJson?.finalizationPhase,
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
-          boardResponseTurnFinished: Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
-            && await measureRunPhase("response.resolve", () => boardResponseWaitPresentsAnswer({
-              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
-              agentId: livenessRun.agentId,
-              finalizationPhase: persistedResultJson?.finalizationPhase,
-              finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
-            })),
+          boardResponseTurnFinished: Boolean(boardResponse),
+          companyPrefix: issueRef?.identifier?.split("-")[0] ?? null,
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
-            ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-              clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
-              eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
-              eq(issueComments.createdByRunId, livenessRun.id))).orderBy(sql`${issueComments.createdAt} desc`, sql`${issueComments.id} desc`)
-            : null,
+          runComments,
           existingComment: existingRunComment,
           finalAgentMessage,
           preferFinalResponseOverExistingComment:
