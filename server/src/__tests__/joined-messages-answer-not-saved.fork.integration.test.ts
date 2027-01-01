@@ -2,7 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { activityLog, completionContracts, agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { CHAT_COMPLETION_WAKE_REASON, chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
@@ -434,6 +435,150 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     } finally { stopListening(); }
     expect(woken).toBe(passes);
   }, 60_000);
+
+  async function openedTogether() {
+    const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true });
+    const { runId, companyId, agentId, issueId, names } = turn;
+    await db.delete(issueComments).where(eq(issueComments.id, names.get("leeks")!));
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    // Put the earlier message second in the JSONB hold. Its place must win even when it joins an existing request.
+    const pair = [names.get("beans")!, names.get("peas")!].sort().reverse();
+    for (const [index, name] of ["beans", "peas"].entries()) {
+      const id = pair[index]!;
+      names.set(name, id); names.set(id, name);
+      await db.update(issueComments).set({ body: name, createdAt: new Date(Date.now() - (index ? 270_000 : 330_000)) })
+        .where(eq(issueComments.id, id));
+    }
+    await turn.say("mint", 10, "deferred_issue_execution");
+    await db.update(heartbeatRuns).set({ resultJson: {}, contextSnapshot: {
+      issueId, taskId: issueId, wakeCommentId: pair[1], wakeCommentIds: pair, conversationSessionGeneration: 0,
+    } }).where(eq(heartbeatRuns.id, runId));
+
+    async function ask(id: string, kind: string, how: "withdraw" | "dismiss", when: "before" | "after") {
+      const [card] = await db.insert(issueThreadInteractions).values({
+        companyId, issueId, sourceRunId: id, createdByAgentId: agentId, sourceCommentId: pair[1], idempotencyKey: id,
+        kind, status: "pending", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [] },
+      }).returning();
+      const receipt = { operationId: "request_human_input", callId: "ask-bed", result: { interaction: { id: card!.id } } };
+      await db.update(heartbeatRuns).set({ status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+        startedAt: new Date(), finishedAt: new Date(),
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ semanticToolReceipts: { [id]: receipt } })}::jsonb`,
+        contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"conversationSessionGeneration":0}'::jsonb`,
+      }).where(eq(heartbeatRuns.id, id));
+      await db.insert(heartbeatRunEvents).values([
+        { companyId, runId: id, agentId, seq: 1, eventType: "turn.started", sourceEventId: id + ":1", payload: { prpEvent: { turnId: "turn-1" } } },
+        { companyId, runId: id, agentId, seq: 2, eventType: "item.started", sourceEventId: id + ":2",
+          payload: { prpEvent: { turnId: "turn-1", itemId: "ask-bed", payload: { kind: "dynamicToolCall" } } } },
+      ]);
+      const close = () => db.transaction(async tx => {
+        await tx.update(issueThreadInteractions).set(how === "withdraw"
+          ? { status: "withdrawn", resolvedByAgentId: agentId, resolvedByRunId: id, resolvedAt: new Date() }
+          : { dismissedAt: new Date(), dismissedByUserId: "person" }).where(eq(issueThreadInteractions.id, card!.id));
+        await restoreHeldOnClosedCards(tx, { companyId, cardId: card!.id });
+      });
+      if (when === "before") await close();
+      await releaseUncoveredSteeredWakes(db, { companyId, runId: id });
+      if (when === "after") {
+        const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+        expect(Object.keys(ended!.resultJson?.cardHolds ?? {}).sort()).toEqual([...pair].sort());
+        await close();
+      }
+      expect(await db.transaction(tx => restoreHeldOnClosedCards(tx, { companyId, cardId: card!.id }))).toEqual([]);
+      await turn.release(db, id);
+      await turn.pass(); await turn.pass();
+    }
+    async function nextOpening() {
+      const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+      expect(next?.contextSnapshot?.wakeCommentIds).toEqual(pair);
+      return next!;
+    }
+    return { ...turn, pair, ask, nextOpening };
+  }
+
+  for (const when of ["before", "after"] as const) {
+    for (const how of ["withdraw", "dismiss"] as const) {
+      it.each(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"])(
+        `%s: ${how} ${when} the hold returns both openings once, ahead of later text`, async kind => {
+          const turn = await openedTogether();
+          await turn.ask(turn.runId, kind, how, when);
+          expect(await turn.done()).toEqual(["beans", "peas", "mint", "roses"]);
+        }, 60_000);
+    }
+
+    for (const again of ["before", "after"] as const) {
+      it(`withdraw ${when} the hold, then ${again} the next hold: no third attempt without the person`, async () => {
+        const turn = await openedTogether();
+        await turn.ask(turn.runId, "ask_user_questions", "withdraw", when);
+        const next = await turn.nextOpening();
+        await turn.ask(next.id, "ask_user_questions", "withdraw", again);
+        expect(await turn.done()).toEqual(["mint", "roses"]);
+      }, 60_000);
+    }
+    it(`a fresh opening merged after a withdrawal still comes back when withdrawn ${when} the hold`, async () => {
+      const turn = await openedTogether();
+      await turn.ask(turn.runId, "ask_user_questions", "withdraw", "after");
+      const next = await turn.nextOpening();
+      await turn.say("garlic", 60);
+      const fresh = turn.names.get("garlic")!;
+      await db.update(heartbeatRuns).set({ contextSnapshot: {
+        ...next.contextSnapshot, wakeCommentId: fresh, wakeCommentIds: [...turn.pair, fresh],
+      } }).where(eq(heartbeatRuns.id, next.id));
+      turn.pair.push(fresh);
+      await turn.ask(next.id, "request_confirmation", "withdraw", when);
+      expect(await turn.done()).toEqual(["beans", "peas", "garlic", "mint", "roses"]);
+    }, 60_000);
+    it(`a person dismissing the second card ${when} the hold can still bring the pair back`, async () => {
+      const turn = await openedTogether();
+      await turn.ask(turn.runId, "request_confirmation", "withdraw", "after");
+      const next = await turn.nextOpening();
+      await turn.ask(next.id, "ask_user_questions", "dismiss", when);
+      expect(await turn.done()).toEqual(["beans", "peas", "mint", "roses"]);
+    }, 60_000);
+  }
+
+  for (const timing of ["early", "late", "accepted then late", "late with Stop"]) {
+    it("the carried opening at cancellation, start through the event port: " + timing, async () => {
+      const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true, noWaiter: true });
+      const { runId, companyId, agentId, issueId, names } = turn;
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+      const sessionId = randomUUID(), sourceInstanceId = randomUUID(), contractId = randomUUID(), contractSha = randomUUID();
+      await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1", policyVersion: "real-plane-v1", risk: "standard",
+        completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: { revision: "real-plane-v1", objective: "Real plane", criteria: [{ id: "objective", requirement: "Complete" }] },
+        canonicalSha256: contractSha, createdByActorType: "system", createdByActorId: "test" });
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, resultJson: {}, nativeSessionId: sessionId,
+        runnerInstanceId: sourceInstanceId, completionContractId: contractId, completionContractSha256: contractSha,
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", interactionId: randomUUID(),
+        interactionStatus: "answered", carriedQuestionCommentIds: [names.get("beans")!], conversationSessionGeneration: 0 }
+      }).where(eq(heartbeatRuns.id, runId));
+      const identity = { companyId, agentId, issueId, runId, sessionId };
+      const port = new PaperclipControlPlanePort(other, { ...identity, completionContractId: contractId,
+        completionContractSha256: contractSha, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
+      await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
+      let sourceSeq = 0;
+      const send = async (eventType: "turn.accepted" | "turn.started") => {
+        sourceSeq++;
+        const receipt = await port.appendEvent({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId,
+          runId, normalizedSessionId: sessionId, turnId: "turn-1", eventType, payload: {turnId: "turn-1"},
+          sourceSeq, sourceEventId: sourceInstanceId + ":" + sourceSeq, priority: 0, emittedAt: new Date().toISOString() });
+        expect(receipt.disposition).toBe("committed");
+      };
+      if (timing === "early") await send("turn.started");
+      if (timing === "accepted then late") await send("turn.accepted");
+      await db.transaction(async tx => {
+        const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
+          ...(timing === "late with Stop" ? { resultJson: { personStop: {requestedAt: new Date().toISOString()} } } : {}) })
+          .where(eq(heartbeatRuns.id, runId)).returning();
+        await settleNativeTerminalWake(tx as unknown as typeof db, ended!);
+      });
+      await turn.ownEnd();
+      if (timing !== "early") await send("turn.started");
+      const marked = Boolean((await turn.result()).steeredWakeReleasePending);
+      await turn.pass(); await turn.pass();
+      expect(await turn.done(), "pending at recovery = " + marked).toEqual(timing === "late with Stop" ? [] : ["beans"]);
+    }, 60_000);
+  }
 
   // BEANS waits on a question, and its answer's turn is stopped, paused or refused. Until that turn has begun, the answer's own request still has BEANS.
   it.each([["before it began", false, []], ["after it began", true, ["beans"]]])("what a card's answer carries into a turn that is cancelled %s", async (_when, began, expected) => {
