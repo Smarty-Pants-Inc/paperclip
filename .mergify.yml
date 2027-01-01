@@ -9,6 +9,7 @@
 # title that names it (those always need `review` to pass first). A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 #
+# Only smarty-fleet-write supplies the review, ci-count, lane-b-release and revert-same marks.
 # Two ways in without a passed Paperclip Review, besides the label lane-b. The label alone opens neither:
 # - label let-in: a change below 5/5, or one that got no Paperclip Review, that has every yes. `review` and `ci-count`
 #   have to pass on its head, and whoever sets `review` has read the whole change and says so on the PR.
@@ -78,15 +79,15 @@ queue_rules:
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
           - and:
               - label = lane-b
-              - check-success = review
-              - check-success = ci-count
-              - check-success = lane-b-release
+              - check-success = @smarty-fleet-write/review
+              - check-success = @smarty-fleet-write/ci-count
+              - check-success = @smarty-fleet-write/lane-b-release
           - and:
               - label = let-in
               - -label = lane-b
               - check-success = @smarty-fleet-write/review
-              - check-success = ci-count
-      - check-success = ci-count
+              - check-success = @smarty-fleet-write/ci-count
+      - check-success = @smarty-fleet-write/ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -120,7 +121,7 @@ queue_rules:
           # snapshots kept job: an added test file must be e2e, integration, upstream's own or keep-listed.
           - check-success = Migration snapshots kept
       # A PR labelled v2-review also needs the Paperclip Review check, in addition to `review`.
-      - check-success = review
+      - check-success = @smarty-fleet-write/review
       - or:
           - -label = v2-review
           - *passed_review
@@ -135,7 +136,7 @@ queue_rules:
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
-      - check-success = ci-count
+      - check-success = @smarty-fleet-write/ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -157,11 +158,11 @@ queue_rules:
       - or:
           - and:
               - -label = v2-review
-              - check-success = review
+              - check-success = @smarty-fleet-write/review
           - and:
               - label = v2-review
               - *passed_review
-              - check-success = review
+              - check-success = @smarty-fleet-write/review
           - and:
               - label = v2-review
               - -label = lane-b
@@ -169,7 +170,7 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               # A change to credential, secret or access-boundary code is checked before it lands (the stack rule
-              # checks a credential before the act): it never takes this early path and needs check-success = review.
+              # checks a credential before the act): it never takes this early path and needs a passing `review`.
               # The title catches masking or credential code that lives in a file not named for it.
               - &review_before_credentials
                 and:
@@ -177,7 +178,7 @@ queue_rules:
                   - '-title ~= (?i)(secret|credential|redact|mask|oauth|api[-_]?key|token)'
               - check-success = ci / Typecheck + Release Registry
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
-              - -check-failure = review
+              - -check-failure = @smarty-fleet-write/review
     # Its head's Boat image status was taken on the head merged with fix-line, so the queue does not
     # build it again; the after-landing line-check covers the merged line.
     merge_conditions: []
@@ -190,7 +191,7 @@ queue_rules:
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
-      - check-success = ci-count
+      - check-success = @smarty-fleet-write/ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -214,11 +215,11 @@ queue_rules:
       - or:
           - and:
               - -label = v2-review
-              - check-success = review
+              - check-success = @smarty-fleet-write/review
           - and:
               - label = v2-review
               - *passed_review
-              - check-success = review
+              - check-success = @smarty-fleet-write/review
           - and:
               - label = v2-review
               - -label = lane-b
@@ -228,7 +229,7 @@ queue_rules:
               - *review_before_credentials
               - check-success = ci / Typecheck + Release Registry
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
-              - -check-failure = review
+              - -check-failure = @smarty-fleet-write/review
     merge_conditions: []
   # future-line: the boat-image, boat-real-run and size checks are posted only for PRs into fix-line, so this
   # rule does not require them. One rule serves every PR: review, and Paperclip Review when labelled v2-review.
@@ -241,7 +242,7 @@ queue_rules:
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
-      - check-success = ci-count
+      - check-success = @smarty-fleet-write/ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -251,11 +252,11 @@ queue_rules:
       - or:
           - and:
               - -label = v2-review
-              - check-success = review
+              - check-success = @smarty-fleet-write/review
           - and:
               - label = v2-review
               - *passed_review
-              - check-success = review
+              - check-success = @smarty-fleet-write/review
           - and:
               - label = v2-review
               - -label = lane-b
@@ -267,7 +268,7 @@ queue_rules:
                   - check-success = ci / Typecheck + Release Registry
                   - check-success = @github-actions/suite / Typecheck + Release Registry
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
-              - -check-failure = review
+              - -check-failure = @smarty-fleet-write/review
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
