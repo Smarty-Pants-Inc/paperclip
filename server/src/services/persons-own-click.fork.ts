@@ -14,6 +14,14 @@ function erasingUsers(): string[] | null {
 }
 
 /**
+ * Whether a person's own delete also erases the files in the store, with every version. Only where the server names its
+ * people: until then a file is hidden there, as after every other delete.
+ */
+export function erasesFiles(actor: Express.Request["actor"], byPerson: boolean): boolean {
+  return byPerson && (actor.source === "local_implicit" || erasingUsers() !== null);
+}
+
+/**
  * Whether a real person did this with their own hand, signed in in a browser or an app (or as the local board of a server
  * without sign-in). Agents work with everything else that looks like a person: a person's API key, an assistant's
  * connection, and the accounts that a company lists as service accounts. What a person deletes is erased for good, so a

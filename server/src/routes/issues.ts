@@ -486,7 +486,7 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import { forgetDeletedText } from "../services/deleted-text-in-activity.fork.js";
 import { subtaskIds } from "../services/person-deletes-task.fork.js";
-import { isPersonsOwnClick } from "../services/persons-own-click.fork.js";
+import { erasesFiles, isPersonsOwnClick } from "../services/persons-own-click.fork.js";
 import { stopTaskRuns } from "../services/stop-task-runs.fork.js";
 import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
@@ -20191,6 +20191,7 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
     const byPerson = await isPersonsOwnClick(db, req.actor, existing.companyId);
+    const erase = erasesFiles(req.actor, byPerson);
     const subtasks = byPerson ? await subtaskIds(db, existing) : [];
     if (byPerson) {
       // First see that the delete goes through, so that a refused one leaves the agents at work. Then stop them, as a
@@ -20206,14 +20207,15 @@ export function issueRoutes(
       });
     }
 
-    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, { byPerson });
+    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, { byPerson, erase });
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;
     }
     if (byPerson) await forgetDeletedText(db, { companyId: existing.companyId, issueId: existing.id });
 
-    for (const attachment of attachments) {
+    // The stored-object worker erases what a person deleted. Two at once would get in each other's way.
+    for (const attachment of erase ? [] : attachments) {
       try {
         await storage.deleteObject(attachment.companyId, attachment.objectKey);
         await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, attachment));
@@ -22885,6 +22887,7 @@ export function issueRoutes(
       deletedCommentIds: [] as string[],
       resolvedThreadIds: [] as string[],
     };
+    let removedFiles: NonNullable<Awaited<ReturnType<typeof svc.removeAttachment>>>[] = [];
     const deleted = await svc.tombstoneComment(
       commentId,
       {
@@ -22895,6 +22898,14 @@ export function issueRoutes(
       },
       {
         afterTombstone: async (deletedComment, tx) => {
+          removedFiles = [];
+          // A person's own files go with their message.
+          const fileIds = byPerson ? await svc.personsFilesOnComment(tx, { id: deletedComment.id, companyId: issue.companyId, userId: actor.actorId }) : [];
+          if (fileIds.length > 0) await recordTaskContentWithdrawn(tx, { companyId: issue.companyId, issueIds: [issue.id] });
+          for (const fileId of fileIds) {
+            const removed = await svc.removeAttachment(fileId, { erase: erasesFiles(req.actor, byPerson), tx });
+            if (removed) removedFiles.push(removed);
+          }
           await issueReferencesSvc.syncComment(deletedComment.id, tx);
           await externalObjectsSvc.syncCommentSafely(deletedComment.id, tx);
           annotationCleanup =
@@ -22939,6 +22950,7 @@ export function issueRoutes(
     }
 
     if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId: deleted.id });
+    for (const removed of removedFiles) await finishAttachmentRemoval(req, removed, byPerson);
     await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,
@@ -25177,6 +25189,38 @@ export function issueRoutes(
     });
   });
 
+  /** After a file's record is gone: take the file from the store, its name from the log of a person's delete, and log that it went. */
+  async function finishAttachmentRemoval(req: Request, removed: NonNullable<Awaited<ReturnType<typeof svc.removeAttachment>>>, byPerson: boolean) {
+    // What a person deleted is erased by the stored-object worker. Its row is the order and stays until nothing is left.
+    if (removed.cleanupKind !== "person_file") {
+      try {
+        await storage.deleteObject(removed.companyId, removed.objectKey);
+        await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
+        await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
+          eq(storedObjectDeletions.id, removed.cleanupId)));
+      } catch {
+        logger.warn({ attachmentId: removed.id }, "attachment cleanup left to the stored-object worker");
+      }
+    }
+    if (byPerson) await forgetDeletedText(db, { companyId: removed.companyId, issueId: removed.issueId, attachmentId: removed.id });
+
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: removed.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.attachment_removed",
+      entityType: "issue",
+      entityId: removed.issueId,
+      details: {
+        attachmentId: removed.id,
+      },
+    });
+  }
+
   router.delete("/attachments/:attachmentId", async (req, res) => {
     const attachmentId = req.params.attachmentId as string;
     const attachment = await getAccessibleResource(
@@ -25197,41 +25241,16 @@ export function issueRoutes(
       return;
     if (req.actor.type === "agent") assertAgentDeletesOnlyAgentsFile(attachment);
 
+    const byPerson = await isPersonsOwnClick(db, req.actor, attachment.companyId);
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
-    const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
+    const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+      erase: erasesFiles(req.actor, byPerson) });
     if (!removed) {
       res.status(404).json({ error: "Attachment not found" });
       return;
     }
-
-    try {
-      await storage.deleteObject(removed.companyId, removed.objectKey);
-      await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
-      await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
-        eq(storedObjectDeletions.id, removed.cleanupId)));
-    } catch {
-      logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
-    }
-
-    if (await isPersonsOwnClick(db, req.actor, removed.companyId)) {
-      await forgetDeletedText(db, { companyId: removed.companyId, issueId: removed.issueId, attachmentId: removed.id });
-    }
-    const actor = getActorInfo(req);
-    await logActivity(db, {
-      companyId: removed.companyId,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "issue.attachment_removed",
-      entityType: "issue",
-      entityId: removed.issueId,
-      details: {
-        attachmentId: removed.id,
-      },
-    });
+    await finishAttachmentRemoval(req, removed, byPerson);
 
     res.json({ ok: true });
   });

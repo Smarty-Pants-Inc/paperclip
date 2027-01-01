@@ -5,7 +5,7 @@ import { requestIssueAttachmentObjectDeletion } from "./stored-object-deletion.j
 
 export async function requestIssueConnectionContentDeletion(
   tx: Db,
-  input: { companyId: string; issueId: string; actorAgentId?: string | null },
+  input: { companyId: string; issueId: string; actorAgentId?: string | null; erase?: boolean },
 ) {
   await requestIssueAttachmentObjectDeletion(tx, input);
   const [issue] = await tx.select({ createdAt: issues.createdAt }).from(issues).where(eq(issues.id, input.issueId));

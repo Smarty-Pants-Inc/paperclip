@@ -15223,7 +15223,7 @@ export function issueService(db: Db) {
     },
 
     /** `rehearse` does everything and takes it back: it throws what the delete would throw, and otherwise answers null. */
-    remove: (id: string, actorAgentId?: string | null, options?: { byPerson?: boolean; rehearse?: boolean }) =>
+    remove: (id: string, actorAgentId?: string | null, options?: { byPerson?: boolean; erase?: boolean; rehearse?: boolean }) =>
       db.transaction(async (tx) => {
         const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId,
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
@@ -15277,7 +15277,7 @@ export function issueService(db: Db) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
           await notifyRoutineExecutionStatus(tx, id);
           if (owner) {
-            await requestIssueConnectionContentDeletion(tx as unknown as Db, { companyId: owner.companyId, issueId: id, actorAgentId });
+            await requestIssueConnectionContentDeletion(tx as unknown as Db, { companyId: owner.companyId, issueId: id, actorAgentId, erase: options?.erase });
           }
           removedIssue = await tx
             .delete(issues)
@@ -17709,6 +17709,13 @@ export function issueService(db: Db) {
           : eq(issueAttachments.issueId, issueId))
         .orderBy(desc(issueAttachments.createdAt)),
 
+    /** The files that a person put on a message of theirs. A file that an agent's run made isn't one. */
+    personsFilesOnComment: async (tx: Pick<Db, "select">, comment: { id: string; companyId: string; userId: string }) =>
+      (await tx.select({ id: issueAttachments.id }).from(issueAttachments).innerJoin(assets, eq(issueAttachments.assetId, assets.id)).where(and(
+        eq(issueAttachments.companyId, comment.companyId), eq(issueAttachments.issueCommentId, comment.id),
+        eq(assets.createdByUserId, comment.userId), isNull(assets.createdByAgentId), isNull(issueAttachments.originatingRunId),
+      ))).map((row) => row.id),
+
     listAttachmentsForIssues: async (companyId: string, issueIds: readonly string[]) => {
       const uniqueIds = [...new Set(issueIds)];
       const byIssue = new Map<string, Array<{
@@ -17787,8 +17794,9 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
-    removeAttachment: async (id: string, options?: { actorAgentId?: string | null }) =>
-      db.transaction(async (tx) => {
+    /** `tx`: inside that transaction, for a file that goes with its message. `erase`: the order for the store, see stored-object-deletion.ts. */
+    removeAttachment: async (id: string, options?: { actorAgentId?: string | null; erase?: boolean; tx?: Pick<Db, "transaction"> }) =>
+      (options?.tx ?? db).transaction(async (tx) => {
         const existing = await tx
           .select({
             id: issueAttachments.id,
@@ -17821,14 +17829,14 @@ export function issueService(db: Db) {
           eq(issueAttachments.id, id), eq(issueAttachments.assetId, existing.assetId))).returning({ id: issueAttachments.id });
         if (!removed) return null;
         // Read while the asset's record still exists: a runner API response is queued as one (stored-object-deletion.ts).
-        const cleanupKind = await storedAssetKind(tx, { companyId: existing.companyId, assetId: existing.assetId, objectKey: existing.objectKey });
+        const cleanupKind = await storedAssetKind(tx, { companyId: existing.companyId, assetId: existing.assetId, objectKey: existing.objectKey }, options);
         await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
         // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
         // storage worker a durable cleanup record, or rolls back both the removal and that record.
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
         const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
           kind: cleanupKind, objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
-        return { ...existing, cleanupId: cleanup!.id };
+        return { ...existing, cleanupId: cleanup!.id, cleanupKind };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {

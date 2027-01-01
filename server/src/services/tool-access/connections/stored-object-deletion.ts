@@ -12,24 +12,27 @@ const OBJECT_RETRY_MS = 30_000;
 // check knows it (asset-content-access.ts, isRunnerApiResponseAsset): its object key is in the "runner-api" namespace,
 // or a capture reservation names the asset. Only "file" rows are deleted while connection content deletion is off
 // (keepTraces below).
+// A person's own delete queues a file as "person_file". Only such a row is erased for good, and the store is told so; every
+// other file may stay hidden there. The row is the order: it goes only once the store has no version left.
 const runnerApiNamespaceSql = (objectKey: SQL) => sql`(split_part(${objectKey}, '/', 2) = 'runner-api'
   or (split_part(${objectKey}, '/', 2) = 'assets' and split_part(${objectKey}, '/', 3) = 'runner-api'))`;
 const assetKindSql = sql`case when ${runnerApiNamespaceSql(sql`asset.object_key`)} or exists (select 1 from ${runnerApiResponseReservations} capture
   where capture.company_id = asset.company_id and capture.asset_id = asset.id) then 'saved_response' else 'file' end`;
 
 /** The queue kind of one stored asset, read before its record is removed: see assetKindSql. */
-export async function storedAssetKind(tx: Pick<Db, "select">, asset: { companyId: string; assetId: string; objectKey: string }): Promise<"saved_response" | "file"> {
+export async function storedAssetKind(tx: Pick<Db, "select">, asset: { companyId: string; assetId: string; objectKey: string },
+  options?: { erase?: boolean }): Promise<"saved_response" | "file" | "person_file"> {
   const parts = asset.objectKey.split("/");
   if (parts[1] === "runner-api" || (parts[1] === "assets" && parts[2] === "runner-api")) return "saved_response";
   const [capture] = await tx.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations)
     .where(and(eq(runnerApiResponseReservations.companyId, asset.companyId), eq(runnerApiResponseReservations.assetId, asset.assetId))).limit(1);
-  return capture ? "saved_response" : "file";
+  return capture ? "saved_response" : options?.erase ? "person_file" : "file";
 }
 
-export async function requestIssueAttachmentObjectDeletion(tx: Db, input: { companyId: string; issueId: string }) {
+export async function requestIssueAttachmentObjectDeletion(tx: Db, input: { companyId: string; issueId: string; erase?: boolean }) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key)
-    select asset.company_id, ${assetKindSql}, asset.object_key from ${assets} asset
+    select asset.company_id, ${input.erase ? sql`case ${assetKindSql} when 'file' then 'person_file' else 'saved_response' end` : assetKindSql}, asset.object_key from ${assets} asset
       join issue_attachments link on link.asset_id = asset.id
       where link.company_id = ${input.companyId} and link.issue_id = ${input.issueId} and asset.company_id = ${input.companyId}`);
 }
@@ -46,16 +49,16 @@ export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: stri
       where company_id = ${companyId} and pending_delete_object_key is not null`);
 }
 
-// Rows known not to be traces: only those queued as "file". A row queued as "asset" (before this kind existed) may be a
+// Rows known not to be traces: only those queued as "file" or "person_file". A row queued as "asset" (before this kind existed) may be a
 // saved response whose record is already gone, so it is never taken for a file: it waits, like run logs and saved
 // responses, until deletion is switched on.
-const notTraceSql = sql`${storedObjectDeletions.kind} = 'file' and not ${runnerApiNamespaceSql(sql`${storedObjectDeletions.objectKey}`)}`;
+const notTraceSql = sql`${storedObjectDeletions.kind} in ('file', 'person_file') and not ${runnerApiNamespaceSql(sql`${storedObjectDeletions.objectKey}`)}`;
 
 export function createStoredObjectDeletion(db: Db, deps: {
   runLogStore: () => RunLogStore;
   storage: () => StorageService;
   retryMs?: number;
-  // While connection content deletion is off: delete "file" rows only; run logs, saved responses and older "asset" rows stay queued.
+  // While connection content deletion is off: delete "file" and "person_file" rows only; run logs, saved responses and older "asset" rows stay queued.
   keepTraces?: boolean;
 }) {
   const retryMs = deps.retryMs ?? OBJECT_RETRY_MS;
@@ -78,7 +81,8 @@ export function createStoredObjectDeletion(db: Db, deps: {
           if (!store.remove) throw new Error("run_log_removal_unavailable");
           await store.remove({ store: row.logStore, logRef: row.objectKey }, signal);
         } else {
-          await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
+          await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true,
+            ...(row.kind === "person_file" ? { deletedByPerson: true } : {}) });
         }
         await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
       } catch (error) {
