@@ -11169,7 +11169,9 @@ async function restorePerTurnRunnerdController(input: {
     });
     // Fork: a refused cold attach can rotate the physical Runner without
     // changing the provider writer. Never overwrite a different authority.
-    if (recovered.kind === "suspended_model_follower" || recovered.kind === "recoverable") {
+    if (recovered.kind === "resumed_failed_attach") {
+      await refreshFinishedPerTurnRunnerdProjection(input, root, reference, recovered.runId, !identity, referenceBytes, true);
+    } else if (recovered.kind === "suspended_model_follower" || recovered.kind === "recoverable") {
       await refreshFinishedPerTurnRunnerdProjection(input, root, reference, recovered.checkpoint.runId, !identity, referenceBytes);
     } else {
       if (recovered.kind === "waiting_for_owner") throw new NativeControllerRecoveryWaitingError(recovered.deadline);
@@ -11187,21 +11189,36 @@ async function restorePerTurnRunnerdController(input: {
 
 async function refreshFinishedPerTurnRunnerdProjection(
   input: Parameters<typeof restorePerTurnRunnerdController>[0], root: string, reference: RunnerdDurableIdentity, sourceRunId: string, external: boolean, referenceBytes: string,
+  resumedAttach = false,
 ): Promise<void> {
   const refuse = (reason: string): never => { throw new Error(`native_runner_checkpoint_projection_held:${reason}`); };
   await input.db.transaction(async tx => {
-    await lockSourceRecoveryCoordinators(tx, input.execution.binding.companyId,
-      [reference.runId, sourceRunId, input.execution.binding.runId]);
+    const { binding } = input.execution;
+    const owners = await lockSourceRecoveryCoordinators(tx, binding.companyId, [reference.runId, sourceRunId, binding.runId]);
     const recovered = await resolveNativeControllerRecovery(tx as unknown as Db, {
-      ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
+      ...binding, currentRunId: binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
+      resumedControllerRunId: resumedAttach ? reference.runId : undefined,
     });
-    if ((recovered.kind !== "recoverable" && recovered.kind !== "suspended_model_follower") ||
-        recovered.checkpoint.runId !== sourceRunId ||
-        (recovered.kind === "suspended_model_follower" && reference.runId !== sourceRunId)) return refuse("source_changed");
+    let checkpoint: DurablePrpCheckpoint;
+    if (resumedAttach) {
+      if (recovered.kind !== "resumed_failed_attach" || recovered.runId !== sourceRunId || sourceRunId !== reference.runId ||
+          recovered.runnerInstanceId !== reference.runnerInstanceId || owners.length !== 2 ||
+          owners.some(owner => owner.issueId !== binding.issueId) ||
+          !owners.some(owner => owner.runId === sourceRunId && owner.phase === "terminal_failure" && !owner.resultId && !owner.leaseOwner))
+        return refuse("source_changed");
+      const saved = await loadNativeRunnerCheckpoint(tx, { ...binding, runId: sourceRunId });
+      if (!saved) return refuse("prior_checkpoint_missing");
+      checkpoint = saved;
+    } else {
+      if ((recovered.kind !== "recoverable" && recovered.kind !== "suspended_model_follower") ||
+          recovered.checkpoint.runId !== sourceRunId ||
+          (recovered.kind === "suspended_model_follower" && reference.runId !== sourceRunId)) return refuse("source_changed");
+      checkpoint = recovered.checkpoint;
+    }
     const scratch = mkdtempSync(join(tmpdir(), "paperclip-controller-projection-"));
     const sourceRoot = resolve(scratch, "source"), oldRoot = resolve(scratch, "prior");
     try {
-      recovered.checkpoint.restoreSessionDirectory(sourceRoot);
+      checkpoint.restoreSessionDirectory(sourceRoot);
       const sourceIdentity = readRunnerdDurableIdentity(sourceRoot);
       if (!durableIdentityMatchesSession(sourceIdentity, input.execution) || sourceIdentity.runId !== sourceRunId) return refuse("source_identity");
       const statePath = resolve(root, "control-plane", "control-plane-state.json");
@@ -11209,7 +11226,18 @@ async function refreshFinishedPerTurnRunnerdProjection(
         NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8");
       const originalBytes = readBoundedNativeFile(statePath, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8");
       if (originalBytes !== referenceBytes) return refuse("journal_changed");
+      if (resumedAttach && REMOTE_RUNNER_IDENTITY_FIELDS.some(key => typeof sourceIdentity[key] !== "string" ||
+          !sourceIdentity[key] || sourceIdentity[key] !== reference[key])) return refuse("prior_identity");
       if (!external && sourceRunId === reference.runId && originalBytes === sourceBytes) return;
+      // A full local journal is never replaced here. Compare the durable records, since the
+      // database representation adds a checkpoint event policy to legacy journals.
+      if (resumedAttach && !external) {
+        const local = captureLegacyDurablePrpCheckpoint(originalBytes, reference,
+          { version: checkpoint.runnerVersion, digest: checkpoint.runnerDigest });
+        if (checkpoint.records.size !== local.records.size ||
+            [...local.records].some(([key, bytes]) => checkpoint.records.get(key) !== bytes)) return refuse("journal_changed");
+        return;
+      }
       let projectedControlBytes: string | undefined;
       if (external) {
         const marker = record(JSON.parse(originalBytes));
@@ -11222,7 +11250,7 @@ async function refreshFinishedPerTurnRunnerdProjection(
           if (readBoundedNativeFile(statePath, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8") !== referenceBytes) {
             return refuse("journal_changed");
           }
-          recovered.checkpoint.restoreSessionDirectory(root);
+          checkpoint.restoreSessionDirectory(root);
           return;
         }
         const previous = await loadNativeRunnerCheckpoint(tx as unknown as Db, { ...input.execution.binding, runId: reference.runId });
@@ -11258,7 +11286,7 @@ async function refreshFinishedPerTurnRunnerdProjection(
       const archivedAt = Date.now(), archiveRoot = resolve(archiveParent, `${archivedAt}-${randomUUID()}`);
       mkdirSync(archiveRoot, { mode: 0o700 });
       renameSync(resolve(root, "control-plane"), resolve(archiveRoot, "control-plane"));
-      recovered.checkpoint.restoreSessionDirectory(root);
+      checkpoint.restoreSessionDirectory(root);
       noteNativeRunnerEvidence(archivedAt);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
@@ -11624,6 +11652,7 @@ async function restoreNativeControllerProjections(
     return recovered;
   }
   if (recovered.kind === "no_prior_execution") return false;
+  if (recovered.kind === "resumed_failed_attach") throw new Error("native_runner_checkpoint_projection_held:source_changed");
   if (recovered.kind === "waiting_for_owner") {
     throw new NativeControllerRecoveryWaitingError(recovered.deadline);
   }

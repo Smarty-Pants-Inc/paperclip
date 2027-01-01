@@ -85,6 +85,8 @@ export function readNativeControllerRecovery(value: unknown, snapshot: unknown):
 }
 
 export type NativeControllerRecoveryOutcome =
+  // A matching failed attach names a journal, not a supervisor snapshot. Load it only under the coordinator locks.
+  | { kind: "resumed_failed_attach"; runId: string; runnerInstanceId: string }
   | { kind: "suspended_model_follower"; checkpoint: DurablePrpCheckpoint;
       /** Fork: the last writer's own saved session, and its record when that proves the session's settings. */
       snapshot: PersistedNativeSession; metadata: NativeControllerRecovery | null }
@@ -579,8 +581,7 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   const selection = { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true };
   let source = await findNativeSessionResumeRun(db, selection);
   // Fork: a start that crashed while it opened the conversation has no record of its own. The run before it saved the conversation.
-  // Do not project an older writer over a local failed attach. Its own checkpoint and
-  // the sandbox's suspension still have to pass the normal per-turn restore below the caller.
+  // Do not project an older writer over a local failed attach. Keep the local source for the locked recheck.
   if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.id !== input.resumedControllerRunId &&
       source.runnerProfileJson.nativeControllerRecovery == null)
     source = await writerBeforeFallenOpening(db, input, source, skipped => findNativeSessionRunBefore(db, selection, skipped)) ?? source;
@@ -612,6 +613,12 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   if (identity.companyId !== input.companyId || identity.agentId !== input.agentId
     || identity.issueId !== input.issueId || identity.runId !== source.id || identity.sessionId !== input.normalizedSessionId) {
     return { kind: "missing_evidence", reason: "snapshot_binding" };
+  }
+  if (source.id === input.resumedControllerRunId && source.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED &&
+      profile.nativeControllerRecovery == null) {
+    if (!owner || owner.leaseOwner || source.status !== "failed" || !source.runnerInstanceId)
+      return { kind: "missing_evidence", reason: "failed_attach_owner" };
+    return { kind: "resumed_failed_attach", runId: source.id, runnerInstanceId: source.runnerInstanceId };
   }
   // Fork: no session opened, so there is no new supervisor snapshot. Restore
   // just the settled command journal. The provider checkpoint is the one of the
