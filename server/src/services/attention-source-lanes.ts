@@ -301,7 +301,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
         ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board')
-            and ${issueRecoveryActions.cause} in ('native_provider_usage_limit', 'native_restart_recovery_blocked')
+            and (${issueRecoveryActions.cause} in ('native_provider_usage_limit', 'native_restart_recovery_blocked')
+              or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' = 'operator_required')
             then ${issueRecoveryActions.evidence}
             when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.evidence} ? 'setupWait'
             then jsonb_build_object('setupWait', ${issueRecoveryActions.evidence}->'setupWait', 'latestRunId', ${issueRecoveryActions.evidence}->'latestRunId')
@@ -696,6 +697,7 @@ async function loadReviewAndInteractionPreLane(
 
     return {
       recoveryRows,
+      allActiveRecoveryIssueIds,
       activeRecoveryActionFacts,
       reviewRows,
       reviewIssueIds,

@@ -43,6 +43,7 @@ export type AttentionAudienceInput = {
   reviewParticipantUserId?: string | null;
   companyScoped?: boolean;
   escalatesToBudgetOwner?: boolean;
+  taskFailure?: boolean;
   /**
    * Set on decision, interaction and approval cards, whether an agent or a
    * person raised them. Such a card goes past the company's service accounts to
@@ -60,6 +61,7 @@ export type AttentionAudienceInput = {
 };
 
 export type IssueAudienceContext = {
+  readableCreatorUserId?: string | null;
   conversationUserId: string | null;
   assigneeUserId: string | null;
   /** Nearest task made by hand, a service account's included. */
@@ -455,6 +457,9 @@ export function resolveAttentionAudience(
   companyConfig: AttentionAudienceCompanyConfig = {},
 ): AttentionAudience {
   if (input.companyScoped) {
+    if (input.taskFailure && ctx?.readableCreatorUserId) {
+      return { kind: "user", userId: ctx.readableCreatorUserId, reason: "instigator", alsoInCompany: true };
+    }
     if (input.escalatesToBudgetOwner && companyConfig.budgetOwnerUserId) {
       return { kind: "user", userId: companyConfig.budgetOwnerUserId, reason: "budget_owner", alsoInCompany: true };
     }
