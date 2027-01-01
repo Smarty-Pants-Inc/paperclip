@@ -21,6 +21,7 @@ import { getStorageService } from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { STORAGE_OUTAGE_WAIT } from "../../storage/storage-unavailable.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -57,7 +58,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     incoming.pipe(passed);
   });
   let store = "";
-  const wait = STORAGE_OUTAGE_WAIT as { budgetMs: number }, budgetMs = wait.budgetMs, { atOnce } = LOST_SAVE;
+  const wait = STORAGE_OUTAGE_WAIT as { budgetMs: number }, budgetMs = wait.budgetMs, { atOnce } = LOST_SAVE, usualWait = { ...onlyCopyWait };
   beforeAll(async () => {
     wait.budgetMs = 3_000;
     LOST_SAVE.secondLookMs = 0; // The cases put the clock of the wait forward instead, and look at its length.
@@ -68,7 +69,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
   afterAll(async () => { wait.budgetMs = budgetMs; front.closeAllConnections(); await new Promise(resolve => front.close(resolve)); });
 
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, end: undefined | (() => Promise<void>);
-  afterEach(async () => { LOST_SAVE.atOnce = atOnce; await end?.(); end = undefined; });
+  afterEach(async () => { LOST_SAVE.atOnce = atOnce; Object.assign(onlyCopyWait, usualWait); await end?.(); end = undefined; });
   async function open() {
     fault = null; only = null; asked = 0; deleted.length = 0;
     t = await refusingSandboxTask(fixture);
@@ -212,7 +213,12 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
         for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
       }
       let asked = 0;
-      if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
+      if (found === "expired, own copy broken") {
+        // No copy opens outside the sandbox, so the start asks the sandbox for a while, and would go on in there. This one doesn't come back.
+        const [away] = t.boxes.keys();
+        Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+        t.provider.resume = id => id === away ? "expired" : undefined;
+      } else if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
       else for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
     }
     const [old] = t.boxes.keys(), saved = await save();

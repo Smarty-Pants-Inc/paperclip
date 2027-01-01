@@ -292,6 +292,8 @@ import {
 import { assertGoogleChatToolArgumentsSupported, googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { assertGmailArchiveToolArgumentsSupported, gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
 import { parseRemoteHttpEndpoint } from "./remote-http-endpoint-guard.js";
+import { isGoogleWorkspaceConnectionConfig } from "@paperclipai/shared";
+import { mcpPrivateEndpointAllowed } from "./tool-access/remote-http.js";
 import {
   guardedRemoteHttpFetch,
   DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS,
@@ -391,6 +393,12 @@ export function isConnectionGrantAudienceAllowed(
     (actingUserId !== null && memberUserIds.includes(actingUserId))
   );
 }
+
+/** Whom a run's identity acts for at a connection: nobody, when it only carries the company's default person. */
+export function runIdentityActingUserId(identity: { cause: string; responsibleUserId: string | null }): string | null {
+  return identity.cause === "company_default" ? null : identity.responsibleUserId;
+}
+
 // When a human approves a parked write, the server carries it out on their
 // behalf with no interactive caller left to raise `timeoutMs`. Remote write
 // providers (e.g. Zapier Google Sheets `add_row`) routinely take longer than
@@ -3478,10 +3486,7 @@ export function createToolGatewayService(
         }, { readScope: "identity" });
         return {
           identityContextId: captured.context?.id,
-          responsibleUserId:
-            captured.context?.cause === "company_default"
-              ? null
-              : captured.context?.responsibleUserId,
+          responsibleUserId: captured.context ? runIdentityActingUserId(captured.context) : undefined,
         };
       },
     );
@@ -5695,9 +5700,10 @@ export function createToolGatewayService(
    * it directly. Splitting validation from dispatch is what created the
    * DNS-rebinding TOCTOU in PAP-17098.
    */
-  function remoteHttpFetchOptions(): GuardedRemoteHttpFetchOptions {
+  function remoteHttpFetchOptions(mcp?: { endpoint: string; config: Record<string, unknown> }): GuardedRemoteHttpFetchOptions {
     return {
-      allowPrivateNetwork: allowPrivateRemoteEndpoints(),
+      allowPrivateNetwork: allowPrivateRemoteEndpoints() || (mcp !== undefined
+        && !isGoogleWorkspaceConnectionConfig(mcp.config) && mcpPrivateEndpointAllowed(mcp.endpoint)),
       error: (message, code) => new ToolGatewayHttpError(422, message, code),
     };
   }
@@ -8280,7 +8286,7 @@ export function createToolGatewayService(
     const requestId = `paperclip-context-${randomUUID()}`;
     const dispatch = (init: RequestInit) => options.remoteHttpRequest
       ? options.remoteHttpRequest(endpoint, init)
-      : guardedRemoteHttpFetch(endpoint, init, remoteHttpFetchOptions());
+      : guardedRemoteHttpFetch(endpoint, init, remoteHttpFetchOptions({ endpoint, config: input.connection.config }));
     const eraKey = mcpEraKey(input.connection.id, endpoint);
     const savedProtocolVersion = asRecord(input.connection.config)?.mcpProtocolVersion;
     if (!knownMcpProtocolVersion(eraKey)) {
@@ -10103,7 +10109,7 @@ export function createToolGatewayService(
       }).headers,
       send: (init) => options.remoteHttpRequest
         ? options.remoteHttpRequest(String(endpoint), init)
-        : guardedRemoteHttpFetch(String(endpoint), init, remoteHttpFetchOptions()),
+        : guardedRemoteHttpFetch(endpoint, init, remoteHttpFetchOptions({ endpoint, config: connection.config })),
     });
     return { session, transport, taskId };
   }
@@ -10415,7 +10421,8 @@ export function createToolGatewayService(
         return options.remoteHttpRequest
           ? options.remoteHttpRequest(target, init)
           : guardedRemoteHttpFetch(target, init, {
-              ...remoteHttpFetchOptions(),
+              // The same dispatcher also serves a separate provider API, not the MCP address.
+              ...remoteHttpFetchOptions(target === endpoint ? { endpoint, config: connection.config } : undefined),
               // This call site owns a caller-set budget that can exceed the
               // transport's default response deadline, so hand it down rather than
               // letting the tighter default cut a legitimately slow tool short.

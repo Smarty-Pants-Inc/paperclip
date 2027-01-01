@@ -30,6 +30,7 @@ import { notifyNativeStatusReassessment } from "../../../services/native-status-
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/run-failure-cause.js";
 import { emptyStartupStop } from "../../../services/native-runtime/startup-stop-release.fork.js";
@@ -92,6 +93,7 @@ import {
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { heardBlockedQuestion, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -122,6 +124,7 @@ import {
   DEFERRED_WAKE_CONTEXT_KEY,
   HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
+  withQueuedCommentIdsInRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
@@ -716,7 +719,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return { liveNonSelfCommentIds, containedSelfAuthoredComment, deliveredCommentIds: [...delivered] };
     },
 
-    async cancelDeferredWake({ companyId, wakeId, agentId, reason, now }) {
+    async cancelDeferredWake({ companyId, wakeId, agentId, reason, now, consumedByRunId }) {
       const [existing] = await tx
         .select({ payload: agentWakeupRequests.payload })
         .from(agentWakeupRequests)
@@ -735,7 +738,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
         .update(agentWakeupRequests)
-        .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
+        // Cancellation frees the question-response key and lets the worker send the same answer again.
+        .set(consumedByRunId
+          ? { status: "coalesced", runId: consumedByRunId, finishedAt: now, error: null, updatedAt: now }
+          : { status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
         .where(
           and(
             eq(agentWakeupRequests.id, wakeId),
@@ -878,7 +884,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async hasConsumedInteractionResponse(input) {
-      return hasConsumedInteractionResponse(tx, input);
+      return await hasConsumedInteractionResponse(tx, input) ||
+        (task?.status === "blocked" && !input.parkedSource && await heardBlockedQuestion(tx, input));
     },
 
     async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
@@ -1089,6 +1096,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       const receivingRunId = randomUUID();
       if (freshAfterHandback.has(input.wakeId)) input.contextSnapshot.forceFreshSession = true;
+      // Fork: a message that waited in a chat takes along what fallen starts were given, as one that comes after the fall does. The run that ended just
+      // before needn't be one of them: it can be a report that ended well, and this message's own good turn then ends every later search.
+      const commentId = readNonEmptyString(input.contextSnapshot.wakeCommentId);
+      if (commentId && input.responsibleUserId && input.issue.conversationAgentId) {
+        const { broughtToWaitingMessage } = await import("../../../services/heartbeat/restart-interrupted-turn.js"), own = queuedCommentIdsFromRunContext(input.contextSnapshot);
+        const brought = await broughtToWaitingMessage(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id, userId: input.responsibleUserId, commentId });
+        if (brought.length) {
+          const ids = [...new Set([...brought, ...(own.length ? own : [commentId])])];
+          Object.assign(input.contextSnapshot, withQueuedCommentIdsInRunContext(input.contextSnapshot, ids), { carriedQuestionCommentIds: brought });
+          // The request keeps all else that it says: what the agent may do in this run is read from it (owner-chat-instruction-authority.ts).
+          const [saved] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, input.wakeId));
+          await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(saved?.payload, ids, { preserveSource: true }) }).where(eq(agentWakeupRequests.id, input.wakeId));
+        }
+      }
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, receivingRunId, context: input.contextSnapshot });
       await notifyQueuedRunDispatch(tx, {
@@ -1116,6 +1137,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if (!isDependencyReady) Object.assign(input.contextSnapshot,
           { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds, unresolvedBlockerCount });
       }
+      await scopeWaitingAnswer(tx, { companyId: input.companyId, issueId: input.issue.id,
+        agentId: input.deferredAgent.id, context: input.contextSnapshot });
       const newRun = await insertIssueRun(tx, {
         id: receivingRunId,
         companyId: input.deferredAgent.companyId,
@@ -2465,6 +2488,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 
         for (const issue of candidateIssues) {
           if (issue.executionRunId === run.id || issue.checkoutRunId === run.id) {
+            if (issue.executionRunId === run.id && issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
             await notifyExternalConversationSettlement(tx, { companyId: input.companyId, issueId: issue.id });
             await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: issue.id });
             await notifyNativeStatusReassessment(tx, { companyId: input.companyId, issueId: issue.id });

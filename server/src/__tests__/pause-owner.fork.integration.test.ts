@@ -8,7 +8,8 @@ import { agents, completionContracts, createDb, heartbeatRunEvents, heartbeatRun
 import { nativeRestartFixture } from "./helpers/native-restart.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { admitPersonStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
-import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createAgentLifecycle, startAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { startCrossProcessWork } from "../services/cross-process-work.js";
@@ -17,8 +18,8 @@ import { readActiveNativeTurn, registerNativeCommandTopics } from "../services/n
 describe("manual Pause on another controller", () => {
   const fixture = nativeRestartFixture();
   let owner: ChildProcess, db: ReturnType<typeof createDb>, stop: () => Promise<void>;
+  let lifecycle: ReturnType<typeof startAgentLifecycle>, visits: ReturnType<typeof setInterval>;
   let events: string[];
-  // Keep the fixture open through the sender's deadline, including after a successful interrupt.
   const settled = () => expect.poll(() => idleWorkSnapshot().active, { timeout: 15_000 }).toBe(0);
   const heard = (message: string, timeout = 6_000) =>
     expect.poll(() => events.find(v => v === message || /^(ended|error|exit):/.test(v)), { timeout }).toBe(message);
@@ -35,6 +36,9 @@ describe("manual Pause on another controller", () => {
     owner.on("exit", (code, signal) => events.push("exit:" + (code ?? signal)));
     owner.send(url);
     await heard("ready", 60_000);
+    // It visits a pausing agent again until its run is over, and it owns the deadline.
+    lifecycle = startAgentLifecycle(db, createLifecycleDriver(db, {} as never), () => true);
+    visits = setInterval(() => void lifecycle.dispatch().catch(error => events.push("error:" + String(error))), 500);
   }, 75_000);
   afterEach(async () => {
     try {
@@ -44,6 +48,8 @@ describe("manual Pause on another controller", () => {
         owner.kill();
         await once(owner, "exit");
       }
+      clearInterval(visits);
+      await lifecycle?.stop();
       await stop?.();
       vi.unstubAllEnvs();
     }
@@ -82,7 +88,7 @@ describe("manual Pause on another controller", () => {
     let deadline = 0;
     const pause = async () => {
       await createAgentLifecycle(db).pauseAgent(agentId);
-      deadline ||= performance.now() + 13_000;
+      deadline ||= performance.now() + 34_000;
       return heartbeatService(db).cancelActiveForAgent(agentId);
     };
     const interrupted = async (byPause = true) => {
@@ -117,7 +123,7 @@ describe("manual Pause on another controller", () => {
       (await hard() as { dispatched?: boolean })?.dispatched, { timeout: 6_000 }).toBe(true);
     await pausing;
     if (!await hard()) await t.interrupted();
-  }, 60_000);
+  }, 90_000);
 
   it("b) sends a remote Pause as a turn interrupt, not a run cancellation", async () => {
     const t = await turn("ordinary");
@@ -128,9 +134,9 @@ describe("manual Pause on another controller", () => {
     expect(paused.unsettled).toContainEqual({ runId: t.runId, reason: "turn_deferred" });
     await heard("person_stop:" + t.runId);
     await t.interrupted();
-  }, 60_000);
+  }, 90_000);
 
-  it("c) records a run Stop at the original deadline if the owner dies after taking the Pause", async () => {
+  it("c) records a run Stop at the deadline if the owner dies after taking the Pause", async () => {
     const t = await turn("lost", false, true);
     owner.send({ deliver: true });
     await heard("scanned");
@@ -139,8 +145,7 @@ describe("manual Pause on another controller", () => {
     owner.kill("SIGKILL");
     await once(owner, "exit");
     await t.cancelled();
-    await settled();
-  }, 60_000);
+  }, 90_000);
 
   it("d) answers a person's Stop while three Pause interrupts are still hanging", async () => {
     const slow = await Promise.all(["one", "two", "three"].map(name => turn(name, false, true)));
@@ -155,20 +160,18 @@ describe("manual Pause on another controller", () => {
     await healthy.interrupted(false);
     for (const t of slow) expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
     await Promise.all(slow.map(t => t.cancelled()));
-    await settled();
-  }, 75_000);
+  }, 105_000);
 
-  it("e) records cancellation without another sweep when the live owner never takes the Pause", async () => {
+  it("e) records cancellation at the deadline when the live owner never takes the Pause", async () => {
     const t = await turn("silent");
     // No delivery worker, like an older owner that cannot read a handoff.
     await t.pause();
     expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
     await t.cancelled();
-    await settled();
     owner.send({ deliver: true });
     await expect.poll(async () => (await t.read()).resultJson?.nativeCancellation, { timeout: 6_000 })
       .toMatchObject({ dispatchState: "acknowledged", dispatched: true });
-  }, 60_000);
+  }, 90_000);
 
   it("f) keeps one interruption and the hold across Pause, Resume, Pause", async () => {
     const t = await turn("again");
@@ -180,9 +183,9 @@ describe("manual Pause on another controller", () => {
     expect(events.filter(event => event === "person_stop:" + t.runId)).toHaveLength(1);
     expect((await db.select().from(agents).where(eq(agents.id, t.agentId)))[0]!.lifecycleHolds).toEqual(["manual"]);
     expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
-  }, 60_000);
+  }, 90_000);
 
-  it("g) the sender saw the other owner, which now sees the sender: no stale take or second grace", async () => {
+  it("g) the owner has changed: no stale take, and no second wait", async () => {
     const t = await turn("change");
     await t.pause();
     await db.transaction(async tx => {
@@ -196,8 +199,7 @@ describe("manual Pause on another controller", () => {
         .where(eq(nativeRunFinalizations.runId, t.runId));
     });
     await t.cancelled();
-    await settled();
     expect(events).not.toContain("person_stop:" + t.runId);
     expect(events).toContain("scanned");
-  }, 60_000);
+  }, 90_000);
 });

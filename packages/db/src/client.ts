@@ -245,19 +245,20 @@ export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
  */
 export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
 
+// Fork: these errors name the setting only, as in pool-budget.ts.
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
   if (value === undefined || value === "") return undefined;
   if (value === "true" || value === "1") return true;
   if (value === "false" || value === "0") return false;
-  throw new Error(`${name} must be "true" or "false", got: ${env[name]}`);
+  throw new Error(`${name} must be "true" or "false"`);
 }
 
 function envPositiveInteger(env: NodeJS.ProcessEnv, name: string): number | undefined {
   const value = env[name]?.trim();
   if (value === undefined || value === "") return undefined;
   if (!/^[1-9]\d*$/.test(value)) {
-    throw new Error(`${name} must be a positive integer, got: ${env[name]}`);
+    throw new Error(`${name} must be a positive integer`);
   }
   return Number.parseInt(value, 10);
 }
@@ -266,7 +267,7 @@ function envNonNegativeInteger(env: NodeJS.ProcessEnv, name: string): number | u
   const value = env[name]?.trim();
   if (value === undefined || value === "") return undefined;
   if (!/^(?:0|[1-9]\d*)$/.test(value)) {
-    throw new Error(`${name} must be a non-negative integer, got: ${env[name]}`);
+    throw new Error(`${name} must be a non-negative integer`);
   }
   return Number.parseInt(value, 10);
 }

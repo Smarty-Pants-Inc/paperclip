@@ -120,6 +120,16 @@ get the run's GitHub credential for these fetches through the managed launcher
 (see `doc/execution-github-identity.md`). Snapshots keep the promisor remote. A local path or `file://`
 origin is cloned in full, because a snapshot cannot keep a machine-local promisor.
 
+When a project configures a ref or an existing branch, the clone checks out only
+that one. If the Git server supports filters, files that only the default branch has
+are then not fetched. A server without filter support, and a local path or `file://`
+origin, still send every file. A new task's other repositories are cloned while its
+primary one is still being cloned, at most four at once with the primary included.
+They wait in a private folder beside the task's folder, named at random for each
+attempt, and are moved into place once the primary repository is there; every check
+on a repository then runs in its final place. A recovery still prepares one
+repository at a time.
+
 A repository in the workspace that was fetched only in part is saved with the files, refs, index and objects it
 has, also when its source was removed or exists only on that machine. Such a source is left out of the snapshot;
 Git still reports the objects that were never fetched as missing after a restore. An object that the repository

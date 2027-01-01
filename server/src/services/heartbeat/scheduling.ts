@@ -5,9 +5,9 @@ import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import {
   issues,
+  projects,
   issueComments,
   heartbeatRuns,
-  nativeRunFinalizations,
   companies,
   agentTaskSessions,
   agentWakeupRequests,
@@ -27,6 +27,7 @@ import {
 import {
   and,
   eq,
+  not,
   notInArray,
   desc,
   sql,
@@ -43,7 +44,7 @@ import { RECOVERY_ORIGIN_KINDS } from "../recovery/index.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../recovery/review-path-recovery.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
-import { closedPlace } from "../new-private-root.js";
+import { closedPlace, isOperatorRefusal, newPrivateRootsDisabled } from "../new-private-root.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   normalizeIssueExecutionPolicy,
@@ -70,7 +71,10 @@ import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retri
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { NativeSessionGoalControl } from "../../vendor/paperclip-runner/index.js";
 import {
+  activeNativeMonitorRun,
   eligibleDeferredMonitorCondition,
+  monitorHeldByAnotherTask,
+  monitorRecoversWithoutWake,
   nextIssueMonitorAtSelectSql,
   nextIssueMonitorWhereCondition,
   resolveScheduledMonitorDeferralUpdate,
@@ -276,10 +280,16 @@ export function createHeartbeatScheduling(
     ].join("\n");
   }
 
-  async function findOpenIssueMonitorRecoveryIssue(
-    claimed: IssueMonitorDispatchRow,
-  ) {
-    return db
+  type MonitorTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+  type RecoveryIssue = Pick<typeof issues.$inferSelect, "id" | "identifier" | "assigneeAgentId">;
+
+  async function claimMonitorRecoveryIssue(
+    tx: MonitorTx,
+    input: Parameters<typeof clearIssueMonitorAndRecover>[0],
+    consume: (tx: MonitorTx) => Promise<void>,
+  ): Promise<RecoveryIssue> {
+    const { claimed } = input;
+    const existing = await tx
       .select()
       .from(issues)
       .where(
@@ -293,7 +303,45 @@ export function createHeartbeatScheduling(
       )
       .orderBy(desc(issues.createdAt))
       .limit(1)
+      .for("no key update")
       .then((rows) => rows[0] ?? null);
+    if (existing) {
+      await consume(tx);
+      return existing;
+    }
+
+    // Creation takes company, agent and privacy locks first. Consume only
+    // inside that transaction, so a refused insert rolls back the clear and a
+    // replaced claim stops before insertion. Keep archive changes serialized
+    // with create's own closed-place check, even for an archive-only edit.
+    return issuesSvc.create(claimed.companyId, {
+      assertCanCreateIssue: async createTx => {
+        if (claimed.projectId && newPrivateRootsDisabled()) {
+          await createTx.select({ id: projects.id }).from(projects)
+            .where(and(eq(projects.companyId, claimed.companyId), eq(projects.id, claimed.projectId))).for("share");
+        }
+        await consume(createTx);
+      },
+      title: `Recover external-service monitor for ${claimed.identifier ?? claimed.title}`,
+      description: monitorRecoveryComment({
+        issue: claimed,
+        clearReason: input.clearReason,
+        recoveryPolicy: input.recoveryPolicy,
+        nextAttemptCount: input.nextAttemptCount,
+      }),
+      status: "todo",
+      priority: "high",
+      parentId: claimed.id,
+      // Recovery work is structural system machinery tied to the stranded task.
+      parentDepthPolicy: "allow_nested",
+      projectId: claimed.projectId,
+      goalId: claimed.goalId,
+      assigneeAgentId: claimed.assigneeAgentId,
+      originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
+      originId: claimed.id,
+      originFingerprint: `issue_monitor:${input.clearReason}`,
+      billingCode: claimed.billingCode,
+    }, tx);
   }
 
   async function performIssueMonitorRecovery(input: {
@@ -309,7 +357,7 @@ export function createHeartbeatScheduling(
     runId: string | null;
     activitySource: "manual" | "scheduled";
     onExecutionDeferred?: (cause: string, recoveryActionId?: string | null) => void;
-  }) {
+  }, recoveryIssue?: RecoveryIssue) {
     const reviewPathLost =
       input.claimed.status === "in_review" &&
       (await issuesSvc
@@ -334,34 +382,7 @@ export function createHeartbeatScheduling(
       source: input.activitySource,
     });
 
-    if (input.recoveryPolicy === "create_recovery_issue") {
-      let recoveryIssue = await findOpenIssueMonitorRecoveryIssue(
-        input.claimed,
-      );
-      if (!recoveryIssue) {
-        recoveryIssue = await issuesSvc.create(input.claimed.companyId, {
-          title: `Recover external-service monitor for ${input.claimed.identifier ?? input.claimed.title}`,
-          description: monitorRecoveryComment({
-            issue: input.claimed,
-            clearReason: input.clearReason,
-            recoveryPolicy: input.recoveryPolicy,
-            nextAttemptCount: input.nextAttemptCount,
-          }),
-          status: "todo",
-          priority: "high",
-          parentId: input.claimed.id,
-          // Recovery work is structural system machinery tied to the stranded task.
-          parentDepthPolicy: "allow_nested",
-          projectId: input.claimed.projectId,
-          goalId: input.claimed.goalId,
-          assigneeAgentId: input.claimed.assigneeAgentId,
-          originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
-          originId: input.claimed.id,
-          originFingerprint: `issue_monitor:${input.clearReason}`,
-          billingCode: input.claimed.billingCode,
-        });
-      }
-
+    if (recoveryIssue) {
       if (recoveryIssue.assigneeAgentId) {
         await enqueueWakeup(recoveryIssue.assigneeAgentId, {
           source: "automation",
@@ -501,13 +522,13 @@ export function createHeartbeatScheduling(
   }) {
     let recoveryDeferredCause: string | null = null;
     let recoveryDeferredActionId: string | null = null;
-    const recover = () => performIssueMonitorRecovery({
+    const recover = (child?: RecoveryIssue) => performIssueMonitorRecovery({
       ...input,
       onExecutionDeferred: (cause, recoveryActionId) => {
         recoveryDeferredCause = cause;
         recoveryDeferredActionId = recoveryActionId ?? null;
       },
-    });
+    }, child);
     if (input.recoveryPolicy === "wake_owner") {
       try {
         if (!await recover()) {
@@ -533,19 +554,20 @@ export function createHeartbeatScheduling(
       }
     }
 
-
-
-
     const publications: ActivityPublication[] = [];
-    const cleared = await db.transaction(async tx => {
+    const claimChanged = new Error("Issue monitor claim changed");
+    const consume = async (tx: MonitorTx) => {
       await notifyIssueReviewState(tx, { companyId: input.claimed.companyId, issueId: input.claimed.id });
       const rows = await tx.update(issues).set({
         ...monitorOnlyDispatchPatch(buildIssueMonitorClearedPatch({
           issue: input.claimed, policy: input.policy, clearReason: input.clearReason, clearedAt: input.now,
         })),
         updatedAt: input.now,
-      }).where(issueMonitorClaimCondition(input.claimed)).returning({ id: issues.id });
-      if (rows.length && input.recoveryPolicy === "escalate_to_board") {
+      }).where(issueMonitorClaimCondition(input.claimed)).returning({ projectId: issues.projectId });
+      if (!rows.length || (input.recoveryPolicy === "create_recovery_issue" && rows[0]!.projectId !== input.claimed.projectId)) {
+        throw claimChanged;
+      }
+      if (input.recoveryPolicy === "escalate_to_board") {
         await insertIssueComment(tx, {
           companyId: input.claimed.companyId,
           issueId: input.claimed.id,
@@ -569,11 +591,36 @@ export function createHeartbeatScheduling(
           details: monitorRecoveryDetails({ ...input, source: input.activitySource }),
         }, publications);
       }
+    };
 
-      return rows;
-    });
+    let child: RecoveryIssue | undefined;
+    try {
+      if (input.recoveryPolicy === "create_recovery_issue") {
+        child = await db.transaction(tx => claimMonitorRecoveryIssue(tx, input, consume));
+      } else {
+        await db.transaction(consume);
+      }
+    } catch (error) {
+      const creating = input.recoveryPolicy === "create_recovery_issue";
+      if (error === claimChanged || (creating && isOperatorRefusal(error) &&
+          await closedPlace(db, input.claimed.companyId, { taskIds: [input.claimed.id] }))) {
+        // The project can close or the task can move while creation waits.
+        // Re-evaluate the original date without a failure backoff. A newer
+        // schedule or another worker's claim must be left untouched.
+        if (creating) await db.transaction(async tx => {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+          await tx.update(issues).set({ monitorWakeRequestedAt: null }).where(issueMonitorClaimCondition(input.claimed));
+        });
+        return { outcome: "skipped" as const, reason: error === claimChanged ? "monitor_replaced" : "monitor_recovery_deferred" };
+      }
+      if (creating) await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
+        action: "issue.monitor_dispatch_failed",
+        reason: "monitor_recovery_failed",
+        timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
+      });
+      throw error;
+    }
     for (const publication of publications) publishActivity(publication);
-    if (cleared.length === 0) return { outcome: "skipped" as const, reason: "monitor_replaced" };
 
     await logActivity(db, {
       companyId: input.claimed.companyId,
@@ -595,7 +642,7 @@ export function createHeartbeatScheduling(
       }),
     });
 
-    if (input.recoveryPolicy === "create_recovery_issue") await recover();
+    if (child) await recover(child);
 
     return { outcome: "skipped" as const, reason: input.clearReason };
   }
@@ -720,6 +767,9 @@ export function createHeartbeatScheduling(
     });
     const recoveryPolicy = monitorRecoveryPolicy(monitor);
     const monitorMetadata = {
+      ...(monitor?.wakeBooking?.event ? {
+        monitorEvent: monitor.wakeBooking.event, monitorBookedFor: monitor.wakeBooking.bookedFor,
+      } : {}),
       serviceName: monitor?.serviceName ?? null,
       timeoutAt: monitor?.timeoutAt ?? null,
       maxAttempts: monitor?.maxAttempts ?? null,
@@ -992,25 +1042,21 @@ export function createHeartbeatScheduling(
     }
   }
 
-  /** A person paused the agent this check would wake (a `manual` hold). The
-   * wake waits, as for a monitor parked on a recovery hold: dispatch would
-   * refuse it and clear the check. The check's deadline stays scheduled, and a
-   * Board deadline (escalate_to_board, create_recovery_issue) still runs, at its
-   * timeoutAt or, with its attempts used up, at once. Other pauses keep
-   * dispatching. Resume re-notifies the monitor queue.
-   * The target is the one dispatchClaimedIssueMonitor wakes: the pending review
-   * participant for a provider-quota review monitor, else the assignee. */
-  function monitorWakeHeldByManualPause() {
+  /** A manual pause or a lock from another task holds the wake, not the
+   * board's action. Exhausted attempts act when the check is due; the
+   * deferral queries keep a later non-owner timeout on the calendar.
+   * For quota review, the pause to check is the review participant's. */
+  function monitorWakeHeld() {
     // Qualified by hand: inside the agents subquery a bare column name binds to
     // agents first, and an UPDATE renders issue columns without their table.
     const issue = (column: string) => sql.raw(`"issues"."${column}"`);
     const monitor = sql`${issue("execution_policy")}->'monitor'`;
     const participant = sql`${issue("execution_state")}->'currentParticipant'`;
-    const boardAttemptsUsedUp = sql`coalesce((coalesce(${monitor}->>'recoveryPolicy', 'wake_owner') in ('escalate_to_board', 'create_recovery_issue')
+    const boardAttemptsUsedUp = sql`coalesce((${monitorRecoversWithoutWake()}
       and (${monitor}->>'maxAttempts') ~ '^[0-9]+$'
       and coalesce(${issue("monitor_attempt_count")}, 0) + 1 > (${monitor}->>'maxAttempts')::int), false)`;
     // Never NULL: it is negated and used in CASE WHEN.
-    return sql`coalesce((not ${boardAttemptsUsedUp} and exists (select 1 from ${agents} monitor_target
+    return sql`coalesce((not ${boardAttemptsUsedUp} and (${monitorHeldByAnotherTask()} or exists (select 1 from ${agents} monitor_target
       where monitor_target.id = (case
           when ${issue("status")} = 'in_review'
             and ${monitor}->>'serviceName' = ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}
@@ -1020,21 +1066,13 @@ export function createHeartbeatScheduling(
           then (${participant}->>'agentId')::uuid
           else ${issue("assignee_agent_id")} end)
         and monitor_target.status = 'paused'
-        and monitor_target.lifecycle_holds @> '["manual"]'::jsonb)), false)`;
+        and monitor_target.lifecycle_holds @> '["manual"]'::jsonb))), false)`;
   }
 
-  function noActiveNativeMonitorRun() {
-    return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
-      where monitor_run.company_id = ${issues.companyId}
-        and monitor_run.native_issue_id = ${issues.id}
-        and monitor_run.runtime_mode = 'native'
-        and (monitor_run.status in ('queued', 'running', 'scheduled_retry')
-          or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
-            where monitor_finalization.company_id = monitor_run.company_id
-              and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure')
-              and not (monitor_finalization.result_id is null
-                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
+  /** A reassignment after an event must not forward that booking to the new owner. */
+  function monitorBookingStillOwned() {
+    return sql`(${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' is null
+      or ${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' = ${issues.assigneeAgentId}::text)`;
   }
 
   async function triggerIssueMonitor(
@@ -1100,7 +1138,9 @@ export function createHeartbeatScheduling(
         .where(
           and(
             eq(issues.id, issueId),
-            noActiveNativeMonitorRun(),
+            monitorBookingStillOwned(),
+            not(activeNativeMonitorRun()),
+            not(monitorHeldByAnotherTask()),
             sql`${issues.monitorNextCheckAt} is not null`,
             isNull(issues.assigneeUserId),
             sql`${issues.assigneeAgentId} is not null`,
@@ -1142,10 +1182,11 @@ export function createHeartbeatScheduling(
       .where(
         and(
           eq(companies.status, "active"),
-          noActiveNativeMonitorRun(),
+          monitorBookingStillOwned(),
+          not(activeNativeMonitorRun()),
           sql`${issues.monitorNextCheckAt} is not null`,
           lte(issues.monitorNextCheckAt, now),
-          eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
+          eligibleDeferredMonitorCondition(now, monitorWakeHeld()),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
           inArray(issues.status, ["in_progress", "in_review"]),
@@ -1174,10 +1215,11 @@ export function createHeartbeatScheduling(
           .where(
             and(
               eq(issues.id, due.id),
-              noActiveNativeMonitorRun(),
+              monitorBookingStillOwned(),
+              not(activeNativeMonitorRun()),
               sql`${issues.monitorNextCheckAt} is not null`,
               lte(issues.monitorNextCheckAt, now),
-              eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
+              eligibleDeferredMonitorCondition(now, monitorWakeHeld()),
               isNull(issues.assigneeUserId),
               sql`${issues.assigneeAgentId} is not null`,
               inArray(issues.status, ["in_progress", "in_review"]),
@@ -1230,10 +1272,10 @@ export function createHeartbeatScheduling(
 
   async function nextIssueMonitorAt(): Promise<number | null> {
     if ((await getSchedulingSuppression(true)).suppressed) return null;
-    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeldByManualPause()) })
+    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeld()) })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
-      .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
-        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeldByManualPause()),
+      .where(and(eq(companies.status, "active"), monitorBookingStillOwned(), not(activeNativeMonitorRun()),
+        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeld()),
         isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
 

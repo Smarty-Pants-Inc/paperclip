@@ -14,6 +14,7 @@ import {
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
@@ -62,6 +63,11 @@ export function boundedJsonString(value: SQL, limit: number) {
  * running, and queued runs).
  */
 const INTERRUPTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// The closed resume diagnostic is at the end, after a variable-length lease id.
+// Keep both the latest and owed-input reads bounded; only classified copy leaves the server.
+export const sandboxResumeDiagnostic = sql<string | null>`case when ${heartbeatRuns.errorCode} = ${REUSABLE_SANDBOX_RESUME_FAILED_CODE}
+  then right(${heartbeatRuns.error}, 256) end`;
 
 export type LoadLatestInterruptionRunsOptions = {
   terminalIssueIds?: ReadonlySet<string>;
@@ -280,7 +286,7 @@ export async function loadLatestInterruptionRuns(
             and ${heartbeatRuns.errorCode} in ('native_session_interrupted', 'provider_session_open_rejected', 'native_provider_terminal_failed')
             and ${heartbeatRuns.error} ~* ${NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN})
           then left(${heartbeatRuns.error}, 1000)
-        else null end`,
+        else ${sandboxResumeDiagnostic} end`,
       errorCode: heartbeatRuns.errorCode,
       claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
         then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
@@ -860,6 +866,7 @@ export async function clearUnheldDecisionWaits(
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    answeredCardId: string | null;
     executionWaitReason: string | null;
   }>,
 ): Promise<void> {
@@ -869,7 +876,7 @@ export async function clearUnheldDecisionWaits(
     db,
     companyId,
     decisionWaits.flatMap((wait) => (wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }]
+      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId, answeredCardId: wait.answeredCardId }]
       : [])),
   );
   for (const wait of decisionWaits) {

@@ -11,13 +11,15 @@ type Answer = { stdout: string };
 export function savedFolders(boxes: Map<string, Box>, home: string) {
   let refused = false, withoutLines = false, short = 0, ask: Ask | undefined;
   /** What is wrong with the server's looks at the conversation file, and whether a copy came short by now. */
-  let measures: "cut after a short save" | "none once after a short save" | "no head" | null = null, cameShort = false;
+  let measures: "none just before the copy" | "cut after a short save" | "none once after a short save" | "no head" | null = null;
+  let cameShort = false, measured = false, copies = 0, spoiled = 0;
   return {
     async fetch<T>(operations: Operations, run: () => Promise<T>): Promise<T> {
       const folders = operations.flatMap(({ files }) => files).filter(({ kind }) => kind === "directory").map(({ targetPath }) => targetPath);
       if (refused && folders.length) throw new Error("Boat signed download failed");
       const done = await run();
       for (const folder of folders) for (const name of (await readdir(folder, { recursive: true })).filter(name => name.endsWith("/session.jsonl"))) {
+        copies++;
         if (withoutLines) { withoutLines = false; await rm(join(folder, name)); continue; }
         if (!short) continue;
         short--;
@@ -27,11 +29,18 @@ export function savedFolders(boxes: Map<string, Box>, home: string) {
       return done;
     },
     async command<T extends Answer>(args: string[], run: (args: string[]) => Promise<T>): Promise<T> {
-      if (!measures || !args[1]?.includes("sha256sum")) return run(args);
+      if (!measures || !args[1]?.includes("sha256sum") || !args[1].includes("base64 <")) return run(args);
       if (measures === "no head") return run(args.with(1,
         `d=$(mktemp -d); for b in base64 tr wc timeout sha256sum; do ln -s "$(command -v $b)" "$d/$b"; done; PATH=$d; ${args[1]}`));
       const answer = await run(args);
-      if (!cameShort) return answer;
+      if (measures === "none just before the copy") {
+        if (cameShort) return answer;
+        if (!measured) {
+          measured = /#\d+ [0-9a-f]{64}/.test(answer.stdout);
+          return answer;
+        }
+      } else if (!cameShort) return answer;
+      spoiled++;
       const [journals = ""] = answer.stdout.split("#");
       if (measures === "cut after a short save") return { ...answer, stdout: journals };
       measures = null;
@@ -46,9 +55,9 @@ export function savedFolders(boxes: Map<string, Box>, home: string) {
     loseNextLines: () => { withoutLines = true; },
     /** So many downloads of the conversation come without its last two lines, which are one turn. The sandbox keeps the whole file. */
     shorten: (times: number) => { short = times; },
-    /** The sandbox's word on the length of the conversation is cut off once a save came short, or it can't measure at the next look after
-     * that, or it has no `head`. */
-    spoilMeasures: (how: typeof measures) => { measures = how; },
+    /** Change a provider reply before or after a short copy, never the sandbox's own conversation. */
+    spoilMeasures: (how: typeof measures) => { measures = how; measured = cameShort = false; copies = spoiled = 0; },
+    transfers: () => ({ copies, spoiled }),
     /** The conversations whose lines still lie in a sandbox, also in a folder that was put aside. */
     async inBoxes() {
       const found = new Set<string>();

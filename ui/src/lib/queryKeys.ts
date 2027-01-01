@@ -725,6 +725,8 @@ export const queryKeys = {
     mine: (companyId: string, userId: string) => ["primary-agent", companyId, userId] as const,
     others: (companyId: string, userId: string) => ["primary-agent", companyId, userId, "others"] as const,
     principals: (companyId: string, userId: string) => ["primary-agent", companyId, userId, "principals"] as const,
+    /** One redirect's own question where home is. Its number keeps it apart from every other one. */
+    home: (companyId: string, userId: string, question: number) => ["primary-agent", companyId, userId, "home", question] as const,
   },
   resourceMemberships: {
     mine: (companyId: string) =>
@@ -755,6 +757,7 @@ export const queryKeys = {
       ["my-user-secrets", companyId] as const,
     proposals: (companyId: string, status: string = "pending") =>
       ["secret-proposals", companyId, status] as const,
+    agentBindingPolicy: (companyId: string) => ["agent-secret-binding-policy", companyId] as const,
   },
   companySearch: {
     search: (

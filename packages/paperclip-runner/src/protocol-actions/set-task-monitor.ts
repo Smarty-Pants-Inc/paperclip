@@ -15,6 +15,8 @@ export const setTaskMonitorInputSchema = {
       required: ["nextCheckAt", "notes"],
       properties: {
         nextCheckAt: { type: "string", description: "Future UTC timestamp for the next check. This is one shot, not a recurring interval." },
+        wakeWhen: { type: "array", minItems: 1, maxItems: 10, items: { type: "string", minLength: 1, maxLength: 256 },
+          description: "Wake when a task closes (PROJ-1), a GitHub pull request merges or closes (repo#2 or owner/repo#2), or a check or commit status finishes (repo@<40-hex commit>:exact name). Checks take precedence. A name missing from both for 30 minutes also wakes you. Keep nextCheckAt as fallback. Already finished names are omitted; see notices." },
         notes: { type: "string", minLength: 1, maxLength: notesMaxLength, description: `What to check on the next run. Maximum ${notesMaxLength} characters; do not include secrets.` },
         kind: { type: ["string", "null"], enum: ["external_service", null] },
         serviceName: { type: ["string", "null"], minLength: 1, maxLength: 120 },

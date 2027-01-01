@@ -164,6 +164,7 @@ import {
   getSandboxProvider as getBuiltinSandboxProvider,
   isBuiltinSandboxProvider,
   releaseSandboxProviderLease,
+  RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS,
   sandboxConfigFromLeaseMetadata,
   sandboxConfigFromLeaseMetadataLoose,
 } from "./sandbox-provider-runtime.js";
@@ -352,7 +353,7 @@ import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEme
   stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { conversationsGoBack } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
-import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnAfterSave, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -1107,16 +1108,6 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
 
   return metadata;
 }
-
-/**
- * Environment keys that decide how a Runner lives on a sandbox (warm or per turn,
- * its idle window, lease reuse), not which sandbox it is. The provider receives the
- * run's current idle window on every acquisition (warmRunnerIdleTimeoutMs), so a
- * change of these keys resumes the same sandbox. A lease fingerprint that hashed
- * them treated the warm Runner's retained sandbox as obsolete and destroyed it
- * before that Runner could save its last turn.
- */
-const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
 
 /**
  * Fork: the setting that holds the sandbox provider's own access key. A new value of the same secret says who asks the provider,
@@ -3025,7 +3016,7 @@ function createSandboxEnvironmentDriver(
           pluginKey: pluginProvider.resolved.plugin.pluginKey,
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
-          ...withoutReplacementMarker(sanitizedProviderMetadata),
+          ...withoutRunnerLifetimeSettings(withoutReplacementMarker(sanitizedProviderMetadata)),
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -4625,6 +4616,15 @@ function sandboxConfigForLeaseMetadata(config: SandboxEnvironmentConfig): Record
   return { ...config };
 }
 
+/**
+ * Fork: a provider may answer a resume with the lease's earlier metadata (CreateOS does). How long a Runner stays is this
+ * server's own setting, so an old value from there must not replace the one that is saved with the lease now.
+ */
+function withoutRunnerLifetimeSettings(metadata: Record<string, unknown>): Record<string, unknown> {
+  const { runnerLifecycleMode: _mode, runnerIdleTimeoutMs: _idle, ...rest } = metadata;
+  return rest;
+}
+
 function tryParseCurrentPluginConfig(environment: Environment): PluginEnvironmentConfig | null {
   if (environment.driver !== "plugin") {
     return null;
@@ -4838,7 +4838,8 @@ function createPluginEnvironmentDriver(
         driver.warmTaskVersion === 1 &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
       const lifecyclePolicy = warm
-        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
+        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+            input.warmRunnerIdleTimeoutMs ?? parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
         : { mode: "per_turn", idleTimeoutMs: null };
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
       const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
@@ -4930,7 +4931,7 @@ function createPluginEnvironmentDriver(
               pluginId: plugin.id,
               driverKey: parsed.config.driverKey,
               driverConfig: parsed.config.driverConfig,
-              runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+              runnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs ?? parsed.config.runnerIdleTimeoutMs,
               lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
               workerProcessToken: workerManager.getWorker(plugin.id)?.processToken ?? null,
             }),
@@ -5276,14 +5277,17 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
   if (!Number.isFinite(completedAt)) return true;
-  if (completedAt < startedAt.getTime()) {
+  let savedThrough = completedAt;
+  if (completedAt < startedAt.getTime() || options.earlierRuns) {
     // Fork: a save that was kept because nothing had changed since is captured before the run's end, but holds everything up to its close.
     // Older stamps lack the scope that ties a later close to this copy. The early capture alone isn't enough.
     const scoped = readNativeHarnessBackupStamp(stamp, lease.providerLeaseId);
-    if (!scoped) return true;
     const { backupSavedThrough } = await import("./native-runtime/native-backup-saved-through.fork.js");
-    if (await backupSavedThrough(db, lease.companyId, scoped) < startedAt.getTime()) return true;
+    if (scoped) savedThrough = await backupSavedThrough(db, lease.companyId, scoped);
   }
+  if (savedThrough < startedAt.getTime()) return true;
+  // Fork: the save of the run before can end after this run's start and before its first turn. It doesn't hold that turn.
+  if (options.earlierRuns && await turnAfterSave(db, lease, savedThrough)) return true;
   return earlierOwed(); // that save holds the newest conversation
 }
 
@@ -6251,6 +6255,7 @@ export function environmentRuntimeService(
     },
 
     async destroyReusableSandboxLeases(input: {
+      assertHeld?: () => Promise<void>;
       companyId: string;
       issueId?: string | null;
       executionWorkspaceId?: string | null;
@@ -6326,6 +6331,7 @@ export function environmentRuntimeService(
         // it can still save. Once a later close has saved, this one lease is
         // destroyed, but only while its task (or workspace) is still terminal.
         if (leaseRow.providerLeaseId) {
+          await input.assertHeld?.();
           const failureReason = input.failureReason ?? "reusable_lease_destroyed";
           const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
             .closeWarmNativeSessionsForEnvironment({
@@ -6336,7 +6342,8 @@ export function environmentRuntimeService(
               forceStopUnsettled: false,
               retryIdleCloseOnFailure: true,
               onLaterClose: () => {
-                void this.destroyReusableSandboxLeases({ ...input, leaseId: leaseRow.id }).catch((err) => {
+                // A later close uses its own terminal claim, not the expired archive transaction.
+                void this.destroyReusableSandboxLeases({ ...input, assertHeld: undefined, leaseId: leaseRow.id }).catch((err) => {
                   logger.warn({ err, leaseId: leaseRow.id }, "reusable sandbox lease destroy after its warm close failed");
                 });
               },
@@ -6357,6 +6364,7 @@ export function environmentRuntimeService(
           : sql`EXISTS (SELECT 1 FROM ${executionWorkspaces} WHERE ${executionWorkspaces.id} = ${input.executionWorkspaceId}
               AND ${executionWorkspaces.companyId} = ${input.companyId}
               AND ${executionWorkspaces.status} IN ('archived', 'cleanup_failed') FOR SHARE)`;
+        await input.assertHeld?.();
         const lease = await destroyClaimedSandboxLease({
           environment,
           leaseRow,

@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, desc, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, environments, heartbeatRuns, type Db } from "@paperclipai/db";
-import { readLastSavedTurnPin, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { conversationsGoBack, readLastSavedTurnPin, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import type { RestoredHistory } from "./history-from-store.fork.js";
 
 export const HISTORY_CONTINUE_AFTER_KEY = "historyContinueAfter";
@@ -53,7 +53,8 @@ async function leftBox(db: Db, companyId: string, pin: LastSavedTurnPin) {
 export async function continueHistoryAfterSave(db: Db, input: { companyId: string; runId: string; normalizedSessionId: string; backupRoot: string;
   restored?: RestoredHistory }): Promise<void> {
   const pin = await readLastSavedTurnPin(db, input);
-  if (!pin || !await historyStoreIsOn(db, and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)))) return;
+  // Without the switch no writer goes back, and nothing is fetched back either.
+  if (!pin || !conversationsGoBack() || !await historyStoreIsOn(db, and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)))) return;
   const place = await stampOf(input.backupRoot, input.normalizedSessionId);
   if (!place) throw new Error("runner_harness_state_mismatch: the save does not say where it ends in the history store");
   // Bind the ordinary fallback first. Only an intact, still-owned save can be upgraded.

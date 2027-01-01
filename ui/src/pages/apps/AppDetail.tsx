@@ -96,6 +96,7 @@ import {
 } from "./connection-owner";
 import { describeError, errorStatus } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 const APP_OAUTH_OUTCOME_CHANNEL = "paperclip.app-oauth-outcome";
 const OAUTH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
@@ -339,6 +340,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
   const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
+  const { short } = useShortMenus();
 
   useEffect(() => {
     if (
@@ -1015,7 +1017,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-12">
       {workspaceGate.dialog}
       <div className="flex flex-col gap-4">
-      <ConnectionBackLink label={pluginHref ? baseAppName : "Plugins"} href={pluginHref ?? "/apps"} />
+      <ConnectionBackLink label={pluginHref ? baseAppName : short ? "Connections" : "Plugins"} href={pluginHref ?? "/apps"} />
       <AppDetailHeader
         appName={appName}
         connection={connection}

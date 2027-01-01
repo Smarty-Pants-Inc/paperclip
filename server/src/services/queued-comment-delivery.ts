@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { agentDirectionCommentIds } from "./agent-direction.fork.js";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
@@ -62,7 +63,7 @@ async function undeliveredCommentIds(
   if (others.length) for (const id of await alsoOwed!(others)) valid.add(id);
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
-  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown; givenBack: Record<string, unknown> | null }>(sql`
     with candidate_runs as materialized (
       select
         id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
@@ -79,7 +80,8 @@ async function undeliveredCommentIds(
     )
     select
       ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
-      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds",
+      ${heartbeatRuns.resultJson}->'steeredWakeReleases' as "givenBack"
     from candidate_runs as heartbeat_runs
     where ${heartbeatRuns.companyId} = ${companyId}::uuid
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
@@ -102,9 +104,9 @@ async function undeliveredCommentIds(
           and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
   `);
   for (const row of previous) {
-    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
-    if (Array.isArray(row.wakeCommentIds)) {
-      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+    // Fork: a message that this run gave back is still owed (steered-wake-release.ts), as in deliveredQueuedCommentIds.
+    for (const id of [row.wakeCommentId, ...(Array.isArray(row.wakeCommentIds) ? row.wakeCommentIds : [])]) {
+      if (typeof id === "string" && !row.givenBack?.[id]) valid.delete(id);
     }
   }
   if (valid.size === 0) return [];
@@ -243,6 +245,7 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
       // A message the run's end released back to its wake was not delivered by this run.
       sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? ${issueComments.id}::text, false)`,
+      answeredAfterPause(sql`heartbeat_runs`, sql`${heartbeatRunEvents.createdAt}`),
       sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
       input.conversationSessionGeneration != null
         ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${input.conversationSessionGeneration}::integer)` : undefined,
@@ -282,6 +285,17 @@ export function authoredReportReplySql(run: { id: SQL; companyId: SQL; agentId: 
         and not jsonb_path_exists(${payload}, '$.result.evidence[*].ref ? (@ like_regex "^provider:.*:agent-message$")'))))`;
 }
 
+// A late Steer can have an entry event but no ACK: Stop won the receipt
+// race, so the original wake still waits. Receipt of input alone must not
+// consume that wake, in either the passive settlement or the Resume drain.
+function answeredAfterPause(run: SQL, enteredAt: SQL) {
+  const result = sql`${run}.result_json`, comment = sql`${issueComments.id}::text`;
+  return sql`(not coalesce(${result} ? 'pauseTurnStop' or ${result} ?& array['pauseTurnRequest','personStop'], false)
+    or exists (select 1 from jsonb_each(${result}->'continuousReplies') receipt where receipt.value->'questionCommentIds' ? ${comment})
+    or ${steeredReplyCoversSql({ companyId: sql`${run}.company_id`, issueId: sql`${issueComments.issueId}`,
+      runId: sql`${run}.id`, agentId: sql`${run}.agent_id`, commentId: comment, ackAt: enteredAt })})`;
+}
+
 function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: string) {
   return sql`exists (select 1 from ${heartbeatRuns} steered_run
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
@@ -291,6 +305,7 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
       /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
          receipt of it is not a delivery, and the released wake must survive every delivered filter. */
       and not coalesce(steered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
+      and ${answeredAfterPause(sql`steered_run`, sql`entered.created_at`)}
       and steered_run.finished_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
       and entered.event_type = 'item.started' and entered.source_event_id is not null
       and entered.payload->'prpEvent'->'payload'->>'kind' = 'userMessage'

@@ -1,14 +1,16 @@
+import { fork } from "node:child_process";
 import { randomBytes, randomUUID as id } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import {
   agents, agentWakeupRequests as wakes, authUsers, budgetReservations, channels, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
   issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -16,8 +18,13 @@ import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgre
 import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { registerCrossProcessWorkTopic, startCrossProcessWork } from "../services/cross-process-work.js";
+import { notifyDeferredWakesForIssue } from "../services/deferred-execution-notifications.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { HELD_ANSWER_PLACEHOLDER } from "../services/held-answer-reads.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueService } from "../services/issues.js";
@@ -29,6 +36,7 @@ import { returnQueuedStopInput, returnWakeComments, settleProviderReturnedStopIn
 import { answerCustody, questionResponseDeliveryService, questionResponseDeliveryValues } from "../services/question-response-delivery.js";
 import type { deliverNativeQuestionResponse } from "../services/native-runtime/native-question-bridge.js";
 import { recordInteractionResponseRead, resultRevisionSql } from "../services/queued-interaction-response.js";
+import { notifyQueuedRunDispatch } from "../services/run-dispatch-notifications.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 
 let database: EmbeddedPostgresTestDatabase;
@@ -2344,4 +2352,182 @@ describe("registered secret redaction across held-answer sinks", () => {
       else process.env.PAPERCLIP_SECRETS_MASTER_KEY = previousMasterKey;
     }
   });
+});
+
+describe("an answer that the server lets go", () => {
+  let outer: { database: EmbeddedPostgresTestDatabase; db: Db }, ends: Array<() => unknown> = [];
+  // These servers start whatever waits, so they get a database of their own.
+  beforeAll(async () => {
+    outer = { database, db };
+    database = await startEmbeddedPostgresTestDatabase("released-answers-");
+    db = createDb(database.connectionString);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterEach(async () => { for (const end of ends.reverse()) await end(); ends = []; vi.unstubAllEnvs(); }, 60_000);
+  afterAll(async () => {
+    await db.$client.end({ timeout: 5 });
+    await database.cleanup();
+    ({ database, db } = outer);
+  });
+
+  /** Who starts what waits: this process, or another server on the same database while this one only takes requests. As index.ts sets both up. */
+  async function serverAtWork(where: "this server" | "another server") {
+    if (where === "this server") {
+      const heartbeat = heartbeatService(db), work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) });
+      ends.push(async () => { await work.stop(); await heartbeat.drainActiveRunExecutions(); });
+      await Promise.all([heartbeat.registerRunDispatchWork(work, () => true), heartbeat.registerDeferredReceiptWork(work, () => true)].map(pass => pass.ready));
+      return;
+    }
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const work = createDeliveryWorkCoordinator({ owner: db, enabled: false, crossProcessQueues: true, canRun: () => false, onError: error => console.error(error) });
+    ends.push(() => work.stop(), registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.queuedRunDispatch, { roles: ["controller"] }),
+      await startCrossProcessWork(db, database.connectionString, () => false));
+    const other = fork(join(import.meta.dirname, "fixtures/working-server.fork.ts"), { execArgv: ["--import", import.meta.resolve("tsx")],
+      env: { ...process.env, WORKING_SERVER_DATABASE_URL: database.connectionString } });
+    const gone = new Promise<void>(resolve => other.once("exit", () => resolve()));
+    ends.push(async () => { if (other.connected) other.send("stop"); await gone; });
+    await new Promise((resolve, reject) => { other.once("message", resolve); void gone.then(() => reject(new Error("The other server ended"))); });
+  }
+
+  /** An answer is with a live turn, and its own wake is still saved. Then a pause or the person's Stop ends that turn before the model has read
+   * the answer. A pause is over again by now, unless it goes on. The answer comes back in one of two ways:
+   * `handed back`: by the provider. The person had pressed Steer on it, and its receipt was written down after the run had ended.
+   * `run ends`: with the end of the run. A message of the person waits on the same wake. */
+  async function inTurn(word: string, comesBack: "handed back" | "run ends", endedBy: "pause" | "stop" | "pause that goes on" = "pause") {
+    const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id(), turnId = id(), sourceInstanceId = id();
+    const earlier = new Date(Date.now() - 30_000), scope = { companyId, issueId }, handedBack = comesBack === "handed back";
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
+    await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: agentId, role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", ""] }, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Question", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    const [asking] = await db.insert(runs).values({ ...scope, agentId, status: "succeeded", createdAt: earlier, finishedAt: earlier, contextSnapshot: { issueId } }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({ ...scope, createdByAgentId: agentId, kind: "ask_user_questions", status: "answered",
+      sourceRunId: asking.id, resolvedByUserId: userId, resolvedAt: earlier,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single", options: [{ id: "word", label: word }] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: ["word"] }], summaryMarkdown: `Which word? ${word}` } }).returning();
+    await db.insert(deliveries).values({ ...questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction),
+      status: "fallback_queued", deliveryMode: "wake_fallback" });
+    const beside = handedBack ? [] : (await db.insert(issueComments).values({ ...scope, authorType: "user", authorUserId: userId, body: "And one more thing" })
+      .returning()).map(message => message.id);
+    const answered = { issueId, taskId: issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions",
+      interactionStatus: "answered", ...(beside.length ? { wakeCommentIds: beside } : {}) };
+    const [wake] = await db.insert(wakes).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `question-response:${card.id}`,
+      payload: { ...answered, sourceRunId: asking.id, _paperclipWakeContext: { ...answered, source: "issue.interaction.respond", wakeReason: "issue_commented" } } }).returning();
+    const [run] = await db.insert(runs).values({ ...scope, agentId, id: runId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
+      startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+    await db.insert(nativeRunFinalizations).values({ ...scope, runId, phase: "running", attempt: 1, controllerBootId: currentControllerBootId(), controllerGeneration: 1 });
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    let seq = 0;
+    const append = async (eventType: string, payload: Record<string, unknown>, itemId?: string) => {
+      const prpEvent = { turnId, itemId, payload };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    };
+    await append("turn.accepted", {});
+    await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${card.id}`);
+    const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+    const queue = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake, state: "deferred", queueRun: null } });
+    const input = { issue: task, actor, queueId: wake.id, revision: queue.revision, targetRunId: runId, commentId: card.id };
+    const press = { attemptId: id(), reserved: true, state: "pending" as const, turnId, messageDigest: "", authority: { userId } as never, input };
+    const requestedAt = new Date().toISOString(), goesOn = endedBy === "pause that goes on";
+    const [hold] = await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause", status: goesOn ? "active" : "released",
+      createdByActorType: "user", createdByUserId: userId, ...(goesOn ? {} : { releasedAt: new Date() }) }).returning();
+    await db.insert(issueTreeHoldMembers).values({ holdId: hold.id, ...scope, issueTitle: "Question", issueStatus: "in_progress", activeRunId: runId, skipped: false });
+    await db.update(runs).set({ resultJson: { ...(handedBack ? { nativeSteeringCommands: [press] } : {}),
+      ...(endedBy === "stop" ? { personStop: { userId, requestedAt } } : handedBack && !goesOn ? { pauseTurnStop: { requestedAt } }
+        : { personStop: { userId, requestedAt }, treeHoldTurnStop: { holdId: hold.id, stoppedAt: requestedAt } }) } }).where(eq(runs.id, runId));
+    const taken = () => createQueuedCommentSteeringAdapter(db, handedBack ? { command: press } : { noSessionRead: true }).withLockedTarget(input,
+      locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: beside }));
+    const runEnds = (tx: Db = db) => tx.transaction(async tx => {
+      const [ended] = await tx.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId)).returning();
+      await tx.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
+      await tx.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      await answerCustody.release(tx, ended!);
+    });
+    const providerHandsBack = async (tx: Db = db) =>
+      settleProviderReturnedStopInput(tx, (await tx.select().from(runs).where(eq(runs.id, runId)))[0]!, [card.id]);
+    if (handedBack) await runEnds();
+    await taken();
+    const delivery = async (tx: Db = db) => (await tx.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0]!;
+    const ownWake = async () => (await db.select().from(wakes).where(eq(wakes.id, wake.id)))[0]!;
+    expect(await delivery()).toMatchObject({ status: "reserved", heldAt: null, targetRunId: runId });
+    expect(await ownWake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    /** The task's runs that began after this one. */
+    const begun = () => db.select().from(runs).where(and(eq(runs.companyId, companyId), sql`${runs.startedAt} is not null`, sql`${runs.id} <> ${runId}`));
+    const answerBegan = (timeout = 10_000) => expect.poll(async () => (await begun()).some(run => run.contextSnapshot?.interactionId === card.id), { timeout }).toBe(true);
+    const nothingBegins = async () => {
+      for (const until = Date.now() + 10_000; Date.now() < until; await new Promise(resolve => setTimeout(resolve, 250))) expect(await begun()).toEqual([]);
+    };
+    return { ...scope, agentId, userId, holdId: hold.id, wakeId: wake.id, delivery, ownWake, answerBegan, nothingBegins, comeBack: handedBack ? providerHandsBack : runEnds };
+  }
+
+  it.each([
+    { word: "ALMOND", comesBack: "handed back", where: "this server" },
+    { word: "BRIAR", comesBack: "run ends", where: "this server" },
+    { word: "CLOVER", comesBack: "handed back", where: "another server" },
+    { word: "DAMSON", comesBack: "run ends", where: "another server" },
+  ] as const)("starts its agent within seconds ($comesBack, $where)", async ({ word, comesBack, where }) => {
+    await serverAtWork(where);
+    const f = await inTurn(word, comesBack);
+    await f.comeBack();
+    expect(await f.delivery()).toMatchObject({ status: "fallback_queued", heldAt: null, targetRunId: null });
+    await f.answerBegan();
+    expect((await f.ownWake()).runId).toBeTruthy();
+  }, 180_000);
+
+  it.each([
+    { word: "ELDER", comesBack: "run ends", where: "this server" },
+    { word: "FENNEL", comesBack: "run ends", where: "another server" },
+    { word: "FILBERT", comesBack: "handed back", where: "another server" },
+  ] as const)("signals nothing and starts nothing when its transaction is rolled back ($comesBack, $where)", async ({ word, comesBack, where }) => {
+    await serverAtWork(where);
+    const heard: string[] = [], listener = createDb(database.connectionString, { maxConnections: 1 });
+    ends.push(() => listener.$client.end({ timeout: 5 }));
+    await listener.$client.listen(DATABASE_WORK_CHANNEL, payload => { heard.push(payload); });
+    const f = await inTurn(word, comesBack), named = () => heard.filter(payload => payload.includes(f.wakeId));
+    await expect(db.transaction(async tx => {
+      await f.comeBack(tx as unknown as Db);
+      expect(await f.delivery(tx as unknown as Db)).toMatchObject({ status: "fallback_queued" });
+      throw new Error("The server took it back");
+    })).rejects.toThrow("The server took it back");
+    await f.nothingBegins();
+    expect(await f.delivery()).toMatchObject({ status: "reserved" });
+    expect(named()).toEqual([]);
+    // The same step, kept this time. A server that has just looked at this wake looks again after 30 seconds at most.
+    await f.comeBack();
+    await f.answerBegan(45_000);
+    if (where === "another server") expect(named()).not.toEqual([]);
+  }, 180_000);
+
+  it.each([
+    { word: "GINGER", comesBack: "handed back", where: "this server" },
+    { word: "HYSSOP", comesBack: "run ends", where: "another server" },
+  ] as const)("stays held after a person's Stop, whatever is signalled ($comesBack, $where)", async ({ word, comesBack, where }) => {
+    await serverAtWork(where);
+    const f = await inTurn(word, comesBack, "stop");
+    await f.comeBack();
+    await db.transaction(async tx => {
+      await notifyDeferredWakesForIssue(tx, f);
+      await notifyQueuedRunDispatch(tx, f);
+    });
+    await f.nothingBegins();
+    expect((await f.delivery()).status).toBe("held");
+    expect(await f.ownWake()).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { executionWait: { reason: "person_stop_answer" } } });
+  }, 180_000);
+
+  it.each([
+    { word: "IRIS", comesBack: "handed back" },
+    { word: "JASMINE", comesBack: "run ends" },
+  ] as const)("keeps its wake while the task is still paused, and starts with the Resume ($comesBack)", async ({ word, comesBack }) => {
+    await serverAtWork("this server");
+    const f = await inTurn(word, comesBack, "pause that goes on");
+    await f.comeBack();
+    await f.nothingBegins();
+    expect(await f.delivery()).toMatchObject({ status: "fallback_queued", heldAt: null });
+    expect(await f.ownWake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await issueTreeControlService(db).releaseHold(f.companyId, f.issueId, f.holdId, { actor: { actorType: "user", actorId: f.userId, userId: f.userId } });
+    await f.answerBegan(45_000);
+  }, 180_000);
 });

@@ -68,8 +68,8 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { companySecretBindings, connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
-import { collectSecretRefs } from "../services/agent-secret-bindings.js";
+import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { unheldAddedSecretRefPaths } from "../services/agent-held-secrets.js";
 import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
@@ -3377,7 +3377,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   // Fork: an agent key may bind into an agent's config only a company secret the calling agent already holds, or one
   // the target already had. Knowing a secret's id (shown in any agent config read) is not access to its value; a new
-  // binding goes through the human-confirmed binding proposal instead.
+  // binding goes through a binding proposal instead, which the company's policy or a person decides.
   async function assertAgentActorHoldsAddedSecretRefs(
     req: Request,
     companyId: string,
@@ -3385,35 +3385,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
     previousAdapterConfig: unknown,
   ) {
     if (req.actor.type !== "agent") return;
-    const key = (id: string) => id.trim().toLowerCase();
-    const before = new Set(collectSecretRefs(previousAdapterConfig).map((ref) => key(ref.secretId)));
-    const added = collectSecretRefs(nextAdapterConfig).filter((ref) => !before.has(key(ref.secretId)));
-    if (added.length === 0) return;
-    // The caller is read within the target's company only.
-    const [caller] = req.actor.agentId
-      ? await db.select({ id: agentsTable.id, adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
-        .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId)))
-      : [];
-    const held = new Set<string>();
-    if (caller) {
-      for (const ref of collectSecretRefs(caller.adapterConfig)) held.add(key(ref.secretId));
-      if (added.some((ref) => !held.has(key(ref.secretId)))) {
-        const rows = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(
-          eq(companySecretBindings.companyId, companyId),
-          eq(companySecretBindings.targetType, "agent"),
-          eq(companySecretBindings.targetId, caller.id),
-        ));
-        for (const row of rows) if (typeof row.secretId === "string") held.add(key(row.secretId));
-      }
-    }
-    const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
+    const refused = await unheldAddedSecretRefPaths(db, {
+      agentId: req.actor.agentId, runId: req.actor.runId, companyId, next: nextAdapterConfig, previous: previousAdapterConfig,
+    });
     if (refused.length === 0) return;
     throw forbidden(
-      `An agent key can bind only a secret its own agent already holds (${refused.sort().join(", ")}). `
-        + "Inside a heartbeat run, the run's own agent token can ask for the binding with "
+      `An agent can attach only a secret that it already holds itself (${refused.join(", ")}). Nothing was changed. `
+        + "What helps: ask a person to attach it in the agent's settings, or fetch the value where it is kept "
+        + "(for example 1Password), inside the script that uses it. "
+        + "Inside a heartbeat run, the run's own agent token can also ask for it with "
         + "POST /api/agents/me/secret-proposals (kind \"binding\"), for its own agent or one of its reports; "
-        + "a person confirms it. A long-lived agent key cannot make proposals: "
-        + "a board user sets this binding on the agent's configuration.",
+        + "the answer says whether it is attached, waits, or needs a person. A long-lived agent key cannot make proposals.",
     );
   }
 

@@ -1,4 +1,5 @@
 import { useCallback, useContext, useMemo } from "react";
+import { savedShortMenus } from "@/lib/short-menus-memory";
 import { QueryClientContext, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   INBOX_MINE_ISSUE_STATUS_FILTER,
@@ -196,7 +197,7 @@ function resolveCachedTasksMode(
   const preference = directPreference ?? bootstrapPreference;
   const coordinatorEnabled =
     preference && userId && preference.userId === userId
-      ? preference.coordinatorWorkspaceEnabled !== false
+      ? savedShortMenus() || preference.coordinatorWorkspaceEnabled !== false
       : undefined;
   const experimental = client.getQueryData<InstanceExperimentalSettings | null>(
     queryKeys.instance.experimentalSettings,

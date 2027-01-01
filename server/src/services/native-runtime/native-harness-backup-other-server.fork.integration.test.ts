@@ -4,7 +4,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
-import { eq } from "drizzle-orm";
+import { setTimeout as delay } from "node:timers/promises";
+import { and, eq } from "drizzle-orm";
 import { nativeHarnessBackups } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { CHECKED_BUCKET, CheckedObjectStore } from "../../__tests__/helpers/checked-object-store.fork.js";
@@ -30,10 +31,10 @@ describeEmbeddedPostgres("the full read before a sandbox goes, when another serv
     const { db, runId, issueId } = await environment.seedRun(randomUUID());
     const binding = { companyId, issueId, runId, sessionScopeId: randomUUID(), providerLeaseId: randomUUID() };
     /** The other server: one process, with a disk of its own. */
-    const otherServer = async <T>(work: { takeOverAndSave: string } | { beforeRemoval: NativeHarnessBackupStamp }) => {
+    const otherServer = async <T>(work: { takeOverAndSave: string } | { beforeRemoval: NativeHarnessBackupStamp }, settings: NodeJS.ProcessEnv = {}) => {
       const child = fork(resolve(import.meta.dirname, "../../__tests__/helpers/saved-conversation-server.fork.test-worker.ts"), ["serve"], {
         cwd: resolve(import.meta.dirname, "../../.."), execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
-        env: { ...process.env, PAPERCLIP_RUNNER_STATE_DIR: await disk() }, timeout: 60_000, killSignal: "SIGKILL" });
+        env: { ...process.env, PAPERCLIP_RUNNER_STATE_DIR: await disk(), ...settings }, timeout: 60_000, killSignal: "SIGKILL" });
       return new Promise<T>((done, failed) => {
         let answered: { answer: T } | undefined;
         child.on("message", (message: { ready?: true; answer?: T }) => {
@@ -73,6 +74,55 @@ describeEmbeddedPostgres("the full read before a sandbox goes, when another serv
       scopeDigest: second.sessionScopeSha256, backupRoot })).toBe(true);
     expect(await readFile(join(backupRoot, "current", "runner", "session.jsonl"), "utf8")).toBe("turn 1\nturn 2\n");
   }, 120_000);
+
+  it("opens and restores a save whose parts have another size than this server's own, both ways", async () => {
+    // During an update servers with different part sizes save side by side. 17 MiB go in 3 parts of 8 MiB, or in 4 of 5 MiB.
+    const f = await fixture(), theirs = { PAPERCLIP_STORAGE_S3_FILE_PART_MIB: "5" };
+    const conversation = () => randomBytes(17 * 512 * 1024).toString("hex");
+    const saved = async (parts: number) => {
+      expect(f.store.sent().sort()).toEqual(["HEAD version sum", "POST complete", "POST start sum", ...Array(parts).fill("PUT part sum")]);
+      const [row] = await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.runId, f.binding.runId), eq(nativeHarnessBackups.status, "current")));
+      expect(row!.reference).toMatchObject({ storeCheck: { sha256: expect.stringMatching(new RegExp(`=-${parts}$`)) } });
+    };
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FILE_PART_MIB", "8");
+    const first = await takeOverAndSave(f.db, f.binding, conversation());
+    await saved(3);
+    expect(await f.otherServer<boolean>({ beforeRemoval: first.stamp }, theirs)).toBe(true);
+    expect(f.store.sent()).toEqual([FETCHED]);
+
+    const last = conversation(), second = await f.otherServer<NativeHarnessBackupStamp>({ takeOverAndSave: last }, theirs);
+    await saved(4);
+    expect(await f.beforeRemoval(second)).toBe(true);
+    expect(f.store.sent()).toEqual([FETCHED]);
+    const backupRoot = join(f.runtimeRoot, randomUUID(), "failover-backups");
+    expect(await restoreDurableNativeHarnessBackup({ db: f.db, storage: durableNativeHarnessStorage()!, companyId: f.binding.companyId,
+      scopeDigest: second.sessionScopeSha256, backupRoot })).toBe(true);
+    expect(await readFile(join(backupRoot, "current", "runner", "session.jsonl"), "utf8") === last).toBe(true);
+  }, 120_000);
+
+  it("goes on with a slow upload for as long as the store takes bytes, and ends one that stands still", async () => {
+    // All 17 MiB are one part, so nothing is answered before its last byte, and that takes much longer than the limit. This slow,
+    // the last blocks alone can take longer than the limit, too: nothing is read from the file any more while they go out.
+    const f = await fixture(), limitMs = 5_000, bytesPerMs = 0.6 * 1024 * 1024 / 1000;
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FILE_PART_MIB", "128");
+    const conversation = () => randomBytes(17 * 512 * 1024).toString("hex"), kept = conversation();
+    let first = 0, last = 0;
+    f.store.taking = async (taken, part) => {
+      if (part === null) return;
+      first ||= performance.now(); last = performance.now();
+      await delay(Math.max(0, taken / bytesPerMs - (last - first)));
+    };
+    const { stamp } = await takeOverAndSave(f.db, f.binding, kept, limitMs);
+    expect(last - first).toBeGreaterThan(limitMs);
+    expect(f.store.sent()).toEqual(["POST start sum", "PUT part sum", "POST complete", "HEAD version sum"]);
+    f.store.taking = (taken, part) => part !== null && taken > 4 * 1024 * 1024 ? new Promise(() => {}) : Promise.resolve();
+    await expect(takeOverAndSave(f.db, f.binding, conversation(), limitMs)).rejects.toThrow("native_harness_storage_upload_stalled");
+    expect(Object.values(await f.receipts()).map(([status]) => status).sort()).toEqual(["current", "pending"]);
+    const backupRoot = join(f.runtimeRoot, randomUUID(), "failover-backups");
+    expect(await restoreDurableNativeHarnessBackup({ db: f.db, storage: durableNativeHarnessStorage()!, companyId: f.binding.companyId,
+      scopeDigest: stamp.sessionScopeSha256, backupRoot })).toBe(true);
+    expect(await readFile(join(backupRoot, "current", "runner", "session.jsonl"), "utf8") === kept).toBe(true);
+  }, 180_000);
 
   it("does not take the read of the old save for one of the new save that another server makes meanwhile", async () => {
     const f = await fixture(), first = await takeOverAndSave(f.db, f.binding, "turn 1\n");

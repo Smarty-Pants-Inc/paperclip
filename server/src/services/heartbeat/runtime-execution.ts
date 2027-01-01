@@ -1,4 +1,4 @@
-import { personStoppedTurn } from "../person-stop-result.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import { personStopPressedAt } from "../saved-receipt-authority.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
@@ -332,6 +332,15 @@ function readClippedChatWakeComment(
   if (preview?.bodyTruncated !== true || typeof preview.body !== "string" ||
       preview.body.length === 0 || preview.body.length >= body.length || !body.startsWith(preview.body)) return;
   return { id, body };
+}
+
+export async function dispatchInitialSaveWithEvent(
+  onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>,
+  ...args: Parameters<typeof initialSaveDispatch>
+) {
+  const decision = await initialSaveDispatch(...args);
+  if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
+    message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
 }
 
 export async function dispatchWithAdmissionTiming<T>(
@@ -746,7 +755,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // run at attach, before anything is written or restored.
     await registerStoredRunProtectedText(db, run.companyId, run.id);
     if (remoteWorkspaceAuthority && persistedExecutionWorkspace) {
-      const decision = await initialSaveDispatch(db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
+      await dispatchInitialSaveWithEvent(onAdapterEvent, db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
         const lease = remoteWorkspaceAuthority.location
           ? await environmentService(db).getLeaseById(remoteWorkspaceAuthority.location.leaseId) : null;
         if (!lease || lease.companyId !== run.companyId || lease.heartbeatRunId !== run.id) throw new Error("remote_workspace_lease_changed");
@@ -757,8 +766,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             }
           } }));
       });
-      if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
-        message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
     }
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
@@ -940,7 +947,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               cancelStoppedTurn: async stoppedAt => {
                 const stopped = await input.services.getRun(run.id);
-                if (stopped?.status !== "running" || !personStoppedTurn(stopped.resultJson)) return;
+                // A manual agent Pause stamps pauseStop even when the person's
+                // Stop owns the interrupt. That must not disable its timeout.
+                if (stopped?.status !== "running" || stopped.resultJson?.treeHoldTurnStop ||
+                  personStopOutcome(stopped.resultJson) !== "confirmed") return;
                 // What was written between the press and its confirmation came after the Stop.
                 const pressed = personStopPressedAt(stopped), at = pressed !== null && pressed <= stoppedAt.getTime() ? new Date(pressed) : stoppedAt;
                 await input.services.cancelRunInternal(run.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user",

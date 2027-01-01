@@ -672,7 +672,7 @@ async function sendControl(db: Db, link: PrimaryAgentLinkRow, kind: "hello" | "s
 export async function announcePrimaryAgentLinkState(db: Db, companyId: string, linkId: string) {
   const evaluation = await db.transaction((tx) => evaluatePrimaryAgentLink(tx as unknown as Db, companyId, linkId, { lock: true }));
   if (!evaluation?.usable) return;
-  await sendControl(db, evaluation.link, "hello");
+  return sendControl(db, evaluation.link, "hello");
 }
 
 /** At most this many halves are said `hello` at once after a switch change; later passes carry on with the rest. */

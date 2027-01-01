@@ -1282,7 +1282,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         || nativeRuntimeResolution.profile.backend === "opencode_server"
         || nativeRuntimeResolution.profile.backend === "pi_rpc"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime"
-          && parseObject(agent.adapterConfig).acpxAgent === "copilot")
+          && (parseObject(agent.adapterConfig).acpxAgent === "copilot"
+            || parseObject(agent.adapterConfig).acpxAgent === "antigravity"))
         ? projectPaperclipRunnerTaskConfig(
             nativeRuntimeResolution.profile.backend,
             agent.adapterConfig,

@@ -106,6 +106,28 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     });
   });
 
+  it("reads finished dependencies only once when deciding a blocked task needs attention", async () => {
+    const { companyId } = await seedCompany();
+    const id = await h.insertIssue({ companyId, identifier: "DEP-1", title: "Waiting", status: "blocked" });
+    const finished = await h.db.insert(issues).values(Array.from({ length: 64 }, (_, i) => ({
+      companyId, title: `Finished ${i}`, status: "done",
+    }))).returning({ id: issues.id });
+    await h.db.insert(issueRelations).values(finished.map(row => ({
+      companyId, issueId: row.id, relatedIssueId: id, type: "blocks" as const,
+    })));
+
+    const service = issueService(h.db);
+    const roots = await service.listBlockerAttentionRoots(companyId, { status: "blocked" });
+    await h.db.transaction(async tx => {
+      const attention = await service.listBlockerAttention(companyId, roots, tx);
+      expect(attention.get(id)).toMatchObject({ state: "needs_attention", terminalBlockerIssueId: id });
+      // Count rows read by this transaction alone, whether by index or sequential scan.
+      const [stats] = await tx.execute(sql`select (seq_tup_read + idx_tup_fetch)::int as visits
+        from pg_stat_xact_user_tables where relid = 'issue_relations'::regclass`);
+      expect(stats!.visits).toBe(finished.length);
+    });
+  });
+
   async function blockOnDependency(companyId: string, issueId: string, ownerId: string) {
     const dependencyId = await h.insertIssue({ companyId, identifier: "DEP-2", title: "Dependency",
       status: "backlog", assigneeAgentId: ownerId });

@@ -58,5 +58,5 @@ export function supportsAiConnectionUsage(
   if (method === "subscription") {
     return !routing && (provider === "openai" || provider === "anthropic" || provider === "xai" || (provider === "google" && !!agyOsUser));
   }
-  return routing?.kind === "boundless" || (provider === "openrouter" && (!routing || routing.kind === "openrouter"));
+  return provider === "openrouter" || routing?.kind === "boundless";
 }

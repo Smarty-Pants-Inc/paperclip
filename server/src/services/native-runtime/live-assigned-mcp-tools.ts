@@ -95,6 +95,8 @@ export function createLiveAssignedMcpTools(input: {
   let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
   let reservedDigest: string | undefined;
   const directRefs = new Map<string, string>();
+  // References are randomized and run-bound. Compare stable operation identities instead.
+  const catalogActions = () => [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest]);
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
@@ -121,11 +123,14 @@ export function createLiveAssignedMcpTools(input: {
     get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
-      // References are randomized and run-bound. Compare stable operation identities instead.
       // Fork: the room that a turn's own words take is no part of the catalog. Where it changes what fits, the actions differ. (A message of a
       // start that fell goes along with the next one: two criteria instead of one, and the warm process was given up for that.)
-      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred,
-        [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
+      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred, catalogActions()]);
+    },
+    catalogParts() {
+      const { reservedRunAttachBytes: _ignored, ...limits } = budget;
+      return { appLimits: hashToolValue(limits),
+        appDeferred: hashToolValue(deferred), appActions: hashToolValue(catalogActions()) };
     },
     deferDirectTools() {
       deferred = true;

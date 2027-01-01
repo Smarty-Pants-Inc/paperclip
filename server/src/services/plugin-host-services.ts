@@ -94,6 +94,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
+import { taskSettingsRefusal } from "./main-agent-task-settings.fork.js";
 import {
   authorizationService,
   canActorReadIssuePrivacy,
@@ -1011,6 +1012,15 @@ export function buildHostServices(
     for (const actor of await pluginCallActors(companyId, actorUserId)) {
       const denial = await authorization.decidePrimaryAgentControl({ actor, action, companyId, agentId });
       if (denial) throw primaryAgentRefusal(denial);
+    }
+  };
+  /** The settings a plugin gives a task, asked for everyone the call acts as (see assertPluginOriginMayControlAgent). */
+  const assertPluginTaskSettings = async (
+    reader: Db, input: Omit<Parameters<typeof taskSettingsRefusal>[1], "actor">, actorUserId?: string | null,
+  ) => {
+    for (const actor of await pluginCallActors(input.companyId, actorUserId)) {
+      const refusal = await taskSettingsRefusal(reader, { ...input, actor });
+      if (refusal) throw primaryAgentRefusal({ explanation: refusal.message, reason: "deny_primary_agent_owner" });
     }
   };
   /**
@@ -2214,6 +2224,7 @@ export function buildHostServices(
         }
         await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
         await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        await assertPluginTaskSettings(db, { companyId, agentId: issueInput.assigneeAgentId, settings: issueInput.assigneeAdapterOverrides }, actorUserId);
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           originKind: normalizedOriginKind,
@@ -2223,6 +2234,10 @@ export function buildHostServices(
           createdByUserId: actorUserId ?? null,
           actorResponsibleUserId: actorUserId ?? null,
           trustExplicitResponsibleUserId: true,
+          ...(issueInput.assigneeAdapterOverrides ? {
+            assertCanCreateIssue: (tx: unknown) => assertPluginTaskSettings(tx as Db,
+              { companyId, agentId: issueInput.assigneeAgentId, settings: issueInput.assigneeAdapterOverrides }, actorUserId),
+          } : {}),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2272,9 +2287,15 @@ export function buildHostServices(
           ...(patch as any),
           actorAgentId,
           actorUserId,
-          // Fork: a call from an agent's run stays that agent's: it does not set a task going that a stall holds.
-          ...(callerAgentId ? { beforeLockedUpdate: (tx: Db, locked: typeof issuesTable.$inferSelect, change: object) =>
-            assertNoAgentChangeOpensStallHold(tx, callerAgentId, locked, change) } : {}),
+          // Two checks on the locked task, one after the other. Fork: a call from an agent's run stays that agent's, so it does not set a
+          // task going that a stall holds. And new settings have to fit the agent that then has the task.
+          ...(!callerAgentId && patch.assigneeAdapterOverrides === undefined ? {} : {
+            beforeLockedUpdate: async (tx: Db, task: typeof issuesTable.$inferSelect, change: Partial<typeof issuesTable.$inferInsert>) => {
+              if (callerAgentId) await assertNoAgentChangeOpensStallHold(tx, callerAgentId, task, change);
+              if (patch.assigneeAdapterOverrides !== undefined) await assertPluginTaskSettings(tx, { companyId, task, settings: patch.assigneeAdapterOverrides,
+                agentId: change.assigneeAgentId === undefined ? task.assigneeAgentId : change.assigneeAgentId }, actorUserId);
+            },
+          }),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2289,6 +2310,7 @@ export function buildHostServices(
               status: existing.status,
               assigneeAgentId: existing.assigneeAgentId,
               assigneeUserId: existing.assigneeUserId,
+              ...(patch.description !== undefined ? { description: existing.description } : {}), // Fork: whole.
             },
           },
         });

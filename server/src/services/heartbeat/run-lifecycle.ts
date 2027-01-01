@@ -1,3 +1,4 @@
+import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
@@ -317,6 +318,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "pi_model_provider_required",
+  ANTIGRAVITY_MODEL_NOT_GEMINI,
   "project_access_denied",
   "permission_denied",
   "github_repo_not_accessible",
@@ -1193,6 +1195,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous && isHeartbeatRunTerminalStatus(status))
         await notifyRetainedNativeSessionCleanup(tx, { companyId: previous.companyId, runId: previous.id });
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      // A binding the company policy holds until this agent's kept conversations end is checked again at its run end.
+      if (previous && isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.secretProposalExpiry, previous.companyId);
       const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
       if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
       await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
@@ -1324,6 +1328,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      /** Fork: asked first, in the transaction of the write and before it locks the run. On false nothing is written. */
+      stillDue?: (tx: Db) => Promise<boolean>;
       rowFenceAttempts?: number;
     },
   ) {
@@ -1418,6 +1424,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
       ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
+      if (options?.stillDue && !await options.stillDue(writer)) return null;
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
@@ -2986,6 +2993,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
     presentationDecision?: RunPresentationDecision | null,
+    /** Fork: this turn ended waiting, so it needs no comment: the agent is never started again to write one. */
+    commentOptional = false,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     // The explicit receipt admitted one turn. A prose-only follow-up cannot
@@ -3095,7 +3104,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // prose-only retry here can seize the issue execution lock before the
     // authoritative continuation is materialized, replacing real recovery
     // with a cheap status-only turn.
-    if (run.status !== "succeeded") {
+    if (run.status !== "succeeded" || commentOptional) {
       await patchRunIssueCommentStatus(run.id, {
         issueCommentStatus: "not_applicable",
         issueCommentSatisfiedByCommentId: null,

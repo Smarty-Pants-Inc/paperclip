@@ -803,6 +803,13 @@ export function controllerAcceptedTurnStartId(commands: readonly unknown[], opti
   return bound(providerTurnId) ? providerTurnId : null;
 }
 
+const RESUME_PROBE_COMMAND_PREFIX = "command_resume_probe_";
+/** Fork: the runner.drain that a server sends as a question when it reopens the authority of a turn (see recoveryProbeCommandId).
+ * The Runner only answers it. It asks for no close. */
+export function isResumeProbeCommand(command: { type?: unknown; commandId?: unknown }): boolean {
+  return command.type === "runner.drain" && String(command.commandId).startsWith(RESUME_PROBE_COMMAND_PREFIX);
+}
+
 function recoveredRunAttachment(state: {
   commands: readonly {
     commandId: string;
@@ -9034,14 +9041,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const last = core.store.state.commands.at(-1);
     const adoptedOpening = this.options.adoptExistingRunner && exactAuthority && !warmRecovery && !sourceAttachmentTarget
       && provider === "pi_rpc" && last?.status === "pending" && last.payload.providerStartWaitMs === COLD_REOPEN_TIMEOUT_MS
-      && (last.type === "session.open" || (last.type === "runner.drain" && last.commandId.startsWith("command_resume_probe_")))
+      && (last.type === "session.open" || (last.type === "runner.drain" && last.commandId.startsWith(RESUME_PROBE_COMMAND_PREFIX)))
       ? last : null;
     // A completed attachment opened Pi in the previous process. Without a fresh barrier the first
     // snapshot would have to reopen it with the ordinary command timeout.
     const recoveryProbeCommandId = adoptedOpening?.commandId ?? (
       warmRecovery === null && exactAuthority && (runAttachment === null ||
         (runAttachment.status === "completed" && provider === "pi_rpc" && !this.options.adoptExistingRunner))
-        ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
+        ? `${RESUME_PROBE_COMMAND_PREFIX}${randomUUID().replaceAll("-", "")}`
         : null);
     const probeType = sourceAttachmentTarget || adoptedOpening?.type === "session.open" ? "session.open" : "runner.drain";
     if (recoveryProbeCommandId !== null) {

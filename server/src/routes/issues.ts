@@ -438,6 +438,7 @@ import { sanitizeSvgBuffer } from "./assets.js";
 import { streamStoredContent } from "./stream-stored-content.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
+import { taskSettingsRefusal } from "../services/main-agent-task-settings.fork.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
 import {
   getDefaultCloudTrialInferenceController,
@@ -447,6 +448,7 @@ import {
 import { describeTaskCancellation, policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment, waitForClosedTaskNote, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
 import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
+import { RepeatedTaskTextSave, taskTextSave } from "../services/task-text-save.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -460,6 +462,7 @@ import {
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
+  childCompletionSummaryFields,
   findExistingIssueBlockersResolvedWakeForReadyState,
   shouldWakeOnRestoredBlockedDependency,
 } from "../services/issue-dependency-wakeups.js";
@@ -490,9 +493,12 @@ import {
 } from "../services/issue-hierarchy.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
   authorizationDeniedDetails,
   authorizationService,
+  type TaskHandoff,
+  isMainAgentHandover,
   ownerPrimaryAccess,
   issueListReadAccess,
   issueReadSqlCondition,
@@ -865,6 +871,7 @@ const attachmentArtifactMetadataInputSchema = z
 function buildCreateIssueActivityStatusDetails(
   issue: { assigneeAgentId: string | null; assigneeUserId: string | null; status: string },
   res: Response,
+  authorizationReason?: string,
 ) {
   const statusDefault = res.locals.createIssueStatusDefault as
     ReturnType<typeof resolveCreateIssueStatusDefault> | undefined;
@@ -873,6 +880,7 @@ function buildCreateIssueActivityStatusDetails(
   return {
     assigneeAgentId: issue.assigneeAgentId,
     assigneeUserId: issue.assigneeUserId,
+    ...(authorizationReason ? { authorizationReason } : {}),
     status: issue.status,
     statusDefaulted: statusDefault?.defaulted ?? false,
     statusDefaultReason: statusDefault?.reason ?? "explicit",
@@ -4678,6 +4686,7 @@ export function issueRoutes(
         assigneeUserId: assignmentScope.assigneeUserId ?? null,
       },
       scope: assignmentScope,
+      taskHandoff: "new",
     });
     if (!assignment.allowed) return null;
     return source.id;
@@ -5864,7 +5873,8 @@ export function issueRoutes(
   async function assertCanAssignTasks(
     req: Request,
     companyId: string,
-    assignmentScope?: TaskAssignmentAuthorizationScope,
+    assignmentScope: TaskAssignmentAuthorizationScope,
+    taskHandoff?: TaskHandoff,
     deciding: Pick<typeof access, "decide"> = access,
   ) {
     assertCompanyAccess(req, companyId);
@@ -5880,10 +5890,31 @@ export function issueRoutes(
         assigneeAgentId: assignmentScope?.assigneeAgentId ?? null,
         assigneeUserId: assignmentScope?.assigneeUserId ?? null,
       },
-      scope: assignmentScope ?? null,
+      scope: assignmentScope,
+      taskHandoff,
     });
-    if (decision.allowed) return;
-    throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    // The activity receipt displays the responsible person alongside the authorization reason.
+    return req.actor.type === "agent" && assignmentScope.assigneeAgentId ? decision.reason : undefined;
+  }
+
+  /** A handed-over task that is blocked starts when it is unblocked. */
+  async function handoverWaits(req: Request, issue: { companyId: string; status: string; assigneeAgentId: string | null }) {
+    return issue.status === "blocked" && issue.assigneeAgentId !== null &&
+      await isMainAgentHandover(db, req.actor, issue.companyId, issue.assigneeAgentId);
+  }
+
+  async function assertTaskSettings(req: Request, input: Omit<Parameters<typeof taskSettingsRefusal>[1], "actor">, deciding: Db = db) {
+    const refusal = await taskSettingsRefusal(deciding, { ...input, actor: req.actor });
+    if (refusal) throw refusal;
+  }
+
+  /** The same question again in the transaction that makes the task: the agent can have become a main agent since. */
+  function assertSettingsWhenCreated(req: Request, companyId: string, task: { assigneeAgentId?: string | null; assigneeAdapterOverrides?: unknown }) {
+    return task.assigneeAgentId && task.assigneeAdapterOverrides ? {
+      assertCanCreateIssue: (tx: unknown) =>
+        assertTaskSettings(req, { companyId, agentId: task.assigneeAgentId, settings: task.assigneeAdapterOverrides }, tx as Db),
+    } : {};
   }
 
   /** An agent's SUBMITTED task override is checked here against the assignee that will hold the task
@@ -5907,7 +5938,7 @@ export function issueRoutes(
       parentIssueId: issue.parentId,
       assigneeAgentId: issue.assigneeAgentId,
       assigneeUserId: issue.assigneeUserId,
-    }, accessService(tx));
+    }, issue.createdByAgentId === req.actor.agentId ? issue : undefined, accessService(tx));
   }
 
   function isTaskBridgeKeyActor(req: Request) {
@@ -7992,12 +8023,14 @@ export function issueRoutes(
     res: Response,
     issue: Parameters<typeof refusedTaskAwaitsPerson>[1] & { executionRunId: string | null; lastStatusDecisionId: string | null },
     nextStatus: string,
-    /** The update gives the task to another agent or takes away its last blocker: that starts it too. */
+    /** The update takes away the task's last blocker: that starts it too. */
     startsOtherwise = false,
   ) {
     if (req.actor.type !== "agent" || issue.status !== "blocked" || isClosedIssueStatus(nextStatus)) return true;
     // Fork: only a person continues a task the provider refused. The turn a person started may still move its own task.
-    if ((nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
+    // To do and In progress are asked under the task's lock (assertNoRefusedTextForAgent), with the agent and the model of this request.
+    const askedUnderLock = nextStatus === "todo" || nextStatus === "in_progress";
+    if (((nextStatus !== "blocked" && !askedUnderLock) || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
         await refusedTaskAwaitsPerson(db, issue)) {
       res.status(409).json({
         error: "The AI provider refused this task, so only a person can continue it. Leave a comment: it is in the task's next turn.",
@@ -12238,11 +12271,6 @@ export function issueRoutes(
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     if (agentRetry) {
       if (issue.conversationAgentId) throw forbidden("Only the conversation owner can retry a chat run");
-      // A connected chat (Slack, GitHub, other channels) is a person's conversation too.
-      const [chatBinding] = issue.originKind === "chat_channel" ? [{ id: issue.id }] : await db
-        .select({ id: chatConversations.id }).from(chatConversations)
-        .where(and(eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id))).limit(1);
-      if (chatBinding) throw forbidden("Only a person can retry a chat run");
       const { recordAgentTaskRetry } = await import("../services/agent-task-retry.js");
       await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry, grantedByUserId: req.actor.userId!,
         idempotencyKey: req.body.idempotencyKey });
@@ -12488,6 +12516,29 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
       const postCommitActivityPublications: ActivityPublication[] = [];
+      const resolvedEntry = (
+        issue: { id: string; companyId: string; identifier: string | null },
+        action: Pick<typeof issueRecoveryActions.$inferSelect, "id" | "status" | "outcome" | "resolutionNote">,
+      ): Parameters<typeof logActivity>[1] => ({
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.recovery_action_resolved",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          identifier: issue.identifier,
+          recoveryActionId: action.id,
+          recoveryActionStatus: action.status,
+          outcome: action.outcome,
+          sourceIssueStatus: sourceIssueStatus ?? null,
+          resolutionNote: action.resolutionNote,
+          ...(workspaceBaseRef ? { workspaceBaseRef } : {}),
+        },
+      });
       const postCommitIssueActions: IssuePostCommitAction[] = [];
       const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
@@ -13023,6 +13074,8 @@ export function issueRoutes(
           tx,
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
+        // Fork: the assigned-work sweep learns from this entry that somebody left the task blocked, so it is saved with the decision.
+        if (outcome === "blocked") await logActivity(tx as unknown as Db, resolvedEntry(issue, recoveryAction), postCommitActivityPublications);
 
         // A board user's Try again on a task that another hold still keeps is that person's Retry:
         // reserve its receipt here, with the resolve, so it is never answered as done and then dropped.
@@ -13083,26 +13136,7 @@ export function issueRoutes(
         });
       }
 
-      await logActivity(db, {
-        companyId: result.issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.recovery_action_resolved",
-        entityType: "issue",
-        entityId: result.issue.id,
-        details: {
-          identifier: result.issue.identifier,
-          recoveryActionId: result.recoveryAction.id,
-          recoveryActionStatus: result.recoveryAction.status,
-          outcome: result.recoveryAction.outcome,
-          sourceIssueStatus: sourceIssueStatus ?? null,
-          resolutionNote: result.recoveryAction.resolutionNote,
-          ...(workspaceBaseRef ? { workspaceBaseRef } : {}),
-        },
-      });
+      if (outcome !== "blocked") await logActivity(db, resolvedEntry(result.issue, result.recoveryAction));
 
       if (result.chatRetry) {
         // The intent is committed with recovery resolution. A lost immediate
@@ -15634,6 +15668,7 @@ export function issueRoutes(
         return;
       }
     }
+      let assignmentReason: string | undefined;
       const createAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId }),
         parentIssueId: parentPlacement.effectiveParentId ?? null,
@@ -15650,8 +15685,9 @@ export function issueRoutes(
         rawCreateBody.assigneeAgentId ||
         rawCreateBody.assigneeUserId
       ) {
-        await assertCanAssignTasks(req, companyId, createAssignmentScope);
+        assignmentReason = await assertCanAssignTasks(req, companyId, createAssignmentScope, "new");
       }
+      await assertTaskSettings(req, { companyId, agentId: createBody.assigneeAgentId, settings: createBody.assigneeAdapterOverrides });
       // A keyed retry is not a new choice, and only the create service's own idempotency lookup knows whether a key
       // replays. A keyed request this check refuses goes to the service with the refusal: a replay returns its stored
       // task as before, a new task is refused there before any insert, and the named channel below is created only
@@ -15720,6 +15756,7 @@ export function issueRoutes(
         ...(piLevelRefusalForNewIssue ? { assertNewIssueAllowed: async () => { throw piLevelRefusalForNewIssue; } } : {}),
         ...(Boolean(rawCreateBody.projectId) ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: req.actor,
+        ...assertSettingsWhenCreated(req, companyId, createBody),
         projectId: createAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
         id: issueId,
@@ -15859,7 +15896,7 @@ export function issueRoutes(
                     },
                   }
                 : {}),
-              ...buildCreateIssueActivityStatusDetails(issue, res),
+              ...buildCreateIssueActivityStatusDetails(issue, res, assignmentReason),
               ...(Array.isArray(req.body.blockedByIssueIds)
                 ? { blockedByIssueIds: req.body.blockedByIssueIds }
                 : {}),
@@ -15995,7 +16032,7 @@ export function issueRoutes(
         throw err;
       }
 
-      if (!isOnboardingFirstTask && !isClosedIssueStatus(issue.status) && !cloudTrialWorkHeld) {
+      if (!isOnboardingFirstTask && !isClosedIssueStatus(issue.status) && !cloudTrialWorkHeld && !await handoverWaits(req, issue)) {
         void queueIssueAssignmentWakeup({
           heartbeat,
           issue,
@@ -16117,6 +16154,7 @@ export function issueRoutes(
           return;
         }
       }
+      let assignmentReason;
       const childAssignmentScope = {
         projectId: await resolveCreateAssignmentProjectId({ ...createBody, companyId: parent.companyId, parentId: parent.id }),
         parentIssueId: childPlacement.effectiveParentId,
@@ -16133,8 +16171,9 @@ export function issueRoutes(
         sanitizedBody.assigneeAgentId ||
         sanitizedBody.assigneeUserId
       ) {
-        await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
+        assignmentReason = await assertCanAssignTasks(req, parent.companyId, childAssignmentScope, "new");
       }
+      await assertTaskSettings(req, { companyId: parent.companyId, agentId: createBody.assigneeAgentId, settings: createBody.assigneeAdapterOverrides });
       await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, parent.companyId, createBody.assigneeAgentId, {
         projectId: childAssignmentScope.projectId,
@@ -16199,6 +16238,7 @@ export function issueRoutes(
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),
         workspaceSelectionActor: req.actor,
+        ...assertSettingsWhenCreated(req, parent.companyId, createBody),
         projectId: childAssignmentScope.projectId,
         ...(taskBridgeOriginForActor(req) ?? {}),
         id: issueId,
@@ -16246,7 +16286,7 @@ export function issueRoutes(
           createdByRequest: childCreatedByRequest(issueId, issue.id),
           identifier: issue.identifier,
           title: issue.title,
-          ...buildCreateIssueActivityStatusDetails(issue, res),
+          ...buildCreateIssueActivityStatusDetails(issue, res, assignmentReason),
           inheritedExecutionWorkspaceFromIssueId: parent.id,
           ...(Array.isArray(req.body.blockedByIssueIds)
             ? { blockedByIssueIds: req.body.blockedByIssueIds }
@@ -16308,7 +16348,7 @@ export function issueRoutes(
       }
 
       await retainBacklogHumanAssignment(db, issue, actor);
-      if (!serializationContext || !currentSerializedChild) {
+      if ((!serializationContext || !currentSerializedChild) && !await handoverWaits(req, issue)) {
         void queueIssueAssignmentWakeup({
           heartbeat,
           issue,
@@ -16367,6 +16407,7 @@ export function issueRoutes(
       const { effectiveParentId: placedChildParentId } = confirmPlacement(
         await resolveRouteParentPlacement(sourceIssue.companyId, sourceIssue.id, "flatten"), undefined);
       const requestedChildren = [];
+      const assignmentReasons: Array<string | undefined> = [];
       for (const child of req.body.children as Array<
         (typeof req.body.children)[number]
       >) {
@@ -16408,13 +16449,14 @@ export function issueRoutes(
           collectIssueWorkspaceCommandPaths(childBody),
         );
         if (childBody.assigneeAgentId || childBody.assigneeUserId) {
-          await assertCanAssignTasks(req, sourceIssue.companyId, {
+          assignmentReasons[requestedChildren.length - 1] = await assertCanAssignTasks(req, sourceIssue.companyId, {
             projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
             parentIssueId: sourceIssue.id,
             assigneeAgentId: childBody.assigneeAgentId ?? null,
             assigneeUserId: childBody.assigneeUserId ?? null,
-          });
+          }, "new");
         }
+        await assertTaskSettings(req, { companyId: sourceIssue.companyId, agentId: childBody.assigneeAgentId, settings: childBody.assigneeAdapterOverrides });
         piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
           .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, sourceIssue.companyId, childBody.assigneeAgentId, {
             projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
@@ -16503,6 +16545,7 @@ export function issueRoutes(
         askedChildren: requestedChildren,
         generatedReviewIds,
         ...(piLevelRefusalForNewClaim ? { assertNewClaimAllowed: async () => { throw piLevelRefusalForNewClaim; } } : {}),
+        childChecks: (child) => assertSettingsWhenCreated(req, sourceIssue.companyId, child),
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId ?? null,
@@ -16559,7 +16602,7 @@ export function issueRoutes(
             title: issue.title,
             inheritedExecutionWorkspaceFromIssueId: sourceIssue.id,
             acceptedPlanRevisionId: req.body.acceptedPlanRevisionId,
-            ...buildCreateIssueActivityStatusDetails(issue, res),
+            ...buildCreateIssueActivityStatusDetails(issue, res, assignmentReasons[result.childIssueIds.indexOf(issue.id)]),
             ...(serializationContext
               ? {
                   watchdogFollowUpsSerialized: true,
@@ -16599,7 +16642,7 @@ export function issueRoutes(
         }
 
         await retainBacklogHumanAssignment(db, issue, actor);
-        if (!serializedBlockedChildIds.has(issue.id)) {
+        if (!serializedBlockedChildIds.has(issue.id) && !await handoverWaits(req, issue)) {
           void queueIssueAssignmentWakeup({
             heartbeat,
             issue,
@@ -17333,12 +17376,22 @@ export function issueRoutes(
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
+        expectedTitle,
+        expectedDescription,
+        textSaveId,
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
         ...updateFields
       } = req.body;
+      // Fork: a repeat answers without doing anything, so a save with an id is a person's and carries only the text.
+      const textSave = textSaveId === undefined ? undefined : taskTextSave(textSaveId, updateFields);
+      if (textSave && (actor.actorType !== "user" ||
+        (updateFields.title === undefined && updateFields.description === undefined) ||
+        Object.keys(req.body).some(key => !["title", "description", "expectedTitle", "expectedDescription", "textSaveId"].includes(key)))) {
+        throw unprocessable("textSaveId goes with a person's title or description only", { code: "validation_error" });
+      }
       if (
         rawCommentBody !== undefined &&
         rawSummaryBody !== undefined &&
@@ -17479,6 +17532,36 @@ export function issueRoutes(
           assertAgentTaskModelPolicy(newHolder, updateFields.assigneeAdapterOverrides, "task_reassign");
         }
       }
+      const previewHolder = (requestedStatus: string | undefined): string | null => {
+        const previewPreviousPolicy = normalizeIssueExecutionPolicy(existing.executionPolicy ?? null);
+        const previewPolicy = req.body.executionPolicy !== undefined
+          ? applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy(req.body.executionPolicy), actor.actorType)
+          : previewPreviousPolicy;
+        try {
+          const { patch } = applyIssueExecutionPolicyTransition({
+            issue: existing,
+            policy: previewPolicy,
+            previousPolicy: previewPreviousPolicy,
+            requestedStatus,
+            requestedAssigneePatch: {
+              assigneeAgentId: normalizedAssigneeAgentId,
+              assigneeUserId: req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
+            },
+            actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
+            allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
+            commentBody,
+            reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
+            monitorExplicitlyUpdated: (req.body.executionPolicy !== undefined
+              && normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null)
+              || monitorPoliciesEqual(previewPreviousPolicy, previewPolicy) === false,
+          });
+          return (patch.assigneeAgentId !== undefined ? patch.assigneeAgentId
+            : normalizedAssigneeAgentId !== undefined ? normalizedAssigneeAgentId : existing.assigneeAgentId) as string | null;
+        } catch {
+          // The route refuses this transition below with its own error, so no holder results.
+          return null;
+        }
+      };
       if (req.actor.type === "agent" && updateFields.assigneeAdapterOverrides !== undefined
         && piTaskLevelUnchosen(updateFields.assigneeAdapterOverrides)) {
         // For an agent, the route below adds status "todo" only to a commented reopen/resume of a closed task or
@@ -17491,34 +17574,7 @@ export function issueRoutes(
             || (await svc.getDependencyReadiness(existing.id)).unresolvedBlockerCount > 0))) {
           previewStatus = "todo";
         }
-        const previewPreviousPolicy = normalizeIssueExecutionPolicy(existing.executionPolicy ?? null);
-        const previewPolicy = req.body.executionPolicy !== undefined
-          ? applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy(req.body.executionPolicy), actor.actorType)
-          : previewPreviousPolicy;
-        let resultingHolderAgentId: string | null = null;
-        try {
-          const { patch } = applyIssueExecutionPolicyTransition({
-            issue: existing,
-            policy: previewPolicy,
-            previousPolicy: previewPreviousPolicy,
-            requestedStatus: previewStatus,
-            requestedAssigneePatch: {
-              assigneeAgentId: normalizedAssigneeAgentId,
-              assigneeUserId: req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
-            },
-            actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
-            allowBoardOverride: false,
-            commentBody,
-            reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
-            monitorExplicitlyUpdated: (req.body.executionPolicy !== undefined
-              && normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null)
-              || monitorPoliciesEqual(previewPreviousPolicy, previewPolicy) === false,
-          });
-          resultingHolderAgentId = (patch.assigneeAgentId !== undefined ? patch.assigneeAgentId
-            : normalizedAssigneeAgentId !== undefined ? normalizedAssigneeAgentId : existing.assigneeAgentId) as string | null;
-        } catch {
-          // The route refuses this transition below with its own error, so no holder results.
-        }
+        const resultingHolderAgentId = previewHolder(previewStatus);
         const storedLevelsResent = resultingHolderAgentId === existing.assigneeAgentId && isDeepStrictEqual(
           piTaskLevelFields(updateFields.assigneeAdapterOverrides), piTaskLevelFields(existing.assigneeAdapterOverrides));
         // Stock refuses an agent work update without a valid run of this agent in this company (no, malformed or
@@ -17870,6 +17926,11 @@ export function issueRoutes(
       )
         return;
 
+      const assertSettings = (task: typeof existing | typeof issueRows.$inferSelect, agentId: string | null, deciding?: Db) =>
+        assertTaskSettings(req, { companyId: existing.companyId, agentId, settings: updateFields.assigneeAdapterOverrides, task }, deciding);
+      // Asked before this request stops any work, and again under the task's lock.
+      if (updateFields.assigneeAdapterOverrides !== undefined) await assertSettings(existing, previewHolder(updateFields.status));
+
       if (interruptRequested) {
         if (!commentBody) {
           res.status(400).json({
@@ -18059,8 +18120,9 @@ export function issueRoutes(
 
       const nextStatus = updateFields.status ?? existing.status;
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus,
-        Boolean(requestedAssigneeAgentId && requestedAssigneeAgentId !== existing.assigneeAgentId) ||
-          (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length === 0)))) return;
+        // Fork: another agent may take it over; its text has been refused to the old one only.
+        !(requestedAssigneeAgentId && requestedAssigneeAgentId !== existing.assigneeAgentId) &&
+          Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length === 0))) return;
       const completesTaskOrFinalStage =
         (updateFields.status === "done" && existing.status !== "done") ||
         deferredNativeStageApproval;
@@ -18276,7 +18338,7 @@ export function issueRoutes(
       // A dependency block's issue.updated is its release authority. Make it
       // visible with the block so a later board decision can retire it.
       const persistTransitionActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        enteringReviewRequested || Boolean(reviewInteractionId) || Boolean(textSave) ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
@@ -18347,9 +18409,20 @@ export function issueRoutes(
           { code: "interaction_response_queued" },
         );
       }
+      const handoffTarget = req.actor.type === "agent" && updateFields.assigneeAgentId !== undefined && !transition.workflowControlledAssignment
+        ? nextAssigneeAgentId : null;
+      const assertMainAgentRule = async (deciding: Db, task: typeof issueRows.$inferSelect, agentId: string) => {
+        const denial = await authorizationService(deciding).decidePrimaryAgentControl({
+          actor: req.actor, action: "tasks:assign", companyId: task.companyId, agentId,
+          // The one-time permission applies only while this write changes the assignee.
+          taskHandoff: task.assigneeAgentId !== agentId ? task : undefined,
+        });
+        if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+      };
+      let assignmentReason: string | undefined;
       if (assigneeWillChange && !transition.workflowControlledAssignment) {
         if (!isAgentReturningIssueToCreator) {
-          await assertCanAssignTasks(req, existing.companyId, {
+          assignmentReason = await assertCanAssignTasks(req, existing.companyId, {
             issueId: existing.id,
             projectId: await resolveAssignmentProjectId({
               companyId: existing.companyId,
@@ -18366,7 +18439,7 @@ export function issueRoutes(
               : plannedParentId) as string | null | undefined,
             assigneeAgentId: nextAssigneeAgentId,
             assigneeUserId: nextAssigneeUserId,
-          });
+          }, existing);
         }
         await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, existing.companyId, nextAssigneeAgentId, {
           id: existing.id,
@@ -18453,6 +18526,7 @@ export function issueRoutes(
         });
       }
 
+      const isHandover = handoffTarget !== null && await isMainAgentHandover(db, req.actor, existing.companyId, handoffTarget);
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
@@ -18461,6 +18535,14 @@ export function issueRoutes(
       if (actor.agentId) await refuseEarlyWhilePersonWaits(existing, { status: updateFields.status, blockedByIssueIds: req.body.blockedByIssueIds,
         assigneeAgentId: nextAssigneeAgentId }, actor.runId ?? null);
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
+        // The review policy has decided by now who gets the task.
+        await assertSettings(existing, nextAssigneeAgentId);
+        if (isHandover && handoffTarget) {
+          // Decide on the task as it is now, before the current agent stops. The write decides again under its lock.
+          const [current] = await db.select().from(issueRows)
+            .where(and(eq(issueRows.companyId, existing.companyId), eq(issueRows.id, existing.id)));
+          if (current) await assertMainAgentRule(db, current, handoffTarget);
+        }
         await stopRunnerGoalForOwnershipChange({
           companyId: existing.companyId,
           issueId: existing.id,
@@ -18661,14 +18743,30 @@ export function issueRoutes(
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
-      // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
-      const assertNoRefusedText = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress")
-        ? (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) =>
-          assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch }) : undefined;
+      // Recheck the actual holder and responsible person under the write lock, alongside the refused-text guard.
+      const startsWork = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress");
+      const checkLockedTask = startsWork || handoffTarget || updateFields.assigneeAdapterOverrides !== undefined
+        ? async (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) => {
+            if (handoffTarget && (assigneeWillChange || lockedIssue.assigneeAgentId !== handoffTarget)) {
+              await assertMainAgentRule(tx as Db, lockedIssue, handoffTarget);
+              // An edit that names the holder it read assigns the task when somebody else holds it by now.
+              if (!assigneeWillChange) {
+                assignmentReason = await assertCanAssignTasks(req, lockedIssue.companyId, {
+                  issueId: lockedIssue.id,
+                  projectId: updateFields.projectId === undefined ? lockedIssue.projectId : (updateFields.projectId as string | null),
+                  parentIssueId: plannedParentId === undefined ? lockedIssue.parentId : (plannedParentId as string | null),
+                  assigneeAgentId: handoffTarget,
+                  assigneeUserId: nextAssigneeUserId,
+                }, lockedIssue, authorizationService(tx as Db));
+              }
+            }
+            await assertSettings(lockedIssue, lockedPatch.assigneeAgentId === undefined ? lockedIssue.assigneeAgentId : lockedPatch.assigneeAgentId, tx as Db);
+            if (startsWork) await assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch });
+          } : undefined;
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
-        ...(assertNoRefusedText ? { beforeLockedUpdate: assertNoRefusedText } : {}),
+        ...(checkLockedTask ? { beforeLockedUpdate: checkLockedTask } : {}),
         ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
@@ -18676,7 +18774,7 @@ export function issueRoutes(
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
-                await assertNoRefusedText?.(tx, lockedIssue, lockedPatch);
+                await checkLockedTask?.(tx, lockedIssue, lockedPatch);
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",
@@ -18710,6 +18808,9 @@ export function issueRoutes(
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedTitle,
+        expectedDescription,
+        ...(textSave ? { textSave } : {}),
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         ...(issueMutationAccess === "left_free" ? { expectedFreeTask: existing } : {}),
         actorAgentId: actor.agentId ?? null,
@@ -18724,11 +18825,13 @@ export function issueRoutes(
           ? { expectedPersonalProjectResponsibleUserId }
           : {}),
       };
-      const shouldCollectCompletionPublication =
+      // Fork: a text saved with an id commits in the route's own transaction, so what follows the commit
+      // (as waking a task that waited for this title) is collected here, too.
+      const shouldCollectCompletionPublication = Boolean(textSave) || (
         actor.actorType === "user" &&
         existing.status !== "done" &&
-        updateFields.status === "done";
-      const shouldCollectTerminalIssueActions =
+        updateFields.status === "done");
+      const shouldCollectTerminalIssueActions = Boolean(textSave) ||
         updateFields.status === "done" || updateFields.status === "cancelled";
       const minimalIssueUpdateResponse = prefersMinimalIssueUpdateResponse(req);
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
@@ -18808,6 +18911,15 @@ export function issueRoutes(
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
         );
+        // Fork: only a starting text checked under the lock can safely
+        // extend the receipt's clipped value. The earlier route read can be stale.
+        if (changes.description && expectedDescription != null && previous.description != null) {
+          previous.description = expectedDescription;
+        }
+        // Fork: a text saved with an id also names the tasks it mentions now or no longer, as the later entry does.
+        if (textSave) await issueReferencesSvc.syncIssue(id, tx);
+        const mentions = textSave && updateReferenceSummaryBefore ? issueReferencesSvc.diffIssueReferenceSummary(
+          updateReferenceSummaryBefore, await issueReferencesSvc.listIssueReferenceSummary(id, tx)) : null;
         await logActivity(
           tx as unknown as Db,
           {
@@ -18825,7 +18937,7 @@ export function issueRoutes(
               ...updateFields,
               ...parentAdjustedActivityDetails,
               identifier: updated.identifier,
-              authorizationReason: issueMutationAuthorizationReason,
+              authorizationReason: (isHandover && assignmentReason) || issueMutationAuthorizationReason,
               changes,
               ...(reviewInteractionId ? { reviewInteractionId } : {}),
               ...(commentBody ? { source: "comment" } : {}),
@@ -18833,6 +18945,12 @@ export function issueRoutes(
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
+              ...(textSave ? { textSave } : {}),
+              ...summarizeIssueReferenceActivityDetails(mentions && {
+                addedReferencedIssues: mentions.addedReferencedIssues.map(summarizeIssueRelationForActivity),
+                removedReferencedIssues: mentions.removedReferencedIssues.map(summarizeIssueRelationForActivity),
+                currentReferencedIssues: mentions.currentReferencedIssues.map(summarizeIssueRelationForActivity),
+              }),
               _previous: Object.keys(changes).length > 0 ? previous : undefined,
             },
           },
@@ -19008,6 +19126,17 @@ export function issueRoutes(
           issue = await updateIssue();
         }
       } catch (err) {
+        if (err instanceof RepeatedTaskTextSave) {
+          // Fork: the page gets the task as it stands now, which can hold somebody else's later text.
+          const current = await svc.getById(id);
+          if (!current) throw notFound("Issue not found");
+          const repeated = { changes: {}, comment: null, textSaveRepeated: true };
+          if (minimalIssueUpdateResponse) res.setHeader("Preference-Applied", "return=minimal");
+          res.json(minimalIssueUpdateResponse
+            ? { id: current.id, identifier: current.identifier, updatedAt: current.updatedAt, ...repeated }
+            : { ...stripIssueClaimTokenHash(current), channelPath: await resolveVisibleChannelPathForIssue(req, current), ...repeated });
+          return;
+        }
         if (err instanceof HttpError && err.status === 422) {
           logger.warn(
             {
@@ -19159,7 +19288,7 @@ export function issueRoutes(
       }
 
       if (titleOrDescriptionChanged) {
-        await issueReferencesSvc.syncIssue(issue.id);
+        if (!textSave) await issueReferencesSvc.syncIssue(issue.id);
         await externalObjectsSvc.syncIssueSafely(issue.id);
       }
       const updateReferenceSummaryAfter = titleOrDescriptionChanged
@@ -19214,6 +19343,10 @@ export function issueRoutes(
         Object.entries(issueChanges).map(([key, change]) => [key, change.from]),
       );
       const hasFieldChanges = Object.keys(issueChanges).length > 0;
+      // Fork: as above, keep the locked receipt unless we checked the full starting text.
+      if (issueChanges.description && expectedDescription != null && previous.description != null) {
+        previous.description = expectedDescription;
+      }
       let workspaceChange = null;
       if (hasIssueWorkspaceAuditChange(previous)) {
         try {
@@ -19291,7 +19424,7 @@ export function issueRoutes(
             ...updateFields,
             ...parentAdjustedActivityDetails,
             identifier: issue.identifier,
-            authorizationReason: issueMutationAuthorizationReason,
+            authorizationReason: (isHandover && assignmentReason) || issueMutationAuthorizationReason,
             changes: issueChanges,
             ...(reviewInteractionId ? { reviewInteractionId } : {}),
             ...(commentBody ? { source: "comment" } : {}),
@@ -19888,10 +20021,12 @@ export function issueRoutes(
           });
         };
 
+        const waitsForUnblock = assigneeChanged && await handoverWaits(req, issue);
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
           assigneeChanged &&
+          !waitsForUnblock &&
           issue.assigneeAgentId &&
           issue.status !== "backlog" &&
           // Restoring an assignee on completed work is not a reopen request.
@@ -20083,6 +20218,7 @@ export function issueRoutes(
         });
         if (
           restoredBlockedReadyDependency &&
+          !waitsForUnblock &&
           typeof dependencyReadinessSvc.getDependencyReadiness === "function"
         ) {
           const readiness = await dependencyReadinessSvc.getDependencyReadiness(
@@ -20177,6 +20313,7 @@ export function issueRoutes(
         if (becameTerminal && issue.parentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             issue.parentId,
+            { issueId: issue.id, summary: null },
           );
           if (parent) {
             addWakeup(parent.assigneeAgentId, {
@@ -20187,9 +20324,7 @@ export function issueRoutes(
                 issueId: parent.id,
                 completedChildIssueId: issue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
@@ -20200,9 +20335,7 @@ export function issueRoutes(
                 source: "issue.children_completed",
                 completedChildIssueId: issue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
             });
           }
@@ -21855,6 +21988,20 @@ export function issueRoutes(
         throw unprocessable(
           "Remembered permission is only supported for tool reviews",
         );
+      // A binding card that waited for its target keeps that hold here too,
+      // as on the approve route: refused before the card is accepted.
+      const pendingSecretProposalId =
+        current.kind === "request_confirmation"
+          ? readNonEmptyString(
+              readObject(readObject(current.payload).secretProposal).proposalId,
+            )
+          : null;
+      if (pendingSecretProposalId) {
+        await secretProposals.assertCardHoldReleased(
+          issue.companyId,
+          pendingSecretProposalId,
+        );
+      }
       // Who the card was for, read before the answer (PAP-749 plan §6).
       const handledFor = await attentionHandledFor(
         db,
@@ -24770,6 +24917,7 @@ export function issueRoutes(
         if (becameTerminal && currentIssue.parentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             currentIssue.parentId,
+            { issueId: currentIssue.id, summary: null },
           );
           if (parent) {
             addWakeup(parent.assigneeAgentId, {
@@ -24780,9 +24928,7 @@ export function issueRoutes(
                 issueId: parent.id,
                 completedChildIssueId: currentIssue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
@@ -24793,9 +24939,7 @@ export function issueRoutes(
                 source: "issue.children_completed",
                 completedChildIssueId: currentIssue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
             });
           }
@@ -25329,6 +25473,7 @@ export function issueRoutes(
     await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+    if (req.actor.type === "agent") assertAgentDeletesOnlyAgentsFile(attachment);
 
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });

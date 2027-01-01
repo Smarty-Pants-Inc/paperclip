@@ -8,7 +8,8 @@ import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-h
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
-import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { ensureModelSelectionFailureNotice, isModelSelectionFailureCode } from "../model-selection-failure.js";
+import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
@@ -22,6 +23,7 @@ import { notifyExternalAgentSettlement } from "../../modules/external-agents/ind
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -29,7 +31,7 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, sandboxResumeAccessDenied } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "../plugin-runner-task-cleanup-pending-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
@@ -242,6 +244,7 @@ import {
   buildWaitingForSetupNoticeSeed,
   NO_RUNNING_EXECUTION_NOTICE_TITLE,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+  SANDBOX_ACCESS_FAILURE,
   type StrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -969,6 +972,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "project_access_denied",
   "configuration_incomplete",
   "pi_model_provider_required",
+  ANTIGRAVITY_MODEL_NOT_GEMINI,
   "native_provider_model_rejected",
   // Fork: every automatic attempt would meet the same refusal.
   "native_turn_start_refused",
@@ -3369,6 +3373,7 @@ export function recoveryService(
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : setupWait ? setupWaitText(setupWaitCard(setupWait))
+        : sandboxResumeAccessDenied(input.latestRun) ? SANDBOX_ACCESS_FAILURE.detail
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -5136,6 +5141,7 @@ export function recoveryService(
             errorCode: input.latestRun.errorCode,
             resultJson: parseObject(input.latestRun.resultJson),
             ...failureStage,
+            error: input.latestRun.error,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
             savedFilesMissing: savedFilesMissing(input.latestRun.error),
           }
@@ -5660,6 +5666,9 @@ export function recoveryService(
     const candidateIssueIds = candidates.map((issue) => issue.id);
     const unfinishedGoalBindings = new Set<string>();
     if (candidateIssueIds.length > 0) {
+      // The session index begins with the company, so name the candidates' companies. A binding is looked up below
+      // by the task's own company, so another company's row never counted.
+      const candidateCompanyIds = [...new Set(candidates.map((issue) => issue.companyId))];
       const pausedGoals = await db
         .select({
           companyId: agentTaskSessions.companyId,
@@ -5669,6 +5678,7 @@ export function recoveryService(
         .from(agentTaskSessions)
         .where(
           and(
+            inArray(agentTaskSessions.companyId, candidateCompanyIds),
             inArray(agentTaskSessions.taskKey, candidateIssueIds),
             sql`${agentTaskSessions.goalStatus} is not null`,
             sql`${agentTaskSessions.goalStatus} <> 'complete'`,
@@ -5706,13 +5716,14 @@ export function recoveryService(
       }
       if (issue.conversationAgentId) {
         const lastRun = await getLatestIssueRun(issue.companyId, issue.id);
-        if (lastRun?.errorCode === "pi_model_provider_required") {
+        const selectionFailed = lastRun && isModelSelectionFailureCode(lastRun.errorCode);
+        if (selectionFailed) {
           // Also runs for an already parked turn: a previous notice insert may
           // have failed after terminal commit, or the executor may have died.
-          await ensurePiModelSelectionFailureNotice(db, { ...lastRun, companyId: issue.companyId }, issuesSvc.addComment)
-            .catch((err) => logger.warn({ err, runId: lastRun.id }, "Pi selection notice repair deferred"));
+          await ensureModelSelectionFailureNotice(db, { ...lastRun, companyId: issue.companyId }, issuesSvc.addComment)
+            .catch((err) => logger.warn({ err, runId: lastRun.id }, "Model selection notice repair deferred"));
         }
-        if (lastRun?.status === "succeeded" || lastRun?.errorCode === "pi_model_provider_required") {
+        if (lastRun?.status === "succeeded" || selectionFailed) {
           // No card-wait line here: this sweep can settle a succeeded run before its final prose is presented
           // (run-completion.ts). Only the run-end callers, after the reply is settled, ask for it.
           if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
@@ -5803,10 +5814,10 @@ export function recoveryService(
       }
       // Repair the run-keyed notice before excluding this non-retryable run.
       // Conversations already repaired above, before the waiting-state skip.
-      if (latestRun?.errorCode === "pi_model_provider_required") {
+      if (latestRun && isModelSelectionFailureCode(latestRun.errorCode)) {
         if (!issue.conversationAgentId) {
-          await ensurePiModelSelectionFailureNotice(db, { ...latestRun, companyId: issue.companyId }, issuesSvc.addComment)
-            .catch((err) => logger.warn({ err, runId: latestRun?.id }, "Pi selection notice repair deferred"));
+          await ensureModelSelectionFailureNotice(db, { ...latestRun, companyId: issue.companyId }, issuesSvc.addComment)
+            .catch((err) => logger.warn({ err, runId: latestRun?.id }, "Model selection notice repair deferred"));
         }
         result.skipped += 1;
         continue;
@@ -8238,13 +8249,16 @@ export function recoveryService(
 
       await deps.beforeStaleLockClear?.(issue.id);
       const updated = await db.transaction(async tx => {
-        const [locked] = await tx.select({ id: issues.id, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+        const [locked] = await tx.select({ id: issues.id, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
+          monitorNextCheckAt: issues.monitorNextCheckAt })
           .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
         if (!locked || locked.checkoutRunId !== issue.checkoutRunId || locked.executionRunId !== issue.executionRunId) return null;
         for (const runId of new Set([locked.checkoutRunId, locked.executionRunId])) {
           if (runId && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId, issueId: issue.id })) return null;
         }
+        // An overdue monitor may have no timer armed until this execution lock goes away.
+        if (locked.executionRunId && locked.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
         const cleared = await tx

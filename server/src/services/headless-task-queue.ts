@@ -41,6 +41,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { advanceTaskMonitors } from "./issue-monitor-wake-when.fork.js";
 import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-channels.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
@@ -1375,6 +1376,7 @@ export async function completeTaskClaim(
       .where(eq(issues.id, issue.id))
       .returning();
 
+    await advanceTaskMonitors(tx, updated!);
     const actorInfo = activityActorFields(actor);
     await tx.insert(activityLog).values({
       companyId: issue.companyId,

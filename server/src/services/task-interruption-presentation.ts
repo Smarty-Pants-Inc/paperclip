@@ -79,6 +79,7 @@ import {
   loadBatchedRecoveryActions,
   loadDeniedProjectAccess,
   loadLatestInterruptionRuns,
+  sandboxResumeDiagnostic,
   loadRepairedAiAuthRunKeys,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
@@ -225,7 +226,7 @@ type ProjectionState = {
   modelRetryOwed?: boolean;
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
-  failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
+  failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "error" | "failedStage" | "previousSessionUnconfirmed"> | null;
   aiAuthenticationRepaired?: boolean;
   restoreHoldCandidate?: boolean;
   hasUnreconciledExecutionHold?: boolean;
@@ -818,6 +819,7 @@ async function loadInterruptionWave2(params: {
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    answeredCardId: string | null;
     executionWaitReason: string | null;
   }>;
   retryIssueIds: readonly string[];
@@ -1098,6 +1100,8 @@ export async function taskInterruptionPresentations(
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
       requestedByActorId: agentWakeupRequests.requestedByActorId,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
+      answeredCardId: canonicalExecutionUuid(sql`case when ${agentWakeupRequests.payload}->>'mutation' = 'interaction'
+        and coalesce(${agentWakeupRequests.payload}->>'externalChatContinuation', '') <> 'true' then ${agentWakeupRequests.payload}->>'interactionId' end`),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
       preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
@@ -1371,7 +1375,7 @@ export async function taskInterruptionPresentations(
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,
-    id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode,
+    id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode, error: sandboxResumeDiagnostic,
     failedStage: failedRunStage(), previousSessionUnconfirmed: previousSessionUnconfirmed() })
     .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId), eq(heartbeatRuns.status, "failed"), taskAttemptCondition(),

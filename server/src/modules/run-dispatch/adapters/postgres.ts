@@ -20,6 +20,7 @@ import { personBlockedWaitingRun } from "../../../services/native-runtime/person
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
+import { lockedRun as runUnderLock, lockRunRow, type LoadedRun } from "../../../services/heartbeat/loaded-run.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
@@ -72,6 +73,7 @@ import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInT
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { returnAnswerRefusedByBlock } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
@@ -1221,6 +1223,23 @@ export function createPostgresRunDispatchAdapter(
       }
 
       let gate = decideScheduledRetryGate(factsResult.facts, now);
+      // Fork: a newer start in this chat has taken this one's message along (interruptedCommentsForFollowup). It is settled when that one ended well, or
+      // when a Stop gave the message back to the person. While that one can still have its turn, this one waits. Otherwise nobody else would answer it.
+      const newer = gate.allowed && run.issueId && run.retryOfRunId && run.contextSnapshot?.wakeCommentId ? await tx.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
+        returned: sql<boolean>`coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}' ? ${String(run.contextSnapshot.wakeCommentId)}, false)` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.issueId, run.issueId), sql`${heartbeatRuns.id} <> ${run.id} and ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' ? ${String(run.contextSnapshot.wakeCommentId)}
+          and ${heartbeatRuns.createdAt} > (select fell.created_at from ${heartbeatRuns} fell join ${issues} chat on chat.id = fell.issue_id and chat.conversation_agent_id is not null where fell.id = ${run.retryOfRunId})`)) : [];
+      const settled = newer.some(start => start.status === "succeeded" || start.returned);
+      // Of two planned starts only the older one waits, so they never wait for each other.
+      if (!settled && newer.some(start => ["queued", "running"].includes(start.status) || start.status === "scheduled_retry" && start.createdAt > run.createdAt)) {
+        const scheduledRetryAt = new Date(now.getTime() + 30_000);
+        await notifyScheduledRetryCancellation(tx, { companyId: run.companyId, runId: run.id });
+        await tx.update(heartbeatRuns).set({ scheduledRetryAt, updatedAt: now, contextSnapshot: runContextWithRedactionHistory({ ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() }) })
+          .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+        return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+      }
+      if (settled)
+        gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: "issue_execution_lock_changed", reason: "A newer message has started this chat again, with this one", details: {} };
       if (beforeCapTurn(run)) {
         // Fork: the stopped run can still hold the task. capStart tells its lock from another run's.
         const result = await capStart(tx, run, gate.allowed || gate.errorCode === "issue_execution_lock_changed" ? "check" : "refusal", publications);
@@ -1431,12 +1450,9 @@ export function createPostgresRunDispatchAdapter(
     }));
     if (commentIds.some(id => !recordedCommentIds.has(id))) return null;
     await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: wake.id });
-    // Fork: the permission to go on after a stopped run names the run that was admitted with it. Saved here, the next run would look for it
-    // under its own number, and fail its setup once the hold is closed. The next admission decides that anew.
-    const { explicitUserContinuation: _spent, ...savedContext } = context;
     const [deferred] = await tx.update(agentWakeupRequests).set({
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
-      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: savedContext,
+      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
         executionWait: { ...parseObject(run.resultJson?.executionWait),
           ...unnamedExecutionWait(parseObject(run.resultJson?.executionWait).recoveryActionId) } }, commentIds), updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
@@ -1519,7 +1535,10 @@ export function createPostgresRunDispatchAdapter(
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }
-      const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
+      const deferredWakeRequestId = restored ??
+        (expectedStatus === "queued" || providerDispatchNotStarted
+          ? await returnAnswerRefusedByBlock(tx, row, issueId, decision.errorCode, now) : null) ??
+        (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         // Fork: or the comment by which another agent broke the last turn off.
         ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
@@ -1779,22 +1798,20 @@ export function createPostgresRunDispatchAdapter(
             return readNonEmptyString(parseObject(row.contextSnapshot).issueId);
           }));
       if (hintedIssueId) {
+        const loaded = input.loaded as LoadedRun | null | undefined;
         const fastPathOutcome = await db.transaction(
           async (rawTx) => {
             const tx = rawTx as unknown as Db;
+            const runScope = and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId));
             const [lockedIssueRows, lockedRunRows] = await Promise.all([
               tx
                 .select(stalenessIssueFields)
                 .from(issues)
                 .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
                 .for("update"),
-              tx
-                .select()
-                .from(heartbeatRuns)
-                .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-                .for("update"),
+              lockRunRow(tx, runScope, loaded),
             ]);
-            const lockedRun = lockedRunRows[0] ?? null;
+            const lockedRun = await runUnderLock(tx, runScope, lockedRunRows, loaded);
             if (!lockedRun) return { kind: "missing" as const };
             if (lockedRun.status !== "queued") return { kind: "lost_race" as const };
             const precheckContext = parseObject(lockedRun.contextSnapshot);

@@ -302,6 +302,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })

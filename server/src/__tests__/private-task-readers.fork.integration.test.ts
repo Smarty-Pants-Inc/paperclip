@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -388,5 +388,27 @@ describe("the readers of a private task", () => {
       expect.soft(await max("POST", "/tool-gateway/sessions", { companyId, ...body })).toMatchObject({ status: 404, body: { error: "Issue not found" } });
 
     expect.soft(await ok(max("POST", `/agents/${quiet}/runtime-state/reset-session`, {}))).toMatchObject({ lastRunId: null, lastRunStatus: null, stateJson: {} });
+  }, 60_000);
+
+  it("C12 name it on a request for a secret to its readers only, in an agent's own list too", async () => {
+    // Each agent asks in its own run, with the token of that run. The lead stays in its run: started again, it would ask a second time.
+    const ask = (file: string, more = "") => `curl -s "$PAPERCLIP_API_URL/api/agents/me/secret-proposals" -H "authorization: Bearer $PAPERCLIP_API_KEY"${more} > ${join(home, file)}.part; mv ${join(home, file)}.part ${join(home, file)}`;
+    const answer = (file: string) => vi.waitFor(async () => JSON.parse(await readFile(join(home, file), "utf8")), { timeout: 30_000, interval: 250 });
+    const secretId = (await ok(kim("POST", `/companies/${companyId}/secrets`, { name: "Deploy key", key: "DEPLOY_KEY", provider: "local_encrypted", value: "made-up" }))).id;
+    const report = await hire("Report", ask("report.json"));
+    const request = { kind: "binding", secretId, targetAgentId: report, configPath: "env.DEPLOY_KEY", justification: "It deploys" };
+    const lead = await hire("Lead", `${ask("asked.json", ` -H "content-type: application/json" -d '${JSON.stringify(request)}'`)}; ${ask("lead.json")}; sleep 120`);
+    await ok(kim("PATCH", `/agents/${report}`, { reportsTo: lead }));
+    const at = await task("Private errand of a lead", "private", { assigneeAgentId: lead });
+    const asked = await answer("asked.json");
+    expect(asked, JSON.stringify(asked)).toMatchObject({ targetId: report, originIssue: { id: at, title: "Private errand of a lead" } });
+    expect((await answer("lead.json")).proposals).toMatchObject([{ id: asked.id, originIssue: { title: "Private errand of a lead" } }]);
+    await task("Open errand of a report", "open", { assigneeAgentId: report });
+    const listed = (await answer("report.json")).proposals;
+    expect(listed).toMatchObject([{ id: asked.id, configPath: "env.DEPLOY_KEY" }]);
+    expect.soft(listed[0].originIssue, "the report's list").toBeNull();
+    const board = `/companies/${companyId}/secret-proposals`;
+    expect(await ok(kim("GET", board))).toMatchObject([{ id: asked.id, originIssue: { title: "Private errand of a lead" } }]);
+    expect(await ok(max("GET", board))).toMatchObject([{ id: asked.id, originIssue: null }]);
   }, 60_000);
 });

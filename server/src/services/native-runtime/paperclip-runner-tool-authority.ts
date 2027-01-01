@@ -62,7 +62,9 @@ import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepository
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
-import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
+import { bookWakeWhen } from "../issue-monitor-wake-when.fork.js";
+import { attachGitHubWatches, bookGitHubWatches, reserveBookingLook } from "../github-wake.fork.js";
+import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { ownCardInstruction } from "../answer-first-cards.fork.js";
 import { maskedProjection } from "../withheld-answers.js";
@@ -3882,6 +3884,7 @@ export class PaperclipRunnerToolAuthority {
       const decision = await authorizationService(tx).decide({
         actor: this.#privacyActor(context.run),
         action: "tasks:assign",
+        taskHandoff: "new",
         resource: { type: "issue", companyId: this.binding.companyId, ...scope },
         scope,
       });
@@ -3908,6 +3911,7 @@ export class PaperclipRunnerToolAuthority {
             ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
             : undefined;
       return {
+        authorizationReason: decision.reason,
         projectId,
         explicitProjectId,
         createExecutionPolicy,
@@ -3923,6 +3927,7 @@ export class PaperclipRunnerToolAuthority {
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
       const {
+        authorizationReason,
         projectId,
         explicitProjectId,
         createExecutionPolicy,
@@ -4078,6 +4083,7 @@ export class PaperclipRunnerToolAuthority {
           agentId: this.binding.agentId, runId: this.binding.runId, issueId: child.id,
           action: "issue.created", entityType: "issue", entityId: child.id,
           details: { identifier: child.identifier, title: child.title, parentId: child.parentId,
+            ...(child.assigneeAgentId ? { authorizationReason } : {}),
             assigneeAgentId: child.assigneeAgentId, assigneeUserId: child.assigneeUserId, status: childStatus, source: "paperclip_runner_protocol",
             ...(resolvedChannel ? { channel: resolvedChannel.path } : {}),
             ...("parentAdjusted" in child && child.parentAdjusted ? { parentAdjusted: child.parentAdjusted } : {}) },
@@ -4200,13 +4206,16 @@ export class PaperclipRunnerToolAuthority {
       });
       if (!target) throw new Error("paperclip_runner_task_not_found");
       const actor = this.#privacyActor(run);
+      let authorizationReason;
       for (const action of ["issue:read", "tasks:assign"] as const) {
-        const decision = await authorizationService(tx).decide({ actor, action, resource: {
+        const taskHandoff = action === "tasks:assign" && expectedOwner !== assigneeAgentId ? target : undefined;
+        const decision = await authorizationService(tx).decide({ actor, action, taskHandoff, resource: {
           type: "issue", companyId: this.binding.companyId, issueId: taskId, projectId: target.projectId,
           parentIssueId: target.parentId, assigneeAgentId: action === "tasks:assign" ? assigneeAgentId : target.assigneeAgentId,
           assigneeUserId: action === "tasks:assign" ? assigneeUserId : target.assigneeUserId, status: target.status,
         }, scope: { issueId: taskId, projectId: target.projectId, parentIssueId: target.parentId, assigneeAgentId, assigneeUserId } });
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+        if (action === "tasks:assign") authorizationReason = decision.reason;
       }
       if (assigneeAgentId) await assertAssignableAgent(tx, this.binding.companyId, assigneeAgentId, { kind: "work" });
       if (assigneeUserId) await this.#assertCompanyPerson(tx, assigneeUserId);
@@ -4214,7 +4223,7 @@ export class PaperclipRunnerToolAuthority {
         eq(chatConversations.companyId, this.binding.companyId), eq(chatConversations.issueId, taskId),
       )).limit(1);
       if (externalChat) throw new Error("paperclip_runner_reassignment_conversation_locked");
-      return target;
+      return { ...target, authorizationReason };
     };
     const validate = async (tx: Db, run: LockedMutationRun, target: typeof issues.$inferSelect) => {
       if (target.conversationAgentId) throw new Error("paperclip_runner_reassignment_conversation_locked");
@@ -4357,6 +4366,7 @@ export class PaperclipRunnerToolAuthority {
         agentId: this.binding.agentId, runId: this.binding.runId, issueId: taskId,
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
         details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint, ...interruption,
+          ...(changed && assigneeAgentId ? { authorizationReason: target.authorizationReason } : {}),
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
           // Fork: the history says who chose the task's model, as for an edit of the task.
           ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
@@ -4467,10 +4477,11 @@ export class PaperclipRunnerToolAuthority {
           !["in_progress", "in_review"].includes(target.status)) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
       }
-      return { target, actor };
+      return { target, actor, trusted: taskTrust.kind === "standard" && runTrust.kind === "standard" };
     };
+    const look = receiptOnly ? undefined : reserveBookingLook(this.db, this.binding.agentId, input.monitor?.wakeWhen);
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
-      const { target, actor } = await authorizeTarget(tx, context);
+      const { target, actor, trusted } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
       // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
@@ -4496,8 +4507,13 @@ export class PaperclipRunnerToolAuthority {
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
       }
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
-      const patch = prepareIssueMonitorUpdate(target, input.monitor, actor);
+      validateMonitorDates(input.monitor);
+      const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor,
+        names => bookGitHubWatches(this.db, target, names, trusted, look?.signal));
+      const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
+      attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+      if (booking.github) await notifyDeliveryWork(tx, DELIVERY_QUEUES.githubMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })
         .where(and(eq(issues.id, target.id), eq(issues.companyId, this.binding.companyId))).returning();
@@ -4506,20 +4522,21 @@ export class PaperclipRunnerToolAuthority {
       const activity = await persistActivity(tx, {
         companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
         agentId: this.binding.agentId, runId: this.binding.runId,
-        action: input.monitor ? "issue.monitor_scheduled" : "issue.monitor_cleared",
+        action: booking.monitor ? "issue.monitor_scheduled" : "issue.monitor_cleared",
         entityType: "issue", entityId: target.id,
         details: { identifier: target.identifier, nextCheckAt: monitor.nextCheckAt,
           notes: monitor.notes, scheduledBy: monitor.scheduledBy, serviceName: monitor.serviceName,
           timeoutAt: monitor.timeoutAt, maxAttempts: monitor.maxAttempts, recoveryPolicy: monitor.recoveryPolicy },
       });
       publication = activity.publication;
-      return { taskId: updated.id, status: updated.status, monitor };
+      return { taskId: updated.id, status: updated.status, monitor,
+        ...(booking.notices.length ? { notices: booking.notices } : {}) };
     }, { receiptOnly, beforeReceiptReplay: async (tx, context) => {
       const { target } = await authorizeTarget(tx, context);
       replayed = true;
       replayStatus = target.status;
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
-    } });
+    } }).finally(look?.release);
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };

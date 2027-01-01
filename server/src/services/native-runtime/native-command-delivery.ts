@@ -54,6 +54,7 @@ export function durableNativeResponsesEnabled(): boolean {
 export function registerNativeCommandTopics(db: Db): () => void {
   if (!crossProcessWorkEnabled()) return () => {};
   const unsubscribe = [
+    registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativePause, { roles: ["controller"] }),
     registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativeCancellation, { roles: ["api", "controller"] }),
     registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativeSteering, { roles: ["api", "controller"] }),
     registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.nativeRuntimeResponses, { roles: ["controller"] }),

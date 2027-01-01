@@ -4475,6 +4475,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   cleanupCommand?: string | null;
   teardownCommand?: string | null;
   recorder?: WorkspaceOperationRecorder | null;
+  assertHeld?: () => Promise<void>;
   assertSafeToCleanup?: (() => Promise<void>) | null;
   beforeBranchDelete?: (() => Promise<void>) | null;
   expectedBranchHeadSha?: string | null;
@@ -4549,6 +4550,8 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         .filter(Boolean);
 
   for (const command of cleanupCommands) {
+    // Lock loss is fatal, not a best-effort command warning.
+    await input.assertHeld?.();
     try {
       const resolvedCommand = repoRoot
         ? resolveRepoManagedWorkspaceCommand(command, repoRoot)
@@ -4576,8 +4579,10 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   }
 
   if (worktreeInstancePointer && workspacePath && expectedWorktreeInstanceId) {
+    await input.assertHeld?.();
     try {
       const result = await cleanupWorktreeInstanceArtifacts({
+        assertHeld: input.assertHeld,
         pointer: worktreeInstancePointer,
         workspaceId: input.workspace.id,
         workspacePath,
@@ -4602,6 +4607,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       } else {
         try {
           await input.assertSafeToCleanup?.();
+          await input.assertHeld?.();
           await recordGitOperation(input.recorder, {
             phase: "worktree_cleanup",
             args: [
@@ -4630,6 +4636,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         warnings.push(`Could not resolve git repo root to delete branch "${input.workspace.branchName}".`);
       } else {
         try {
+          await input.assertHeld?.();
           await input.beforeBranchDelete?.();
           const metadata = {
             workspaceId: input.workspace.id,
@@ -4674,6 +4681,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       warnings.push(`Refusing to remove path "${workspacePath}" because it contains the project workspace.`);
     } else {
       await input.assertSafeToCleanup?.();
+      await input.assertHeld?.();
       await fs.rm(resolvedWorkspacePath, { recursive: true, force: true });
       if (input.recorder) {
         await input.recorder.recordOperation({
@@ -4702,7 +4710,10 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
     !workspacePath ||
     retainedByDesign ||
     !(await directoryExists(workspacePath));
-  if (cleaned) warnings.push(...await releaseNestedRepositoryWorktrees(nestedWorktrees));
+  if (cleaned && nestedWorktrees.length) {
+    await input.assertHeld?.();
+    warnings.push(...await releaseNestedRepositoryWorktrees(nestedWorktrees, input.assertHeld));
+  }
 
   return {
     cleanedPath: workspacePath,
@@ -7158,6 +7169,10 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     if (exposureConfig) {
       await persistRuntimeServiceRecord(record.db, record).catch(() => undefined);
     }
+    // spawn reports ENOENT for either the shell or the working directory.
+    if (!child.pid && err?.code === "ENOENT" && !(await directoryExists(serviceCwd))) {
+      throw unprocessable(`Failed to start runtime service "${serviceName}": working directory not found.`);
+    }
     if (bindCollision && port) throw new RuntimeServicePortBindCollision(port);
     if (exposureHostCollision && port) {
       // A verified host listener holds the assigned exposure port. Quarantine the
@@ -7195,6 +7210,9 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     );
   });
 
+  // Persistence can delay or skip the caller's await. Observe rejection now,
+  // but return the original promise so the caller still receives the failure.
+  void readinessPromise.catch(() => undefined);
   return { record, readiness: readinessPromise };
 }
 
@@ -7426,6 +7444,18 @@ async function stopRuntimeServiceRecord(serviceId: string) {
   }
   await removeLocalServiceRegistryRecord(record.serviceKey);
   await persistRuntimeServiceRecord(record.db, record);
+}
+
+function markRuntimeServiceReused(record: RuntimeServiceRecord) {
+  record.lastUsedAt = new Date().toISOString();
+  record.stoppedAt = null;
+  clearIdleTimer(record);
+  void touchLocalServiceRegistryRecord(record.serviceKey, {
+    runtimeServiceId: record.id,
+    lastSeenAt: record.lastUsedAt,
+  }).catch((err) => {
+    logger.warn({ err, runtimeServiceId: record.id }, "Failed to refresh reused runtime service registry entry");
+  });
 }
 
 async function findHealthyRunningRuntimeService(reuseKey: string | null) {
@@ -7878,13 +7908,7 @@ async function ensureRuntimeServicesForRunInvocation(
         const existing = await findHealthyRunningRuntimeService(reuseKey);
         if (existing) {
           existing.leaseRunIds.add(input.runId);
-          existing.lastUsedAt = new Date().toISOString();
-          existing.stoppedAt = null;
-          clearIdleTimer(existing);
-          void touchLocalServiceRegistryRecord(existing.serviceKey, {
-            runtimeServiceId: existing.id,
-            lastSeenAt: existing.lastUsedAt,
-          });
+          markRuntimeServiceReused(existing);
           await persistRuntimeServiceRecord(input.db, existing);
           acquiredServiceIds.push(existing.id);
           refs.push(toRuntimeServiceRef(existing, { reused: true }));
@@ -8132,13 +8156,7 @@ async function startRuntimeServicesForWorkspaceControlUnlocked(
             .delete(workspaceRuntimeServices)
             .where(eq(workspaceRuntimeServices.id, prepared.record.id));
         }
-        existing.lastUsedAt = new Date().toISOString();
-        existing.stoppedAt = null;
-        clearIdleTimer(existing);
-        void touchLocalServiceRegistryRecord(existing.serviceKey, {
-          runtimeServiceId: existing.id,
-          lastSeenAt: existing.lastUsedAt,
-        });
+        markRuntimeServiceReused(existing);
         await persistRuntimeServiceRecord(persistenceDb, existing);
         refs.push(toRuntimeServiceRef(existing, { reused: true }));
         continue;
@@ -8182,10 +8200,8 @@ async function startRuntimeServicesForWorkspaceControlUnlocked(
     await persistRuntimeServiceRecord(persistenceDb, started.record);
     refs.push(toRuntimeServiceRef(started.record));
 
-    if (options?.deferReadiness && started.record.status === "starting" && !started.record.reused) {
-      // Attach a rejection handler immediately; the caller awaits the same promise after
-      // the DB transaction commits, but transaction failures may skip that wait path.
-      started.readiness.catch(() => undefined);
+    // A fast failure may already have changed the status to stopped during persistence.
+    if (options?.deferReadiness && !started.record.reused) {
       pendingReadiness.push({ ...started, service });
       startedServiceIds.push(started.record.id);
     }
@@ -8565,6 +8581,7 @@ export async function stopRuntimeServicesForExecutionWorkspace(input: Parameters
 
 async function stopRuntimeServicesForExecutionWorkspaceOwned(input: {
   db?: Db;
+  assertHeld?: () => Promise<void>;
   executionWorkspaceId: string;
   workspaceCwd?: string | null;
   runtimeServiceId?: string | null;
@@ -8584,10 +8601,12 @@ async function stopRuntimeServicesForExecutionWorkspaceOwned(input: {
     .map((record) => record.id);
 
   for (const serviceId of matchingServiceIds) {
+    await input.assertHeld?.();
     await stopRuntimeService(serviceId);
   }
 
   if (input.db) {
+    await input.assertHeld?.();
     if (input.runtimeServiceId) {
       const now = new Date();
       const rows = await input.db

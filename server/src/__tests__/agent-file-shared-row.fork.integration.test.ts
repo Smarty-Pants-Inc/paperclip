@@ -125,18 +125,19 @@ it.each(["Pause", "a settings change"])("puts %s between two waves of six folder
       copies.push(agentInstructionWorkingCopyService(db).prepare({ companyId, agentId, runId, cwd: home, warm: true })
         .then(copy => fs.readFile(path.join(copy!.localRoot, "AGENTS.md"), "utf8")));
     });
-    const [session] = await writer.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
     wave(0);
     await expect.poll(() => entered.length, { timeout: 10_000 }).toBe(6);
     const service = createAgentLifecycle(writer);
     writing = change === "Pause" ? service.pauseAgent(agentId) : service.updateConfiguration(agentId, { title: "Editor" });
-    await expect.poll(async () => (await watch.execute(sql`select 1 where cardinality(pg_blocking_pids(${session!.pid})) > 0`)).length,
-      { timeout: 5_000 }).toBe(1);
+    // A change of an agent runs on a connection of its own, so look for whoever waits at the gate.
+    let changers: number[] = [];
+    await expect.poll(async () => (changers = (await watch.execute<{ pid: number }>(sql`select pid from pg_stat_activity where cardinality(pg_blocking_pids(pid)) > 0
+      and query like '%pg_advisory_xact_lock(hashtext(''paperclip:agent-start''%'`)).map(row => row.pid)).length, { timeout: 5_000 }).toBe(1);
     wave(6);
     // Don't release the first six until every later copy has either barged in or reached the waiting writer.
     await expect.poll(async () => {
       const waiting = await watch.execute(sql`select pid from pg_stat_activity where datname = current_database()
-        and ${session!.pid} = any(pg_blocking_pids(pid))`);
+        and ${changers[0]!} = any(pg_blocking_pids(pid))`);
       return entered.length + waiting.length;
     }, { timeout: 10_000 }).toBe(12);
     expect(entered).toEqual(Array(6).fill(false));

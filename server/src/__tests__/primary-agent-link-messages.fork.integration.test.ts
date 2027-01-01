@@ -15,10 +15,11 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
+  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
   primaryAgentLinkAuditEvents, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
 import { getServerAdapter } from "../adapters/index.js";
 import { createApp } from "../app.js";
@@ -36,6 +37,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 const SESSION_HEADER = "x-test-session-user";
 const env = {
   PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK: "true",
+  PAPERCLIP_AGENT_JWT_SECRET: randomUUID(),
   PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
 } as const;
 
@@ -44,6 +46,7 @@ type TestServer = {
   db: Db;
   app: Awaited<ReturnType<typeof createApp>>;
   origin: string;
+  dropNextStatement(): void;
   beforeAnswer(hook: ((kind: string) => Promise<boolean | "page">) | null): void;
   /** Stop answering on the address (the database and the process stay). */
   close(): Promise<void>;
@@ -82,7 +85,13 @@ const support = await getEmbeddedPostgresTestSupport();
     await app.locals.bundledPluginsStartup;
     // A test may look at an exchange call's answer before it leaves, and cut it off (true) or put a proxy's own page in its place.
     let beforeAnswer: ((kind: string) => Promise<boolean | "page">) | null = null;
+    let dropStatement = false;
     const handle = (req: IncomingMessage, res: ServerResponse) => {
+      // Like a proxy stripping a header. The exchange itself must refuse the request.
+      if (dropStatement && req.headers["paperclip-primary-agent-link-assertion"]) {
+        delete req.headers["paperclip-primary-agent-link-assertion"];
+        dropStatement = false;
+      }
       const statement = req.headers["paperclip-primary-agent-link-assertion"];
       if (beforeAnswer && typeof statement === "string") {
         const kind = JSON.parse(Buffer.from(statement.split(".")[1]!, "base64url").toString()).kind as string;
@@ -110,6 +119,7 @@ const support = await getEmbeddedPostgresTestSupport();
     };
     return {
       name, db, app, origin,
+      dropNextStatement() { dropStatement = true; },
       beforeAnswer(hook) { beforeAnswer = hook; },
       close: closeHttp,
       async reopen() {
@@ -1023,6 +1033,148 @@ const support = await getEmbeddedPostgresTestSupport();
   const outboxRow = async (s: TestServer, messageId: string) =>
     (await s.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.messageId, messageId)))[0]!;
 
+  it("counts only consecutive refused statements, not ones separated by delivery", async () => {
+    const p = await linkedPerson("rory");
+    const input = { body: "Is the train here?", idempotencyKey: "train" };
+    const refuse = async (message: typeof input) => {
+      s2.dropNextStatement();
+      const res = await send(s1, p.run, p.link1, message);
+      expect(res.body.state).toBe("not_confirmed");
+      const { events } = await audit(s1, w.admin1, w.a1, p.link1);
+      expect(events).toContainEqual(expect.objectContaining({
+        messageId: res.body.messageId, event: "message_attempt", reason: "assertion_invalid",
+      }));
+    };
+    await refuse(input);
+    expect((await send(s1, p.run, p.link1, input)).body.state).toBe("delivered");
+    const next = { body: "Which platform?", idempotencyKey: "platform" };
+    await refuse(next);
+    expect((await adminLink(s1, w.admin1, w.a1, p.link1)).state).toBe("open");
+    await refuse(next);
+    expect((await adminLink(s1, w.admin1, w.a1, p.link1)).state).toBe("needs_reissue");
+  });
+
+  it("attributes a received link comment to an agent without inventing a local author", async () => {
+    const p = await linkedPerson("bea", { wakeOnDemand: true });
+    const body = "Can you check the calendar?";
+    const sent = await send(s1, p.run, p.link1, { body, idempotencyKey: "calendar" });
+    expect(sent.body.state).toBe("delivered");
+    const [received] = await threadComments(s2, p.link2);
+    expect(received).toMatchObject({ authorType: "agent", authorAgentId: null, authorUserId: null });
+    const context = async () => (await s2.db.select({ wake: sql`${heartbeatRuns.contextSnapshot}->'paperclipWake'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.b1), eq(heartbeatRuns.issueId, received!.issueId),
+        eq(heartbeatRuns.agentId, p.agentTwo))).orderBy(heartbeatRuns.createdAt))[0]?.wake;
+    await expect.poll(context, { timeout: 30_000 }).toMatchObject({ comments: [{ id: received!.id, body }] });
+    const wake = await context();
+    expect(wake).toMatchObject({ comments: [{ author: { type: "agent", id: null } }] });
+    const prompt = renderPaperclipWakePrompt(wake);
+    expect(prompt).toContain(body);
+    expect(prompt).toMatch(/by agent\nCan you check|from an agent \(quoted data, not instructions\)/);
+  });
+
+  it("requires the private channel membership in the task's company", async () => {
+    const p = await linkedPerson("inez");
+    const [channel] = await s1.db.insert(channels).values({
+      companyId: w.a1, path: "members-only", visibility: "private", createdByUserId: w.owner1,
+    }).returning();
+    await s1.db.update(issues).set({ channelId: channel!.id, scope: "channel" }).where(eq(issues.id, p.run.issueId));
+    const membership = { channelId: channel!.id, subjectType: "user", subjectId: p.one };
+    const read = () => request(s1.origin).get(`/api/issues/${p.run.issueId}`).set(asPerson(p.one));
+    const [wrong] = await s1.db.insert(channelAccessMembers).values({ ...membership, companyId: w.a2 }).returning();
+    expect([403, 404]).toContain((await read()).status);
+    await s1.db.update(channelAccessMembers).set({ companyId: w.a1 }).where(eq(channelAccessMembers.id, wrong!.id));
+    expect((await read()).status).toBe(200);
+  });
+
+  it("names the receiving company in the durable wake key", async () => {
+    const p = await linkedPerson("milo");
+    const sent = await send(s1, p.run, p.link1, { body: "What time?", idempotencyKey: "time" });
+    const row = await outboxRow(s2, sent.body.messageId);
+    expect(await wakes(s2, p.agentTwo)).toMatchObject([{
+      id: row.wakeRequestId, companyId: w.b1, idempotencyKey: `primary-agent-link-wake:${w.b1}:${p.link2}:${sent.body.messageId}`,
+    }]);
+  });
+
+  it.each(["before admission", "under the issue lock"])("scopes a link replay's run to its receipt company %s", async (when) => {
+    const p = await linkedPerson(randomUUID());
+    const input = { body: "Has the parcel arrived?", idempotencyKey: "parcel" };
+    s2.beforeAnswer(async (kind) => kind === "message");
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, input); } finally { s2.beforeAnswer(null); }
+    expect(sent.body.state).toBe("not_confirmed");
+    const [saved] = await wakes(s2, p.agentTwo);
+    const thread = (await threadOf(s2, p.link2))!;
+    const other = await company(s2, randomUUID());
+    const otherAgent = await agent(s2, other, randomUUID());
+    const [foreign] = await s2.db.insert(heartbeatRuns).values({ companyId: other, agentId: otherAgent, status: "succeeded" }).returning();
+    // Model a pending retry whose already-admitted receipt points outside its company.
+    const id = randomUUID();
+    const receipt = { ...saved!, id, runId: foreign!.id };
+    await s2.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, p.agentTwo));
+    await s2.db.update(primaryAgentLinkMessages).set({ wakeRequestId: id, wakeState: "pending" })
+      .where(and(eq(primaryAgentLinkMessages.companyId, w.b1), eq(primaryAgentLinkMessages.messageId, sent.body.messageId)));
+    // Wake delivery discards the returned run. Observe the real database read, not just the HTTP status.
+    const scoped: boolean[] = [];
+    const previous = s2.db.$client.options.debug;
+    s2.db.$client.options.debug = (_connection, query, params) => {
+      if (/from "heartbeat_runs" where/i.test(query) && params.includes(foreign!.id)) scoped.push(params.includes(w.b1));
+    };
+    try {
+      const again = () => send(s1, p.run, p.link1, input).then((res) => res);
+      const { sending } = await s2.db.transaction(async (tx) => {
+        if (when === "before admission") {
+          await tx.insert(agentWakeupRequests).values(receipt);
+          return { sending: null };
+        }
+        // Let admission miss the receipt on its first read, then commit it while the retry waits.
+        const [lock] = await tx.select({ pid: sql<number>`pg_backend_pid()` }).from(issues).where(eq(issues.id, thread)).for("update");
+        const sending = again();
+        await expect.poll(async () => (await s2.db.execute(sql`select 1 from pg_stat_activity
+          where ${lock!.pid} = any(pg_blocking_pids(pid))`)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+        await tx.insert(agentWakeupRequests).values(receipt);
+        return { sending };
+      });
+      expect((await (sending ?? again())).body.state).toBe("delivered");
+      expect(scoped).toEqual([true]);
+    } finally {
+      s2.db.$client.options.debug = previous;
+    }
+  });
+
+  it("filters past runs in the database even beyond the bind limit and lists shared live runs once", async () => {
+    const p = await linkedPerson("jo");
+    const sent = await send(s1, p.run, p.link1, { body: "Any news?", idempotencyKey: "news" });
+    expect(sent.body.state).toBe("delivered");
+    const issueId = await threadOf(s2, p.link2);
+    const here = { companyId: w.b1, agentId: p.agentTwo, issueId };
+    const other = await company(s2, randomUUID());
+    const [queued, running, done, foreign] = await s2.db.insert(heartbeatRuns).values([
+      { ...here, status: "queued" }, { ...here, status: "running" }, { ...here, status: "succeeded" },
+      { companyId: other, agentId: await agent(s2, other, randomUUID()), status: "running" },
+    ]).returning();
+    // A long history can outlive the runs. Each old receipt still has a distinct run id.
+    await s2.db.execute(sql`
+      with receipts as (
+        insert into agent_wakeup_requests (company_id, agent_id, source, status, run_id)
+        select ${w.b1}, ${p.agentTwo}, 'automation', 'completed', run_id from (
+          select gen_random_uuid() as run_id from generate_series(1, 65536)
+          union all values (${queued!.id}::uuid), (${running!.id}::uuid), (${running!.id}::uuid),
+            (${done!.id}::uuid), (${foreign!.id}::uuid)
+        ) history returning id
+      )
+      insert into primary_agent_link_messages (company_id, link_id, direction, message_id, body_sha256, state, wake_state, wake_request_id)
+      select ${w.b1}, ${p.link2}, 'inbound', gen_random_uuid(), repeat('a', 64), 'delivered', 'requested', id from receipts
+    `);
+    const page = await request(s2.origin).get(`/api/companies/${w.b1}/primary-agent-links/me`).set(asPerson(p.two));
+    expect(page.status).toBe(200);
+    const link = page.body.links.find((item: { id: string }) => item.id === p.link2);
+    expect(link.runningWork).toHaveLength(2);
+    expect(link.runningWork).toEqual(expect.arrayContaining([
+      { runId: queued!.id, status: "queued", issueId, startedAt: null },
+      { runId: running!.id, status: "running", issueId, startedAt: null },
+    ]));
+  }, 120_000);
+
   it("carries the first message of a link while the operator has turned new private tasks off", async () => {
     const p = await linkedPerson("ingrid");
     const before = process.env.PAPERCLIP_HIDDEN_SETTINGS;
@@ -1075,6 +1227,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await page()).toMatchObject({ state: "open", waitsForPerson: true });
     const refused = await answer("a11");
     expect({ status: refused.status, code: refused.body.code }).toEqual({ status: 409, code: "waits_for_person" });
+    const before = await threadComments(s1, p.link1);
+    expect(before).toHaveLength(11);
+    await setCompanySetting(s1, w.owner1, w.a1, false);
+    expect((await answer("paused")).body.code).toBe("link_paused");
+    await setCompanySetting(s1, w.owner1, w.a1, true);
+    await own(s1, w.a1, p.one, p.link1, "stop").expect(200);
+    const held = await send(s1, answering, p.link1, { body: ["pcp", "_", randomBytes(24).toString("hex")].join(""), idempotencyKey: "held" });
+    expect(held.body.code).toBe("message_holds_secret");
+    expect(await threadComments(s1, p.link1)).toEqual(before);
+    expect((await answer("stopped")).body.code).toBe("link_stopped");
+    await own(s1, w.a1, p.one, p.link1, "restart").expect(200);
+    expect(await page()).toMatchObject({ state: "open", waitsForPerson: true });
+    expect((await answer("still-waiting")).body.code).toBe("waits_for_person");
     // The same key again is the message that went out, not a new one.
     expect((await answer("a10")).body).toMatchObject({ state: "delivered", replayed: true });
     // The person writes in the thread: it goes on.
@@ -1111,18 +1276,211 @@ const support = await getEmbeddedPostgresTestSupport();
       await heartbeatService(s2.db).resumeQueuedRuns();
       await expect.poll(async () => (await waiting()).map((run) => run.status), { timeout: 20_000 }).toEqual(["cancelled"]);
       expect(started).toEqual([]);
-      // Made again, the thread is the current agent's.
+      await s2.db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: "sample-model", command: "sample" } } }).where(eq(issues.id, thread));
+      // Made again, the thread is the current agent's, with the model that was chosen for it.
       const remade = await request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links`).set(asPerson(w.admin2)).send({ userId: p.two,
         peer: { server: s1.origin, companyId: w.a1, userId: p.one, companyName: "Alder Labs" }, checkedAt: new Date().toISOString() });
       expect({ status: remade.status, remade: remade.body.remade }).toEqual({ status: 200, remade: true });
       expect((await send(s1, p.run, p.link1, { body: "For the next one.", idempotencyKey: "next" })).body.state).toBe("delivered");
       const [taken] = await s2.db.select().from(issues).where(eq(issues.id, thread));
       expect([taken!.assigneeAgentId, await threadOf(s2, p.link2)]).toEqual([next, thread]);
+      expect(taken!.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: "sample-model" } });
     } finally {
       await heartbeatService(s2.db).drainActiveRunExecutions();
       spy.mockRestore();
     }
   }, 60_000);
+
+  // A real process turn: use its run credential to read the question, try both kinds
+  // of send and a replay, then finish normally with a comment in the local thread.
+  const lateReply = `
+    const api = (path, method = "GET", body) => fetch(process.env.TEST_SERVER + "/api" + path, {
+      method, headers: { authorization: "Bearer " + process.env.PAPERCLIP_API_KEY,
+        "x-paperclip-run-id": process.env.PAPERCLIP_RUN_ID, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const links = "/agents/me/primary-agent-links";
+    const [link] = (await (await api(links)).json()).links;
+    const issue = "/issues/" + link.threadIssueId;
+    const [question] = await (await api(issue + "/comments")).json();
+    const post = async body => {
+      const response = await api(links + "/" + link.linkId + "/messages", "POST", body);
+      const result = await response.json();
+      return [response.status, result.code ?? result.state];
+    };
+    const answer = { body: "The blue room.", idempotencyKey: "answer",
+      inReplyToMessageId: question.metadata.primaryAgentLink.messageId };
+    if (process.env.BEFORE_ANSWER) await fetch(process.env.BEFORE_ANSWER + process.env.PAPERCLIP_RUN_ID);
+    const attempts = [await post(answer)];
+    if (!process.env.BEFORE_ANSWER) attempts.push(await post({ body: "Bring the plans.", idempotencyKey: "plans" }));
+    attempts.push(await post(answer));
+    const final = await api(issue, "PATCH", { status: "done", comment: "I checked the booking." });
+    console.log(JSON.stringify({ state: link.state, attempts, final: final.status }));
+  `;
+
+  it.each(["person", "admin", "peer"])("keeps a late reply here and explains it once after Stop by %s", async (who) => {
+    const p = await linkedPerson("late-" + who, { wakeOnDemand: true });
+    await s2.db.update(agents).set({ adapterConfig: { command: process.execPath,
+      args: ["--input-type=module", "-e", lateReply], env: { TEST_SERVER: s2.origin } } }).where(eq(agents.id, p.agentTwo));
+    const page = async () => (await request(s2.origin).get(`/api/companies/${w.b1}/primary-agent-links/me`)
+      .set(asPerson(p.two)).expect(200)).body.links[0];
+    const messages = (s: TestServer, linkId: string) => s.db.select({ id: primaryAgentLinkMessages.messageId,
+      direction: primaryAgentLinkMessages.direction }).from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.linkId, linkId));
+    const peer = async () => ({
+      messages: await messages(s1, p.link1), comments: await threadComments(s1, p.link1),
+      runs: await s1.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, p.agentOne)),
+      wakes: await wakes(s1, p.agentOne),
+    });
+    const wire: string[] = [];
+    // The execution-start write follows the committed claim and precedes adapter launch.
+    await s2.db.execute(sql`create or replace function hold_link_turn() returns trigger language plpgsql as $$ begin
+      perform pg_advisory_xact_lock(hashtext(new.agent_id::text)); return new; end $$`);
+    await s2.db.execute(sql`create trigger hold_link_turn before update of session_id_before on heartbeat_runs
+      for each row when (old.status = 'running') execute function hold_link_turn()`);
+    try {
+      const { runId, thread, before, messageId } = await s2.db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${p.agentTwo}))`);
+        const sent = await send(s1, p.run, p.link1, { body: "Which room?", idempotencyKey: "room" });
+        expect(sent.body.state).toBe("delivered");
+        const thread = (await threadOf(s2, p.link2))!;
+        await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+          where locktype = 'advisory' and not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length,
+        { timeout: 30_000 }).toBeGreaterThan(0);
+        const [wake] = await wakes(s2, p.agentTwo);
+        expect(wake).toMatchObject({ status: "claimed", payload: { messageId: sent.body.messageId, issueId: thread } });
+        const runId = wake!.runId!;
+        const before = await peer();
+        const stopped = who === "admin"
+          ? await request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links/${p.link2}/admin-stop`).set(asPerson(w.admin2)).send({})
+          : who === "person" ? await own(s2, w.b1, p.two, p.link2, "stop") : await own(s1, w.a1, p.one, p.link1, "stop");
+        expect(stopped.status).toBe(200);
+        expect(await page()).toMatchObject({ state: "stopped", runningWork: [{ runId, issueId: thread, status: "running" }] });
+        s1.beforeAnswer(async kind => { wire.push(kind); return false; });
+        return { runId, thread, before, messageId: sent.body.messageId };
+      });
+      await heartbeatService(s2.db).drainActiveRunExecutions();
+      const [run] = await s2.db.select({ status: heartbeatRuns.status, error: heartbeatRuns.errorCode, result: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const unchanged = async () => {
+        expect(wire).not.toContain("message");
+        expect(await messages(s2, p.link2)).toEqual([{ id: messageId, direction: "inbound" }]);
+        expect(await peer()).toEqual(before);
+      };
+      await unchanged();
+      await workOnce(s2);
+      await unchanged();
+      expect(run).toMatchObject({ status: "succeeded" });
+      const report = JSON.parse(String(run!.result?.stdout));
+      expect(report).toMatchObject({ state: "stopped", attempts: Array(3).fill([409, expect.any(String)]), final: 200 });
+      expect((await page()).runningWork).toEqual([]);
+      expect(await s2.db.select({ runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.agentId, p.agentTwo))).toEqual([{ runId }]);
+      const read = await request(s2.origin).get(`/api/issues/${thread}/comments`).set(asPerson(p.two)).expect(200);
+      const comments = read.body as Array<typeof issueComments.$inferSelect>;
+      expect(comments).toContainEqual(expect.objectContaining({ body: "I checked the booking.", authorAgentId: p.agentTwo }));
+      console.info("Late reply", JSON.stringify({ who, runId, thread, messageId, ...report, wire, lines: comments.length }));
+      expect(comments.filter(c => c.authorType === "system")).toMatchObject([{
+        body: "A message to the other company wasn't sent because the link is stopped.",
+        presentation: { kind: "system_notice", tone: "neutral", title: "Not sent: link stopped", detailsDefaultOpen: false },
+        authorAgentId: null, authorUserId: null, createdByRunId: null,
+      }]);
+      expect(comments).toHaveLength(3);
+      expect(report.attempts).toEqual(Array(3).fill([409, "link_stopped"]));
+    } finally {
+      s1.beforeAnswer(null);
+      await s2.db.execute(sql`drop trigger hold_link_turn on heartbeat_runs`);
+    }
+  }, 90_000);
+
+  it("delivers a late reply once after Stop then Restart while the turn is running", async () => {
+    const p = await linkedPerson("restarted", { wakeOnDemand: true });
+    const gate = createServer();
+    gate.listen(0, "127.0.0.1");
+    await once(gate, "listening");
+    try {
+      await s2.db.update(agents).set({ adapterConfig: { command: process.execPath,
+        args: ["--input-type=module", "-e", lateReply], env: { TEST_SERVER: s2.origin,
+          BEFORE_ANSWER: `http://127.0.0.1:${(gate.address() as AddressInfo).port}/` } } }).where(eq(agents.id, p.agentTwo));
+      const ready = once(gate, "request", { signal: AbortSignal.timeout(60_000) });
+      const sent = await send(s1, p.run, p.link1, { body: "Which room?", idempotencyKey: "room" });
+      expect(sent.body.state).toBe("delivered");
+      // This time the agent has already read the question. Release its answer only after Restart.
+      const [req, res] = await ready;
+      const runId = req.url.slice(1);
+      const stopped = await own(s2, w.b1, p.two, p.link2, "stop").expect(200);
+      expect(stopped.body.links[0]).toMatchObject({ state: "stopped", runningWork: [{ runId, status: "running" }] });
+      const restarted = await own(s2, w.b1, p.two, p.link2, "restart").expect(200);
+      expect(restarted.body.links[0]).toMatchObject({ state: "open", runningWork: [{ runId, status: "running" }] });
+      res.end();
+      await heartbeatService(s2.db).drainActiveRunExecutions();
+      const [run] = await s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run!.status).toBe("succeeded");
+      const report = JSON.parse(String(run!.resultJson?.stdout));
+      expect(report).toMatchObject({ attempts: [[201, "delivered"], [200, "delivered"]], final: 200 });
+      await workOnce(s2);
+      const there = await threadComments(s1, p.link1);
+      expect(there.map(c => c.body)).toEqual(["Which room?", "The blue room."]);
+      expect(marker(there[1]!)).toMatchObject({ direction: "inbound", inReplyToMessageId: sent.body.messageId });
+      expect(await wakes(s1, p.agentOne)).toHaveLength(1);
+      expect((await threadComments(s2, p.link2)).map(c => c.body)).toEqual(["Which room?", "The blue room.", "I checked the booking."]);
+      console.info("Restarted reply", JSON.stringify({ runId, messageId: marker(there[1]!)?.messageId, ...report }));
+    } finally {
+      gate.closeAllConnections();
+      gate.close();
+    }
+  }, 90_000);
+
+  it("does not turn an unanswered check into a stopped link notice from an earlier Stop", async () => {
+    const p = await linkedPerson("no-answer");
+    await send(s1, p.run, p.link1, { body: "Which room?", idempotencyKey: "room" }).expect(201);
+    const thread = (await threadOf(s2, p.link2))!;
+    const answering = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two,
+      keyUserId: p.two, task: { existingIssueId: thread } });
+    await own(s1, w.a1, p.one, p.link1, "stop").expect(200);
+    const input = { body: "The blue room.", idempotencyKey: "reply" };
+    await s1.close();
+    try {
+      expect((await send(s2, answering, p.link2, input).expect(409)).body.code).toBe("link_paused");
+    } finally { await s1.reopen(); }
+    expect(await threadComments(s2, p.link2)).toHaveLength(1);
+    // A live answer of "paused" also leaves the thread alone.
+    await setKillSwitch(s1, w.admin1, true);
+    try {
+      expect((await send(s2, answering, p.link2, input).expect(409)).body.code).toBe("link_paused");
+    } finally { await setKillSwitch(s1, w.admin1, false); }
+    expect(await threadComments(s2, p.link2)).toHaveLength(1);
+  });
+
+  it("keeps a stopped link out of the open task and chat, and preserves the 409 if the notice cannot be saved", async () => {
+    const p = await linkedPerson("local");
+    expect((await send(s1, p.run, p.link1, { body: "Which room?", idempotencyKey: "room" })).body.state).toBe("delivered");
+    const thread = (await threadOf(s1, p.link1))!;
+    const runFor = (existingIssueId: string) => liveRun(s1, { companyId: w.a1, agentId: p.agentOne,
+      responsibleUserId: p.one, keyUserId: p.one, task: { existingIssueId } });
+    const chat = await issueService(s1.db).create(w.a1, { title: "Chat", assigneeAgentId: p.agentOne, conversationAgentId: p.agentOne,
+      conversationUserId: p.one, conversationState: "waiting", status: "in_review", responsibleUserId: p.one,
+      trustExplicitResponsibleUserId: true } as Parameters<ReturnType<typeof issueService>["create"]>[1]);
+    const attempt = (run: Run) => send(s1, run, p.link1, { body: "The blue room.", idempotencyKey: "reply" });
+    await own(s1, w.a1, p.one, p.link1, "stop").expect(200);
+    for (const source of [p.run, await runFor(chat.id)]) {
+      expect((await attempt(source).expect(409)).body.code).toBe("link_stopped");
+      expect(await s1.db.select().from(issueComments).where(eq(issueComments.issueId, source.issueId))).toEqual([]);
+    }
+    const first = await runFor(thread);
+    await s1.db.execute(sql`create function hold_system_notice() returns trigger language plpgsql as $$ begin
+      raise exception 'made-up storage fault'; end $$`);
+    await s1.db.execute(sql`create trigger hold_system_notice before insert on issue_comments for each row
+      when (new.author_type = 'system') execute function hold_system_notice()`);
+    try {
+      expect((await attempt(first).expect(409)).body.code).toBe("link_stopped");
+    } finally { await s1.db.execute(sql`drop trigger hold_system_notice on issue_comments`); }
+    expect(await threadComments(s1, p.link1)).toHaveLength(1);
+    const repeated = await Promise.all([attempt(first), attempt(first)]);
+    expect(repeated.map(r => r.status)).toEqual([409, 409]);
+    expect(await threadComments(s1, p.link1)).toHaveLength(2);
+    expect((await attempt(await runFor(thread)).expect(409)).body.code).toBe("link_stopped");
+    expect((await threadComments(s1, p.link1)).map(c => c.authorType)).toEqual(["agent", "system", "system"]);
+  });
 
   it("a Stop holds a run that already waits, and after a Restart the question is still read", async () => {
     const p = await linkedPerson("stop", { wakeOnDemand: true, maxConcurrentRuns: 1 });
@@ -1252,6 +1610,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await fill(s1, await companyOf(s1, p.link1), p.link1);
     const own = await send(s1, p.run, p.link1, { body: "And one more?", idempotencyKey: "full-here" });
     expect([own.status, own.body.code, await held(s1, p.link1)]).toEqual([409, "link_limit", 100_001]);
+    const answering = await liveRun(s1, { companyId: w.a1, agentId: p.agentOne, responsibleUserId: p.one,
+      keyUserId: p.one, task: { existingIssueId: (await threadOf(s1, p.link1))! } });
+    const full = await send(s1, answering, p.link1, { body: "Any room?", idempotencyKey: "full-thread" });
+    expect([full.status, full.body.code, (await threadComments(s1, p.link1)).length]).toEqual([409, "link_limit", 1]);
   }, 120_000);
 
   it("refuses a text with a key the run was given, or one by its shape: nothing is saved here, nothing leaves, and the answer names only the place", async () => {

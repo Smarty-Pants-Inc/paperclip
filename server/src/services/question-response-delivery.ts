@@ -37,6 +37,9 @@ import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
+import { issueTreeControlService } from "./issue-tree-control.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
@@ -591,6 +594,20 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
   }
 }
 
+/** Fork: an answer that is let go starts its agent by itself: whoever lets it go signals that in the same transaction. The agent's queue
+ * begins only runs that are there already, so the answer's own saved wake is named too. A signal permits nothing: a Stop's hold,
+ * a live run or a paused agent keeps the wake. A paused task would cancel it, so there the Resume's own signal starts it. */
+async function signalLetGo(tx: Store, rows: DeliveryRow[]) {
+  for (const row of rows) {
+    const [wake] = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+      .where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)))
+      .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
+    if (!wake || await issueTreeControlService(tx as Db).getActivePauseHoldGate(row.companyId, row.issueId)) continue;
+    await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: wake.id, immediate: true });
+    await notifyQueuedRunDispatch(tx, { companyId: row.companyId, agentId: wake.agentId });
+  }
+}
+
 /** A Pause is not a Stop: what it hands back keeps the authority it had. An answer that rode the person's message
  * stays held under its original hold, so the Resume of that same message carries it. An answer steered on its own
  * goes back to its fallback wake, which the Pause's hand-back saves for the Resume. */
@@ -600,10 +617,10 @@ async function pauseHandBack(tx: Store, target: Target, returned: string[], agen
     .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
       eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
     .returning()) await project(tx, row, agentId);
-  await tx.update(delivery).set({ status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
+  await signalLetGo(tx, await tx.update(delivery).set({ status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
     acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), isNull(delivery.heldAt), inArray(delivery.status, ["reserved", "delivered"]),
-      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.interactionId, returned)));
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.interactionId, returned))).returning());
 }
 
 async function reproject(tx: Store, scope: Scope, agentId: string | null) {
@@ -726,11 +743,11 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   if (treePause) {
     // A task Pause is not a Stop: a direct steered answer (never Stop-held) returns to fallback_queued
     // so Resume's bootstrap carries it without masking.
-    await tx.update(delivery).set({
+    await signalLetGo(tx, await tx.update(delivery).set({
       status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
       acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(),
     }).where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id),
-      eq(delivery.status, "reserved"), isNull(delivery.heldAt)));
+      eq(delivery.status, "reserved"), isNull(delivery.heldAt))).returning());
   }
   const dispatched = Boolean(run.resultJson?.firstTurnDispatchCommitted || receipt.runId === run.id);
   const pausedBeforeDispatch = run.status === "cancelled" && !run.resultJson?.personStop && !dispatched

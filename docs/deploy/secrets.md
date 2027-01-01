@@ -443,6 +443,14 @@ restart.
   title, and changing a pointer's reference, provider vault, name or key is
   refused. Another field is another secret.
 
+**Agents and the 1Password connection.** For bindings made by the agent secret
+binding policy, Paperclip checks the shared account audience and tool access
+when it decides the request and when it resolves a pointer for a run. A failed
+read check omits that binding's value, not a variable inherited from the host.
+It records `connection_withholds` and lets the run continue. This is not an
+availability test or a guarantee that the field is protected. See
+[the scope and limits of the read check](/api/secrets), under "1Password pointers: the read check".
+
 **Linking.** A link is verified with one read of the item: the ids found must
 equal the ids asked for, an archived item is `not_found`, and an item tagged
 both `service/paperclip` and `use/service` is refused. A blank field, one that is

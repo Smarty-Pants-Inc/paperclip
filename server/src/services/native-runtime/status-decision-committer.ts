@@ -112,7 +112,7 @@ import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../issue-dependency-wakeups.js";
+import { buildIssueBlockersResolvedWakeIdempotencyKey, childCompletionSummaryFields } from "../issue-dependency-wakeups.js";
 import {
   persistActivity,
   publishActivity,
@@ -2296,11 +2296,17 @@ export async function commitNativeStatusDecision(input: {
     }
     if (reasonCode === "scheduled_monitor_preserved") {
       const expected = input.requirePreservedMonitorWait;
+      const restore = input.requirePreservedResultFinalization?.monitorRestoreStatus;
+      if (restore) {
+        // A prerequisite can reopen after arbitration, even on the way back to In review.
+        const readiness = await issueService(tx as unknown as Db).getDependencyReadiness(input.issueId, tx, { lockSources: true });
+        if (readiness.unresolvedBlockerCount) throw new NativeStatusRaceError();
+      }
       const actual = expected ? await readNativePreservedMonitorWait(tx as unknown as Db, {
         companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
-      }, issue) : null;
+      }, issue, restore) : null;
       if (!expected || !actual || actual.nextCheckAt !== expected.nextCheckAt || actual.resultId !== expected.resultId ||
-          input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+          input.decision.statusAction !== (restore ?? "preserve") || input.decision.toStatus !== (restore ?? issue.status) ||
           input.decision.effects.length !== 0 || await pendingNativeGovernance({ db: tx as unknown as Db,
             companyId: input.companyId, issueId: input.issueId, runId: input.runId, executionState: record(issue.executionState),
           })) throw new NativeStatusRaceError();
@@ -2379,7 +2385,8 @@ export async function commitNativeStatusDecision(input: {
     if (input.requirePreservedResultFinalization) {
       let current;
       try {
-        current = await readPreservedNativeResultFinalization(tx as unknown as Db, input.requirePreservedResultFinalization, true);
+        current = await readPreservedNativeResultFinalization(tx as unknown as Db, input.requirePreservedResultFinalization,
+          true, !!input.requirePreservedResultFinalization.monitorRestoreStatus);
       } catch (error) {
         if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
         throw error;
@@ -3017,9 +3024,7 @@ export async function commitNativeStatusDecision(input: {
                 completedChildIssueId: input.issueId,
                 ...childCompletionDelivery,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               }
             : null;
         const wakeId = await enqueueWake({
@@ -3078,17 +3083,13 @@ export async function commitNativeStatusDecision(input: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
           contextSnapshot: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
         });
         const reportDenial = await refusedWakePolicy(tx as unknown as Db, input.companyId, wakeId);
@@ -3101,11 +3102,7 @@ export async function commitNativeStatusDecision(input: {
             parentIssueId: parent.id,
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
-            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : {
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            }),
+            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : childCompletionSummaryFields(parent)),
           },
         });
       }

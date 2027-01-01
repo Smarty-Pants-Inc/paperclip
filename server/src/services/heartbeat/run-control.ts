@@ -52,6 +52,7 @@ import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspa
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
+import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import {
   nativeRetryCancellationCommitCondition,
   nativeRetryCancellationEligible,
@@ -1997,9 +1998,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         companyId: run.companyId,
         runId: run.id,
         now: new Date(),
-        // A durable authentication card owns recovery. Uncarded auth or access
-        // failures also wait for the user instead of triggering immediate retries.
-        suppressImmediateRecovery: options.suppressImmediateRecovery || isProviderAccessRecoverySuppressed(source),
+        // Access failures and an invalid Antigravity model wait for a correction.
+        // The run's refusal notice must not be followed by a spurious retry-exhausted notice.
+        suppressImmediateRecovery: options.suppressImmediateRecovery || isProviderAccessRecoverySuppressed(source)
+          || source?.errorCode === ANTIGRAVITY_MODEL_NOT_GEMINI,
         ...(options.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
         ...(options.resumeStrandedQueue && options.settledRecoveryHoldId ? { settledRecoveryHoldId: options.settledRecoveryHoldId } : {}),
       });
@@ -2985,14 +2987,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
       const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
         try {
-          // Only a single agent's Pause can hand a turn to its owner. Its deadline
-          // requests the same run Stop as this pass, never a new sweep of the agent.
-          const onExpiry = agentIds.length !== 1 ? undefined : () => cancelRunInternal(runId, reason, {
-            errorCode, expectedStatus: "running", nativeAckWaitMs: 0, deferNextRunStart: true,
-          }).catch(error => {
-            if (classifyRunStopFailure(error).reason !== "pending") throw error;
-          });
-          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason, onExpiry)) {
+          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason)) {
             // A live Pi turn: the pause defers its turn handling instead of cancelling the run.
             // Nothing here confirms the turn or the run has stopped.
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });

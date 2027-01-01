@@ -513,11 +513,12 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   const {
     config: resolvedConfig,
     secretKeys,
     manifest,
+    withheld: agentWithheld,
   } = await input.secretsSvc.resolveAdapterConfigForRuntime(
     input.companyId,
     executionRunConfig,
@@ -561,7 +562,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   if (Object.keys(projectEnvResolution.env).length > 0) {
     for (const key of projectEnvResolution.secretKeys) {
       secretKeys.add(key);
@@ -586,7 +587,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   if (Object.keys(routineEnvResolution.env).length > 0) {
     for (const key of routineEnvResolution.secretKeys) {
       secretKeys.add(key);
@@ -682,6 +683,13 @@ export async function resolveExecutionRunAdapterConfig(input: {
       ...(manifest ?? []),
       ...(projectEnvResolution.manifest ?? []),
       ...(routineEnvResolution.manifest ?? []),
+    ],
+    // Tell the run which policy bindings supplied no value.
+    withheldSecrets: [
+      ...(environmentEnvResolution.withheld ?? []),
+      ...(agentWithheld ?? []),
+      ...(projectEnvResolution.withheld ?? []),
+      ...(routineEnvResolution.withheld ?? []),
     ],
   };
 }
@@ -2865,7 +2873,8 @@ export async function buildPaperclipWakePayload(input: {
         ? { type: "agent", id: row.authorAgentId }
         : row.authorUserId
           ? { type: "user", id: row.authorUserId }
-          : { type: "system", id: null },
+          // A peer agent has no local id. Keep its authorship without assigning it a local identity.
+          : { type: row.authorType === "agent" ? "agent" : "system", id: null },
     };
     excerpt.bind(selected, "body");
     selectedComments.push(selected);
@@ -3249,6 +3258,8 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    ...(input.contextSnapshot.source === "issue.monitor" && input.contextSnapshot.monitorEvent
+      ? { monitorEvent: input.contextSnapshot.monitorEvent } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     // Fork: after refused turns, the calls they had finished.
@@ -3302,6 +3313,9 @@ export async function buildPaperclipWakePayload(input: {
       input.contextSnapshot.childIssueSummaryTruncated === true,
     // Fork: other agents' answers that waited until a person continued a refused task (refused-task-hold.fork.ts).
     ...(Array.isArray(input.contextSnapshot.savedInteractionIds) ? { savedInteractionIds: input.contextSnapshot.savedInteractionIds } : {}),
+    ...(typeof input.contextSnapshot.childIssueSummaryOmittedCount === "number"
+      ? { childIssueSummaryOmittedCount: input.contextSnapshot.childIssueSummaryOmittedCount }
+      : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??

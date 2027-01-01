@@ -13,6 +13,13 @@ export function assertRootDatabase(db: Db) {
 
 type LifecycleRow = typeof agents.$inferSelect;
 
+// Only an outstanding manual turn stop bounds lifecycle backoff. A delayed
+// visit must not push a 30 s deadline out to the next 62 s pass. Store and
+// compare these retry times on the database clock across controllers.
+export const pauseRetry = sql`${agents.lifecycleState} = 'pausing' and ${agents.lifecycleOperation}->>'pendingReason' = 'run_not_terminal'`;
+const retryDue = (now: Date) => sql`coalesce((${agents.lifecycleOperation}->>'retryAt')::timestamptz, '-infinity')
+  <= case when ${pauseRetry} then statement_timestamp() else ${now.toISOString()}::timestamptz end`;
+
 const LIFECYCLE_PENDING_BASE_MS = 2_000;
 const LIFECYCLE_PENDING_MAX_MS = 60_000;
 
@@ -280,7 +287,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
         sql`(${agents.lifecycleState} in ('pausing', 'terminating', 'cleaning_up') or exists (
           select 1 from ${companies} where ${companies.id} = ${agents.companyId} and ${companies.status} = 'active'))`,
         sql`coalesce((${agents.lifecycleOperation}->>'leaseUntil')::timestamptz, '-infinity') <= ${now.toISOString()}::timestamptz`,
-        sql`coalesce((${agents.lifecycleOperation}->>'retryAt')::timestamptz, '-infinity') <= ${now.toISOString()}::timestamptz`,
+        retryDue(now),
       )).returning();
       return agent ?? null;
     },
@@ -336,6 +343,17 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
               : {}),
           }
         : { retryAt: new Date(now.getTime() + (unavailablePasses ? lifecycleUnavailableRetryDelayMs(unavailablePasses) : pendingPasses ? lifecyclePendingRetryDelayMs(pendingPasses) : error ? 60_000 : 2_000)).toISOString() };
+      if (agent.lifecycleState === "pausing" && options?.pendingReason === "run_not_terminal" && retry.retryAt) {
+        const delay = Date.parse(retry.retryAt) - now.getTime();
+        const requested = sql`(${heartbeatRuns.resultJson}#>>'{pauseTurnRequest,requestedAt}')::timestamptz`;
+        const [next] = await db.select({ at: sql<string>`least(statement_timestamp() + ${delay} * interval '1 millisecond',
+          min(${requested} + case when ${requested} + interval '30 seconds' > statement_timestamp()
+            then interval '30 seconds' else interval '10 minutes' end))::text` })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
+            eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson} ? 'pauseTurnRequest'
+              and not (${heartbeatRuns.resultJson} ? 'nativeCancellation')`));
+        retry.retryAt = new Date(next!.at).toISOString();
+      }
       if (error && options?.failureCode) retry.failureCode = options.failureCode;
       if (error && options?.environmentCheck) retry.environmentCheck = options.environmentCheck;
       if (error && options?.failureReason) retry.failureReason = options.failureReason;
@@ -376,7 +394,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       return db.select({ id: agents.id }).from(agents).where(and(
         pendingLifecycleWork,
         sql`coalesce((${agents.lifecycleOperation}->>'leaseUntil')::timestamptz, '-infinity') <= ${now.toISOString()}::timestamptz`,
-        sql`coalesce((${agents.lifecycleOperation}->>'retryAt')::timestamptz, '-infinity') <= ${now.toISOString()}::timestamptz`,
+        retryDue(now),
       )).orderBy(asc(agents.updatedAt), asc(agents.id)).limit(limit).then(rows => rows.map(row => row.id));
     },
   };

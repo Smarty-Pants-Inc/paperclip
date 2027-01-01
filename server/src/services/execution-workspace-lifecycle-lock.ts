@@ -1,15 +1,42 @@
 import { executionWorkspaces, type Db } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { isDeepStrictEqual } from "node:util";
 import { workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import {
   acquireAdvisoryLockOnHandle,
+  getSessionAdvisoryLockTracker,
   tryAcquireAdvisoryLockOnHandle,
   withSingleAdvisoryLock,
 } from "./session-advisory-lock.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+// A session keeper watches idle_session_timeout, which does not apply between
+// BEGIN and COMMIT. Long filesystem/provider work needs the transaction's own
+// setting. A timer is not proof of ownership: check again on the pinned handle
+// before each destructive step, even when the timeout is disabled.
+export function withWorkspaceLifecycleTransaction<T>(
+  connection: Pick<Db, "transaction">,
+  work: (tx: Transaction, assertHeld: () => Promise<void>) => Promise<T>,
+): Promise<T> {
+  const tracker = getSessionAdvisoryLockTracker(connection);
+  return connection.transaction(async tx => {
+    const [settings] = await tx.execute(sql`select setting::bigint as idle_ms from pg_settings
+      where name = 'idle_in_transaction_session_timeout'`);
+    const assertHeld = async () => {
+      if (tracker) {
+        if (!await tracker.assertHeld()) throw new Error("workspace_lifecycle_lock_lost");
+      } else {
+        // Transaction-scoped advisory locks cannot outlive or be released
+        // independently of this transaction. Never probe through the pool.
+        await tx.execute(sql`select 1`);
+      }
+    };
+    return withWorkspaceLockKeepalive(tx, Number(settings?.idle_ms), () => work(tx, assertHeld));
+  });
+}
 
 export async function acquireExecutionWorkspaceLifecycleLock(
   tx: Transaction,

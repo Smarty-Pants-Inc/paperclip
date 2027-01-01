@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, type heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import type { ChildIssueCompletionSummary } from "./issues.js";
 import { PERSON_BLOCKED_ACTION } from "./native-runtime/person-block.fork.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
@@ -11,6 +12,22 @@ export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 export const REFUSED_TEXT_STANDS_REASON = "issue_refused_text_stands";
 
 export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
+
+/** The same summary window travels in the wake request, run context and decision receipt. */
+export function childCompletionSummaryFields(parent: {
+  childIssueSummaries: ChildIssueCompletionSummary[];
+  onboardingCompletion: boolean;
+  childIssueSummaryTruncated: boolean;
+  childIssueSummaryOmittedCount?: number;
+}) {
+  const { childIssueSummaries, onboardingCompletion, childIssueSummaryTruncated, childIssueSummaryOmittedCount } = parent;
+  return {
+    childIssueSummaries,
+    onboardingCompletion,
+    childIssueSummaryTruncated,
+    ...(childIssueSummaryOmittedCount ? { childIssueSummaryOmittedCount } : {}),
+  };
+}
 
 /** The settled-hold drain fenced this one wake. A retry with a copied
  * context has its own receipt, not this checkout. */

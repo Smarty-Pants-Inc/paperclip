@@ -25,18 +25,19 @@ function parseProcessRole(env: NodeJS.ProcessEnv): PaperclipProcessRole {
   const raw = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase();
   if (raw === undefined || raw === "") return "all";
   if (raw === "all" || raw === "web" || raw === "worker") return raw;
-  throw new Error(`PAPERCLIP_PROCESS_ROLE must be "all", "web", or "worker", got: ${env.PAPERCLIP_PROCESS_ROLE}`);
+  throw new Error(`PAPERCLIP_PROCESS_ROLE must be "all", "web", or "worker"`);
 }
 
+// Fork: an error here names the setting only. Its value can be a key or an address that was put in the wrong place.
 function parsePositiveInteger(env: NodeJS.ProcessEnv, name: string): number | undefined {
   const raw = env[name]?.trim();
   if (raw === undefined || raw === "") return undefined;
   if (!/^[1-9]\d*$/.test(raw)) {
-    throw new Error(`${name} must be a positive integer, got: ${env[name]}`);
+    throw new Error(`${name} must be a positive integer`);
   }
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isSafeInteger(parsed)) {
-    throw new Error(`${name} must be a positive integer, got: ${env[name]}`);
+    throw new Error(`${name} must be a positive integer`);
   }
   return parsed;
 }

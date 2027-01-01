@@ -105,6 +105,18 @@ export function ordinaryQuestionCondition() {
 }
 
 /**
+ * Fork: a person's message turns the ordinary questions before it into history, so none of them holds it back. Their answer to a card gets the same
+ * for its own run: it waits for no other question that was open when it was given. Anything else still holds it, as does a question asked after it.
+ * `which` says which answered cards count. In it, such a card is called `answer`.
+ */
+export function askedBeforeAnswer(which: SQL) {
+  return sql<boolean>`(${ordinaryQuestionCondition()} and coalesce(${issueThreadInteractions.payload} #>> '{target,type}', '') <> 'issue_document'
+    and ${issueThreadInteractions.createdAt} < (select max(answer.resolved_at) from issue_thread_interactions answer
+      where answer.company_id = ${issueThreadInteractions.companyId} and answer.issue_id = ${issueThreadInteractions.issueId}
+        and answer.kind = 'ask_user_questions' and answer.status = 'answered' and answer.resolved_by_user_id is not null and ${which}))`;
+}
+
+/**
  * Conversation input that a person may defer. Everything else is a governed
  * request (an approval-bearing action, credential, connection, governed clamp
  * or document target) that keeps its gate until someone answers it.

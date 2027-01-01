@@ -171,14 +171,17 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect(await t.drain()).toHaveLength(2);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(await t.status()).toBe("blocked");
-    expect(await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `late:${t.issueId}`)))
-      .toMatchObject([{ status: "deferred_issue_execution", runId: null, reason }]);
+    const asked = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `late:${t.issueId}`));
+    // The end of a blocker is settled at once: the task is held again for the person, and says so.
+    if (reason === "issue_blockers_resolved") {
+      expect(new Set(asked.map(wake => [wake.status, wake.runId, wake.reason].join()))).toEqual(new Set(["skipped,,issue_refused_text_stands"]));
+    } else expect(asked).toMatchObject([{ status: "deferred_issue_execution", runId: null, reason }]);
   }, 60_000);
 
   realProcessIt("does not let the agent reopen the task", async () => {
     const { t, issue, held, actorRun, key, app, url } = await heldTask("assignee");
     const refused = await request(app).patch(url).set("Authorization", `Bearer ${key}`).set("X-Paperclip-Run-Id", actorRun).send({ status: "todo" }).expect(409);
-    expect(refused.body.details).toMatchObject({ code: "provider_refused_awaits_person" });
+    expect(refused.body.details).toMatchObject({ code: "refused_text_stands" });
     expect(await issue()).toMatchObject({ status: "blocked", statusVersion: held.statusVersion });
     expect((await t.drain()).filter(run => run.id !== actorRun)).toHaveLength(2);
   }, 60_000);

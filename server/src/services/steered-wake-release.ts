@@ -13,6 +13,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { hasGovernedPayload } from "./issue-question-context.js";
+import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-delivery.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./native-runtime/live-native-finalization.js";
@@ -676,7 +677,11 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const result = record(current?.resultJson);
     const stopped = typeof record(result.personStop).requestedAt === "string";
     const cut = isRunCutByPause({ status: run.status, errorCode: run.errorCode, resultJson: result });
-    const executionWait = cut ? deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
+    // A manual Pause of the agent that ended only the turn: the run succeeded, and its unanswered messages are put off the same way.
+    // With a person's Stop beside it, what that person had written before the press stays theirs.
+    const paused = !cut && Boolean(result.pauseTurnStop || (stopped && result.pauseTurnRequest)) && !result.treeHoldTurnStop;
+    const presses = stopped && paused ? effectivePersonStopPresses({ id: run.id, resultJson: result }) : [];
+    const executionWait = cut || paused ? deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused", savedAtPauseStop: true }) : undefined;
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
@@ -718,11 +723,14 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       if (!isCanonicalUuid(ack.commentId) || !ack.queueId || !isCanonicalUuid(ack.queueId)) continue;
       if (notices[ack.commentId] || released[ack.commentId] || holds[ack.commentId] || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       const replied = replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId));
-      const [message] = stopped || ack.first ? [] : await tx.select({ id: issueComments.id, issueId: issueComments.issueId, userId: issueComments.authorUserId, chatAgentId: issues.conversationAgentId }).from(issueComments)
-        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(cut ? issues.assigneeAgentId : issues.conversationAgentId, run.agentId)))
+      if (paused && (record(result.personStopReadmitted)[ack.commentId] || record(result.pauseReturnedReadmitted)[ack.commentId])) continue;
+      const [found] = (stopped && !paused) || ack.first ? [] : await tx.select({ id: issueComments.id, issueId: issueComments.issueId, userId: issueComments.authorUserId, chatAgentId: issues.conversationAgentId,
+        createdAt: issueComments.createdAt }).from(issueComments)
+        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(cut || paused ? issues.assigneeAgentId : issues.conversationAgentId, run.agentId)))
         .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
+      const message = found && !presses.some(press => press.userId === found.userId && found.createdAt.getTime() <= Date.parse(press.pressedAt)) ? found : undefined;
       const covered = replied || !message ? [] : await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       const answered = replied || covered[0]?.covered === true;
@@ -746,7 +754,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const files = await owedForItsFiles(tx, { companyId: input.companyId, runId: run.id, agentId: run.agentId, chat: Boolean(message?.chatAgentId), stopped, answered,
         ...ack });
       // A turn that a Pause cut is only put off: what it had not answered comes back with its files, copied or not, as a text does.
-      if (files?.warn && !(cut && message && !answered)) {
+      if (files?.warn && !((cut || paused) && message && !answered)) {
         const [notice] = await insertIssueComment(tx, { companyId: input.companyId, issueId: files.issueId, authorType: "system",
           body: `Your agent may not have opened all the files in [your message](#comment-${ack.commentId}) before the turn ended. You can send the files again.`,
           presentation: { ...systemNoticePresentation({ tone: "warning", title: "Your agent may have missed a file" }), detailsDefaultOpen: true } });
@@ -754,7 +762,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         warned = true;
         continue;
       }
-      if (stopped || answered || (!message && !files)) continue;
+      if ((stopped && !message) || answered || (!message && !files)) continue;
       // In a chat everything of one person comes back on one wake, below.
       if (message?.chatAgentId && !files?.movedOn) {
         steers.push({ commentId: ack.commentId, issueId: message.issueId, queueId: ack.queueId, userId: message.userId! });
@@ -783,7 +791,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // A channel's receipt is admitted again by the channel itself, with only its own message (findExistingDeferredWake).
       const alone = own?.key?.startsWith("chat-inbound:") === true, together = alone ? undefined : wakes.get(userId);
       const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: [commentId], now })
-        : await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId, commentId, now, executionWait });
+        : await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId, commentId, now, executionWait: paused && alone ? undefined : executionWait });
       if (!wakeId) continue;
       if (!alone) wakes.set(userId, wakeId);
       released[commentId] = { wakeId, at: now.toISOString() };

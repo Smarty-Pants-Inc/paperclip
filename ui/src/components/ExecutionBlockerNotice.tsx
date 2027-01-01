@@ -454,6 +454,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const refusalIsTheLine = Boolean(refusalLine) && (hourlyBackoff || !blocker?.nextAction?.trim());
   const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
+    : presentation?.state === "failed" && presentation.failure?.code === "sandbox_access_denied"
+      ? presentation.failure.detail
     : refusalLine ? refusalLine
     : messageStartsTurn
       ? attemptFailed ? "The last reply failed. Send a message to continue, or press Retry to try that reply again." : "Send a message to continue."

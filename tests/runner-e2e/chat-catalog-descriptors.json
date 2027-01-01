@@ -4943,7 +4943,7 @@
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 840000,
     "authentication": "human-session",
-    "modulePath": "./chat-catalog-domains/external-secret-proposal.js",
+    "modulePath": "./chat-catalog-domains/external-secret-proposal-approval-policy.js",
     "exportName": "secretProposalExternalCases"
   },
   {

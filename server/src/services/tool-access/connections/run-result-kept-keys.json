@@ -83,6 +83,7 @@
     "personStopReadmitted",
     "pauseReturnedReadmitted",
     "pauseStop",
+    "pauseTurnRequest",
     "pauseTurnStop",
     "stallTurnStop",
     "stallReturnedReadmitted",
