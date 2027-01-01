@@ -140,9 +140,10 @@ export async function layDeltaBeside(input: Folder & { db: Db; storage: StorageS
     const got = await input.fetch();
     try {
       const [row, parent] = [await read(db, input, input.saveId), await read(db, input, input.parentId)];
-      const besideId = await uploadBesideDelta({ db, storage, row: row!, base, before: parent!.id === base.id ? null : besideReference(parent!),
+      const laid = await uploadBesideDelta({ db, storage, row: row!, base, before: parent!.id === base.id ? null : besideReference(parent!),
         archivePath: got.archivePath, manifestDigest: got.manifestDigest, expectedArchive: { sha256: got.sha256, byteSize: got.byteSize }, signal, held, stillOpen });
-      if (besideId && loadWorkspaceDeltaSaves().compares) compareLater(db, { companyId: input.companyId, workspaceId: input.workspaceId, saveId: input.saveId, besideId });
+      if (laid && loadWorkspaceDeltaSaves().compares) compareLater(db, { companyId: input.companyId, workspaceId: input.workspaceId, saveId: input.saveId,
+        besideId: laid.id, bytes: row!.byteSize! + base.byteSize + laid.byteSize });
     } finally { await got.cleanup(); }
   };
   await Promise.race([lay(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]).catch(async (error: unknown) => {
