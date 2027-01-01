@@ -61,7 +61,7 @@ type TestServer = {
   plans(like: string): Promise<number>;
 };
 
-function suite(label: string, env: Record<string, string>, tests: (server: TestServer) => void) {
+function suite(label: string, env: Record<string, string> | ((databaseHost: string) => Record<string, string>), tests: (server: TestServer) => void) {
   describe(label, () => {
     let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
     let sql: PlainClient;
@@ -117,7 +117,7 @@ function suite(label: string, env: Record<string, string>, tests: (server: TestS
           PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: `${randomUUID()}${randomUUID()}`,
           PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(), BETTER_AUTH_SECRET: randomUUID(),
           PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
-          PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info", ...env,
+          PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info", ...(typeof env === "function" ? env(relayed.host) : env),
         },
       });
       child.once("exit", () => { exited = true; });
@@ -150,7 +150,8 @@ function suite(label: string, env: Record<string, string>, tests: (server: TestS
       sql: () => sql,
       executions: matches => sent.filter(matches),
       async api(method, path, body) {
-        const response = await fetch(`${origin}/api${path}`, { method,
+        // A request that gets no answer fails here and not at the end of the test.
+        const response = await fetch(`${origin}/api${path}`, { method, signal: AbortSignal.timeout(30_000),
           headers: body === undefined ? {} : { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
         const text = await response.text();
         expect(response.ok, `${method} ${path} -> ${response.status} ${text.slice(0, 300)}`).toBe(true);
@@ -230,4 +231,30 @@ suite("the slots for prepared statements of a server without the setting", {}, s
     expect(added).toEqual([]);
     expect(named(server.executions(goalsOfCompany))).toEqual(Array(40).fill(false));
   }, 600_000);
+});
+
+// A server that serves requests and owns no runs sends one statement at a time on each connection of its main pool.
+suite("a statement that gets its slot late on a server in the api role", databaseHost => ({
+  DATABASE_PREPARE_AFTER_USES: "30", PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "api",
+  PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS: databaseHost,
+}), server => {
+  it("still answers, and adds each goal once, after a column of the prepared insert has changed", async () => {
+    const company = await server.api("POST", "/companies", { name: "Slots" });
+    let goals = 0;
+    const addGoal = async () => {
+      const earlier = server.executions(newGoal).length;
+      expect(await server.api("POST", `/companies/${company.id}/goals`, { title: `Goal ${++goals}` })).toMatchObject({ title: `Goal ${goals}` });
+      return named(server.executions(newGoal).slice(earlier));
+    };
+    for (let use = 1; use <= 60; use++) expect(await addGoal(), `use ${use}`).toEqual([use >= 30]);
+
+    await server.sql().unsafe("alter table goals alter column title type varchar(500)");
+    let attempts: boolean[] = [];
+    for (let i = 0; i < 40 && attempts.length < 2; i++) attempts = await addGoal();
+    console.log(`the insert that failed, by name: ${attempts.join(", then ")}`);
+    expect(attempts).toEqual([true, false]);
+    await repeat(4, async () => expect(await addGoal()).toEqual([false]));
+    const titles = await server.sql().unsafe("select title from goals where company_id = $1 order by title", [company.id]);
+    expect(titles.map(row => row.title)).toEqual(Array.from({ length: goals }, (_, i) => `Goal ${i + 1}`).sort());
+  }, 300_000);
 });
