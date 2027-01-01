@@ -187,32 +187,34 @@ const CASE_LINE = {
   py: /^\s*(?:async\s+)?def\s+test_/,
 };
 const caseLine = (path) => (path.endsWith(".rs") ? CASE_LINE.rs : path.endsWith(".py") ? CASE_LINE.py : CASE_LINE.js);
-// The number of cases in each version of a file, all read by one `git cat-file`.
-function countCases(versions) {
-  const blobs = [...versions.keys()];
+// The number of cases in each version of a file, all read by one `git cat-file`. Two files with the same content share
+// one blob, and in another language other lines are cases: so a count belongs to the blob and the kind of line.
+function countCases(own) {
+  const kinds = new Map();
+  for (const { path, before, after } of own)
+    for (const blob of [before, after]) if (!/^0+$/.test(blob)) kinds.set(blob, (kinds.get(blob) ?? new Set()).add(caseLine(path)));
   const counts = new Map();
-  if (blobs.length === 0) return counts;
-  const out = execFileSync("git", ["cat-file", "--batch"], { input: blobs.join("\n"), maxBuffer });
+  if (kinds.size === 0) return () => 0;
+  const out = execFileSync("git", ["cat-file", "--batch"], { input: [...kinds.keys()].join("\n"), maxBuffer });
   let at = 0;
-  for (const blob of blobs) {
+  for (const [blob, patterns] of kinds) {
     const start = out.indexOf("\n", at) + 1;
     const [id, type, size] = out.toString("utf8", at, start).trim().split(" ");
     const end = start + Number(size);
     if (id !== blob || type !== "blob" || !/^\d+$/.test(size) || out[end] !== 10) {
       throw new Error(`git cat-file: missing or incomplete blob ${blob}`);
     }
-    const pattern = caseLine(versions.get(blob));
-    counts.set(blob, out.toString("utf8", start, end).split("\n").filter((line) => pattern.test(line)).length);
+    const lines = out.toString("utf8", start, end).split("\n");
+    counts.set(blob, new Map([...patterns].map((pattern) => [pattern, lines.filter((line) => pattern.test(line)).length])));
     at = end + 1;
   }
-  return counts;
+  return (blob, path) => counts.get(blob)?.get(caseLine(path)) ?? 0;
 }
-const NONE = /^0+$/;
-const cases = countCases(new Map(own.flatMap(({ path, before, after }) => [[before, path], [after, path]]).filter(([blob]) => !NONE.test(blob))));
+const casesIn = countCases(own);
 const perFile = new Map();
 const perCommit = new Map();
 for (const { commit, path, before, after } of own) {
-  const delta = (cases.get(after) ?? 0) - (cases.get(before) ?? 0);
+  const delta = casesIn(after, path) - casesIn(before, path);
   perFile.set(path, (perFile.get(path) ?? 0) + delta);
   perCommit.set(commit, (perCommit.get(commit) ?? 0) + delta);
 }

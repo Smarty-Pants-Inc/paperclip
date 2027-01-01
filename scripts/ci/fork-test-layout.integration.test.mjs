@@ -377,3 +377,18 @@ test("new cases in existing unit test files are counted, but not upstream's, mov
     "RESULT added_test_files=0 refused=0 new_cases_in_existing_unit_files=2",
   ]);
 });
+
+test("two test files with the same content are each counted in their own language", (t) => {
+  const { fork, judge } = repositories(t);
+  const files = (text) => ({ "a.test.ts": text, "test_a.py": text, "tests.rs": text });
+  const base = fork.commit("the same old content", files("# nothing yet\n"));
+  fork.commit("the same new content", files("def test_one():\n    pass\nasync def test_two():\n    pass\n"));
+  const python = judge("--base", base);
+  assert.equal(python.status, 0, python.stderr);
+  assert.deepEqual(python.lines, ["CASES +2\ttest_a.py", "RESULT added_test_files=0 refused=0 new_cases_in_existing_unit_files=2"]);
+
+  fork.commit("another language's cases", files('it("one", () => {});\n#[test]\n'));
+  const all = judge("--base", base);
+  assert.equal(all.status, 0, all.stderr);
+  assert.deepEqual(all.lines.slice(0, 2), ["CASES +1\ta.test.ts", "CASES +1\ttests.rs"]);
+});
