@@ -191,6 +191,14 @@ export class NativeSessionDiagnostics {
     catch { process.emitWarning("Native session diagnostic reporting failed"); }
   }
 
+  recordRunnerMessage(message: string): void {
+    const chunk = `[paperclip-runner] runnerd diagnostic: ${message.slice(-4_096)}\n`;
+    // The suspension summary repeats saved notes without checking the disk. Log them, but leave
+    // classification to the independent exit observation, whichever arrives first.
+    if (message.startsWith("runner did not prove durable suspension before checkpoint: ")) this.write(chunk);
+    else this.record(chunk);
+  }
+
   record(chunk: string): void {
     const epoch = this.active;
     if (epoch && isNativeSandboxDiskFullReport(chunk)) epoch.sandboxDiskFull = true;
