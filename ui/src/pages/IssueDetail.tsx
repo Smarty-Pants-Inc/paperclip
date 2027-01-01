@@ -2905,7 +2905,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         queuedIds.has(comment.id) && !cardAnswerIds.has(comment.id) && comment.consumedByRunId && questionRuns.has(comment.consumedByRunId);
       if (inThread || pendingPlacement || heldForResume || waitsInLog || taken || openedBeforeQuestion) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
-      if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
+      // The queue's copy of a card answer is the text for the agent, with the card's record in it. It is never drawn,
+      // also once a turn has taken it: the answered card and its own bubble show what the person answered.
+      if (cardAnswerIds.has(comment.id) || returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
       if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined,
         ...(steering ? { deliveryPreview: "steer" as const } : {}) }
