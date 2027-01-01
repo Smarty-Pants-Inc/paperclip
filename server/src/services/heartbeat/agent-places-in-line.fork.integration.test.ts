@@ -295,11 +295,13 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     expect(await f.statuses(critical, waits, ...runs)).toEqual(Array(6).fill("running"));
   }, 60_000);
 
-  it.each([["a comment in the task", "issue_commented", "user", true], ["a Retry", "task_retry", "user", true], ["a message from outside", "External chat message received", "user", false],
-    ["an agent's comment", "issue_commented", "agent", false]] as const)("%s: does its run go before the line?", async (_what, wakeReason, requestedByActorType, before) => {
+  it.each([["a comment in the task", "issue_commented", "user", true, null], ["a Retry", "task_retry", "user", true, null],
+    ["a Retry that an agent pressed for a person", "task_retry", "user", false, { taskRetryPressedBy: { kind: "agent" } }],
+    ["a message from outside", "External chat message received", "user", false, null],
+    ["an agent's comment", "issue_commented", "agent", false, null]] as const)("%s: does its run go before the line?", async (_what, wakeReason, requestedByActorType, before, payload) => {
     const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) });
     const beside = await f.run(one.id, { createdAt: minutesAgo(45) }), on = await f.task(one.id);
-    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "on_demand", status: "queued", requestedByActorType, requestedByActorId: "person" }).returning();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "on_demand", status: "queued", requestedByActorType, requestedByActorId: "person", payload }).returning();
     const asked = await f.run(one.id, { createdAt: minutesAgo(1), wakeupRequestId: wake!.id, contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason } }, on);
     await f.drain();
     expect(await f.statuses(asked, waits, beside)).toEqual(before ? ["running", "queued", "queued"] : ["queued", "running", "queued"]);
@@ -312,6 +314,15 @@ describe.skipIf(!support.supported)("the places of agents in the line of waiting
     await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, ...(comment ? {} : { contextSnapshot: { ...asked.contextSnapshot, wakeReason: "task_retry" } }) }).where(eq(heartbeatRuns.id, asked.id));
     await f.drain();
     expect(await f.statuses(asked, waits)).toEqual(comment ? ["running", "queued"] : ["queued", "running"]);
+  }, 60_000);
+
+  it("a Retry that an agent pressed for a person, and that joined a waiting run, brings it no place before the line", async () => {
+    const f = await server(), idle = await f.agent("Idle"), one = await f.agent("One"), waits = await f.run(idle.id, { createdAt: minutesAgo(50) }), on = await f.task(one.id);
+    const asked = await f.run(one.id, { createdAt: minutesAgo(20), contextSnapshot: { issueId: on.id, taskId: on.id, wakeReason: "issue_commented" } }, on);
+    await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: one.id, source: "on_demand", reason: "task_retry", status: "coalesced", requestedByActorType: "user", requestedByActorId: "person", runId: asked.id,
+      payload: { issueId: on.id, taskRetry: { pressedBy: { kind: "agent" } } } });
+    await f.drain();
+    expect(await f.statuses(asked, waits)).toEqual(["queued", "running"]);
   }, 60_000);
 
   it("a person's comment that joined a waiting run counts for it as well", async () => {

@@ -13,7 +13,9 @@ records who pressed it, and every reader of a Retry reads that record.
   first time, on or off. From then on only the switch decides, and saving the grant again changes nothing. A grant that
   anybody else saved for your main agent, an admin included, does not count. The switch "Can retry tasks" on your main
   agent's page shows this: it is off for a grant that somebody else saved, and greyed out once you have set your switch.
-- On an agent that is **nobody's** main agent a `tasks:retry` grant counts as before. A grant on a main agent that you
+- On an agent that is **nobody's** main agent a `tasks:retry` grant counts as before, with two differences. Going on
+  without the saved files is a person's own choice now, so such a press is refused. And its press doesn't start a run that
+  waits on a task which a person has set to Blocked. A grant on a main agent that you
   replaced counts again for that old agent, once it is nobody's main agent.
 - Off ends the rights that the switch gives. It does not end every read: rights given another way stay.
 - To stop it while it works, write in its chat. That ends its right to answer your cards and approvals in that turn. A
@@ -23,6 +25,8 @@ records who pressed it, and every reader of a Retry reads that record.
   started, sent after that Stop. It doesn't matter which person stopped it. A Pause is no Stop. While it holds, nobody's
   Retry starts anything, and when it is lifted the work goes on by itself. If somebody has started the work again since the
   Stop and that attempt broke off by itself, it presses as ever.
+- If a person set the task to Blocked, the same holds: it presses only in a turn that your own newer message started. Your own
+  click goes past a Blocked, as before. If the person named the tasks to wait for, the end of those decides.
 - If you interrupt the work with a comment on the task, that counts as a Stop too. As a rule your comment starts the next
   attempt by itself, and if that one breaks off, your main agent presses Retry as ever. Only if none has started, write to
   your main agent.
@@ -41,6 +45,8 @@ records who pressed it, and every reader of a Retry reads that record.
 - After any Retry, your own click included, write again in the chat for an act that needs your own word (an answer to
   your card, an Inbox read, or a restricted agent's edit of its own instructions).
 - On a task that it cannot tell is yours, it leaves the Retry and says why on the task. It does not ask you to press it.
+- If you have linked your main agents in two companies, a message from the other one starts a turn of this one too, and in that
+  turn it may press Retry within the same limits. Stopping the link ends the messages.
 
 ## Who may press
 
@@ -65,15 +71,16 @@ The owner pass needs all of these (each refusal has its own code):
 | 6 | P's own read and change of the task, run for P as a member of the company (the route stays the agent's, and a stored instance admin role of P does not count) | the route's own answer |
 | 7 | A plain Retry: a key and an observed run, and no other field: no model choice, no going on without the saved files, no optional mode | `retry_plain_only` |
 | 8 | The cap: 3 counted presses a day on one task | `agent_task_retry_cap_reached` (429) |
-| 9 | No chat and no connected chat | as before |
+| 9 | Not a person's own chat with an agent. A task from a connected chat (Slack, GitHub) is a task like any other | as before |
 | 10 | The task answers to P; P can open it, by P's own access and never by an instance admin's reach; the attempt is the exact eligible one and ran for P; its agent is no other person's main agent | `task_answers_to_another_person`, `task_owner_not_shown`, `retry_person_cannot_open_task`, `retry_attempt_not_eligible`, `retry_target_is_another_persons_agent` |
-| 11 | Not a scheduled retry (only a person brings one forward) | `retry_scheduled_not_delegable` |
-| 12 | Not work that a person stopped, unless P's own message, sent after that Stop, started the pressing turn (the same test as for P's cards) | `retry_stopped_by_person` |
+| 11 | Not a scheduled retry (the person brings one forward, or an agent with their grant; the switch doesn't) | `retry_scheduled_not_delegable` |
+| 12 | Not work that a person stopped or set to Blocked, unless P's own message, sent after that, started the pressing turn (the same test as for P's cards). A Blocked that names the tasks to wait for doesn't count: the end of those decides | `retry_stopped_by_person`, `retry_blocked_by_person` |
 
 On the grant path a grant that stopped counting after the press passed the door (the agent became someone's main agent, or
-its person set the switch) is refused with `retry_grant_on_main_agent`. The grant path is plain-only and never brings a
-scheduled retry forward either. Condition 12 is not asked of a grant: such an agent, a person's own main agent before the
-first setting included, may still press Retry on work that a person stopped, as before.
+its person set the switch) is refused with `retry_grant_on_main_agent`. The grant path is plain-only. It brings a
+scheduled retry forward, as before. Condition 12 is not asked of a grant: such an agent, a person's own main agent before the
+first setting included, may still press Retry on work that a person stopped, as before. Only a run that waits on a task which
+a person has set to Blocked isn't started by it.
 
 **A task answers to P** when it names P as its responsible member, or is P's own chat, and no column names another
 person, the person assignee included. An empty column is no conflict. An assignment to P alone is no reason, and neither
@@ -97,7 +104,8 @@ the original basis is read again (the same switch and binding, or the same grant
 has gone is declined with `retry_delegation_ended`; no run starts and nothing is counted again. P's right to change the
 task is read before that, as at the door, and a press without it is declined with `retry_authority_denied`.
 
-For condition 12 the dispatch asks only whether a person has stopped the attempt since the Retry was accepted. A later message
+For condition 12 the dispatch asks only whether a person has stopped the attempt, or set the task to Blocked, since the Retry
+was accepted. A later message
 of P's, or the end of the pressing turn, doesn't take an accepted Retry back.
 
 A waiting Retry starts only by that dispatch. The end of another run on the task never starts it, and no other request
@@ -112,8 +120,9 @@ joins a start already waiting on the task works for the person of that start. Th
 way. The records still say that the agent pressed, for P.
 
 **When the server has planned its own repeat.** If the server had already planned its own repeat of a fallen start, a
-person's own Retry takes that over, and it runs for the person whose start had fallen. An agent's press doesn't: it is
-refused with `retry_scheduled_not_delegable`, and the repeat stays planned.
+person's own Retry takes that over, and it runs for the person whose start had fallen. An agent's press by a grant does
+the same, as before. A main agent's press by the switch is refused with `retry_scheduled_not_delegable`, and the repeat stays
+planned.
 
 ## The record of who pressed
 
@@ -171,7 +180,7 @@ make it.
 
 | # | The account says |
 |---|---|
-| 1 | `POST /issues/:id/retry`, the agent's branch. Body: `idempotencyKey` and `observedRunId` only. Closed: `modelCorrection`, `retryAction`, `withoutSavedFiles`, bringing a scheduled retry forward, the chat-retry preparation |
+| 1 | `POST /issues/:id/retry`, the agent's branch. Body: `idempotencyKey` and `observedRunId` only. Closed: `modelCorrection`, `retryAction`, `withoutSavedFiles`, bringing a scheduled retry forward by the switch |
 | 2 | Gates, in order: the scoped-key test, the own-run test, the owner pass conditions 1 to 4, the agent's own read and change, P's read and change run for P, plain-only, the chat refusals, whose task and the attempt, the count. The grant path keeps its own gates |
 | 3 | Decider: P's decision (the switch). Principal: P. Executor: the pressing agent and its run. Beneficiary: the task's assignee. Original author: unchanged |
 | 4 | The receipt has P as its requester, and `pressedBy`. The dispatched run's context has `taskRetryPressedBy` (display only). The retried run's person is P, and it has no retry link |
@@ -182,4 +191,4 @@ make it.
 | 9 | The answer returns the receipt's fields and the task's interruption presentation, as to a person. It returns no task content and sends nothing to a provider. Nothing is redacted from it, because it holds nothing of the task beyond what the pressing agent may already read. The pressing run gets it as a tool result, which stays in that run's own trace and saved output as any tool result does. The retried run starts with the task's ordinary context and keeps its own trace, saved output and artifacts. Nothing of the press is written to any memory |
 | 10 | The binding, the switch and its confirmation, the task's ownership, that P can open the task, the attempt and the target are read again under the task's lock, and before a delayed dispatch |
 | 11 | The agent's own stops and key apply, and its own access is unchanged. It starts another agent's run again, so the task must answer to P and the target must be nobody else's main agent |
-| 12 | Nothing leaves the organization: a connected chat is refused |
+| 12 | The press itself sends nothing out. On a task from a connected chat the restarted run may answer there, as after the person's own click, and the chat's own admission decides whether it still may |

@@ -3285,6 +3285,11 @@
     "server/src/services/workspace-recovery-pending-cleanup-lease.test.ts": 15281,
     "server/src/services/native-runtime/stop-during-slow-start-message.fork.integration.test.ts": 1200000,
     "server/src/services/native-runtime/stop-during-slow-start-message.part-2.fork.integration.test.ts": 1200000,
-    "server/src/services/native-runtime/stop-during-slow-start-message.part-3.fork.integration.test.ts": 1200000
+    "server/src/services/native-runtime/stop-during-slow-start-message.part-3.fork.integration.test.ts": 1200000,
+    "server/src/__tests__/owner-agent-retry.fork.integration.test.ts": 245000,
+    "server/src/__tests__/chat-channels/agents-chat-retry.fork.integration.test.ts": 14000,
+    "server/src/__tests__/owner-agent-retry-origin-process.fork.integration.test.ts": 15000,
+    "server/src/__tests__/owner-agent-retry-deferred-order.fork.integration.test.ts": 5000,
+    "server/src/__tests__/owner-agent-retry-query-plans.fork.integration.test.ts": 2000
   }
 }

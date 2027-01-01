@@ -9,7 +9,7 @@ import { safeChatWakeAuthorityReason, type ChatWakeAuthorityReason } from "./inb
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { admitExplicitNativeContinuation } from "../explicit-native-continuation.js";
 import { continuingTeamsFilePublication, type ContinuingTeamsFileTransfer } from "./microsoft-teams/file-transfer-source.js";
-import { readTaskChatRetryIntent, taskChatRetryCanAwaitRecovery, taskChatRetryExecutionStopped, taskChatRetryAdmittedContinuationStopped } from "./task-retry-authority.js";
+import { agentsChatRetryStillHolds, readTaskChatRetryIntent, taskChatRetryCanAwaitRecovery, taskChatRetryExecutionStopped, taskChatRetryAdmittedContinuationStopped } from "./task-retry-authority.js";
 import { notifyChatActionWork, notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { FAILED_RUN_RETRY_STALE_MS, dueChatAction } from "../chat-action-work.js";
 import { readChatAuthorizationRun } from "./authorization-run-read.js";
@@ -1674,7 +1674,8 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       if (!retry || retry.wake.status !== "deferred_issue_execution" || retry.wake.runId ||
           retry.intent.actorId !== input.initiatedByUserId ||
           !await taskRetryMutationAllowed(tx as unknown as Db, { companyId: action.companyId,
-            issueId: input.issueId, actorId: retry.intent.actorId, actorSource: retry.intent.actorSource })) throw failedChatRetryDenied();
+            issueId: input.issueId, actorId: retry.intent.actorId, actorSource: retry.intent.actorSource,
+            pressedBy: retry.intent.pressedBy })) throw failedChatRetryDenied();
       const [latest] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, action.companyId), or(eq(heartbeatRuns.issueId, input.issueId),
           eq(heartbeatRuns.nativeIssueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
@@ -2070,6 +2071,9 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
             failedRunRetry: { failedRunId: source.failedRunId },
             authorize: async (tx) => {
               const current = await authorizeFailedChatRunRetry(tx, scope);
+              if (typeof claimed.payload.taskRetryIntentId === "string" && !await agentsChatRetryStillHolds(tx as unknown as Db, {
+                companyId: claimed.companyId, issueId: current.issueId, agentId: current.agentId,
+                sourceRunId: current.failedRunId, intentId: claimed.payload.taskRetryIntentId })) throw failedChatRetryDenied();
               await assertFailedNativeRetryState(
                 tx,
                 current,

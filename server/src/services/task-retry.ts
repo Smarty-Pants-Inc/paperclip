@@ -461,8 +461,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     // An agent's press is decided again here, under the task's lock, by its own basis: the binding, the switch, whose
-    // task it is, the attempt and its agent (switch), or that the agent is still nobody's main agent (grant); and no
-    // agent's press brings a scheduled retry forward. A refusal here leaves the count row and no receipt.
+    // task it is, the attempt and its agent (switch), or that the grant still counts (grant). By the switch no press
+    // brings a scheduled retry forward. A refusal here leaves the count row and no receipt.
     if (input.pressedBy?.kind === "agent") {
       const { delegatedRetryAdmissionCheck } = await import("./owner-agent-retry.js");
       await delegatedRetryAdmissionCheck(db, { issue, presser: input.pressedBy, latest });
@@ -942,7 +942,10 @@ export async function reconcileTaskChatRetryReceipts(db: Db, scope: { companyId?
         if (await retireSupersededTaskRetry(tx as unknown as Db, { companyId: wake.companyId, issueId,
           requestId: wake.id, sourceRunId: intent.sourceRunId })) return "denied";
         if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: wake.companyId, issueId,
-          actorId: intent.actorId, actorSource: intent.actorSource })) return "denied";
+          actorId: intent.actorId, actorSource: intent.actorSource, pressedBy: intent.pressedBy })) return "denied";
+        if (intent.pressedBy?.kind === "agent" && !await (await import("./owner-agent-retry.js")).delegatedRetryStillHolds(
+          tx as unknown as Db, { companyId: wake.companyId, issueId, presser: intent.pressedBy, sourceRunId: intent.sourceRunId,
+            receiptId: wake.id })) return "denied";
         if (issue.conversationAgentId && issue.conversationUserId !== intent.actorId) return "denied";
         if (adapterExecutionControls.has(intent.sourceRunId) ||
             await hasPendingRunCleanup(tx as unknown as Db, wake.companyId, intent.sourceRunId)) return "waiting";

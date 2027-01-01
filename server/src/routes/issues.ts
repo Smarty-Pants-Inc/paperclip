@@ -12322,8 +12322,9 @@ export function issueRoutes(
     // the route stays the agent's (no borrowed caller). On any other agent, only a board user's tasks:retry grant
     // decides: the agent presses as the grantor, so the person's gates apply. A grant that a person saved for their own
     // main agent also counts until that person sets the switch for the first time. Either way the agent's
-    // own limits come first, the press is plain, no scheduled retry is brought forward, no chat opens, the press is
+    // own limits come first, the press is plain, a person's own chat with an agent stays closed, the press is
     // counted within a per-task daily cap after every check at the door, and its outcome is recorded after the answer.
+    // By a grant it also brings a scheduled retry forward, as the person could; by the switch it doesn't.
     let agentRetry: { companyId: string; agentId: string; runId: string } | null = null;
     let presser: TaskRetryPresser | undefined;
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.companyId) {
@@ -12385,20 +12386,11 @@ export function issueRoutes(
     }
     if (presser?.kind === "agent") {
       if (issue.conversationAgentId) throw forbidden("Only the conversation owner can retry a chat run");
-      // A connected chat (Slack, GitHub, other channels) is a person's conversation too.
-      const [chatBinding] = issue.originKind === "chat_channel" ? [{ id: issue.id }] : await db
-        .select({ id: chatConversations.id }).from(chatConversations)
-        .where(and(eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id))).limit(1);
-      if (chatBinding) throw forbidden("Only a person can retry a chat run");
-      const ownerRetry = await import("../services/owner-agent-retry.js");
       if (presser.basis === "switch") {
+        const ownerRetry = await import("../services/owner-agent-retry.js");
         // Conditions 10 to 12 at the door; admission decides them again under the task's lock.
         await ownerRetry.ownerAgentRetryTask(db, { issue, forUserId: presser.forUserId, observedRunId: req.body.observedRunId,
           pressing: { agentId: presser.agentId, runId: presser.runId } });
-      } else {
-        const latest = await ownerRetry.latestTaskAttempt(db, issue, req.body.observedRunId);
-        if (latest?.id === req.body.observedRunId && latest.status === "scheduled_retry")
-          throw ownerRetry.ownerAgentRetryRefusal("retry_scheduled_not_delegable");
       }
       const { recordAgentTaskRetry, recordedAgentTaskRetryOutcome } = await import("../services/agent-task-retry.js");
       const counted = await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry!, forUserId: presser.forUserId,
@@ -12438,7 +12430,9 @@ export function issueRoutes(
       receipt = agentPresser
         ? await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id, idempotencyKey: req.body.idempotencyKey,
           observedRunId: req.body.observedRunId, actorId: agentPresser.forUserId,
-          actorSource: agentPresser.basis === "grant" ? req.actor.source : "session", pressedBy: agentPresser })
+          actorSource: agentPresser.basis === "grant" ? req.actor.source : "session", pressedBy: agentPresser,
+          // A connected chat keeps its own admission: whose message it was, and whether the chat may still be answered.
+          prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry })
         : await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
           ...req.body, actorId: actor.actorId, actorSource: req.actor.source, pressedBy: presser,
           prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
@@ -12453,13 +12447,14 @@ export function issueRoutes(
         { code: code ?? (error instanceof HttpError ? `http_${error.status}` : null) });
       throw error;
     }
-    // An agent never brings a scheduled retry forward (admission refuses it); only a person's press does.
     // A replay returns the first answer only: it never advances, admits, dispatches or re-finalizes again; durable
-    // redelivery stays with maintenance. An agent never brings a scheduled retry forward.
+    // redelivery stays with maintenance. By the switch an agent never brings a scheduled retry forward (admission
+    // refuses it); by a grant it does, as the person could, and the run's own note names the agent.
     const replayed = "replayed" in receipt && receipt.replayed === true;
-    const scheduledRetryRunId = !agentPresser && !replayed && "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
+    const scheduledRetryRunId = agentPresser?.basis !== "switch" && !replayed && "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
-      ? await heartbeat.retryScheduledRetryNow({ issueId: issue.id, actor: { actorType: actor.actorType, actorId: actor.actorId } })
+      ? await heartbeat.retryScheduledRetryNow({ issueId: issue.id, actor: agentPresser
+        ? { actorType: "agent", actorId: agentPresser.agentId } : { actorType: actor.actorType, actorId: actor.actorId } })
       : null;
     if (scheduledRetry) {
       await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,

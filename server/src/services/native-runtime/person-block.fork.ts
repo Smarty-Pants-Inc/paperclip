@@ -81,6 +81,8 @@ export async function personBlockedSince(db: Pick<Db, "select">, task: { company
  * A person blocked the task after this waiting run was asked for: nothing that was asked for before starts it. The caller holds the task's
  * lock. Not when the run carries a comment: it would reach nobody, because the next run isn't handed what an ended one carried. And not
  * when a person has pressed Retry afterwards, or decided on what the agent asked for. All of these can join a run that waits already.
+ * A Retry that a person's main agent pressed by that person's switch counts as well: after a Blocked it is accepted only in a turn that
+ * the person's own newer message started (owner-agent-retry.ts, condition 12). One that an agent pressed by a grant doesn't.
  */
 export async function personBlockedWaitingRun(db: Pick<Db, "select">, issue: BlockedIssue & Pick<typeof issues.$inferSelect, "assigneeAgentId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "status" | "createdAt" | "wakeupRequestId" | "contextSnapshot">): Promise<boolean> {
@@ -101,6 +103,8 @@ export async function personBlockedWaitingRun(db: Pick<Db, "select">, issue: Blo
     eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.requestedByActorType, "user"),
     gt(agentWakeupRequests.requestedAt, saidAt),
     sql`(coalesce(${agentWakeupRequests.payload}->>'approvalId', ${agentWakeupRequests.payload}->>'interactionId') is not null
-      or (${agentWakeupRequests.payload} ? 'taskRetry' and ${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null))`)).limit(1);
+      or (${agentWakeupRequests.payload} ? 'taskRetry' and ${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null
+        and not (coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,pressedBy,kind}', '') = 'agent'
+          and coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,pressedBy,basis}', '') <> 'switch')))`)).limit(1);
   return !asked;
 }

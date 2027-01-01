@@ -2179,7 +2179,7 @@ export function ConfigurationTab({
             <div className="space-y-1">
               <div id="agent-retry-tasks-label">Can retry tasks</div>
               <p id="agent-retry-tasks-hint" className="text-xs text-muted-foreground">
-                This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.
+                This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a person&apos;s own chat with an agent. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.
                 {" "}On your main agent, this counts only if you turned it on yourself, and only until you first set
                 {" "}"{OWNER_AGENT_ANSWERS_LABEL}".
               </p>

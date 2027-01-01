@@ -2,7 +2,6 @@ import { and, eq, inArray, max, or, sql } from "drizzle-orm";
 import {
   agents,
   agentWakeupRequests,
-  chatConversations,
   companyMemberships,
   heartbeatRuns,
   issueComments,
@@ -16,6 +15,7 @@ import { isAgentStatusInvokable } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { memberIssueReadSqlCondition, primaryAgentOwners } from "./authorization.js";
+import { standingPersonBlock } from "./native-runtime/person-block.fork.js";
 import { activeNonViewerPrimaryAgentPreference } from "./owner-primary-agent-answers.js";
 import { evaluatePersonMessageOrigin } from "./person-message-origin.js";
 import { personEverSetSwitch } from "./primary-agent.js";
@@ -45,11 +45,12 @@ import type { AgentTaskRetryPresser } from "./task-retry-presser.js";
  *    admin role does not count, before a delayed dispatch too);
  * 7. a plain Retry: a key and an observed run, no model choice and no optional mode;
  * 8. the cap (the count row);
- * 9. not a chat, and not a connected chat;
+ * 9. not a person's own chat with an agent (a task from a connected chat, Slack or GitHub, is a task like any other);
  * 10. the task answers to P, P can open it by P's own access (no instance reach), the attempt is the exact eligible one,
  *     and its agent is no other person's main agent;
  * 11. not a scheduled retry;
- * 12. not work that a person stopped, whoever that was, unless P's own newer message started the pressing turn.
+ * 12. not work that a person stopped or set to Blocked, whoever that was, unless P's own newer message started the
+ *     pressing turn.
  * Conditions 3, 4 and 10 to 12 are read again under the task's lock when the Retry is admitted, and the switch basis is
  * read again before a delayed dispatch (delegatedRetryStillHolds). The route never makes P its caller.
  */
@@ -71,6 +72,7 @@ export type OwnerAgentRetryCode =
   | "retry_person_cannot_open_task"
   | "retry_attempt_not_eligible"
   | "retry_stopped_by_person"
+  | "retry_blocked_by_person"
   | "retry_target_is_another_persons_agent"
   | "retry_grant_on_main_agent";
 
@@ -91,7 +93,7 @@ const MESSAGES: Record<OwnerAgentRetryCode, string> = {
     "This person is a viewer here, or no longer an active member, so their main agent cannot press Retry for them. Leave the Retry and say why on the task.",
   retry_plain_only: "An agent presses only a plain Retry: no model choice and no optional mode. Leave the Retry and say why on the task.",
   retry_scheduled_not_delegable:
-    "This run is a scheduled retry. Only a person can bring it forward. Leave the Retry and say why on the task.",
+    "This run is a scheduled retry. A person's switch doesn't let their main agent bring it forward. Leave the Retry and say why on the task.",
   task_answers_to_another_person: "This task answers to another person. Leave the Retry and say why on the task.",
   task_owner_not_shown:
     "This task does not show that it answers to the person: it is not their own chat, and it does not name them as its responsible member. An assignment alone does not count. Leave the Retry and say why on the task.",
@@ -100,6 +102,8 @@ const MESSAGES: Record<OwnerAgentRetryCode, string> = {
   retry_attempt_not_eligible: "The stopped run is not this person's own eligible attempt. Leave the Retry and say why on the task.",
   retry_stopped_by_person:
     "A person stopped this work. An agent presses Retry on it only in a turn that the person it presses for started with a new message of their own, sent after that Stop. Leave the Retry and say why on the task.",
+  retry_blocked_by_person:
+    "A person set this task to Blocked. An agent presses Retry on it only in a turn that the person it presses for started with a new message of their own, sent after that. Leave the Retry and say why on the task.",
   retry_target_is_another_persons_agent: "The agent that would run again is another person's main agent. Leave the Retry and say why on the task.",
   retry_grant_on_main_agent:
     "This agent is a person's main agent, so that person's own switch decides, and its Retry grant does not count now.",
@@ -290,8 +294,8 @@ async function personWroteSince(db: Db, input: { companyId: string; agentId: str
 
 /**
  * Condition 10 (the task answers to P, P can open it, the exact eligible attempt, the target), 11 (not a scheduled
- * retry) and 12 (not stopped by a person), on the task as read now. For 12, a press names its run, and an accepted Retry the time
- * at which it was accepted: a Stop from before that was judged then. A stale press (another attempt is the latest, or the assignee changed) is left to
+ * retry) and 12 (neither stopped nor set to Blocked by a person), on the task as read now. For 12, a press names its run, and an
+ * accepted Retry the time at which it was accepted: a Stop or a Blocked from before that was judged then. A stale press (another attempt is the latest, or the assignee changed) is left to
  * Retry's own stale answer; an attempt that ran for someone else, or for P by the company's default, is refused.
  */
 export async function ownerAgentRetryTask(db: Db, input: {
@@ -314,19 +318,27 @@ export async function ownerAgentRetryTask(db: Db, input: {
   if (stoppedAt !== null && ("acceptedAt" in input.pressing ? stoppedAt > input.pressing.acceptedAt.getTime()
     : !await personWroteSince(db, { companyId: input.issue.companyId, forUserId: input.forUserId, ...input.pressing }, stoppedAt)))
     throw ownerAgentRetryRefusal("retry_stopped_by_person", { forUserId: input.forUserId });
+  // A person's Blocked that stands now holds the work in the same way. Not when they named the tasks to wait for: then
+  // the end of those decides, for a Retry too.
+  const [state] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
+    blockedTransitionAt: issues.blockedTransitionAt }).from(issues)
+    .where(and(eq(issues.companyId, input.issue.companyId), eq(issues.id, input.issue.id))).limit(1);
+  const blockedAt = state ? (await standingPersonBlock(db, state))?.getTime() ?? null : null;
+  if (blockedAt !== null && ("acceptedAt" in input.pressing ? blockedAt > input.pressing.acceptedAt.getTime()
+    : !await personWroteSince(db, { companyId: input.issue.companyId, forUserId: input.forUserId, ...input.pressing }, blockedAt)))
+    throw ownerAgentRetryRefusal("retry_blocked_by_person", { forUserId: input.forUserId });
   return { stale: false as const, attemptStatus: latest.status };
 }
 
 /**
  * Read again in the admission's transaction, under the task's lock: the binding, P's active non-viewer membership and
  * the switch (both held for share), and conditions 10 to 12 on the attempt admission selected. For a grant: it still counts
- * for this agent (retryGrantCounts), and the attempt is no scheduled retry.
+ * for this agent (retryGrantCounts).
  */
 export async function delegatedRetryAdmissionCheck(db: Db, input: {
   issue: { id: string; companyId: string; assigneeAgentId: string | null }; presser: AgentTaskRetryPresser;
   latest: { id: string; status: string };
 }) {
-  if (input.latest.status === "scheduled_retry") throw ownerAgentRetryRefusal("retry_scheduled_not_delegable");
   const { issue, presser } = input;
   if (presser.basis === "grant") {
     if (!await retryGrantCounts(db, { companyId: issue.companyId, agentId: presser.agentId, grantorUserId: presser.forUserId }, true))
@@ -346,10 +358,11 @@ export async function delegatedRetryAdmissionCheck(db: Db, input: {
  * the same person; no other basis rescues it. Not read again: the pressing run, the cap, the key.
  * - switch: the agent is still P's current main agent, P is an active member with a role other than viewer (held for
  *   share), P's switch is on, the task still answers to P and P can still open it, the attempt is still this receipt's
- *   and P's, its agent is no other person's main agent, and no person has stopped it since the Retry was accepted;
+ *   and P's, its agent is no other person's main agent, and no person has stopped it, or set the task to Blocked,
+ *   since the Retry was accepted;
  * - grant: the same grant row, unscoped, by the same grantor, who is still an active member; the grant still counts for
  *   this agent (retryGrantCounts);
- * - both: the task is not bound to a connected chat (P's own change right is the caller's existing check).
+ * - both: the task is no person's own chat with an agent (P's own change right is the caller's existing check).
  */
 export async function delegatedRetryStillHolds(db: Db, input: {
   companyId: string; issueId: string; presser: AgentTaskRetryPresser; sourceRunId: string;
@@ -358,12 +371,9 @@ export async function delegatedRetryStillHolds(db: Db, input: {
 }): Promise<boolean> {
   const { presser } = input;
   const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
-    originKind: issues.originKind, conversationAgentId: issues.conversationAgentId })
+    conversationAgentId: issues.conversationAgentId })
     .from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
-  if (!issue || issue.originKind === "chat_channel" || issue.conversationAgentId) return false;
-  const [chat] = await db.select({ id: chatConversations.id }).from(chatConversations)
-    .where(and(eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId))).limit(1);
-  if (chat) return false;
+  if (!issue || issue.conversationAgentId) return false;
   if (presser.basis === "grant") {
     if (!presser.grantId) return false;
     const [grant] = await db.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants)

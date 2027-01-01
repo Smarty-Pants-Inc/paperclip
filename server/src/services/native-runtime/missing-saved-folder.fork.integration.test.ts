@@ -250,7 +250,9 @@ exec $own "$@"
     app.use(errorHandler);
     const response = await request_(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID(),
       ...(what === "goes on without" ? { withoutSavedFiles: true } : {}) });
-    expect(response.status, JSON.stringify(response.body)).toBe(202);
+    // Going on without the saved files is a person's choice: an agent's press with it is refused.
+    const refused = by === "agent" && what === "goes on without";
+    expect([response.status, response.body?.details?.code ?? null], JSON.stringify(response.body)).toEqual(refused ? [403, "retry_plain_only"] : [202, null]);
     await t.drain();
   }
   /** Another agent of the company writes on the task, which wakes its assignee. */
@@ -889,14 +891,15 @@ exec $own "$@"
       .map(comment => comment.metadata?.recoveryResponsibility)).toEqual(["user"]);
     expect(await shown()).toEqual({ title: "Saved files are missing", message: expect.stringContaining("no other saved files of this organization either"),
       lost: expect.stringContaining("in a new folder") });
-    for (const [n, [by, what]] of ([["agent", "goes on without"], ["person", "tries again"]] as const).entries()) {
-      await press(by, what);
-      expect((await t.runs()).length).toBe(4 + n);
-      expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
-      await expectNothingGivenUp(before);
-      // The page can tell this look from the one before.
-      expect((await shown())?.lookedAgainAt).toBe((await t.runs()).at(-1)!.finishedAt!.toISOString());
-    }
+    await press("agent", "goes on without");
+    expect((await t.runs()).length, "a refused press starts nothing").toBe(3);
+    await expectNothingGivenUp(before);
+    await press("person", "tries again");
+    expect((await t.runs()).length).toBe(4);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
+    await expectNothingGivenUp(before);
+    // The page can tell this look from the one before.
+    expect((await shown())?.lookedAgainAt).toBe((await t.runs()).at(-1)!.finishedAt!.toISOString());
     await press("person", "goes on without");
     await expectGoesOn(before, { fetched: ["main.git", "second.git"] });
   }, 280_000);

@@ -876,6 +876,86 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     }
   }, 240_000);
 
+  /** P's task waits in line behind the builder's other work, and P sets it to Blocked. `free` ends the other work. */
+  async function blockedInLine(w: World) {
+    const { db } = server, board = await asPerson(w.P), over = join(tmpdir(), `row31-blocked-${randomUUID()}-`);
+    const waits = `setInterval(() => { if (require("node:fs").existsSync(${JSON.stringify(over)} + process.env.PAPERCLIP_RUN_ID)) process.exit(0); }, 100)`; // test-budget:allow-sleep: the builder's own process, ended by the test
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, w.B));
+    const other = await workingTask(w, waits, "Something else");
+    const made = await call("POST", `/companies/${w.companyId}/issues`, board, { title: "Build the page", status: "todo", assigneeAgentId: w.B });
+    const issueId = made.body.id as string;
+    let line: typeof heartbeatRuns.$inferSelect | undefined;
+    for (let step = 0; step < 300 && !line; step++) {
+      [line] = await db.select().from(heartbeatRuns).where(and(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, eq(heartbeatRuns.status, "queued")));
+      if (!line) await delay(100);
+    }
+    await db.update(issues).set({ responsibleUserId: w.P }).where(eq(issues.id, issueId));
+    await setBlocked(w, issueId);
+    return { issueId, runId: line!.id, free: async () => {
+      await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", "console.log('row31-retry-proof')"], cwd: process.cwd() } }).where(eq(agents.id, w.B));
+      await writeFile(over + other.runId, "");
+      await untilEnded(other.runId);
+      await rm(over + other.runId, { force: true });
+      await heartbeatService(db).resumeQueuedRuns();
+      const run = await untilEnded(line!.id);
+      const [task] = await db.select({ status: issues.status, words: issues.unblockDescriptor }).from(issues).where(eq(issues.id, issueId));
+      return { run: run.status, code: run.errorCode, blocked: task!.status === "blocked", words: (task!.words as { action?: string } | null)?.action ?? null };
+    } };
+  }
+  async function setBlocked(w: World, issueId: string) {
+    const blocked = await call("PATCH", `/issues/${issueId}`, await asPerson(w.P), { status: "blocked", unblockDescriptor: { owner: { userId: w.P }, action: "Wait for my answer." } });
+    expect([blocked.status, blocked.body.status], JSON.stringify(blocked.body)).toEqual([200, "blocked"]);
+  }
+  const HELD = { run: "cancelled", code: "issue_blocked", blocked: true, words: "Wait for my answer." };
+
+  it("T26: a run that waits on a task which P set to Blocked: his agent's press starts it only after P's newer message; P's own click does; a grant's press doesn't", async () => {
+    for (const who of ["SP from a monitor's run", "SP in a turn on an older message", "SP in a turn on a newer message", "P", "X by a grant"] as const) {
+      const w = await world();
+      expect((await switchTo(w, w.P, true)).status).toBe(200);
+      const older = who === "SP in a turn on an older message" ? await chatTurn(w, "How is the page coming along?") : null;
+      const task = await blockedInLine(w);
+      if (who === "P") expect((await press(await asPerson(w.P), task.issueId, task.runId)).status).toBe(202);
+      else if (who === "X by a grant") {
+        expect((await grant(w, w.P, w.X)).status).toBe(200);
+        expect((await press(asAgent(w, w.X, await w.pressingRun(w.X, w.P), w.P), task.issueId, task.runId)).status).toBe(202);
+      } else if (who === "SP in a turn on a newer message") {
+        const turn = await chatTurn(w, "Please go on with the page.");
+        const pressed = await press(turn.headers, task.issueId, task.runId);
+        expect(pressed.status, JSON.stringify(pressed.body)).toBe(202);
+        await turn.end();
+      } else {
+        await refusedWith(w, older?.headers ?? asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P), task, "retry_blocked_by_person");
+        await older?.end();
+      }
+      const after = await task.free();
+      if (who === "P" || who === "SP in a turn on a newer message") expect(after, who).toMatchObject({ run: "succeeded", code: null, blocked: false });
+      else expect(after, who).toEqual(HELD);
+    }
+  }, 360_000);
+
+  it("T26b: a stopped run on a task which a person then set to Blocked counts like a Stop, also while an accepted press waits", async () => {
+    const w = await world();
+    expect((await switchTo(w, w.P, true)).status).toBe(200);
+    const older = await chatTurn(w, "How is the page coming along?");
+    const task = await stoppedTask(w);
+    await setBlocked(w, task.issueId);
+    await refusedWith(w, asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P), task, "retry_blocked_by_person");
+    await refusedWith(w, older.headers, task, "retry_blocked_by_person");
+    await older.end();
+    const newer = await chatTurn(w, "Please go on with the page.");
+    const pressed = await press(newer.headers, task.issueId, task.runId);
+    expect(pressed.status, JSON.stringify(pressed.body)).toBe(202);
+    await newer.end();
+    // An accepted press that waits ends when a person then sets the task to Blocked.
+    const later = await world();
+    expect((await switchTo(later, later.P, true)).status).toBe(200);
+    const waiting = await stoppedTask(later);
+    const hold = await heldPress(later, asAgent(later, later.SP, await later.pressingRun(later.SP, later.P), later.P), waiting);
+    await setBlocked(later, waiting.issueId);
+    expect((await hold.resume()).status).toBeLessThan(300);
+    expect(await settled(later, hold.receipt.id)).toEqual({ run: null, reason: "retry_delegation_ended" });
+  }, 240_000);
+
   /** The builder asks on a card and ends. P answers while the builder works on something else, so the answer's run waits in
    * line, and P stops that run: the builder has not read the answer, and it is P's again. The builder stays busy until freed. */
   async function answerGivenBack(w: World) {
@@ -1190,6 +1270,18 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     expect(control.status, JSON.stringify(control.body)).toBe(202);
   }, 120_000);
 
+  it("T14b: an agent with a grant keeps its own boundary: on a task outside it, it may not press Retry", async () => {
+    const w = await world(), { db } = server;
+    expect((await grant(w, w.P, w.X)).status).toBe(200);
+    const task = await stoppedTask(w), run = await w.pressingRun(w.X, w.P);
+    await db.update(agents).set({ permissions: lowTrust(w) }).where(eq(agents.id, w.X));
+    const refused = await press(asAgent(w, w.X, run, w.P), task.issueId, task.runId);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(404);
+    await nothingWritten(w, task.issueId);
+    await db.update(agents).set({ permissions: {} }).where(eq(agents.id, w.X));
+    expect((await press(asAgent(w, w.X, run, w.P), task.issueId, task.runId)).status).toBe(202);
+  }, 90_000);
+
   it("T16(c to h) and X on (a): whose task it is, each case by its own code; a grant agent on a task that answers to K", async () => {
     const w = await world();
     const { db } = server;
@@ -1420,18 +1512,27 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     }
   }, 120_000);
 
-  it("T11(3a, 3b) on the grant path: no agent brings a scheduled retry forward; P himself does, once per request", async () => {
-    // Predicted from the code: on the predecessor X presses as P and the scheduled retry is brought forward; on this build
-    // X is refused (retry_scheduled_not_delegable) and the run stays scheduled; P's own press brings it forward, kind
-    // person; P's replay of the same request answers the first answer and brings nothing forward again.
+  it("T11(3a, 3b) on the grant path: a grant's press brings a scheduled retry forward as P's own does, and the record names the agent", async () => {
+    // By the switch it is refused (T13, T11(3a)). A replay of the same request answers the first answer and brings nothing
+    // forward again.
     const w = await world();
     const { db } = server;
     expect((await grant(w, w.P, w.X)).status).toBe(200);
     const scheduled = await stoppedTask(w, w.P, { status: "scheduled_retry", finishedAt: null,
       scheduledRetryAt: new Date(Date.now() + 3_600_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure" });
-    await refusedWith(w, asAgent(w, w.X, await w.pressingRun(w.X, w.P), w.P), scheduled, "retry_scheduled_not_delegable");
-    const [still] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, scheduled.runId));
-    expect(still!.status).toBe("scheduled_retry");
+    const planned = await stoppedTask(w, w.P, { status: "scheduled_retry", finishedAt: null,
+      scheduledRetryAt: new Date(Date.now() + 3_600_000), scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure" });
+    const [before] = await db.insert(heartbeatRuns).values({ companyId: w.companyId, agentId: w.B, status: "failed", responsibleUserId: w.P,
+      contextSnapshot: { issueId: planned.issueId }, createdAt: new Date(Date.now() - 600_000), finishedAt: new Date(Date.now() - 500_000) }).returning();
+    await db.update(heartbeatRuns).set({ retryOfRunId: before!.id }).where(eq(heartbeatRuns.id, planned.runId));
+    const byGrant = await press(asAgent(w, w.X, await w.pressingRun(w.X, w.P), w.P), planned.issueId, planned.runId);
+    expect(byGrant.status, JSON.stringify(byGrant.body)).toBe(202);
+    const [brought] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, planned.runId));
+    const [note] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, w.companyId),
+      eq(activityLog.entityId, planned.issueId), eq(activityLog.action, "issue.scheduled_retry_retry_now")));
+    expect(brought!.status).not.toBe("scheduled_retry");
+    expect(brought!.contextSnapshot).toMatchObject({ retryNowRequestedByActorType: "agent", retryNowRequestedByActorId: w.X });
+    expect(note!.details).toMatchObject({ source: "task_retry", pressedBy: { kind: "agent", agentId: w.X, forUserId: w.P, basis: "grant" } });
     const key = randomUUID();
     const own = await press(await asPerson(w.P), scheduled.issueId, scheduled.runId, key);
     expect([200, 202], JSON.stringify(own.body)).toContain(own.status);
@@ -1527,7 +1628,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     await call("POST", `/agents/${w.B}/resume`, await asPerson(w.P), {});
   }, 120_000);
 
-  it("T17's pause rule and T11(7): a waiting press of his agent is not his own message; a connected chat stays closed", async () => {
+  it("T17's pause rule and T11(7): a waiting press of his agent is not his own message; a task from a connected chat takes the press", async () => {
     // Predicted from the code: the pause keeps a person's own wake as his message (isPersonOwnWakeSql). P's own recorded
     // press waiting behind the builder's pause is his; SP's press for him is not, and neither is P's press as the earlier
     // build recorded it. On the predecessor SP's press is refused (set-up). A task bound to a connected chat: SP's press
@@ -1555,13 +1656,20 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     expect([200, 202], JSON.stringify(agentPress.body)).toContain(agentPress.status);
     expect(await personsOwn((await rows(w, byAgent.issueId)).receipts[0]!.id), "his agent's press for him").toBe(false);
     await call("POST", `/agents/${w.B}/resume`, await asPerson(w.P), {});
-    // T11(7): a task bound to a connected chat.
-    const connected = await stoppedTask(w);
-    await db.update(issues).set({ originKind: "chat_channel" }).where(eq(issues.id, connected.issueId));
-    const refused = await press(asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P), connected.issueId, connected.runId);
-    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
-    expect(refused.body).toMatchObject({ error: "Only a person can retry a chat run" });
-    await nothingWritten(w, connected.issueId);
+    // T11(7): a task from a connected chat is a task like any other, by the switch and by a grant.
+    for (const by of ["switch", "grant"] as const) {
+      const connected = await stoppedTask(w);
+      await db.update(issues).set({ originKind: "chat_channel" }).where(eq(issues.id, connected.issueId));
+      if (by === "grant") expect((await grant(w, w.P, w.X)).status).toBe(200);
+      const presser = by === "switch" ? w.SP : w.X;
+      const pressed = await press(asAgent(w, presser, await w.pressingRun(presser, w.P), w.P), connected.issueId, connected.runId);
+      expect(pressed.status, JSON.stringify(pressed.body)).toBe(202);
+      const [receipt] = (await rows(w, connected.issueId)).receipts;
+      expect(receipt!.payload).toMatchObject({ taskRetry: { pressedBy: { kind: "agent", agentId: presser, forUserId: w.P, basis: by } } });
+      const { run } = await settled(w, receipt!.id);
+      expect(run?.startedAt, by).toBeTruthy();
+      expect((await untilEnded(run!.id)).responsibleUserId, by).toBe(w.P);
+    }
   }, 120_000);
 
   /** A receipt's status and its wait's reason, once `done` holds for them (each step's own signal, one deadline). */
@@ -1632,7 +1740,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     expect(await startedRun(w, again.body.requestId as string), "SP's new press started").not.toBeNull();
   }, 180_000);
 
-  it("T11(5a, 5b): a press keeps P's input as P gave it: a stranded accepted card restarts as P accepted it; chat input stays his", async () => {
+  it("T11(5b): a press keeps P's input as P gave it: a stranded accepted card restarts as P accepted it", async () => {
     // Predicted from the code: on the predecessor SP's press is refused (set-up). On this build SP's press on a turn
     // stopped after P accepted a card carries the card as P resolved it (task-retry.ts, the stranded card), and the
     // restarted run gets the card's own fields; the card row is unchanged. P's saved input on a connected chat: SP's
@@ -1661,17 +1769,6 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
       taskRetryPressedBy: { kind: "agent", agentId: w.SP, forUserId: w.P } });
     const [cardAfter] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id));
     expect(cardAfter).toMatchObject({ status: "accepted", resolvedByUserId: w.P, resolvedByAgentId: null, resolvedForUserId: null });
-    // (5a) P's saved input on a connected chat: a waiting message of his, separately admitted.
-    const chat = await stoppedTask(w);
-    await db.update(issues).set({ originKind: "chat_channel" }).where(eq(issues.id, chat.issueId));
-    const [saved] = await db.insert(agentWakeupRequests).values({ companyId: w.companyId, agentId: w.B, source: "on_demand",
-      triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: w.P,
-      status: "deferred_issue_execution", payload: { issueId: chat.issueId, commentId: randomUUID() } }).returning();
-    const refused = await press(asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P), chat.issueId, chat.runId);
-    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
-    await nothingWritten(w, chat.issueId);
-    const [savedAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, saved!.id));
-    expect(savedAfter, "the saved input is left as it was").toEqual(saved);
   }, 120_000);
 
   it("T11(6): a saved result only is applied again with no run; a refused admission says refused; neither row says success", async () => {

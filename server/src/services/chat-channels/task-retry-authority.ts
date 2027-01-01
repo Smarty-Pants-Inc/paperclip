@@ -9,6 +9,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "../
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
+import { delegatedRetryStillHolds } from "../owner-agent-retry.js";
 
 /** This receipt changes the workspace strategy, never the external principal,
  * accepted inbound batch, publication scope, or current conversation access. */
@@ -28,6 +29,16 @@ export async function readTaskChatRetryIntent(db: Db, input: {
     intent.sourceRunId === input.sourceRunId && intent.actorId === wake.requestedByActorId &&
     (!input.chatActionId || intent.chatActionId === input.chatActionId)
     ? { wake, intent } : null;
+}
+
+/** Before an agent's Retry of a connected chat starts: what it was pressed by still holds, as for any other task. A
+ * person's own Retry, and the server's, answer true. */
+export async function agentsChatRetryStillHolds(db: Db, input: Parameters<typeof readTaskChatRetryIntent>[1]) {
+  const retry = await readTaskChatRetryIntent(db, input);
+  if (!retry) return false;
+  const { pressedBy } = retry.intent;
+  return pressedBy?.kind !== "agent" || delegatedRetryStillHolds(db, { companyId: input.companyId, issueId: input.issueId,
+    presser: pressedBy, sourceRunId: input.sourceRunId, receiptId: retry.wake.id });
 }
 
 /** An unusable checkpoint does not prevent an isolated attempt. The old

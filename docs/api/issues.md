@@ -314,7 +314,7 @@ Deletes the task for good, with its messages, question cards, files, documents a
 
 An agent that may change the task can delete it only while none of these is on it and it has no run. Otherwise the server answers `403` with `details.code` `task_record_kept`, names what it found in `details.kept`, and changes nothing. The usual checks for changing a task come first, so an agent can get their answer instead, for example `401` for a task in progress without a run id. A person's delete has no check of the record.
 
-## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
+## Retry a Stopped Task (Board, or an Agent)
 
 ```
 POST /api/issues/{issueId}/retry
@@ -330,17 +330,17 @@ Saves a Retry request for the task's latest stopped run. The same `idempotencyKe
 - `200` with `accepted: false` and `refused: { reason, message }`: admission refused the request for a reason that another click cannot change. `message` is the text that the task view shows. The request stays saved. If its reason clears later, it starts by itself.
 - `200` with `accepted: false` and `stale: true`: `observedRunId` is no longer the task's latest run. Read the task again.
 
-When the file storage doesn't have the task's saved files and a person has to decide, `presentation.savedFilesMissing` says so in plain words. A Retry then looks for the files again and gives nothing up. Add `"withoutSavedFiles": true` to go on without them. Only a person's own signed-in session can choose that. With an API key, or from an agent, the server only looks again.
+When the file storage doesn't have the task's saved files and a person has to decide, `presentation.savedFilesMissing` says so in plain words. A Retry then looks for the files again and gives nothing up. Add `"withoutSavedFiles": true` to go on without them. Only a person's own signed-in session can choose that. With an API key the server only looks again. From an agent it is refused with `403`, and `details.code` is `retry_plain_only`.
 
 Every answer includes `presentation`, the task's current interruption state.
 
-An agent can call this endpoint only when a board user granted it `tasks:retry` without a scope. A grant that an agent saved, or a grant with a scope, does not count. On a person's main agent a grant counts only if that person saved it, and only until they set their own switch for that agent for the first time. The agent's call must:
+An agent can call this endpoint in two ways. A person's main agent can, when that person has turned on their own switch for it and confirmed its meaning: see `doc/main-agent-retry.md` for its conditions and its refusal codes. Any other agent can only when a board user granted it `tasks:retry` without a scope. A grant that an agent saved, or a grant with a scope, does not count. On a person's main agent a grant counts only if that person saved it, and only until they set their own switch for that agent for the first time. The agent's call must:
 
 - come from one of the agent's own runs in the company (`X-Paperclip-Run-Id` for an agent API key). Another run gives `403`.
 - use an unscoped key. A skill-test or task-bridge key gives `403`.
 - be on a task that the agent itself can read and that its own trust limits and company policy let it change. Only the rule about the task's assignee does not apply.
 
-The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
+The Retry then runs as the user who granted it, with that user's access and Retry checks. An agent's own chat with a person gives `403`. A task from a connected chat (Slack, GitHub) does not. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
 ## Check Now
 

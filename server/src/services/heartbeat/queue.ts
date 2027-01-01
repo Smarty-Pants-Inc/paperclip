@@ -4455,7 +4455,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    */
   function askedInTask() {
     const reasons = sql.join([...ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, "task_retry"].map(reason => sql`${reason}`), sql`, `);
+    // An agent's press of Retry, on its receipt or its dispatch, is not the person's: they don't wait for it in the line.
     const byPerson = sql`from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${heartbeatRuns.companyId} and ${agentWakeupRequests.requestedByActorType} = 'user'
+      and coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,pressedBy,kind}', ${agentWakeupRequests.payload}#>>'{taskRetryPressedBy,kind}', '') <> 'agent'
       and ${memberWithOwnAgentSql(agentWakeupRequests.companyId, agentWakeupRequests.requestedByActorId)}`;
     // The same task, as the index of its runs reads it (heartbeat_runs_attention_resumed_idx).
     const madeByPerson = sql`exists (select 1 from ${issues} where ${issues.id} = ${heartbeatRuns.issueId} and ${issues.companyId} = ${heartbeatRuns.companyId}
