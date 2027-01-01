@@ -2755,13 +2755,13 @@ export function heartbeatService(
         const settled = await timePreparation("workspace_selection", () => settlePreviousTurn(db, { run, issueId, waits,
           inspect: lease => environmentRuntime.inspectLeaseResource?.(lease.id), sendStop: lease => environmentRuntime.sendOrderedStop(lease) }));
         // As a person's Retry does there. One that is tied to a certain conversation keeps it.
-        if (settled && context.requireSameSession !== true && parseObject(context.preTurnRetrySession).personRetry !== true) {
+        if (settled && settled.ownTurn && context.requireSameSession !== true && parseObject(context.preTurnRetrySession).personRetry !== true) {
           delete context.preTurnRetrySession;
           context.forceFreshSession = true;
         }
-        if (settled === "unsaved") context.unsavedOwnerHandoffRunId = run.id; // The page then says that the last turn couldn't be saved.
+        if (settled && settled.ownTurn && !settled.saved) context.unsavedOwnerHandoffRunId = run.id; // The page then says that the last turn couldn't be saved.
         // And the agent hears that an earlier turn had begun this work, so that nothing goes out twice (run-preparation.ts).
-        if (settled) context.earlierTurnLeft = { runId: run.id, saved: settled === "saved" };
+        if (settled) context.earlierTurnLeft = { runId: run.id, saved: settled.saved };
         // In a chat, what the person wrote during the wait has a turn of its own behind this one. It isn't history yet, or it is heard twice.
         if (waits > 0 && preparedConversation.conversation) context.leavesWaitingMessages = true;
       }

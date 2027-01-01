@@ -590,6 +590,13 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   return outcome.result;
 }
 
+/** Fork: whether the fallback is still to settle this exhausted hold by itself: it hasn't looked yet, or it looks again. */
+export function lastSaveFallbackDue(evidence: Record<string, unknown>, system: SystemRecoveryState): boolean {
+  if (system.state !== "exhausted" || evidence.retainedSourceFallback || !retainedHoldFallbackEligible(evidence, system)) return false;
+  const check = object(evidence[RETAINED_SOURCE_FALLBACK_CHECK_KEY]);
+  return check.generationId !== system.generationId || typeof check.nextCheckAt === "number";
+}
+
 /** Records why the fallback could not settle this generation yet. A transient
  * reason is checked again after a delay, a bounded number of times; a
  * permanent one waits for new input, Retry or a new recovery generation. */

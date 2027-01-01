@@ -206,11 +206,11 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * the caller verifies that the run has ended. */
 export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
   /** Stays on the lease after the stop is confirmed. */
-  metadata?: Record<string, unknown>) {
+  metadata?: Record<string, unknown>, condition?: SQL) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
     || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)
     || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
-  return prepareStopAndRetain(db, lease, lease.status, {}, metadata && { leasePolicy: lease.leasePolicy, metadata });
+  return prepareStopAndRetain(db, lease, lease.status, {}, metadata && { leasePolicy: lease.leasePolicy, metadata }, condition);
 }
 
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},

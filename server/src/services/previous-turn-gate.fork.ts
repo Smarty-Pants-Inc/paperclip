@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { PluginEnvironmentLeaseObservation } from "@paperclipai/plugin-sdk";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
@@ -7,40 +7,48 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { nativeTurnState } from "./execution-blocker.js";
 import { fenceSourceWorkspace } from "./fresh-continuation-fallback.js";
 import { turnWasDispatchedSql } from "./heartbeat/restart-interrupted-turn.js";
-import { pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
+import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { lastTurnEvent } from "./native-runtime/ended-turn-unsaved.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-runtime/native-execution-start-evidence.js";
 import { PreviousTurnAtWorkError, PREVIOUS_TURN_AT_WORK_CODE, PREVIOUS_TURN_LEFT_AFTER_WAITS, PREVIOUS_TURN_PENDING_CODE, PREVIOUS_TURN_STOP_AFTER_WAITS,
   PREVIOUS_TURN_UNPROVEN_AFTER_MS, PREVIOUS_TURN_WAIT_CODES, RETRY_SANDBOX_STOP_ORDERED_CODE } from "./previous-turn-wait.fork.js";
 import { nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
+import { readRemoteWorkspaceWriterHold, remoteWorkspaceHoldRefusesStart } from "./remote-workspace-writer-hold.js";
 import { hasRemoteTerminationReceipt, remoteExecutionHasStopped } from "./remote-execution-termination.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, STOPPED_BY_RETRY_KEY } from "./reusable-sandbox-kept-marker.js";
 import { sandboxSeenDestroyed } from "./reusable-sandbox-resume-replacement.js";
 import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
+import { readSystemRecovery } from "./system-recovery-state.js";
+import { lastSaveFallbackDue } from "./workspace-recovery-fallback.js";
 
 type Lease = typeof environmentLeases.$inferSelect;
-/** `leases`: the last lease on each sandbox of that turn, its own or the one of a later start that took the sandbox over. */
-type Turn = { id: string; leases: Lease[]; saved: boolean; gaveUp: boolean };
+/** `leases`: the last lease on each sandbox of that turn, its own or the one of a later start that took the sandbox over. `taken`: of these, the
+ * ones where that later start is at work or has answered. The sandbox is its own now: no order to stop goes there, and no mark. */
+type Turn = { id: string; agentId: string; leases: Lease[]; taken: Set<string>; saved: boolean; gaveUp: boolean };
 const ENDED_STATUSES = ["failed", "cancelled", "interrupted", "timed_out"];
+/** A start that found the folder held waits under this code (workspace-preparation.ts). */
+const FOLDER_HELD_CODE = "workspace_busy";
 /** What an order to stop can still be given to. Every other row was replaced or is over. */
 const STOPPABLE_STATUSES = ["active", "released", "retained", "pending_cleanup"];
 
 /**
  * Asked before any start takes a folder or a sandbox, a Retry as well as a message: can an earlier turn of this task still be at work?
- * Its run is written off, and neither that nor a sandbox that somebody replaced says that the turn has ended.
+ * Its run is written off, and neither that nor a sandbox that somebody replaced says that the turn has ended. It counts whichever agent
+ * worked there: a task can be given to another one in the meantime.
  *
  * Such a sandbox is asked to stop after 90 seconds, and keeps its disk. The start goes on once the stop is confirmed. Without that it
  * goes on after two minutes if that turn's files are saved, and after about an hour if they are not. Until then this throws, and the
  * same start is planned again (previous-turn-wait.fork.ts).
  *
  * A folder with unsaved files is then taken from that turn, as when a person's Retry leaves them: the task goes on from its last save,
- * and the unsaved files stay where they are, recorded on the folder.
+ * and the unsaved files stay where they are, recorded on the folder. Not before the rescue of these files has ended or given up, also when
+ * it isn't written down yet: until then the start finds the folder held, and waits for it. That wait has the same end, about an hour.
  *
  * That sandbox is never started again: a provider can keep the programs of a stopped one, and a wake would let the old turn go on beside
  * the new one. So the new turn gets a sandbox of its own.
  *
- * Says whether such a turn was there, and whether its files are saved. Its conversation has no end that a new turn could go on from, so
- * the start opens a new one, and says so where files are missing.
+ * Says whether such a turn was there, whether its files are saved, and whether it was this agent's. Its conversation has no end that a new
+ * turn could go on from, so the same agent opens a new one, and says so where files are missing. Another agent keeps its own conversation.
  */
 export async function settlePreviousTurn(db: Db, input: {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId">; issueId: string; waits: number;
@@ -48,13 +56,13 @@ export async function settlePreviousTurn(db: Db, input: {
   inspect: (lease: Lease) => PluginEnvironmentLeaseObservation | undefined | Promise<PluginEnvironmentLeaseObservation | undefined>;
   /** Asks the provider now to carry out a stop that was ordered. */
   sendStop: (lease: Lease) => Promise<boolean>;
-}): Promise<false | "saved" | "unsaved"> {
+}): Promise<false | { saved: boolean; ownTurn: boolean }> {
   const { run, issueId, waits } = input, { companyId } = run;
   const authority = await folderAuthority(db, companyId, issueId);
   const holderId = authority?.writerRunId && authority.writerRunId !== run.id ? authority.writerRunId : null;
   // Its files are being rescued: the folder is free when that ends, by its own bound.
   if (holderId && await pendingFailedWriterCapture(db, { id: holderId, companyId })) return false;
-  const turns = await unfinishedTurns(db, { companyId, issueId, agentId: run.agentId, exceptRunId: run.id, holderId });
+  const turns = await unfinishedTurns(db, { companyId, issueId, exceptRunId: run.id, holderId });
   if (!turns.length) return false;
   const open: Turn[] = [];
   for (const turn of turns) if (!await sandboxesStopped(db, companyId, turn, input.inspect)) open.push(turn);
@@ -72,24 +80,55 @@ export async function settlePreviousTurn(db: Db, input: {
     logger.warn({ runId: run.id, issueId, previousRunIds: open.map(turn => turn.id), saved: !unsaved.length }, "a start goes on although an earlier turn's sandbox was never proven to have stopped");
   }
   const holder = turns.find(turn => turn.id === holderId && !turn.saved);
-  if (holder) await db.transaction(async tx => {
+  const waitIsOver = holder ? await waitedMs(db, run, issueId, [holder], [...PREVIOUS_TURN_WAIT_CODES, FOLDER_HELD_CODE]) >= PREVIOUS_TURN_UNPROVEN_AFTER_MS : true;
+  const held = holder ? await db.transaction(async tx => {
     // The order in which every other owner of these rows takes them; the folder comes last, in the fence itself.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, holder.id))).for("update");
     const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, holder.id))).for("update");
+    // Whoever writes the rescue down takes the same rows first, so this answer still holds when the folder is taken.
+    if (!waitIsOver && source && await rescueGoesOn(tx as unknown as Db, source)) {
+      await notifyCancelledWorkspacePreservation(tx, { companyId, runId: holder.id });
+      return true;
+    }
     if (source && ENDED_STATUSES.includes(source.status)) await fenceSourceWorkspace(tx as unknown as Db, source);
-  });
-  for (const lease of turns.flatMap(turn => turn.leases)) await leaveSandbox(db, lease, run.id);
-  return turns.some(turn => !turn.saved) ? "unsaved" : "saved";
+    return false;
+  }) : false;
+  if (held) {
+    // The folder's own wait refuses a start outright behind a writer that has been silent for an hour. Nobody is to press for that: it waits here.
+    const now = await folderAuthority(db, companyId, issueId);
+    if (now && remoteWorkspaceHoldRefusesStart(await readRemoteWorkspaceWriterHold(db, { companyId, authority: now, runId: run.id })))
+      throw new PreviousTurnAtWorkError([holder!.id], PREVIOUS_TURN_AT_WORK_CODE);
+    return false;
+  }
+  for (const turn of turns) for (const lease of turn.leases) if (!turn.taken.has(lease.id)) await leaveSandbox(db, lease, run.id);
+  return { saved: turns.every(turn => turn.saved), ownTurn: turns.some(turn => turn.agentId === run.agentId) };
+}
+
+/** Whether the server may still save these files, or go on from the last save by itself: the rescue isn't written down yet, it waits or is at
+ * work, or it has given the files up and the server's own way on from the last save is still to come (workspace-recovery-fallback.ts). */
+async function rescueGoesOn(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  if (await stoppedWriterOwesSave(tx, run)) return true;
+  // A failed turn's only where that is the server's own work. Nobody else would ever write it down.
+  if (await failedWriterWorkspaceSave(tx, run) === "owed") return failedWriterSaveIsSystems(tx, run);
+  const [hold] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`)))
+    .orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
+  // Once a person has gone on without these files, or the server has, nobody brings them any more.
+  if (!hold || hold.evidence.explicitUserContinuation || hold.evidence.retainedSourceFallback) return false;
+  const rescue = readSystemRecovery(hold.evidence);
+  // Written down, and the work on it hasn't begun.
+  if (!rescue) return true;
+  return ["scheduled", "running", "awaiting_evidence"].includes(rescue.state) || lastSaveFallbackDue(hold.evidence, rescue);
 }
 
 /** How long ago a start of this task was first refused because of one of these turns. */
-async function waitedMs(db: Db, run: { companyId: string; agentId: string }, issueId: string, turns: Turn[]): Promise<number> {
+async function waitedMs(db: Db, run: { companyId: string }, issueId: string, turns: Turn[], codes: readonly string[] = PREVIOUS_TURN_WAIT_CODES): Promise<number> {
   const [first] = await db.select({ ms: sql<string | null>`extract(epoch from (now() - min(${heartbeatRuns.finishedAt}))) * 1000` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.errorCode, [...PREVIOUS_TURN_WAIT_CODES]),
+    eq(heartbeatRuns.companyId, run.companyId), inArray(heartbeatRuns.errorCode, [...codes]),
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueId}`,
     // The newest of them has to be over, so an older refusal, because of an older turn, doesn't count.
-    sql`${heartbeatRuns.createdAt} > (select max(source.created_at) from heartbeat_runs source where source.id in (${sql.join(turns.map(turn => sql`${turn.id}::uuid`), sql`, `)}))`));
+    sql`${heartbeatRuns.createdAt} > (select max(source.created_at) from heartbeat_runs source where source.company_id = ${run.companyId} and source.id in (${sql.join(turns.map(turn => sql`${turn.id}::uuid`), sql`, `)}))`));
   return first?.ms == null ? 0 : Number(first.ms);
 }
 
@@ -101,12 +140,12 @@ async function folderAuthority(db: Db, companyId: string, issueId: string): Prom
 }
 
 /** This task's written-off turns that really began, never handed in a result, and are not known to have ended: the one that still holds the
- * folder, and any later than the task's last good turn. A sandbox that can't be asked to stop any more, because another one took its place,
+ * folder, and any later than the task's last good turn: the same agent's, or one that had to pass here itself. A sandbox that can't be asked to stop any more, because another one took its place,
  * is nothing to wait for. Whoever has a result is only being saved; the folder's own hold waits for that. */
-async function unfinishedTurns(db: Db, input: { companyId: string; issueId: string; agentId: string; exceptRunId: string; holderId: string | null }): Promise<Turn[]> {
-  const ofTask = and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), sql`coalesce(${heartbeatRuns.nativeIssueId}::text,
+async function unfinishedTurns(db: Db, input: { companyId: string; issueId: string; exceptRunId: string; holderId: string | null }): Promise<Turn[]> {
+  const ofTask = and(eq(heartbeatRuns.companyId, input.companyId), sql`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.issueId}`);
-  const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}'`,
+  const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}'`,
     // HQ gave it up itself. Whatever that failure is called: only its Runner can say that the turn has ended, or the end of that Runner's own
     // process. A turn that a person stopped has its own way to end (person-stop-result.ts).
     endUnheard: sql<boolean>`${heartbeatRuns.status} = 'failed' and ${heartbeatRuns.resultJson}->'personStop' is null
@@ -117,9 +156,9 @@ async function unfinishedTurns(db: Db, input: { companyId: string; issueId: stri
       sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' is not null`,
       // A start that fell before its turn has nothing at work: the next one may go on in the same sandbox and conversation.
       sql`(${turnWasDispatchedSql})`,
-      sql`not exists (select 1 from ${nativeRunFinalizations} done where done.run_id = ${heartbeatRuns.id} and done.result_id is not null)`,
+      sql`not exists (select 1 from ${nativeRunFinalizations} done where done.company_id = ${input.companyId} and done.run_id = ${heartbeatRuns.id} and done.result_id is not null)`,
       sql`(${heartbeatRuns.id}::text is not distinct from ${input.holderId}::text or not exists (select 1 from ${heartbeatRuns} good where good.company_id = ${input.companyId}
-        and good.agent_id = ${input.agentId} and good.status = 'succeeded' and good.created_at > ${heartbeatRuns.createdAt}
+        and (good.agent_id = ${heartbeatRuns.agentId} or good.runtime_mode = 'native') and good.status = 'succeeded' and good.created_at > ${heartbeatRuns.createdAt}
         and coalesce(good.native_issue_id::text, good.issue_id::text, good.context_snapshot->>'issueId') = ${input.issueId}))`))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(20);
   if (!rows.length) return [];
@@ -127,14 +166,14 @@ async function unfinishedTurns(db: Db, input: { companyId: string; issueId: stri
     inArray(environmentLeases.heartbeatRunId, rows.map(row => row.id))));
   const turns: Turn[] = [];
   // A later start can have taken the sandbox over and failed. Then the lease of that turn is over, with a receipt of a stop before the wake.
-  const last = await lastLeases(db, input.companyId, leases);
+  const last = await lastLeases(db, input.companyId, leases), taken = await takenLeases(db, input.companyId, last, rows.map(row => row.id));
   for (const row of rows) {
     const own = [...new Map(leases.filter(lease => lease.heartbeatRunId === row.id).map(lease => last.get(sandboxOf(lease)) ?? lease).map(lease => [lease.id, lease])).values()];
     if (!own.some(lease => STOPPABLE_STATUSES.includes(lease.status)) || !await hasNativeExecutionStartEvidence(db, row)) continue;
     const saved = row.folder !== "prepared", known = await nativeTurnState(db, input.companyId, row.id);
     // Given up, and "ended" only because its sandbox was stopped or because nobody hears from it any more: it can still be at work in there.
     const state = known === "ended" && (row.endUnheard || await nativeManualAdmissionHoldsExecution(db, { companyId: input.companyId, runId: row.id })) ? "gave_up" : known;
-    if (state !== "ended" || row.id === input.holderId && !saved) turns.push({ id: row.id, leases: own, saved, gaveUp: state === "gave_up" });
+    if (state !== "ended" || row.id === input.holderId && !saved) turns.push({ id: row.id, agentId: row.agentId, leases: own, taken, saved, gaveUp: state === "gave_up" });
   }
   return turns;
 }
@@ -148,6 +187,15 @@ async function lastLeases(db: Db, companyId: string, leases: Lease[]): Promise<M
   return new Map(rows.map(lease => [sandboxOf(lease), lease]));
 }
 
+/** The sandboxes where a later start than these turns is at work, or has answered. One that fell there left nothing that an order to stop could end. */
+async function takenLeases(db: Db, companyId: string, last: Map<string, Lease>, turnIds: string[]): Promise<Set<string>> {
+  const later = [...last.values()].filter(lease => lease.heartbeatRunId && !turnIds.includes(lease.heartbeatRunId));
+  if (!later.length) return new Set();
+  const atWork = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    inArray(heartbeatRuns.id, later.map(lease => lease.heartbeatRunId!)), sql`${heartbeatRuns.status} not in (${sql.join(ENDED_STATUSES.map(status => sql`${status}`), sql`, `)})`));
+  return new Set(later.filter(lease => atWork.some(run => run.id === lease.heartbeatRunId)).map(lease => lease.id));
+}
+
 async function sandboxesStopped(db: Db, companyId: string, turn: Turn, inspect: Parameters<typeof settlePreviousTurn>[1]["inspect"]): Promise<boolean> {
   if (turn.leases.every(lease => lease.heartbeatRunId === turn.id) && await remoteExecutionHasStopped(db, companyId, turn.id, { acceptStopped: true })) return true;
   for (const lease of turn.leases) {
@@ -158,11 +206,17 @@ async function sandboxesStopped(db: Db, companyId: string, turn: Turn, inspect: 
 }
 
 /** The sandbox keeps its disk. The order goes out at once, and the clean-up repeats it until the provider confirms it. One that stands
- * is not given twice, only sent again. True once every sandbox of that turn is stopped. */
+ * is not given twice, only sent again. True once every sandbox of that turn is stopped. One that a later start has taken gets no order. */
 async function stopNow(db: Db, turn: Turn, retryRunId: string, sendStop: (lease: Lease) => Promise<boolean>): Promise<boolean> {
   let stopped = true;
   for (const lease of turn.leases) if (STOPPABLE_STATUSES.includes(lease.status) && !hasRemoteTerminationReceipt(lease)) {
-    const ordered = await prepareUnconfirmedSourceSandboxStop(db, lease, { [STOPPED_BY_RETRY_KEY]: { runId: retryRunId } });
+    if (turn.taken.has(lease.id)) { stopped = false; continue; }
+    // Nobody may have taken it since it was read either.
+    const ordered = await prepareUnconfirmedSourceSandboxStop(db, lease, { [STOPPED_BY_RETRY_KEY]: { runId: retryRunId } }, sql`not exists (
+      select 1 from environment_leases later join heartbeat_runs taker on taker.id = later.heartbeat_run_id and taker.company_id = later.company_id
+      where later.company_id = ${lease.companyId} and later.id <> ${lease.id} and later.provider is not distinct from ${lease.provider}
+        and later.provider_lease_id = ${lease.providerLeaseId} and later.acquired_at > ${lease.acquiredAt.toISOString()}::timestamptz
+        and taker.status not in (${sql.join(ENDED_STATUSES.map(status => sql`${status}`), sql`, `)}))`);
     stopped = await sendStop(ordered ?? lease) && stopped;
   }
   return stopped;
