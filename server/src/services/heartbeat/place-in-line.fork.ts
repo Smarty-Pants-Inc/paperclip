@@ -5,13 +5,15 @@
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQL } from "drizzle-orm";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { runSlotShare } from "./run-slot-settings.js";
 
 export const PLACE_IN_LINE_KEY = "placeInLine";
 /** `after`: the fallen run that handed it on. `first`, `wake`, `reason`: the chain's first run, its wake and what it was started for. */
 type PlaceInLine = { since: string; after: string; first: string; wake: string | null; reason: string | null };
 
 /** On with the exact text `true`, read at every pass. Off: the order and the starts are as they were before the line. */
-export const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true";
+/** With places given by priority (run-slot-settings.ts) there is only that one line. */
+export const runsWaitInLine = () => process.env.PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE === "true" && runSlotShare() === null;
 
 type FallenRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "errorCode" | "retryOfRunId" | "createdAt" | "wakeupRequestId" | "contextSnapshot">;
 

@@ -1,6 +1,7 @@
 import path from "path";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { smartsEditor } from "./src/lib/vite-smarts-editor";
+import unitTestsOff from "./unit-tests-off.json" with { type: "json" };
 
 export default defineConfig({
   plugins: [smartsEditor()],
@@ -12,6 +13,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // The user flows (tests/fast-flows) take their place. The files stay, so that merges from upstream stay easy.
+    exclude: [...configDefaults.exclude, ...unitTestsOff],
     css: { include: [/motion-tokens\.css/] },
     setupFiles: ["./vitest.setup.ts"],
   },

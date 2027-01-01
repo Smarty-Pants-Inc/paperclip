@@ -4,7 +4,7 @@
 // Real processes and real files: a sandbox directory driven through the same command runner shape the
 // remote sandbox uses, and a real writer process that keeps writing while the proof is asked.
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -14,11 +14,13 @@ import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues,
+  nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
-import { sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
+import { crashedTurn, goOnFromCrashedTurn } from "./last-saved-turn.fork.js";
+import { retireSandboxRunnerPortHolders, sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 
 // The reap runs the built runnerd, as the existing fork suite for the relaunch-to-save proof does.
 const describeWithRunnerd = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary()) ? describe : describe.skip;
@@ -236,12 +238,12 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       await db.insert(companies).values({ id: companyId, name: "Sandbox", issuePrefix: `S${companyId.replaceAll("-", "").slice(0, 7)}` });
       await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle" });
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status });
-      return { companyId, runId };
+      return { companyId, agentId, runId };
     }
     /** The Runner's identity, as `recordRunner` writes it, and its lineage journal, as durable runnerd writes it:
      * a writer marker naming the Runner, and one record naming each tool with the session it leads. */
-    async function recordRunnerWithJournal(box: Awaited<ReturnType<typeof sandbox>>, runId: string, journal = true) {
-      const session = randomUUID().replaceAll("-", "");
+    async function recordRunnerWithJournal(box: Awaited<ReturnType<typeof sandbox>>, runId: string, journal = true,
+      session = randomUUID().replaceAll("-", "")) {
       await recordRunner({ pid: box.runner.pid, fingerprint: `linux:${await currentBoot()}:${box.runner.started}`, session, runId,
         runnerInstanceId: box.runnerInstanceId });
       if (!journal) return;
@@ -332,6 +334,177 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       }
     } };
     const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner: sandboxRunner, runtimeRoot });
+
+    it("only a stop before the first Runner can explain an empty list, never a broken record", async () => {
+      const companyId = randomUUID();
+      const first = { db, companyId, runner: sandboxRunner, runtimeRoot, stoppedBeforeFirstRunner: true };
+      expect(await lineageEnded(companyId)).toBe(false);
+      expect(await sandboxRunnerLineageEnded(first)).toBe(true);
+      await recordRunner({ pid: process.pid, fingerprint: null });
+      expect(await sandboxRunnerLineageEnded(first)).toBe(false);
+    });
+
+    async function portHolder(status: "failed" | "succeeded" | "cancelled", mode: "idle" | "tool", leaseOwner: string | null = null) {
+      const { companyId, agentId, runId } = await run(status);
+      const box = await sandbox(mode);
+      const session = randomUUID().replaceAll("-", "");
+      await recordRunnerWithJournal(box, runId, status === "failed", session);
+      const state = path.join(runtimeRoot, "sessions", session, "runner", "runner-state.json");
+      if (status === "failed") {
+        const issueId = randomUUID();
+        await db.insert(issues).values({ id: issueId, companyId, title: "Interrupted turn" });
+        await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, runnerInstanceId: box.runnerInstanceId })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", leaseOwner });
+        await fs.writeFile(state, JSON.stringify({ runId, runnerInstanceId: box.runnerInstanceId,
+          outbox: [{ seq: 1 }, { seq: 2 }], pendingTerminalDelivery: null }));
+      }
+      const next = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, status: "running" });
+      const admit = (runner = sandboxRunner, retireInProcess = async () => false) => retireSandboxRunnerPortHolders({
+        db, companyId, agentId, runId: next, runner, runtimeRoot, ownSessionRoot: path.join(runtimeRoot, "sessions", "next"),
+        providerLeaseId: "resumed", retireInProcess });
+      return { box, companyId, runId, state, admit };
+    }
+
+    it("opens the save only after the old Runner and its detached tool have ended, and pins only under the sole lease", async () => {
+      vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
+      try {
+        const { companyId, agentId, runId: cut } = await run("failed"), box = await sandbox("tool");
+        const sessionId = randomUUID(), issueId = randomUUID(), saved = randomUUID(), runId = randomUUID();
+        const session = createHash("sha256").update(sessionId).digest("hex");
+        await recordRunnerWithJournal(box, cut, true, session);
+        await db.insert(issues).values({ id: issueId, companyId, title: "Resume" });
+        const common = { companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, driverKind: "pi_rpc", runtimeMode: "native",
+          runnerInstanceId: box.runnerInstanceId, runnerProfileJson: { sessionCheckpoint: { providerSessionId: "thread" },
+            nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } } } };
+        await db.update(heartbeatRuns).set({ ...common, startedAt: new Date() }).where(eq(heartbeatRuns.id, cut));
+        await db.insert(heartbeatRuns).values([{ ...common, id: saved, status: "succeeded", startedAt: new Date(Date.now() - 5000) },
+          { companyId, agentId, issueId, id: runId, status: "running" }]);
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: cut, seq: 1, eventType: "turn.started" });
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: cut, phase: "terminal_failure" });
+        await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId: saved, part: "header", material: {} });
+        await db.insert(nativeHarnessBackups).values({ companyId, issueId, runId: saved, status: "current", manifestSha256: randomUUID(), scopeDigest: randomUUID(), reference: {} });
+        const allocation = { companyId, issueId, provider: "sandbox", providerLeaseId: randomUUID() };
+        await db.insert(environmentLeases).values({ ...allocation, heartbeatRunId: cut, status: "expired" });
+        const [lease] = await db.insert(environmentLeases).values({ ...allocation, heartbeatRunId: runId }).returning();
+        const binding = { companyId, agentId, issueId, sessionId, runId };
+        const calls: string[] = [];
+        const readOnly: CommandManagedRuntimeRunner = { execute: async command => {
+          calls.push(command.args?.[2] ?? command.command, command.args?.at(-1) ?? "");
+          return sandboxRunner.execute(command);
+        } };
+        type Input = Parameters<typeof crashedTurn>[1];
+        const look = (files = "whole") => crashedTurn(db, { ...binding, context: { forceFreshSession: true, freshOnlyAfterUnfinishedRun: true },
+          lease: lease as Input["lease"], environment: {} as Input["environment"], target: { kind: "remote", transport: "sandbox", remoteCwd: root,
+            runner: readOnly, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: allocation.providerLeaseId } },
+          inspect: async () => ({ state: "active" as const, providerLeaseId: allocation.providerLeaseId, files }) });
+        // Without every file in place the old Runner's end would open nothing, so it isn't touched.
+        expect(await look("missing")).toBeNull();
+        expect([alive(box.runner.pid), alive(box.tool!.pid)]).toEqual([true, true]);
+        expect(calls).not.toContain("paperclip-runner-lineage-reap");
+        const notes = path.join(root, "notes.txt"), before = (await fs.stat(notes)).size;
+        await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(before));
+        // This start needs the proof for its choice, so it ends the Runner and its tool itself. Only then is the save opened.
+        const back = await look();
+        if (!back || typeof back === "string") throw new Error("the real receipt did not open the save");
+        expect(back.savedRunId).toBe(saved);
+        expect([alive(box.runner.pid), alive(box.tool!.pid)], "nobody writes any more").toEqual([false, false]);
+        expect(await lineageEnded(companyId)).toBe(true);
+        // A second server acquired the same box after inspection but before the pin.
+        await db.insert(environmentLeases).values(allocation);
+        expect(await goOnFromCrashedTurn(db, binding, back)).toBe(false);
+        const broken = path.join(runtimeRoot, "sessions", "broken", "runner");
+        await fs.mkdir(broken, { recursive: true });
+        await fs.symlink("missing", path.join(broken, "runner-process.identity"));
+        expect(await look()).toBeNull();
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it("admits the next start on the same boot despite the failed turn's undelivered outbox", async () => {
+      const { box, companyId, runId, state, admit } = await portHolder("failed", "idle");
+      expect(alive(box.runner.pid)).toBe(true);
+      expect(await admit()).toEqual([runId]);
+      expect(alive(box.runner.pid)).toBe(false);
+      expect(JSON.parse(await fs.readFile(state, "utf8")).outbox).toHaveLength(2);
+      const receipts = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, "native.runner_lineage_reaped"), eq(activityLog.entityId, runId)));
+      expect(receipts).toMatchObject([{ details: { runnerInstanceId: box.runnerInstanceId, runnerPid: String(box.runner.pid) } }]);
+    });
+
+    it("refuses without stopping the failed turn's Runner while another controller holds its lease", async () => {
+      const { box, admit } = await portHolder("failed", "idle", randomUUID());
+      await expect(admit()).rejects.toThrow("runner_port_holder_owner_not_settled");
+      expect(alive(box.runner.pid)).toBe(true);
+    });
+
+    it.each(["single", "batch"])("admits gone holders with just the inventory and PID probe: %s", async mode => {
+      const { box, admit } = await portHolder("succeeded", "idle");
+      process.kill(box.runner.pid, "SIGKILL");
+      await vi.waitFor(() => expect(alive(box.runner.pid)).toBe(false));
+      if (mode === "batch") await recordRunner({ pid: process.pid, fingerprint: `linux:${otherBoot(await currentBoot())}:1` });
+      const calls: string[] = [];
+      expect(await admit({ execute: async input => {
+        calls.push(input.args?.[2] ?? input.command);
+        return sandboxRunner.execute(input);
+      } })).toEqual([]);
+      expect(calls).toEqual(["paperclip-runner-port-holders", mode === "batch"
+        ? "paperclip-runner-port-holder-batch" : "paperclip-runner-port-holder-check"]);
+    });
+
+    it.each(["single", "batch", "in-process"])("a concurrent stop after inventory cannot hide a writing tool: %s", async mode => {
+      const { box, runId, admit } = await portHolder("failed", "tool");
+      if (mode === "batch") await recordRunner({ pid: 4_000_001, fingerprint: `linux:${await currentBoot()}:1` });
+      const notes = path.join(root, "notes.txt");
+      await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(0));
+      const interrupt = () => expect(admit({ execute: async input => {
+        if (input.args?.[2] === "paperclip-runner-lineage-reap") throw new Error("transport closed");
+        return sandboxRunner.execute(input);
+      } })).rejects.toThrow("runner_port_holder_owner_not_settled");
+      let lists = 0;
+      const start = admit({ execute: async input => {
+        const reply = await sandboxRunner.execute(input);
+        if (input.args?.[2] === "paperclip-runner-port-holders" && ++lists === 1 && mode !== "in-process") await interrupt();
+        return reply;
+      } }, async () => {
+        if (mode !== "in-process") return false;
+        await interrupt();
+        return true;
+      });
+      await expect(start).rejects.toThrow("runner_port_holder_reap_pending");
+      expect(lists).toBe(1);
+      expect(alive(box.runner.pid)).toBe(false);
+      const before = (await fs.stat(notes)).size;
+      await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(before));
+      expect(await admit()).toEqual([runId]);
+      expect(alive(box.tool!.pid)).toBe(false);
+    });
+
+    it.each(["first try", "interrupted reap"])("stops a detached writer before admission: %s", async scenario => {
+      const { box, runId, admit } = await portHolder("failed", "tool");
+      const notes = path.join(root, "notes.txt");
+      await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(0));
+      if (scenario === "interrupted reap") {
+        const unavailable: CommandManagedRuntimeRunner = { execute: async input => {
+          if (input.args?.[2] === "paperclip-runner-lineage-reap") throw new Error("transport closed");
+          return sandboxRunner.execute(input);
+        } };
+        await expect(admit(unavailable)).rejects.toThrow("runner_port_holder_owner_not_settled");
+        expect(alive(box.runner.pid)).toBe(false);
+        const before = (await fs.stat(notes)).size;
+        await expect(admit(unavailable)).rejects.toThrow("runner_port_holder_owner_not_settled");
+        await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(before));
+      }
+      expect(await admit()).toEqual([runId]);
+      expect(alive(box.runner.pid)).toBe(false);
+      expect(alive(box.tool!.pid)).toBe(false);
+    });
+
+    it.each(["succeeded", "cancelled"] as const)("still retires a %s turn's idle Runner without a journal", async status => {
+      const { box, runId, admit } = await portHolder(status, "idle");
+      expect(await admit()).toEqual([runId]);
+      expect(alive(box.runner.pid)).toBe(false);
+    });
 
     it("stops an ended run's idle Runner that the resume brought back, and nothing it did not record", async () => {
       const box = await sandbox("idle");

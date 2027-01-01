@@ -219,7 +219,8 @@ export async function probeBlockedRootsFastPath(
         ${sql.param(rootIds)}::uuid[],
         ${sql.param(executionRunIds)}::text[]
       ) as root(id, execution_run_id)
-    ), probed as (
+    -- All three output checks use the edge verdict. Probe each root only once.
+    ), probed as materialized (
       select
         b.id,
         b.execution_run_id,

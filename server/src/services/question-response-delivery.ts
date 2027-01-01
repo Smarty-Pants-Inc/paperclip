@@ -1,3 +1,4 @@
+import { ANSWER_COMES_NEXT } from "./answers-not-brought.fork.js";
 import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
@@ -1046,7 +1047,8 @@ async function accept(tx: Store, event: Evidence) {
       : opening.branch === "resume"
         ? (typeof run?.preparedContinuation !== "string" || opening.prompt.startsWith(run.preparedContinuation))
         : false;
-    if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches) {
+    // Not by a turn that was told to leave an answer to the next one (answersOnTheWay): then that next one has to come.
+    if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches && !opening.prompt.includes(ANSWER_COMES_NEXT)) {
       const carried = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
         .innerJoin(issueThreadInteractions, cardScope).where(and(
           eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),

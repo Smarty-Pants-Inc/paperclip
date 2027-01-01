@@ -694,7 +694,7 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
     return { captured, plans };
   }
 
-  it("materializes recovery_candidates before joining heartbeat_runs and uses partial index in heldExecutionsAwaitingFreshContinuation", async () => {
+  it("picks the recovery candidates before joining heartbeat_runs and uses partial index in heldExecutionsAwaitingFreshContinuation", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Historical recovery issue", status: "in_progress", assigneeAgentId: agentId });
@@ -732,7 +732,8 @@ describeEmbeddedPostgres("recovery-actions and chat scan optimizations", () => {
     const unfinishedPlan = await captureAndExplain(async () => {
       expect(await retainedWorkspaceCandidates(db, undefined, true, false, [])).toEqual([]);
     });
-    expect(unfinishedPlan.captured[0]!.sql).toContain('"recovery_candidates"');
+    // Fork: this read orders its candidates in a subquery of their own (retainedWorkspaceCandidates).
+    expect(unfinishedPlan.captured[0]!.sql).toMatch(/offset 0\) "issue_recovery_actions"/);
     expect(unfinishedPlan.plans[0]!).toMatch(/on heartbeat_runs[^\n]*\(never executed\)/);
 
     const heldPlan = await captureAndExplain(async () => {

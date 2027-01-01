@@ -4,7 +4,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { consumedInteractionResponseExists, INTERACTION_RESPONSE_READ_EVENT, resultRevisionSql } from "./interaction-response-consumption.js";
-import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromWakePayload, wakeNeedsOwnTurn } from "../lib/queued-comment-context.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { currentConversationCommentCondition } from "./agent-conversations.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
@@ -396,7 +396,7 @@ export async function readQueuedInteractionResponse(db: Db, companyId: string, i
   };
   const source: NonNullable<IssueQueuedCommentEntry["source"]> = {
     kind: "interaction", interactionId: interaction.id, interactionKind: interaction.kind,
-    requiresFreshSession: record(record(payload)._paperclipWakeContext).forceFreshSession === true,
+    requiresFreshSession: wakeNeedsOwnTurn(record(payload)._paperclipWakeContext),
     summary: heading,
   };
   return { comment, source, toolActionOutcome: isToolActionConfirmation(interaction),

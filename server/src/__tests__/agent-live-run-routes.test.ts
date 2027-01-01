@@ -2,7 +2,7 @@ import express from "express";
 import request from "supertest";
 import { type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -1837,6 +1837,8 @@ describe("agent live run routes", () => {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
       agentId: "agent-1",
+      scopeKind: "company",
+      issueId: null,
       status: "running",
       runtimeMode: "native",
     });
@@ -1885,6 +1887,8 @@ describe("agent live run routes", () => {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
       agentId: "agent-1",
+      scopeKind: "company",
+      issueId: null,
       status: "running",
       runtimeMode: "native",
     });
@@ -2222,16 +2226,6 @@ describe("agent live run routes", () => {
   it.each([
     ["unavailable", null, "trace_unavailable"],
     [
-      "expired",
-      {
-        id: "trace-1",
-        status: "complete",
-        deletedAt: null,
-        expiresAt: new Date(Date.now() - 60_000),
-      },
-      "trace_expired",
-    ],
-    [
       "incomplete",
       {
         id: "trace-1",
@@ -2262,6 +2256,34 @@ describe("agent live run routes", () => {
       expect(mockWorkspaceDiffReprojection.persist).not.toHaveBeenCalled();
     },
   );
+
+  // A trace only expires while the server has a time limit; without one it keeps them all.
+  // The routes read the limit when they are loaded, so it has to be set before each case begins.
+  describe.each([
+    ["does not write from an expired trace while a time limit is set", "86400000", 0],
+    ["still reads a trace with an old expiry date while the server keeps its traces", "0", 1],
+  ] as const)("trace retention", (name, retentionMs, reads) => {
+    beforeAll(() => { vi.stubEnv("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS", retentionMs); });
+    afterAll(() => { vi.unstubAllEnvs(); });
+
+    it(name, async () => {
+      mockProviderTraceStore.getByRun.mockResolvedValue({
+        id: "trace-1", status: "complete", deletedAt: null,
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+
+      const res = await requestApp(await createApp(), (baseUrl) =>
+        request(baseUrl).post(
+          "/api/heartbeat-runs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/provider-trace/reproject-workspace-diffs",
+        ),
+      );
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      if (!reads) expect(res.body).toEqual({ created: 0, skipped: 1, skipReasons: [{ reason: "trace_expired" }] });
+      expect(mockProviderTraceStore.readExactEntries).toHaveBeenCalledTimes(reads);
+      expect(mockWorkspaceDiffReprojection.persist).toHaveBeenCalledTimes(reads);
+    });
+  });
 
   it("rejects workspace-diff reprojection from an agent actor", async () => {
     const res = await requestApp(

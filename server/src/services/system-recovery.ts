@@ -2,11 +2,12 @@ import { notifyIssueGraphRecovery, notifyIssueRecovery } from "./issue-recovery-
 import { logRecoveryAssignment } from "./issue-recovery-actions.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
-import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql, not } from "drizzle-orm";
 import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
+import { saveWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
 import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
@@ -72,7 +73,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
     attempt: next.attempts, attemptLimit: 6, retryable: true, retryAt: next.nextAttemptAt ?? undefined,
     ...(handoff ? { message: handoff } : {}),
   };
-  return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+  // Fork: saved input can wait on this save alone. Its end wakes the pass that lets the input go on without the files.
+  return writeExecutionControl(db, exhausted ? [DELIVERY_QUEUES.workspaceRecovery, DELIVERY_QUEUES.executionDisposition]
+    : DELIVERY_QUEUES.workspaceRecovery, async tx => {
     // An exhausted save also decides its sibling hold below. Lock the task, then the run, before any hold: the
     // order of every pass that decides a task. The save's own row first would deadlock with them.
     const [task] = exhausted ? await tx.select().from(issues).where(and(
@@ -222,7 +225,7 @@ export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
       eq(heartbeatRuns.id, recoveryCandidates.runId),
       sql`${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out', 'cancelled', 'succeeded')`,
     )).where(and(
-      workspaceRecoverySourceEligible(true),
+      workspaceRecoverySourceEligible(true), not(saveWaitsOnEmergencyStop()),
       sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
         or ${retainedSourceFallbackPendingCondition()}
         or ${stopProofRearmPendingCondition()}

@@ -11,6 +11,7 @@ import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { authUsers, companyMemberships, environmentLeases, environments, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
@@ -25,7 +26,7 @@ const PERSON = "The agent’s computer stopped in the middle of the last answer.
 describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => {
     if (!boxSupported) return;
@@ -173,13 +174,10 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect(putAside(box)).toHaveLength(1);
   }, 420_000);
 
-  boxIt.each(["the provider says nothing about a restart", "the sandbox last started before the turn", "the run itself woke the sandbox, says its provider", "the run itself woke the sandbox, says the sandbox", "files are missing after the restart",
-    "the provider does not say whether every file is there", "files are still loading after a restart that only the sandbox knows of", "another person writes",
-    "a history store is ahead of the save"])("begins a new conversation when %s", async how => {
-    // Pi would begin no turn there: the store holds what the cut turn did.
-    if (how.startsWith("a history store")) await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"00000000-0000-4000-8000-000000000001"}'::jsonb` })
-      .where(eq(environments.name, `Box ${t.issueId}`));
-    const { box, at } = await crash();
+  // No restart is on record there. But the Runner and its tools have left a receipt that they ended, and every file is there.
+  boxIt.each(["the provider says nothing about a restart", "the sandbox last started before the turn", "the run itself woke the sandbox, says its provider", "the run itself woke the sandbox, says the sandbox"])("goes on from the last saved turn when %s, because the old Runner is proved to have ended", async how => {
+    const { first, box, at } = await crash();
+    await expect.poll(() => box.runners(), { timeout: 30_000 }).toBe(0);
     if (how === "the provider says nothing about a restart") t.provider.lastReboot = () => undefined;
     if (how === "the sandbox last started before the turn") t.provider.lastReboot = () => new Date(at.getTime() - 3_600_000);
     if (how.startsWith("the run itself woke")) {
@@ -191,6 +189,25 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
       t.provider.lastReboot = () => how.endsWith("provider") ? woken : undefined;
       t.provider.upSince = () => woken;
     }
+    await t.say(WORDS);
+    const { more, last, opens, told, said, seen } = await next(240_000);
+    expect(more, seen).toBe(1);
+    expect(last.status, seen).toBe("succeeded");
+    expect(opens.filter(open => open.event === "start"), seen).toHaveLength(1);
+    expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+    expect(said.before, "it knows the saved turn").toBe(1);
+    expect(said.text).toContain(WORDS);
+    expect(said.text, "the words of the turn that was cut").toContain("Check April too.");
+    expect(told, seen).toHaveLength(1);
+  }, 420_000);
+
+  boxIt.each(["files are missing after the restart",
+    "the provider does not say whether every file is there", "files are still loading after a restart that only the sandbox knows of", "another person writes",
+    "a history store is ahead of the save"])("begins a new conversation when %s", async how => {
+    // Pi would begin no turn there: the store holds what the cut turn did.
+    if (how.startsWith("a history store")) await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"00000000-0000-4000-8000-000000000001"}'::jsonb` })
+      .where(eq(environments.name, `Box ${t.issueId}`));
+    const { box, at } = await crash();
     if (how === "files are missing after the restart") t.provider.files = () => "missing";
     if (how === "the provider does not say whether every file is there") t.provider.files = () => undefined;
     if (how.startsWith("files are still loading")) {
@@ -228,6 +245,28 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
         box: "kept", boxId: [...t.boxes].find(([, held]) => held === box)![0] });
       expect(told.filter(body => body === PERSON), seen).toHaveLength(1);
     } finally { vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); }
+  }, 420_000);
+
+  boxIt.each(["nobody writes", "the person writes again"])("goes back to the same turn once more when the start that went back fell while it opened the conversation: %s", async who => {
+    const { first } = await crash(), pinned = async () => (await t.runs()).filter(run => run.runnerProfileJson?.lastSavedTurn);
+    await t.holdNextResume();
+    await t.say(WORDS);
+    await serverWorksUntil(t, async () => (await pinned())[0]?.status === "failed", 240_000);
+    const [fallen] = await pinned();
+    expect(fallen).toMatchObject({ errorCode: "native_provider_process_crashed", resultJson: { providerCrash: { failedStage: "thread_open" } } });
+    expect(await t.heard(WORDS), "no turn began in it").toBe(0);
+    if (who === "the person writes again") await t.say("And June, please.");
+    const { opens, last, said, more, told, seen } = await next(240_000);
+    expect(more, seen).toBe(1);
+    expect(last, seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId,
+      runnerProfileJson: { lastSavedTurn: { savedRunId: first.id, retry: { failedRunId: fallen!.id }, sandbox: "restarted", answers: 0 } } });
+    expect.soft(opens.filter(open => open.event === "start"), "one conversation").toHaveLength(1);
+    expect.soft(said.before, "it knows the saved turn").toBe(1);
+    expect.soft(said.text, "it is told of the turn that was cut").toContain(CUT);
+    expect.soft(said.text).toContain("Check April too.");
+    expect.soft(said.text).toContain(WORDS);
+    if (who === "the person writes again") expect.soft(said.text).toContain("And June, please.");
+    expect.soft(told.filter(body => body === PERSON), "the person hears it once").toHaveLength(1);
   }, 420_000);
 
   boxIt("goes on at the second try when the save did not reach the sandbox at the first", async () => {
