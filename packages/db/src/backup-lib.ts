@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile } from "node:fs/promises";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
@@ -30,6 +31,8 @@ export type RunDatabaseBackupOptions = {
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
+  /** Fork: pg_dump is ended when it has sent nothing for this long. Default: ten minutes. */
+  silenceTimeoutSeconds?: number;
   /** Optional durability gate. A rejected archive must not prune history. */
   verifyBeforePrune?: (backupFile: string) => Promise<void>;
 };
@@ -325,10 +328,31 @@ async function waitForChildExit(child: ReturnType<typeof spawn>, label: string):
   }
 }
 
+// Fork: a database host that is gone without a word, or a connection that is cut on the way, leaves pg_dump waiting for its next
+// byte for good, and the backup with it. A dump sends rows all the time; only a lock it waits for keeps it silent this long.
+const DEFAULT_BACKUP_SILENCE_SECONDS = 600;
+const BACKUP_CLI_KILL_GRACE_MS = 5_000;
+/** How long a connection may take to say goodbye. Without a limit it can wait for an answer that a lost server never sends. */
+const BACKUP_CONNECTION_END = { timeout: 5 };
+
+/** Passes the child's output on. When none has come for the given time, the child is ended and the stream fails. */
+function outputUntilSilent(child: ReturnType<typeof spawn>, silenceMs: number, label: string): Transform {
+  const output = new Transform({ transform(chunk, _encoding, done) { silence.refresh(); done(null, chunk); } });
+  const silence = setTimeout(() => {
+    child.kill("SIGTERM");
+    const kill = setTimeout(() => child.kill("SIGKILL"), BACKUP_CLI_KILL_GRACE_MS);
+    child.once("exit", () => clearTimeout(kill));
+    output.destroy(new Error(`${label} sent nothing for ${silenceMs / 1000} s; the backup was given up`));
+  }, silenceMs);
+  output.once("close", () => clearTimeout(silence));
+  return output;
+}
+
 async function runPgDumpBackup(opts: {
   connectionString: string;
   backupFile: string;
   connectTimeout: number;
+  silenceMs: number;
 }): Promise<void> {
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
   const child = spawn(
@@ -355,7 +379,7 @@ async function runPgDumpBackup(opts: {
   }
 
   await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
+    pipeline(child.stdout, outputUntilSilent(child, opts.silenceMs, pgDumpBin), createGzip(), createWriteStream(opts.backupFile)),
     waitForChildExit(child, pgDumpBin),
   ]);
 }
@@ -546,7 +570,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const closeSql = async () => {
     if (sqlClosed) return;
     sqlClosed = true;
-    await sql.end();
+    await sql.end(BACKUP_CONNECTION_END);
   };
   mkdirSync(opts.backupDir, { recursive: true });
   // Initial and final sleep checks can run within the same second. A failed
@@ -566,6 +590,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           connectionString: opts.connectionString,
           backupFile,
           connectTimeout,
+          silenceMs: Math.max(1, opts.silenceTimeoutSeconds ?? DEFAULT_BACKUP_SILENCE_SECONDS) * 1000,
         });
         dumped = true;
       } catch (error) {
@@ -989,7 +1014,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
           }
         } finally {
-          await copySql.end();
+          await copySql.end(BACKUP_CONNECTION_END);
         }
         await writer.writeRaw("\\.\n");
         emitStatementBoundary();
