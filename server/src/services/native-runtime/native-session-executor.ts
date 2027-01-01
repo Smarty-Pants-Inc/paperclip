@@ -372,6 +372,7 @@ import {
   type SandboxSyncOperation,
   type SandboxSyncOptions,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { FORGET_KEPT_SANDBOX_ANSWERS } from "@paperclipai/adapter-utils/sandbox-callback-bridge";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, callingRunId, runAsCallingRun, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
@@ -2632,6 +2633,8 @@ export async function claimWarmNativeInstructionCopy(input: {
     } finally { entry.busy = false; }
   };
   try {
+    const forgetting = entry.githubAccess?.forgetLeftBehind?.(); // Fork: before `ready` below says whether this session can go on.
+    if (forgetting) await forgetting;
     const preparationChanged = input.forceRetirement === true || isDifferentSandboxTarget(entry, input.target) || entry.observabilityCompatibilityKey !== input.observabilityCompatibilityKey || entry.githubAccess?.ready === false || entry.instructionWorkingCopy.preparationKey !== input.preparationKey;
     // The prior capability may close over an expired remote lease. Rebind
     // collection authority first; adoption itself grants no reuse permission.
@@ -16949,7 +16952,7 @@ async function executePaperclipNativeSessionAttempt(
   let releasedRecoveryOwner: ReturnType<typeof createPluginRunnerTaskOwner> | undefined;
   let managedCredentialSession: NativeSession | undefined;
   let githubAccess: NativeGitHubAccess | undefined;
-  let releaseGitHubRun: (() => void) | undefined;
+  let releaseGitHubRun: ((handedOver?: boolean) => Promise<void>) | undefined;
   let persistedWarmSession: PersistedNativeSession | null | undefined = stagedRestart && !stagedRestart.hasTargetCheckpoint
     ? stagedRestart.checkpoint : undefined;
   let executionContext: NativeExecutionContext | undefined;
@@ -17742,6 +17745,8 @@ async function executePaperclipNativeSessionAttempt(
   };
   if (warmSessionId !== null && warmConfigDigest !== null && canRecoverWarmOwner) {
     const entry = warmNativeSessions.get(warmSessionId);
+    const forgetting = entry?.githubAccess?.forgetLeftBehind?.(); // Fork: as above.
+    if (forgetting) await forgetting;
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     let usedCachedEntryDescription = false;
     let warmAppsChecked = false;
@@ -18018,7 +18023,7 @@ async function executePaperclipNativeSessionAttempt(
           target: input.runnerExecutionTarget,
           cwd: input.execution.workspace.cwd!,
           env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget),
-          resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
+          resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, { ...binding, sayKeepUntil: true }),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
           startedAt: async () => Number((await input.db.execute<{ at: string }>(sql`select floor(extract(epoch from clock_timestamp()) * 1000)::bigint as at`))[0]!.at),
@@ -20984,7 +20989,8 @@ async function executePaperclipNativeSessionAttempt(
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.
     settlingNativeSessionScopes.set(nativeSessionScopeKey(input.execution), input.execution.binding.runId);
-    releaseGitHubRun?.();
+    // Fork: it never fails, and a run that ends is not over before its sandbox forgot what it kept.
+    await releaseGitHubRun?.(nativeRunsDetachingForRestart.has(input.execution.binding.runId));
     if (githubAccess && (!warmSessionId || warmNativeSessions.get(warmSessionId)?.githubAccess !== githubAccess)) {
       const preserveLaunchers = nativeRunsDetachingForRestart.has(input.execution.binding.runId);
       await timeController("github_stop", () => githubAccess!.stop({ preserveLaunchers }));
@@ -24254,6 +24260,8 @@ export function createRemoteRunnerProcessLauncher(input: {
           command: "sh",
           args: [
             "-c",
+            // Fork: this sandbox's gateways are told to forget what an earlier run left there, before the Runner, and so the agent, starts.
+            (input.target.transport === "sandbox" ? `${FORGET_KEPT_SANDBOX_ANSWERS} >/dev/null\n` : "") +
             'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi' +
               (listens ? REMOTE_RUNNER_LISTEN_WAIT_SCRIPT : ""),
             "paperclip-runner-launch",

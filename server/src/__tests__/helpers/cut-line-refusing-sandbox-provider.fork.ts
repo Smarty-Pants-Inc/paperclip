@@ -110,6 +110,18 @@ setInterval(() => {
   process.stdout.write(JSON.stringify({ id, method: "item/tool/call", params: { threadId: thread, turnId, callId: id, ...call } }) + "\\n");
 }, 25).unref();
 setInterval(() => { for (const entry of waiting.splice(0)) unless(entry.name, entry.go); }, 25).unref();
+/** As our Pi driver: this file names the run whose turn it is, and the model's shells are told where it lies. */
+const runIdFile = home + "/paperclip-run-id";
+const replace = (path, text) => { writeFileSync(path + ".next", text); renameSync(path + ".next", path); };
+/** A script the model runs in its own shell, when a file holds one. */
+setInterval(() => {
+  if (!existsSync(shared + "/shell.sh")) return;
+  renameSync(shared + "/shell.sh", shared + "/running.sh");
+  const shell = spawn("bash", [shared + "/running.sh"], { env: { ...process.env, PAPERCLIP_RUN_ID_FILE: runIdFile }, stdio: ["ignore", "pipe", "pipe"] });
+  const said = { stdout: "", stderr: "" };
+  for (const name of ["stdout", "stderr"]) shell[name].setEncoding("utf8").on("data", chunk => { said[name] += chunk; });
+  shell.on("close", code => replace(shared + "/shell.json", JSON.stringify({ code, ...said })));
+}, 25).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "turn/started") turnId = frame.params.turn.id;
@@ -225,6 +237,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   // The model server behind this stand-in hears the Stop too: when the conversation is opened again, no turn of it runs.
   if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) stopping = params.reason ?? "cancel";
   if (method === "turn/start") {
+    if (params.paperclipRunId) replace(runIdFile, params.paperclipRunId + "\\n");
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     const refusals = existsSync(shared + "/store-refuses") ? Number(readFileSync(shared + "/store-refuses", "utf8")) : 0;
     if (refusals > 0) {
@@ -516,7 +529,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
-  ownServices?: boolean } = {}) {
+  ownServices?: boolean;
+  /** The provider offers a channel to a process in a box. An HTTP/2 bridge needs one, and the instance's setting for it. */
+  duplexChannel?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -572,7 +587,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     /** Holds an order before it reaches the box. */
-    beforeOrder?: (order: { command: string; args?: string[] }) => Promise<void>;
+    beforeOrder?: (order: { command: string; args?: string[]; env?: Record<string, string> }) => Promise<void>;
     reopenRecordedFolder?: boolean;
     /** Uploads replace the folder, as the add-on's do: what was in the target is gone. Without it they are laid over it. */
     uploadsReplaceFolder?: boolean;
@@ -640,9 +655,22 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     return { operations: done };
   }
-  async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
+  /** A box sees the host's processes. Its bridge's program has a name of its own, so an order to the bridges of one box reaches no other. */
+  const ownBridgeName = (box: Box, arg: string) => arg.replaceAll("paperclip-bridge-server", `paperclip-bridge-server-${box.pid}`);
+  /** The channel to a process in a box: its own input and output. */
+  async function openDuplexChannel({ providerLeaseId, command }: { providerLeaseId: string; command: readonly string[] }) {
+    const box = boxOf(providerLeaseId);
+    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid), `--wdns=${HOME}`, "--",
+      ...command.map(arg => ownBridgeName(box, arg))], { env: { PATH: process.env.PATH, HOME }, stdio: ["pipe", "pipe", "inherit"] });
+    child.stdin.on("error", () => undefined);
+    const ended = new Promise<{ exitCode: number | null }>(resolve => child.once("close", exitCode => resolve({ exitCode })));
+    return { onData: (listener: (chunk: Uint8Array) => void) => { child.stdout.on("data", listener); }, write: (data: Uint8Array) => { child.stdin.write(data); },
+      wait: () => ended, kill: () => { child.kill(); }, close: async () => { child.kill(); await ended; } };
+  }
+  async function execute(box: Box, { command, args: given = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    const args = given.map(arg => ownBridgeName(box, arg));
     if (provider.loseCommand?.(args)) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command got no answer" });
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
@@ -704,9 +732,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         ? [{ kind: "review", ownerClass: "human", summary: "Please review the monthly totals." }] : [] }));
     await rename(next, join(shared, "result.json"));
   }
+  // Every plug-in here declares the channel, since a server takes the first one it has for this provider. It is there only with the method.
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
-    "environmentSyncOut", "environmentRunnerIngressEndpoint"];
+    "environmentSyncOut", "environmentRunnerIngressEndpoint", ...(options.duplexChannel ? ["duplexChannelOpen"] : [])];
   // A stopped box answers nothing until it is resumed. Some providers start it for any command; a caller must not count on that.
   const asleep = new Set<string>();
   const NEEDS_A_BOX_AWAKE = ["environmentExecute", "environmentSyncIn", "environmentSyncOut", "environmentRunnerIngressEndpoint"];
@@ -814,8 +843,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       description: "Boxes", author: "Test", categories: ["automation"], capabilities: ["environment.drivers.register"],
       entrypoints: { worker: "worker.js" }, environmentDrivers: [{ driverKey: PROVIDER, kind: "sandbox_provider", displayName: "Boat",
         supportsReusableLeases: true, sandboxCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true,
-          independentControlCommands: true, runnerWebSocketIngress: true }, configSchema: { type: "object" } }] } as never });
-  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running",
+          independentControlCommands: true, runnerWebSocketIngress: true, duplexCommandStream: true }, configSchema: { type: "object" } }] } as never });
+  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", openDuplexChannel,
     supportedMethods: supportedMethods.filter(method => !(provider.cannotStop && method === "environmentStopLease"
       || provider.cannotInspect && method === "environmentInspectLease")) }), call } as unknown as PluginWorkerManager;
 
@@ -990,6 +1019,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The model calls a tool in its running turn. Its answers: the tool's own, in order. */
     calls: async (tool: string, args: Record<string, unknown>) => { await writeFile(join(shared, "call.next"), JSON.stringify({ tool, arguments: args }));
       await rename(join(shared, "call.next"), join(shared, "call.json")); },
+    /** The model runs this script in its running turn. What it said, once it has ended. */
+    shell: async (script: string, timeout = 120_000) => {
+      await writeFile(join(shared, "shell.next"), script);
+      await rename(join(shared, "shell.next"), join(shared, "shell.sh"));
+      await vi.waitFor(() => expect(existsSync(join(shared, "shell.json")), "the model's shell has ended").toBe(true), { timeout, interval: 25 });
+      const said = JSON.parse(await readFile(join(shared, "shell.json"), "utf8")) as { code: number | null; stdout: string; stderr: string };
+      await rm(join(shared, "shell.json"));
+      return said;
+    },
     toolAnswers: async () => (await model()).filter(e => e.event === "answer").map(e => e.text!),
     steers: async () => (await model()).filter(e => e.event === "steer"),
     opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),

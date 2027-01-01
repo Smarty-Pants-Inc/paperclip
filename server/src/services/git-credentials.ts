@@ -12,7 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
+import { gitHubAppBotIdentity, gitHubAppTokenMarginMs, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -60,6 +60,9 @@ export type GitCredential = {
   connectionId?: string;
   grantId?: string;
   refreshPerOperation?: boolean;
+  /** Fork: until when (ms since epoch) a sandbox may reuse this App sign-in for the run it was given to. Absent when a
+   * person's grant or an audience list could have changed the answer. */
+  keepUntil?: number;
 };
 
 /** A prepared, credential-bearing git invocation: config args plus the env that carries the token. */
@@ -412,6 +415,8 @@ export async function resolveManagedGitHubIdentitySelection(
   identitySource?: "personal" | "dedicated";
   grant?: typeof connectionGrants.$inferSelect;
   connection?: typeof toolConnections.$inferSelect;
+  /** Fork: no person's grant could have answered instead, and no audience list decided who may use this one. */
+  personIndependent?: boolean;
   error?: string;
 }> {
   const connections = await db.select().from(toolConnections).where(and(
@@ -624,7 +629,12 @@ export async function resolveManagedGitHubIdentitySelection(
     return { configured: true, identitySource, error: "The managed GitHub connection is unavailable" };
   }
   if (grant.status !== "active") return { configured: true, identitySource, error: "The managed GitHub identity must be reconnected" };
-  return { configured: true, identitySource, grant, connection };
+  // Fork: the agent's own or shared grant that serves the repository goes before any person's. The company's shared App goes
+  // after them, so it is independent only while nobody at all has a grant that this agent could use, not only this run's
+  // person: with that, a message by somebody else changes nothing.
+  const personIndependent = servingDedicated.includes(grant)
+    || (grant.kind === "organization" && audience.length === 0 && !grants.some((other) => other.kind === "user"));
+  return { configured: true, identitySource, grant, connection, personIndependent };
 }
 
 export async function filterResolvedGitHubConnectionsForRun<T extends {
@@ -710,6 +720,8 @@ export async function resolveManagedGitHubCredential(
         token: app.token, source: "managed_connection" as const, secretName: null, refreshPerOperation: true,
         githubIdentity,
         identitySource: selection.identitySource, connectionId: grant.connectionId, grantId: grant.id,
+        // Fork: an answer without the bot's name gives commits the default author. It counts once, so the next one can have it.
+        ...(current.personIndependent && githubIdentity ? { keepUntil: app.expiresAt - gitHubAppTokenMarginMs } : {}),
       } };
     }
     const expiresAt = grant.providerTenant?.oauth?.accessTokenExpiresAt;

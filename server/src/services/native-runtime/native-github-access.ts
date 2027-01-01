@@ -12,8 +12,10 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
 import { launcherStart } from "@paperclipai/adapter-utils/launcher-start-fence.fork";
+import { MAX_KEPT_SANDBOX_ANSWER_MS } from "@paperclipai/adapter-utils/sandbox-callback-bridge";
 import { gitHubRepositoryHint } from "../git-credentials.js";
 import { logger } from "../../middleware/logger.js"; // Fork: the count of credential requests.
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
@@ -34,6 +36,9 @@ const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
 const RECHECKS_BEFORE_ANONYMOUS = 3;
 const FIRST_CHECK_TIMEOUT_MS = 10_000;
 const RECHECK_TIMEOUT_MS = 25_000;
+/** Fork: a sandbox keeps only a sign-in that ends by itself. An App's lasts an hour; one that names a later end than this is not kept.
+ * The sandbox keeps it for ten minutes at most (`MAX_KEPT_SANDBOX_ANSWER_MS`). */
+const KEPT_ENDS_WITHIN_MS = 8 * 60 * 60_000;
 /** Fork: how long a run's start waits for the queue its session's last run left. A request in it is given up by then. */
 const QUEUE_CLEAR_MAX_MS = 35_000;
 
@@ -69,6 +74,46 @@ export async function createNativeGitHubAccess(input: {
   const time = input.time ?? (<T>(_step: NativeGitHubAccessStep, work: () => Promise<T>) => work());
   const duplexRequested = adapterExecutionTargetEnablesSandboxDuplexBridge(input.target);
   const token = randomBytes(32).toString("hex");
+  // Fork: off by default. On, the sandbox keeps an App's sign-in for the run it was given to: doc/execution-github-identity.md.
+  // Not on an SSH host, which many agents use at once.
+  const keepSignIn = process.env.PAPERCLIP_GITHUB_KEEP_SIGN_IN_FOR_RUN === "true"
+    && input.target?.kind === "remote" && input.target.transport === "sandbox";
+  /** The sandbox may hold a sign-in that it was allowed to keep. */
+  let kept = false;
+  /** It has to forget that one first: until an order to do so has arrived, this session gives out no sign-in, and no next run gets the session. */
+  let owed = false;
+  /** An order did not arrive. This session gets no next run, whatever arrives later. */
+  let lost = false;
+  /** An answer that was being looked up when this number changed is not kept. */
+  let forgets = 0;
+  let order: Promise<void> | undefined;
+  /** Orders the sandbox to forget, and says whether nothing is left there. A paused session orders nothing: its sandbox may be
+   * stopping, a command would undo that, and what it kept ends with it. If the sandbox goes on, the next run there begins with
+   * the order: `forgetLeftBehind` for this session, and the launch of a Runner or the start of a bridge for any other. */
+  const forget = async (evenPaused = false) => {
+    forgets += 1;
+    if (!kept) return true;
+    owed = true;
+    if (stopped || paused && !evenPaused) return false;
+    order ??= (async () => {
+      await Promise.resolve(); // A run that was stopped before it began is paused right after it takes the session up.
+      if (stopped || paused && !evenPaused) return;
+      try {
+        await bridge!.forgetKept!();
+        kept = owed = false;
+      } catch (error) {
+        lost = true;
+        logger.warn({ agentId: input.scope.agentId, issueId: input.scope.issueId, err: error }, "A sandbox could not be told to forget a GitHub sign-in");
+      }
+    })().finally(() => { order = undefined; });
+    await order;
+    return !kept;
+  };
+  // A new or changed connection can make a person's own account the answer from now on. A processed webhook changes none. Only this
+  // server's own changes are heard here: one made on another server counts when the sandbox asks again.
+  const stopListening = keepSignIn ? subscribeCompanyLiveEvents(input.scope.companyId, (event) => {
+    if (event.type === "activity.logged" && /^(?:tool_app|tool_connection|connection)(?!\.webhook_processed)/.test(String(event.payload.action))) void forget();
+  }) : undefined;
   const location = { runId: `native-session-${randomUUID()}`, target: input.target };
   // Fork: later starts write their launchers into the same folder of the sandbox. A late command of this one must not touch theirs.
   const start = input.launcherKey !== undefined && input.startedAt && input.target?.kind === "remote"
@@ -97,7 +142,7 @@ export async function createNativeGitHubAccess(input: {
   const resume = async (options?: { refuseQueued?: boolean }) => {
     paused = false;
     endPause?.();
-    await bridge?.resume?.(options);
+    await Promise.all([bridge?.resume?.(options), owed ? forget() : undefined]);
   };
   // What the run before left in the queue after its end was asked for that run's person. It is refused before the next run begins.
   let queueCleared: Promise<void> = Promise.resolve();
@@ -149,12 +194,22 @@ export async function createNativeGitHubAccess(input: {
         reply(403, { error: "Invalid GitHub repository hint" });
         return;
       }
+      const forgetsBefore = forgets;
       const result = await input.resolveCredentials({ ...binding, ...(repository ? { repository } : {}) });
       if (active !== binding || stopped) {
         reply(403, { error: "GitHub run ended during credential acquisition" });
         return;
       }
-      reply(200, result);
+      const { keepUntil, ...answer } = result as { keepUntil?: number; source?: string };
+      // Fork: no sign-in goes out while the sandbox still has one to forget. From a person's first one on, none of the App's is
+      // left there: a commit and its push have one name.
+      if ((owed || answer.source === "personal") && (!await forget() || active !== binding || stopped)) throw new Error("The sandbox has a sign-in to forget, or the run ended");
+      const endsInMs = keepSignIn && bridge?.forgetKept && keepUntil && !paused && forgets === forgetsBefore ? keepUntil - Date.now() : 0;
+      if (endsInMs > 0 && endsInMs <= KEPT_ENDS_WITHIN_MS) {
+        kept = true;
+        res.setHeader("x-paperclip-github-keep", `${binding.runId} ${Math.min(endsInMs, MAX_KEPT_SANDBOX_ANSWER_MS)}`);
+      }
+      reply(200, answer);
     } catch (error) {
       const status = (error as { status?: number })?.status;
       // Never leak secret-store/provider errors. Preserve steering's retry signal.
@@ -172,6 +227,7 @@ export async function createNativeGitHubAccess(input: {
     server.closeAllConnections();
     // A deferred check may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
+    stopListening?.();
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
     const ownFolder = launcherLocation !== location;
@@ -193,6 +249,7 @@ export async function createNativeGitHubAccess(input: {
     stopWaits.abort();
     endPause?.();
     server.closeAllConnections();
+    stopListening?.();
     if (launcherOwners.get(launcherDirectory) === launcherOwner) launcherOwners.delete(launcherDirectory);
     await Promise.allSettled([
       bridge?.abandon ? bridge.abandon() : stopBridge(),
@@ -254,7 +311,7 @@ export async function createNativeGitHubAccess(input: {
     const stageLaunchers = (broker: { url: string; token: string }, startStop?: AbortSignal) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
       return time("github_access_launchers", () => prepareLaunchers({
-        ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
+        ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker, ...(keepSignIn ? { nameRun: true } : {}) } : {}),
         env: {
           ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
           // Never retain an old run's bridge authentication override.
@@ -269,7 +326,7 @@ export async function createNativeGitHubAccess(input: {
     });
     const handle = (env: Awaited<ReturnType<typeof stageLaunchers>>) => ({
       env,
-      get ready() { return ready && !stopped && bridge?.readRunDisposition?.().failed !== true; },
+      get ready() { return ready && !stopped && !owed && !lost && bridge?.readRunDisposition?.().failed !== true; },
       duplexRequested,
       activate(binding: Binding) {
         if (stopped || active) throw new Error("GitHub session is closed or busy");
@@ -280,13 +337,19 @@ export async function createNativeGitHubAccess(input: {
         credentialRequests = 0;
         if (paused) queueCleared = Promise.race([resume({ refuseQueued: true }),
           delay(QUEUE_CLEAR_MAX_MS, undefined, { ref: false })]);
-        return () => {
+        // `handedOver`: the run goes on with another server, whose bridge begins with the order.
+        return async (handedOver = false) => {
           if (active !== owner) return;
           active = null;
+          const forgotten = handedOver || forget();
           // Fork: each request of a `gh` or `git` command is several calls to the sandbox provider, so a script that asks in a loop shows here.
           if (credentialRequests > 0) logger.info({ runId: owner.runId, agentId: owner.agentId, credentialRequests }, "GitHub credentials that a run's commands asked for");
+          await forgotten;
         };
       },
+      /** Fork: a stopped run may have left a sign-in in a sandbox that went on. Before anything of the session's next run starts, the
+       * sandbox forgets it; if it can't be told, the session is not `ready`, and the run starts anew. Undefined when nothing is left. */
+      forgetLeftBehind: () => owed && !lost ? forget(true) : undefined,
       /** Resolves when a request of the run just activated is served. Await it before that run's agent works. */
       get queueCleared() { return queueCleared; },
       pause,

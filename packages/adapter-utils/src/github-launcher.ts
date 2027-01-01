@@ -96,6 +96,16 @@ async function main() {
   // True while the task's broker file is there with no usable broker: its GitHub
   // session failed (a bridge that did not start, or a transport not yet checked).
   let brokerWithheld = false;
+  // Fork: the run this command belongs to, for a broker that may keep a sign-in for it. PAPERCLIP_RUN_ID is not sure: a
+  // provider that goes on into its session's next run keeps the first run's. Only a provider that names its current run in
+  // a file says it; without that file each command asks, and nothing is kept.
+  let nameRun = false;
+  const currentRun = () => {
+    try {
+      const run = nameRun ? fs.readFileSync(env.PAPERCLIP_RUN_ID_FILE, 'utf8').trim() : '';
+      return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(run) ? run : '';
+    } catch { return ''; }
+  };
 ${options.brokerFile ? String.raw`
   delete env.PAPERCLIP_API_URL;
   delete env.PAPERCLIP_API_KEY;
@@ -121,6 +131,7 @@ ${options.brokerFile ? String.raw`
     brokerWithheld = false;
     env.PAPERCLIP_GITHUB_BROKER_URL = broker.url;
     env.PAPERCLIP_GITHUB_BROKER_TOKEN = broker.token;
+    nameRun = broker.nameRun === true;
     return 'present';
   };
   readBroker();
@@ -556,12 +567,13 @@ ${options.brokerFile ? String.raw`
       let transportFailures = 0, conflicts = 0, result;
       for (;;) {
         try {
+          const run = currentRun();
           const url = (env.PAPERCLIP_GITHUB_BROKER_URL || env.PAPERCLIP_API_URL).replace(/\/+$/, '').replace(/\/api$/, '') + '/runtime-tools/github/credentials';
           response = await fetch(url, {
             method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
             headers: { authorization: 'Bearer ' + (env.PAPERCLIP_GITHUB_BRIDGE_TOKEN || env.PAPERCLIP_API_KEY || env.PAPERCLIP_GITHUB_BROKER_TOKEN),
               'x-paperclip-github-capability': env.PAPERCLIP_GITHUB_BROKER_TOKEN, 'content-type': 'application/json',
-              ...(repository ? { 'x-paperclip-github-repository': repository } : {}) },
+              ...(repository ? { 'x-paperclip-github-repository': repository } : {}), ...(run ? { 'x-paperclip-github-run': run } : {}) },
             body: JSON.stringify(repository ? { repository } : {}),
           });
           // A sandbox gateway that outlived its controller answers 503 until

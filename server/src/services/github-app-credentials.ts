@@ -9,6 +9,7 @@ type Connection = typeof toolConnections.$inferSelect;
 type Grant = typeof connectionGrants.$inferSelect;
 const cache = new Map<string, { token: string; expiresAt: number; appSlug?: string }>();
 const margin = 5 * 60_000;
+export { margin as gitHubAppTokenMarginMs };
 const profiles = {
   read: { contents: "read", pull_requests: "read", issues: "read" },
   author: { contents: "write", pull_requests: "write", issues: "read" },

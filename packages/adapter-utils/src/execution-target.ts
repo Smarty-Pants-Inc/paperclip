@@ -45,6 +45,8 @@ import {
   createSandboxCallbackBridgeToken,
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_MAX_BODY_BYTES,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+  FORGET_KEPT_SANDBOX_ANSWERS,
+  forgetKeptSandboxAnswers,
   runSandboxBridgeControlCommand,
   SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE,
@@ -386,6 +388,8 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
    */
   pause?(): void;
   resume?(options?: { refuseQueued?: boolean }): Promise<void>;
+  /** Fork, file bridge only: the sandbox forgets every answer that it was allowed to keep. Fails when it was not reached. */
+  forgetKept?(): Promise<void>;
   /** Fork: the sandbox is another controller's now. Ends the bridge on this side only, without a command in the sandbox. */
   abandon?(): Promise<void>;
   /**
@@ -2315,6 +2319,8 @@ export async function prepareGitHubOperationLaunchers(input: {
   start?: string;
   broker?: { url: string; token: string };
   anonymous?: boolean;
+  /** Fork: each command names its run to the broker's gateway in the sandbox, which may keep a sign-in for that run. */
+  nameRun?: boolean;
   /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
   warmProcess?: { check: string };
   /** Fork: a Stop of the start that waits for this step. */
@@ -2355,7 +2361,7 @@ export async function prepareGitHubOperationLaunchers(input: {
     ...["git", "gh"].map((name) => [name, githubLauncherSource({ brokerFile: input.broker !== undefined, anonymous: input.anonymous })] as const),
     ...[".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"].map((name) => [name, name === ".bashrc" ? bashProfile : profile] as const),
     [NO_ENV_DUMP_GUARD_FILE, NO_ENV_DUMP_GUARD],
-    ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token })}\n`] as const] : []),
+    ...(input.broker ? [["broker.json", `${JSON.stringify({ url: input.broker.url, token: input.broker.token, nameRun: input.nameRun })}\n`] as const] : []),
   ]);
   if (remote) {
     const runner = adapterExecutionTargetCommandRunner(remote);
@@ -2427,7 +2433,7 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
   // server reads that header to map the 504 to a terminal 409. If the forward
   // drops the header, the server keeps the retryable 504 and a caller that
   // retries 5xx can repeat a mutation that already committed.
-  for (const key of ["content-type", "etag", "last-modified", "x-paperclip-bridge-outcome"]) {
+  for (const key of ["content-type", "etag", "last-modified", "x-paperclip-bridge-outcome", "x-paperclip-github-keep"]) {
     const value = response.headers.get(key);
     if (value && value.trim().length > 0) out[key] = value.trim();
   }
@@ -4032,6 +4038,12 @@ async function reserveHostAssignedLoopbackPort(asks = BRIDGE_PORT_MAX_ASKS): Pro
  * form `exec NAME=value command` exits with status 127. The `env` utility carries
  * the assignments, and `exec` still replaces the shell with the gateway process,
  * so the gateway keeps the process slot and the assigned environment.
+ *
+ * Fork: before that, every gateway in the sandbox is told to forget the sign-ins it kept, as at
+ * each start of a file bridge. The order prints nothing, because the channel carries
+ * only the gateway's frames, and whatever becomes of it, the gateway starts. It stands
+ * on one line: a provider can type this script into a terminal, and a shell there
+ * answers each further line with a prompt.
  */
 export function buildDuplexGatewayLaunchArgv(input: {
   shellCommand: "bash" | "sh";
@@ -4043,7 +4055,8 @@ export function buildDuplexGatewayLaunchArgv(input: {
     .map(([key, value]) => `${key}=${shellQuote(value)}`)
     .join(" ");
   const nodeCommand = input.nodeCommand?.trim() || "node";
-  const script = `exec env ${assignments} ${shellQuote(nodeCommand)} ${shellQuote(input.remoteEntrypoint)}`;
+  const forget = `${FORGET_KEPT_SANDBOX_ANSWERS.replace(/\n\s*/g, " ")} >/dev/null 2>&1`;
+  const script = `${forget}; exec env ${assignments} ${shellQuote(nodeCommand)} ${shellQuote(input.remoteEntrypoint)}`;
   return [input.shellCommand, ...shellCommandArgs(script)];
 }
 
@@ -5596,6 +5609,9 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     expectRequest: () => worker?.expectRequest?.() ?? (() => undefined),
     pause: () => { paused = true; worker?.pause?.(); },
     resume: async (options) => { paused = false; await worker?.resume?.(options); },
+    forgetKept: async () => {
+      if (!abandoned) await forgetKeptSandboxAnswers({ runner, remoteCwd: target.remoteCwd, timeoutMs: 10_000, shellCommand });
+    },
     abandon: async () => {
       abandoned = true;
       await Promise.allSettled([worker?.stop({ drain: false }), bridgeAsset.cleanup()]);

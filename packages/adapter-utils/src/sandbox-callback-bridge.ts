@@ -1985,6 +1985,29 @@ export async function syncSandboxCallbackBridgeEntrypoint(input: {
   };
 }
 
+/** Fork: how long a sandbox may keep a GitHub sign-in, counted from its question. Then the next command asks the host again, which checks anew. */
+export const MAX_KEPT_SANDBOX_ANSWER_MS = 10 * 60_000;
+/** Fork: window size changes. A gateway from before this order ignores it; nothing in a sandbox's background acts on it. */
+const FORGET_SIGNAL = "SIGWINCH";
+/** Every gateway in the sandbox forgets the sign-ins it kept, whoever started it and whether or not its folder is still
+ * there. Whatever starts in a sandbox gives this order first, in the command that starts it: it can't know what an earlier run
+ * left behind. It says "told" for each gateway it reached. Its own text has the name in another form, or it would find itself.
+ * Each line also ends as a command, so that it can stand on one line. */
+export const FORGET_KEPT_SANDBOX_ANSWERS = [
+  `for gateway in $(grep -las '${SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT.replace(".", "[.]")}' /proc/[0-9]*/cmdline 2>/dev/null); do`,
+  "  gateway=${gateway#/proc/};",
+  `  kill -s ${FORGET_SIGNAL.slice(3)} "\${gateway%/cmdline}" 2>/dev/null && echo told;`,
+  "done",
+].join("\n");
+
+export async function forgetKeptSandboxAnswers(input: {
+  runner: CommandManagedRuntimeRunner; remoteCwd: string; timeoutMs: number; shellCommand?: "bash" | "sh" | null;
+}): Promise<void> {
+  const { stdout, timedOut } = await runShell(input.runner, input.remoteCwd, FORGET_KEPT_SANDBOX_ANSWERS, input.timeoutMs,
+    preferredShellForSandbox(input.shellCommand));
+  if (timedOut || !stdout.includes("told")) throw new Error("No gateway in the sandbox was told to forget what it kept.");
+}
+
 export async function startSandboxCallbackBridgeServer(input: {
   runner: CommandManagedRuntimeRunner;
   remoteCwd: string;
@@ -2036,8 +2059,10 @@ export async function startSandboxCallbackBridgeServer(input: {
   const end = async (fallen: boolean): Promise<void> => {
     const command = [
       ...(fallen ? [`mkdir -p ${shellQuote(input.queueDir)} && : > ${shellQuote(fallenFile)}`] : []),
-      `if [ -s ${shellQuote(ownPidFile)} ]; then`,
-      `  pid="$(cat ${shellQuote(ownPidFile)})"`,
+      // The number is read before the order, which looks at every process: should the folder go meanwhile, this program still ends.
+      `pid="$(cat ${shellQuote(ownPidFile)} 2>/dev/null)"`,
+      `${FORGET_KEPT_SANDBOX_ANSWERS} >/dev/null`,
+      'if [ -n "$pid" ]; then',
       "  kill \"$pid\" 2>/dev/null || true",
       "  i=0",
       "  while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 40 ]; do",
@@ -2077,6 +2102,7 @@ export async function startSandboxCallbackBridgeServer(input: {
     command: shellCommand,
     args: shellCommandArgs(
       [
+        `${FORGET_KEPT_SANDBOX_ANSWERS} >/dev/null`, // Fork
         `mkdir -p ${shellQuote(directories.requestsDir)} ${shellQuote(directories.responsesDir)} ${shellQuote(directories.logsDir)}`,
         `[ ! -e ${shellQuote(fallenFile)} ] || exit 1`,
         `rm -f ${shellQuote(directories.readyFile)} ${shellQuote(directories.pidFile)}`,
@@ -2687,6 +2713,34 @@ async function runFileGateway() {
     throw new Error("Timed out waiting for host bridge response.");
   }
 
+  // Fork: GitHub sign-ins that the host lets this sandbox keep, in this process's memory only, each for the run it was
+  // given to. The same question of that run is answered from here. Another run's first request drops them all, and so does
+  // the host's order, a signal: no file can bring them back, and a question under way at that moment is not kept either.
+  const maxKeptAnswers = 32;
+  const maxKeptAnswerBytes = 64 * 1024;
+  const maxKeptMs = ${MAX_KEPT_SANDBOX_ANSWER_MS}; // The host allows no longer. Whatever says more is not kept.
+  const keptAnswers = new Map();
+  let keptRun = "";
+  let forgotten = 0;
+  process.on("${FORGET_SIGNAL}", () => {
+    forgotten += 1;
+    keptAnswers.clear();
+  });
+  // Both clocks count: a sandbox that slept may have stopped one of them.
+  const clocks = () => ({ wall: Date.now(), steady: performance.now(), forgotten });
+  const timeLeft = ({ from, ms }) => {
+    const now = clocks();
+    return now.wall < from.wall ? 0 : ms - Math.max(now.wall - from.wall, now.steady - from.steady);
+  };
+  const keepAnswer = (run, question, from, keep, body) => {
+    // The host names the run it answered for. A command of a run that has ended may have asked in the next one.
+    const [answeredRun, ms] = String(keep || "").split(" ");
+    if (!run || run !== keptRun || answeredRun !== run || from.forgotten !== forgotten || Buffer.byteLength(question) + body.length > maxKeptAnswerBytes) return;
+    for (const [other, kept] of keptAnswers) if (other === question || !(timeLeft(kept) > 0)) keptAnswers.delete(other);
+    const kept = { from, ms: Number(ms), body };
+    if (keptAnswers.size < maxKeptAnswers && kept.ms <= maxKeptMs && timeLeft(kept) > 0) keptAnswers.set(question, kept);
+  };
+
   const server = createServer(async (req, res) => {
     // readBodyBytes reserves the body's bytes against the process ledger and
     // hands back a release function; this holds it so the finally below
@@ -2727,6 +2781,22 @@ async function runFileGateway() {
       // incoming byte buffers. Capacity rejection precedes dispatch, hence 503.
       const { body: requestBody, release } = await readBodyBytes(req);
       releaseBodyReservation = release;
+      // The run is named to this gateway only; the header allowlist keeps it from the host, whose question stays the same.
+      const run = url.pathname === "/runtime-tools/github/credentials" && req.headers["x-paperclip-github-run"] || "";
+      const question = run && JSON.stringify([req.method, url.pathname, url.search, normalizeHeaders(req.headers), requestBody.toString("utf8")]);
+      // The event loop handles signals after requests. An order that came before this request has been carried out one turn later.
+      if (run) await new Promise((resolve) => setImmediate(resolve));
+      if (run && run !== keptRun) {
+        keptAnswers.clear();
+        keptRun = run;
+      }
+      const kept = run && keptAnswers.get(question);
+      if (kept && timeLeft(kept) > 0) {
+        res.setHeader("content-type", "application/json");
+        res.end(kept.body);
+        return;
+      }
+      const askedAt = clocks();
       const reserveBytes = 4 * sandboxBridgeEnvelopeLimit(requestBody.length);
       if (!processBodyLedger.reserve(reserveBytes)) throw new BridgeProcessCapacityError();
       envelopeReservation = reserveBytes;
@@ -2779,7 +2849,9 @@ async function runFileGateway() {
         if (typeof value !== "string" || key.toLowerCase() === "content-length") continue;
         res.setHeader(key, value);
       }
-      res.end(decodeSandboxBridgeBody(response, maxBodyBytes));
+      const responseBody = decodeSandboxBridgeBody(response, maxBodyBytes);
+      if (res.statusCode === 200) keepAnswer(run, question, askedAt, responseHeaders["x-paperclip-github-keep"], responseBody);
+      res.end(responseBody);
     } catch (error) {
       // Capacity rejection before dispatch is retryable. After a mutation was
       // dispatched, a missing or corrupt receipt cannot prove that it failed.

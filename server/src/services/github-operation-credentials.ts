@@ -192,12 +192,14 @@ export async function resolveGitHubOperationCredentials(
     repository?: string;
     /** When the broker request arrived (ms since epoch); defaults to now, for brokers that call on receipt. */
     receivedAt?: number;
+    /** Fork: also say until when a sandbox may keep the answer, if it may (`GitCredential.keepUntil`). For a broker that takes it out of its reply. */
+    sayKeepUntil?: boolean;
   },
 ) {
   const receivedAt = input.receivedAt ?? Date.now();
   const { run, context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
-  return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository, receivedAt });
+  return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository, receivedAt, sayKeepUntil: input.sayKeepUntil });
 }
 
 /**
@@ -811,6 +813,7 @@ async function resolveCapturedGitHubCredentials(
     repository?: string;
     /** When the broker request arrived (ms since epoch), so the App bot wait fits the launcher's budget. */
     receivedAt?: number;
+    sayKeepUntil?: boolean;
   },
 ) {
   const saveSummary = options?.saveSummary !== false;
@@ -818,6 +821,7 @@ async function resolveCapturedGitHubCredentials(
   const repository = options?.repository;
   let summary: GitHubCredentialSummary;
   let env: Record<string, string> = {};
+  let keepUntil: number | undefined;
   // A sponsored guest's responsible person is an internal accountability field,
   // not authorization to export that person's (or a dedicated bot's) token.
   // Re-read every policy source for each operation, including a run's retained
@@ -868,6 +872,7 @@ async function resolveCapturedGitHubCredentials(
         authenticationMode: "managed",
       };
       env = buildGitAuthInvocation(resolved.credential, repository).env;
+      if (options?.sayKeepUntil) keepUntil = resolved.credential.keepUntil;
     } else {
       summary = {
         status: resolved.configured || !allowAbsentFallback ? "unavailable" : "absent",
@@ -888,5 +893,6 @@ async function resolveCapturedGitHubCredentials(
     revision: context?.revision ?? null,
     ...summary,
     env,
+    ...(keepUntil === undefined ? {} : { keepUntil }),
   };
 }

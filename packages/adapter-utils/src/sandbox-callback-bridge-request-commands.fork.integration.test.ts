@@ -6,10 +6,10 @@
 //
 // The whole file bridge runs: the real factory, worker, gateway process, shell commands and queue files, with a real HTTP
 // server as the API. Only the provider is missing: the runner starts each command on this machine.
-import { execFile } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:http";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { Agent, createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -25,9 +25,11 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+/** Other test files use this machine as their sandbox at the same time. The bridge's program has a name of its own here, so their orders don't reach it. */
+const ownName = (arg: string) => arg.replaceAll("paperclip-bridge-server", `paperclip-bridge-server-${process.pid}`);
 function run(command: string, args: string[], input: { cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) {
   return new Promise<RunProcessResult>((resolve) => {
-    const child = execFile(command, args, { cwd: input.cwd, timeout: input.timeoutMs, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...input.env } },
+    const child = execFile(command, args.map(ownName), { cwd: input.cwd, timeout: input.timeoutMs, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...input.env } },
       (error, stdout, stderr) => resolve({ exitCode: error ? (typeof error.code === "number" ? error.code : null) : 0,
         signal: null, timedOut: error?.killed === true, stdout, stderr, pid: null, startedAt: "" }));
     child.stdin!.on("error", () => undefined);
@@ -51,7 +53,7 @@ function purpose(script: string, stdout: string) {
   return "other";
 }
 
-async function startBridge(options: { answer?: (body: string) => Promise<void>; afterPoll?: (requests: string) => Promise<void> } = {}) {
+async function startBridge(options: { answer?: (body: string) => Promise<{ status?: number; headers?: Record<string, string>; body?: string } | void>; afterPoll?: (requests: string) => Promise<void> } = {}) {
   vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS", undefined);
   vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", undefined);
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-commands-"));
@@ -63,9 +65,9 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
     const body = Buffer.concat(chunks).toString("utf8");
     bodies.push(body);
     asked.push(`${request.method} ${request.url}`);
-    await options.answer?.(body);
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ got: body.length, last: body.slice(-20) }));
+    const answer = await options.answer?.(body) || {};
+    response.writeHead(answer.status ?? 200, { "content-type": "application/json", ...answer.headers });
+    response.end(answer.body ?? JSON.stringify({ got: body.length, last: body.slice(-20) }));
   });
   await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
   cleanups.push(async () => { api.closeAllConnections(); await new Promise((resolve) => api.close(resolve)); });
@@ -94,8 +96,37 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
     const response = await fetch(`${bridge.env.PAPERCLIP_API_URL}/api/issues/${word}`, { headers: { authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}` } });
     return response.status;
   };
+  /** A command's question for a GitHub sign-in, with the run it names. */
+  const signIn = async (repository: string, run?: string) => {
+    const response = await fetch(`${bridge.env.PAPERCLIP_API_URL}/runtime-tools/github/credentials`, { method: "POST", headers: {
+      authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}`, "content-type": "application/json", ...(run ? { "x-paperclip-github-run": run } : {}) }, body: JSON.stringify({ repository }) });
+    return { status: response.status, type: response.headers.get("content-type"), body: await response.text() };
+  };
   const spent = () => commands.filter((command) => command !== "empty poll" && command !== "other");
-  return { post, get, asked, bodies, commands, pollsWithText, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
+  return { post, get, signIn, forget: () => bridge.forgetKept!(), env: bridge.env, asked, bodies, commands, pollsWithText, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
+}
+
+/** An HTTP/2 bridge in the same sandbox. Its channel is the output and input of a real process, which finds its programs in `programs` first. */
+async function startHttp2Bridge(programs = "") {
+  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-http2-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  let said = "";
+  const bridge = (await startAdapterExecutionTargetPaperclipBridge({
+    runId: "run-http2", adapterKey: "codex", runtimeRootDir: null, hostApiToken: "token", hostApiUrl: "http://127.0.0.1:9", enableSandboxDuplexBridge: true, timeoutSec: 30,
+    target: { kind: "remote", transport: "sandbox", remoteCwd: root, timeoutMs: 30_000, streamRunLogs: false, effectiveCapabilities: { duplexCommandStream: true } as never,
+      runner: { execute: (input) => run(input.command, input.args ?? [], input), openDuplexChannel: async ({ command }) => {
+        const [program, ...args] = command.map(ownName);
+        const child = spawn(program!, args, { cwd: root, env: { ...process.env, PATH: `${programs}:${process.env.PATH}` } });
+        child.stdin.on("error", () => undefined);
+        const ended = new Promise<{ exitCode: number | null }>((resolve) => child.once("close", (exitCode) => resolve({ exitCode })));
+        return { write: (data) => { child.stdin.write(data); }, stop: () => { child.kill(); }, close: async () => { child.kill(); await ended; },
+          onExit: (listener) => { void ended.then(listener); },
+          // A terminal shows errors in the same place.
+          onData: (listener) => { for (const output of [child.stdout, child.stderr]) output.on("data", (chunk: Buffer) => { said += chunk; listener(chunk); }); } };
+      } } },
+  }))!;
+  cleanups.push(() => bridge.stop());
+  return { mode: bridge.env.PAPERCLIP_API_BRIDGE_MODE, said };
 }
 
 describe("what a request on the file bridge costs in commands", () => {
@@ -390,4 +421,103 @@ describe("what a request on the file bridge costs in commands", () => {
       expect(error?.message).not.toContain("one.json");
       expect(error?.message).not.toContain(encoded.slice(0, 12));
     }, 30_000);
+});
+
+describe("a GitHub sign-in that the API lets the sandbox keep for a run", () => {
+  it("answers the same question of that run, in the sandbox, and nothing else: at most 32 answers of 64 KiB", async () => {
+    let given = 0;
+    const keeps: Record<string, string> = { "another-run": "run-2 600000", "at-its-end": "run-1 1", "no-time": "run-1", "no-end": "run-1 Infinity",
+      "eleven-minutes": "run-1 660000", "nine-hours": `run-1 ${9 * 3_600_000}`, "not-kept": "" };
+    const bridge = await startBridge({ answer: async (body) => {
+      const { repository } = JSON.parse(body) as { repository: string };
+      return { status: repository === "refused" ? 403 : 200,
+        headers: { "x-paperclip-github-keep": keeps[repository] ?? "run-1 600000" },
+        body: JSON.stringify({ given: ++given, ...(repository === "large" ? { env: "x".repeat(64 * 1024) } : {}) }) };
+    } });
+    /** How many of these questions, one after the other, the API was asked. */
+    const reached = async (repositories: string[], run?: string) => {
+      const before = given;
+      for (const repository of repositories) await bridge.signIn(repository, run);
+      return given - before;
+    };
+    const first = await bridge.signIn("one", "run-1");
+    expect(first).toEqual({ status: 200, type: "application/json", body: JSON.stringify({ given: 1 }) });
+    expect(await bridge.signIn("one", "run-1")).toEqual(first);
+    expect(await bridge.signIn("two", "run-1")).toMatchObject({ body: JSON.stringify({ given: 2 }) });
+    for (const repository of ["another-run", "at-its-end", "no-time", "no-end", "eleven-minutes", "nine-hours", "not-kept", "refused", "large"])
+      expect(await reached([repository, repository], "run-1"), repository).toBe(2);
+    expect(await reached(["one", "one"]), "a command that names no run").toBe(2);
+    expect(await reached(["one", "two"], "run-1"), "and drops nothing").toBe(0);
+    expect(await reached(["one"], "run-2"), "another run").toBe(1);
+    expect(await reached(["one"], "run-1"), "after another run's question").toBe(1);
+    const many = Array.from({ length: 33 }, (_, index) => `repository-${index}`);
+    expect(await reached(many, "run-1")).toBe(33);
+    expect(await reached(many, "run-1"), "31 fit beside the first").toBe(2);
+    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+  }, 60_000);
+
+  it("is forgotten at the API's order, also while its answer is under way, and when another bridge starts in the sandbox", async () => {
+    let given = 0, release: (() => void) | undefined;
+    const keeps = { answer: async (body: string) => {
+      given += 1;
+      if (body.includes("held")) await new Promise<void>((resolve) => { release = resolve; });
+      return { headers: { "x-paperclip-github-keep": "run-1 600000" } };
+    } };
+    const bridge = await startBridge(keeps);
+    const reached = async (repository: string) => { const before = given; await bridge.signIn(repository, "run-1"); return given - before; };
+    expect([await reached("one"), await reached("one")]).toEqual([1, 0]);
+    await bridge.forget();
+    expect([await reached("one"), await reached("one")], "after the order").toEqual([1, 0]);
+    const underWay = bridge.signIn("held", "run-1");
+    expect(await until(() => release !== undefined)).toBe(true);
+    await bridge.forget();
+    release!();
+    expect((await underWay).status).toBe(200);
+    const again = bridge.signIn("held", "run-1"), before = given;
+    expect(await until(() => given > before), "asked again").toBe(true);
+    release!();
+    await again;
+    expect(await reached("one")).toBe(1);
+    // As when a server died with a run and its next one, or another agent's, begins here: nobody gave an order.
+    await startBridge();
+    expect(await reached("one"), "after another bridge's start").toBe(1);
+  }, 60_000);
+
+  it("is forgotten when an HTTP/2 bridge starts in the sandbox, which says nothing of it on its channel, and starts also when that order fails", async () => {
+    let given = 0;
+    const bridge = await startBridge({ answer: async () => { given += 1; return { headers: { "x-paperclip-github-keep": "run-1 600000" } }; } });
+    const reached = async () => { const before = given; await bridge.signIn("one", "run-1"); return given - before; };
+    expect([await reached(), await reached()]).toEqual([1, 0]);
+    const programs = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-programs-"));
+    cleanups.push(() => rm(programs, { recursive: true, force: true }));
+    await writeFile(path.join(programs, "grep"), "#!/bin/sh\necho no such process\necho grep does not work here >&2\nexit 2\n", { mode: 0o755 });
+    const http2 = { mode: "http2_v1", said: expect.stringMatching(/^\{"version":2,"type":"ready"/) };
+    expect(await startHttp2Bridge(programs)).toEqual(http2);
+    expect(await reached(), "nobody told the first bridge").toBe(0);
+    expect(await startHttp2Bridge()).toEqual(http2);
+    expect(await reached()).toBe(1);
+  }, 60_000);
+
+  it("is not given out once more when the order and a question reach a gateway that was held up", async () => {
+    let given = 0;
+    const bridge = await startBridge({ answer: async () => { given += 1; return { headers: { "x-paperclip-github-keep": "run-1 600000" } }; } });
+    // Both wait for the gateway at once, on a connection that it knows already.
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    cleanups.push(async () => agent.destroy());
+    const ask = (sent: () => void = () => undefined) => new Promise<number>((resolve, reject) => {
+      const question = httpRequest(`${bridge.env.PAPERCLIP_API_URL}/runtime-tools/github/credentials`, { method: "POST", agent, headers: {
+        authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}`, "content-type": "application/json", "x-paperclip-github-run": "run-1" } },
+      (response) => { response.resume(); response.once("end", () => resolve(response.statusCode!)); });
+      question.once("error", reject).once("finish", sent).end("{}");
+    });
+    expect([await ask(), await ask(), given]).toEqual([200, 200, 1]);
+    const gateway = Number(readFileSync(path.join(bridge.env.PAPERCLIP_BRIDGE_QUEUE_DIR!, "server.pid"), "utf8"));
+    process.kill(gateway, "SIGSTOP");
+    try {
+      await bridge.forget();
+      const sent = new Promise<void>((resolve) => { void ask(resolve).catch(() => undefined); });
+      await sent;
+    } finally { process.kill(gateway, "SIGCONT"); }
+    expect(await until(() => given === 2), "asked anew").toBe(true);
+  }, 60_000);
 });

@@ -51,7 +51,7 @@ that connection. An operator adds the new repository or fork to that list
 after it exists (GitHub issues no token for a list that names a missing
 repository) and before the first authenticated push or clone.
 
-A `git` command that never uses the network does not ask the broker. The launcher reads past the global options, such as `-C` and `-c`, and checks the subcommand against a short list (for example `status`, `diff`, `diff-files`, `write-tree`, `log`, `rev-parse`, `add`, `config`, `branch`, `checkout`). This includes the index comparison and tree writing used by workspace snapshots. An unknown subcommand or option still asks. `commit` and `var` still ask, because the managed author comes from the broker answer. The launcher keeps no broker answer between invocations and never writes a credential to a file.
+A `git` command that never uses the network does not ask the broker. The launcher reads past the global options, such as `-C` and `-c`, and checks the subcommand against a short list (for example `status`, `diff`, `diff-files`, `write-tree`, `log`, `rev-parse`, `add`, `config`, `branch`, `checkout`). This includes the index comparison and tree writing used by workspace snapshots. An unknown subcommand or option still asks. `commit` and `var` still ask, because the managed author comes from the broker answer. The launcher keeps no broker answer between invocations and never writes a credential to a file. A sandbox's gateway can keep one: see "One sign-in for a run".
 
 A local command can still need GitHub. In a partial (blobless) clone, `git show`, `git blame`, `git log -p` and a checkout of another revision fetch the file contents they need from the origin. For a local `git` command, the launcher sets itself as `GIT_ASKPASS`. Git calls askpass only after every credential helper declines. The launcher answers only for `https://github.com` and `https://www.github.com`. It asks the broker on the first password prompt and keeps that answer in memory for the rest of the command, so one command asks the broker at most once. A command that fetches nothing does not ask the broker. Askpass prompts reach the command's launcher through a Unix socket in a private temporary directory. If that socket cannot be created, each prompt asks the broker itself. Anonymous launchers and launchers without a broker capability do not set askpass.
 
@@ -61,7 +61,7 @@ or log excerpts. It keeps the existing task/run lock order and accepted-identity
 reconciliation. Other identity callers retain their complete execution input,
 including the native input required by project creation authorization.
 
-Native runners retain a session-owned broker and launcher path across warm turns. The provider keeps an opaque transport token, not a GitHub credential or the previous run's signed capability. After acquiring exclusive session ownership, the controller binds the broker to the current company, agent, task, and run. Requests cannot choose another run or responsible person. The broker rejects requests while idle and discards credential responses if their run binding changed during acquisition. Each operation still rechecks the live run, accepted identity, grants, and trust policy through the shared credential resolver. Changing run IDs alone no longer replaces the provider process; changes to authentication mode, provider credentials, permissions, or other session configuration retain their existing retirement rules.
+Native runners retain a session-owned broker and launcher path across warm turns. The provider keeps an opaque transport token, not a GitHub credential or the previous run's signed capability. After acquiring exclusive session ownership, the controller binds the broker to the current company, agent, task, and run. Requests cannot choose another run or responsible person. The broker rejects requests while idle and discards credential responses if their run binding changed during acquisition. Each operation still rechecks the live run, accepted identity, grants, and trust policy through the shared credential resolver, unless the operator lets sandboxes keep a sign-in (see "One sign-in for a run"). Changing run IDs alone no longer replaces the provider process; changes to authentication mode, provider credentials, permissions, or other session configuration retain their existing retirement rules.
 
 The session broker listens only on controller loopback and accepts only its authenticated GitHub credential operation. Remote executions reach it through the existing authenticated callback bridge. Its transport and launchers are retired with the provider session. If remote bridge startup fails, anonymous launchers keep ordinary work available; the next run retries setup with a fresh session. Controller restart/cold recovery still uses the existing checkpoint and process-recovery rules; the broker's in-memory authority is not persisted for adoption. A remote launcher reads its broker file again while it retries an unreachable broker, for up to 60 seconds. A command that runs during a controller restart thus uses the replacement broker when the restored controller publishes it. A removed broker file ends the wait at once.
 
@@ -247,6 +247,72 @@ bridge once. Both transports use the same live identity and credential resolver.
 An unverified final bridge is stopped before anonymous launchers are returned.
 This startup fallback cannot replay an agent command. A later HTTP/2 loss
 still makes the warm session unavailable for reuse.
+
+## One sign-in for a run
+
+By default every `gh` command, and every `git` command that uses the network, asks the server. With
+`PAPERCLIP_GITHUB_KEEP_SIGN_IN_FOR_RUN=true` a sandbox asks once for each repository, and again after 10 minutes at the
+latest. Its gateway (the small server behind the callback bridge's file transport) keeps the answer in its memory and gives
+it to the later commands of the same run that ask the same question. It writes the answer to no file of its own. This holds
+for commands that run one after the other: the gateway has nothing to give before the first answer is back, so several
+commands that begin at the same moment each ask the server.
+
+- **Which answers.** Only a GitHub App's token: from the agent's own or a shared agent grant, or from the company's shared
+  App while no person has a GitHub grant that the agent could use and no shared App has an audience list. Every other
+  answer, and every refusal, is given to one command. So is an answer without the App's bot account, because its
+  commits would carry the default author.
+- **How long.** For 10 minutes from when it was fetched, however often it is used, or until five minutes before GitHub ends
+  the token, whichever comes first. The broker says it in the `x-paperclip-github-keep` header: the run's id and the
+  milliseconds. After that the next command asks again (the renewal). An answer that names no end, or one more than eight hours
+  away, is not kept at all. The answer holds the token alone: no key of the App, and nothing that could fetch a new token.
+- **What that means for a stop, a pause or access that is taken away here.** Without the setting the sandbox gets no sign-in from
+  that moment on. With it, the gateway can go on handing out the one it keeps, and stops after 10 minutes at the latest. In
+  both cases a token that a command already has works until GitHub ends it, up to an hour.
+- **What the renewal does.** The server checks the run, its task's trust setting, the policies and the grants, as at every
+  question. Then it normally gives out the same token again: it asks GitHub for a new one only five minutes before the end of
+  the old one. So a right that is changed at GitHub itself can show only with the next token, and when GitHub refuses a token
+  early, the commands fail until the next one. Both are the same without the setting.
+- **Which run.** The launcher names its run to the gateway in `x-paperclip-github-run`. The gateway does not pass the
+  name on. The name comes from the file that `PAPERCLIP_RUN_ID_FILE` names, which the provider writes at each turn.
+  `PAPERCLIP_RUN_ID` does not count: a provider that goes on into its session's next run still has the first run's. Without
+  the file each command asks.
+- **When it ends early.** The server orders the gateway to forget everything, with a signal (`SIGWINCH`, which an older
+  gateway ignores). An answer that is under way at that moment is not kept either. The order goes out:
+  - when the run ends, if the sandbox may have kept something. The run's execution waits for it. If the order does not reach
+    the sandbox, no later run uses that session. A run that goes on with another server gets the order from that one;
+  - when a connection of the company is added or changed on the server that has the run, because a person's own account can be
+    the answer from then on. A change made on another server sends no order;
+  - before the server gives a run a person's own sign-in, if the sandbox may still have the shared App's;
+  - to every gateway in the sandbox, whenever a bridge (with either transport) or a Runner starts there: at the beginning of the
+    command that starts it, so before anything of the agent runs. The server does not have to know what an earlier run left
+    behind. This also covers another agent, another server, and a server that died with its run. It is an attempt, not a
+    proof: if this order fails, the start goes on, and what was left behind is given out until its 10 minutes are over.
+
+  Another run's first request drops everything too. While an order is under way, and after one that did not arrive, the server
+  gives the session no sign-in at all: a command waits for the order, or gets none.
+- **A stopped run.** A stop sends no order of its own. The sandbox may be about to stop, and any further command would wake it
+  and undo that. When the server that has the run cancels it, it ends the run's bridge at once, with one command, as it
+  does without the setting, and what the gateway kept goes with it. If that command does not arrive, a process that still lives in the sandbox
+  can use the kept sign-in, until 10 minutes after it was asked for at the latest. A sandbox that has stopped has lost what it
+  kept, because it was only in memory. If the sandbox goes on, the next run there begins with the order. A run that would go on in
+  the same session sends it first. If it does not arrive, that run starts a Runner of its own instead.
+- **A person who connects GitHub for the first time during a run.** If they do it on the server that has the run, the order
+  goes out at once. If they do it on another server, no order goes out. With separate servers for the pages and the runs that
+  is the normal case. Then, and when an order does not arrive, the run goes on with the shared App's sign-in. This ends at the
+  renewal, at most 10 minutes later, or when the run ends, or once the server answers a question of the run with the person's
+  own sign-in. What reaches GitHub in that time has the App's name, a commit's author too: the name and the token come from the
+  same answer. This is so for the shared App only. A person's own sign-in is never kept.
+- **What changes for access.** The server checks nothing while the gateway keeps an answer. What changes during the run counts
+  for a repository that the run already uses at the renewal, at most 10 minutes later, or in the next run:
+  - a grant, a policy or the trust setting;
+  - a quarantine: a task that comes under it during the run, for example through a message from outside, keeps its sign-in in the
+    same way;
+  - the company membership of the person the run works for. For the shared App it is checked at the renewal. For an agent's own
+    or shared grant the server does not check it at any question, with the setting or without.
+- **Limits.** At most 32 answers of 64 KiB each. Beyond them each command asks.
+
+The setting is read when a session starts its bridge. It is for sandboxes only. On an SSH host, which many agents can use at
+once, in local runs, with the HTTP/2 transport, and with adapters that use the public broker endpoint, each command asks.
 
 ## Project authorization for background repository work
 
