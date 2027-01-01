@@ -93,7 +93,7 @@ import { messageMayFollowSettledHold, ownStopOnMessage } from "../saved-receipt-
 import { messageWaitForPersonDecision, PERSON_BLOCK_WAIT } from "../native-runtime/person-block.fork.js";
 import { stoppedTurnNeverEnded } from "../native-runtime/ended-turn-unsaved.fork.js";
 import { lastPersonStopPressAt } from "../native-runtime/native-person-stop-delivery.js";
-import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
+import { hasSettledRunnerPreparation, isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
   executionBlockerPredicate,
@@ -1973,12 +1973,21 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
   async function releaseIssueExecutionAndPromote(
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
-    options: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string;
+    options: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; strandedCommentRequestId?: string; settledRecoveryHoldId?: string;
       deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
     try {
       // Fork: the server's own start after a crash comes first, and takes what waits with it.
       if (options.resumeStrandedQueue && await crashStartStillToCome(db, run)) return;
+      // The server may have exited after clearing the preparation hold but before
+      // checking saved input. The stranded queue has the latest run and exact wake.
+      if (options.strandedCommentRequestId) {
+        const stopped = await getRunExecutionWait(run.companyId, run.id);
+        if (stopped && hasSettledRunnerPreparation(stopped) &&
+            parseObject(stopped.resultJson?.startupCancellation).beforeNativeSelection === false) {
+          await resumeRemoteStopComments(stopped, options.strandedCommentRequestId, true);
+        }
+      }
       const [source] = await releaseSourceRunStatement(db).execute({
         runId: run.id,
         companyId: run.companyId,

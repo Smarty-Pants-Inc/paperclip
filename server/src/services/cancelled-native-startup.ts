@@ -6,7 +6,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueTreeHolds, i
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
+import { canContinueCancelledRun, isAcknowledgedLegacyUserStop, readRunCancellation } from "./run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, legacyControllerBootId, legacyControllerProvenGone } from "./legacy-controller-lease.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -267,6 +267,18 @@ async function isCancelledUnclaimedWorkspaceWaitRetry(db: Db, run: Run): Promise
   return !result;
 }
 
+// Stop can write its fence while queued, just before the server claims the run.
+// The owner's later acknowledgement survives even the short execution-wait projection.
+// This identifies the receipt only; admission still checks ownership, leases and events.
+export function hasSettledRunnerPreparation(run: Run): boolean {
+  const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  const receipt = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
+  return !run.runtimeModeResolvedAt && !run.nativeSessionId && !run.nativeIssueId &&
+    claimedAdapterType(run) === "paperclip_runner" && recovery?.kind === "bootstrap" &&
+    recovery.providerWorkStarted === false && receipt?.proof === "preparation_settled" &&
+    isAcknowledgedLegacyUserStop(run);
+}
+
 /**
  * Batched `isCancelledNativeStartup` across multiple cancelled runs in bounded
  * DB waves (`environment_leases` + `heartbeat_run_events` batched via `inArray`).
@@ -316,7 +328,9 @@ export async function cancelledNativeStartupRunIds(
       Boolean(run.controllerBootId && run.controllerBootId !== legacyControllerBootId &&
         run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt <= now);
     const unclaimedWorkspaceRetry = !coordinator && await isCancelledUnclaimedWorkspaceWaitRetry(db, run);
-    const beforeSelection = beforeDispatch || unclaimedWorkspaceRetry || historicalBeforeSelection || legacyBeforeDispatch || run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt &&
+    const settledPreparation = !coordinator && hasSettledRunnerPreparation(run);
+    const beforeSelection = beforeDispatch || unclaimedWorkspaceRetry || historicalBeforeSelection || legacyBeforeDispatch ||
+      settledPreparation || run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt &&
       !run.nativeSessionId && !coordinator && claimedAdapterType(run) === "paperclip_runner" &&
       cancellation?.beforeNativeSelection === true;
     const neverClaimed = run.runtimeMode === "native" && Boolean(coordinator) &&
@@ -326,7 +340,7 @@ export async function cancelledNativeStartupRunIds(
         || claimedOnlyForRetry(coordinator!)) && !coordinator!.leaseOwner && !coordinator!.leaseExpiresAt &&
       !coordinator!.resultId && !coordinator!.failureDetail?.successorRunId;
     if (!beforeSelection && !neverClaimed) continue;
-    const settled = beforeDispatch || unclaimedWorkspaceRetry || typeof run.resultJson?.startupPreparationSettledAt === "string";
+    const settled = beforeDispatch || unclaimedWorkspaceRetry || settledPreparation || typeof run.resultJson?.startupPreparationSettledAt === "string";
     // The old preparer can still be unwinding even though the run is terminal.
     if (await preparerMayStillUnwind(run)) continue;
     candidates.push({ run, settled, historicalBeforeSelection, legacyBeforeDispatch });

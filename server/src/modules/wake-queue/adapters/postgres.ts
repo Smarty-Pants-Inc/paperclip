@@ -113,6 +113,8 @@ import { nativeStatusRetryIntents } from "../../../services/native-runtime/nativ
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
+import { personRetryOwedQuestionIds } from "../../../services/fresh-continuation-retry-fold.js";
+import { taskRetryMutationAllowed, waitingPersonRetry } from "../../../services/task-retry.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -121,6 +123,7 @@ import {
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
+  withQueuedCommentIdsInRunContext,
 } from "../../../lib/queued-comment-context.js";
 import { allowsIssueInteractionWake, CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
@@ -617,6 +620,33 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           if (Object.hasOwn(candidate.payload, "runDetailRetryOfRunId")) {
             return { ...candidate, authorizedRunRetryId: authorizedFailedChatRetry ? null
               : await deferredRunRetrySource(tx, issueId, candidate) };
+          }
+          // The receipt stores a Retry, not a copy of the failed turn's
+          // question. Resolve that input under the task lock, after the
+          // intervening reply has been published. Leave other signals alone.
+          const retry = task && (task.status === "done" || task.status === "cancelled" || task.conversationAgentId) &&
+            task.originKind !== "chat_channel" &&
+            row.reason === "task_retry" && !authorizedFailedChatRetry && !candidate.queuedCommentIds.length &&
+            !candidate.deferredCommentIds.length && !candidate.payload.interactionId && await waitingPersonRetry(tx, row);
+          if (retry && task) {
+            const allowed = task.status !== "cancelled" && task.assigneeAgentId === row.agentId && !task.hiddenAt &&
+              (!task.conversationAgentId || (task.conversationAgentId === row.agentId && task.conversationUserId === retry.actorId)) &&
+              !await personStoppedRun(tx, { companyId, id: retry.sourceRunId }) && !await personStoppedRun(tx, run) &&
+              await taskRetryMutationAllowed(tx, { companyId, issueId, actorId: retry.actorId, actorSource: retry.actorSource });
+            const ids = allowed ? await personRetryOwedQuestionIds(tx, { companyId, issueId, agentId: row.agentId,
+              sourceRunId: retry.sourceRunId, userId: retry.actorId, deferred: true }) : [];
+            if (ids?.length === 0) {
+              await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+                reason: allowed ? QUEUED_MESSAGES_DELIVERED_REASON : "Retry is no longer authorized", now: new Date() });
+              continue;
+            }
+            // The regular comment path owns the claim, reopen and session
+            // lookup. Don't replay the failed turn's reset or card context.
+            if (ids) return { ...candidate, deferredCommentIds: ids, deferredContextSeed: withQueuedCommentIdsInRunContext({
+              taskRetryRequestId: row.id, previousRunId: retry.sourceRunId, responsibleUserId: retry.actorId,
+              carriedQuestionCommentIds: ids,
+              ...(task.conversationAgentId ? { conversationSessionGeneration: task.conversationSessionGeneration } : {}),
+            }, ids) };
           }
           const remaining = !authorizedFailedChatRetry && await remainingChatInput(tx, issueId, candidate);
           if (remaining) {

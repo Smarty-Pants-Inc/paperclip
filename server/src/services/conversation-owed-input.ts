@@ -93,7 +93,12 @@ function personRequestedAfter() {
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment and only its explicitly linked opening before checking
  * receipts: settling the steer must not revive unrelated older comments. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date,
+  only?: string | { commentId: string; retryUserId: string }) {
+  // A waiting Retry names an exact input, including on an ordinary task that
+  // just closed. A later card answer was requested by a person too, but that
+  // alone doesn't mean the answering run ever saw this question.
+  const retry = typeof only === "object" ? only : null;
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const openedRun = runOpenedWith(sql`person.id::text`);
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
@@ -103,10 +108,11 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
         where w.company_id = person.company_id and w.idempotency_key = 'conversation-comment:' || person.id::text))
       from (with eligible as not materialized (select person.* from issue_comments person
       where person.company_id = issues.company_id and person.issue_id = issues.id
-        and person.author_user_id = issues.conversation_user_id and person.author_agent_id is null
+        and person.author_user_id = ${retry ? sql`${retry.retryUserId}` : sql`issues.conversation_user_id`} and person.author_agent_id is null
+        ${retry ? sql`and person.created_by_run_id is null and person.derived_author_agent_id is null` : sql``}
         and coalesce(person.author_type, 'user') = 'user' and person.origin = 'comment'
         and person.deleted_at is null and person.conversation_session_generation is null
-        and btrim(person.body) <> '/new' ${only ? sql`and person.id::text = ${only}` : sql``}
+        and btrim(person.body) <> '/new' ${only ? sql`and person.id::text = ${retry?.commentId ?? only}` : sql``}
         ${through ? sql`and person.created_at <= ${through.toISOString()}::timestamptz` : sql``}
         and (issues.conversation_boundary_comment_id is null or (person.created_at, person.id) >
           (select boundary.created_at, boundary.id from issue_comments boundary
@@ -127,6 +133,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
+            ${retry ? sql`and answer_run.agent_id = issues.assignee_agent_id and reply.author_agent_id = answer_run.agent_id` : sql``}
             and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
             -- A report can also post progress and prepare files. Only the comment acknowledged
             -- by its completion delivery can answer the person who joined the opening.
@@ -187,7 +194,9 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                   where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
                     or (${openedRun} and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))), true)
                 and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
-                  or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
+                  or ${retry ? sql`(answer_run.context_snapshot->>'interactionId' is not null
+                    and answer_run.context_snapshot->>'sourceCommentId' = person.id::text)`
+                    : sql`(not ${runReceived(null)} and ${personRequestedAfter()})`})) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
               and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
               and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
@@ -202,7 +211,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and coalesce(stopped.result_json#>'{personStop,returned}', '[]'::jsonb) ? person.id::text)
       order by person.created_at desc, person.id desc limit 1)` }).from(issues).where(and(
     eq(issues.companyId, companyId), inArray(issues.id, issueIds),
-    sql`${issues.conversationAgentId} is not null`, sql`${issues.status} not in ('done', 'cancelled')`,
+    retry ? sql`(${issues.conversationAgentId} is null or ${issues.conversationUserId} = ${retry.retryUserId})
+      and ${issues.status} <> 'cancelled'` : sql`${issues.conversationAgentId} is not null and ${issues.status} not in ('done', 'cancelled')`,
   ));
   return new Map(rows.flatMap(row => row.input ? [[row.issueId, { commentId: row.input.id,
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
@@ -236,10 +246,12 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds } : null;
 }
 
-export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
+export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[],
+  retryUserId?: string) {
   const owed: string[] = [];
   for (const id of new Set(commentIds)) {
-    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, id)).has(issueId)) owed.push(id);
+    const only = retryUserId ? { commentId: id, retryUserId } : id;
+    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, only)).has(issueId)) owed.push(id);
   }
   return inSavedOrder(db, companyId, issueId, owed);
 }
