@@ -484,6 +484,7 @@ import {
 } from "../services/issue-hierarchy.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { forgetDeletedText } from "../services/deleted-text-in-activity.fork.js";
 import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
   authorizationDeniedDetails,
@@ -20186,12 +20187,20 @@ export function issueRoutes(
     if (!existing) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
+    // A person's delete also stops the agent at work on the task. Without its task it would go on until its own end.
+    if (req.actor.type === "board") {
+      const atWork = await resolveActiveIssueRun(existing);
+      if (atWork) {
+        await heartbeat.cancelRun(atWork.id, "Its task was deleted", operatorInterruptCancelOptions({ issueId: existing.id, actor: getActorInfo(req) }));
+      }
+    }
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;
     }
+    if (req.actor.type === "board") await forgetDeletedText(db, { companyId: existing.companyId, issueId: existing.id });
 
     for (const attachment of attachments) {
       try {
@@ -22820,7 +22829,7 @@ export function issueRoutes(
         entityId: issue.id,
         details: {
           commentId: removed.id,
-          bodySnippet: removed.body.slice(0, 120),
+          ...(req.actor.type === "board" ? {} : { bodySnippet: removed.body.slice(0, 120) }),
           identifier: issue.identifier,
           issueTitle: issue.title,
           source: "queue_cancel",
@@ -22830,6 +22839,7 @@ export function issueRoutes(
         },
       });
 
+      if (req.actor.type === "board") await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
       res.json(removed);
       return;
     }
@@ -22903,6 +22913,7 @@ export function issueRoutes(
       return;
     }
 
+    if (req.actor.type === "board") await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
     await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,
