@@ -129,6 +129,8 @@ describe("since when a run counts as waiting", () => {
   const earlier = (run: { issueId: string; agentId: string }, came: number, waited: number, o: object = {}) => db.insert(heartbeatRuns).values({
     companyId: company, agentId: run.agentId, issueId: run.issueId, invocationSource: "automation", triggerDetail: "system", createdAt: ago(came),
     startedAt: ago(came - waited), finishedAt: ago(came - waited), contextSnapshot: { issueId: run.issueId }, ...FELL, ...o });
+  /** One that the check for passed-over runs took out of the line for a new one. */
+  const GONE = { status: "cancelled", errorCode: "queued_run_stalled", startedAt: null, resultJson: null };
   /** A run that worked. */
   const WORKED = { status: "succeeded", errorCode: null, resultJson: null }, PERSON = "line-person";
   const person = () => db.insert(authUsers).values({ id: PERSON, name: "Person", email: "line-person@paperclip.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -163,6 +165,9 @@ describe("since when a run counts as waiting", () => {
     ["a turn that failed and doesn't say so", [[610, 599, { errorCode: "adapter_failed", resultJson: null }]], 50],
     ["a fall, and then a turn that worked", [[640, 300], [330, 315, { status: "succeeded", errorCode: null, resultJson: null }]], 50],
     ["one that somebody stopped", [[610, 599, { status: "cancelled", errorCode: "cancelled" }]], 50],
+    ["one that the sweep put a new one in the place of", [[300, 280, { status: "cancelled", errorCode: "queued_run_stalled", startedAt: null, resultJson: null }]], 300],
+    ["two falls, and one between them that the sweep replaced", [[640, 200], [430, 150, { status: "cancelled", errorCode: "queued_run_stalled", startedAt: null, resultJson: null }], [270, 100]], 500],
+    ["three falls, and one among them that the sweep replaced", [[640, 100], [530, 150, { status: "cancelled", errorCode: "queued_run_stalled", startedAt: null, resultJson: null }], [370, 100], [260, 100]], 50],
     ["one that never got its place", [[610, 599, { status: "cancelled", errorCode: "cancelled", startedAt: null, resultJson: null }]], 50],
   ])("%s", async (_what, tries, expected) => {
     expect(await behind(tries)).toBe(expected);
@@ -236,6 +241,16 @@ describe("since when a run counts as waiting", () => {
     await earlier(its, 60, 1, { retryOfRunId: cut!.id });
     expect(await hers(its)).toBe(true);
     await earlier(its, 40, 1, { ...WORKED, agentId: await newAgent(db, company) });
+    expect(await hers(its)).toBe(false);
+  });
+
+  it("goes on with a person's request through a run that the sweep replaced, until somebody has worked on her task", async () => {
+    await person();
+    const its = await waits(db, company, 10, { agentId: busy });
+    await earlier(its, 300, 10, { wakeupRequestId: await request(its, { requestedByActorType: "user", requestedByActorId: PERSON }) });
+    await earlier(its, 280, 200, GONE);
+    expect(await hers(its)).toBe(true);
+    await earlier(its, 60, 5, { ...WORKED, agentId: await newAgent(db, company) });
     expect(await hers(its)).toBe(false);
   });
 
@@ -358,6 +373,9 @@ describe("since when a run counts as waiting", () => {
     }],
     ["all are more important, and a person's start of its own task falls only later", 5, () => waits(db, company, 100, { agentId: busy, priority: "high" }),
       async (_run, n, waiting) => n ? undefined : earlier(waiting, 66, 1, { wakeupRequestId: await request(waiting, { requestedByActorType: "user", requestedByActorId: PERSON }, 66) })],
+    ["a person had asked for each one, and takes her message back only later", 5, (n, _at, _waiting) => herMessage(n, said => ({ payload: { commentId: said } }), () => ({})), run => takesBack(run)],
+    ["a person had written into each one, and takes her words back only later", 5, (n, _at, _waiting) => herMessage(n, () => ({ requestedByActorType: "agent", requestedByActorId: busy }),
+      said => ({ wakeCommentIds: [said] })), run => takesBack(run)],
     ["all have waited longer, while a start of its own task is still on its way, and falls only later", 5, async (n, _at, waiting) => {
       if (n === 0) await earlier(waiting, 300, 220, { status: "running", finishedAt: null, errorCode: null, resultJson: null });
       const run = await waits(db, company, 100, { agentId: busy });
@@ -377,7 +395,22 @@ describe("since when a run counts as waiting", () => {
       .where(eq(heartbeatRuns.id, run.runId));
     for (const [n, run] of five.entries()) await later?.(run, n, waiting);
     expect(await sweep()).toEqual(before ? LEFT : REPLACED);
+    if (before) return;
+    // Even then it loses no time: the new run stands where the old one stood.
+    const marks = [await waits(db, company, 200, { agentId: busy, run: { createdAt: at(200, -1000) } }), await waits(db, company, 200, { agentId: busy, run: { createdAt: at(200, 1000) } })];
+    const tasks = [marks[0]!.issueId, waiting.issueId, marks[1]!.issueId];
+    expect((await line()).map(run => run.issueId).filter(id => tasks.includes(id!))).toEqual(tasks);
   }, 60_000);
+  /** A low task's start that a person's message had come with fell, and its next run waits. */
+  async function herMessage(n: number, by: (said: string) => { payload?: object }, context: (said: string) => object) {
+    const run = await waits(db, company, 100, { agentId: busy, priority: "low" });
+    const [said] = await db.insert(issueComments).values({ companyId: company, issueId: run.issueId, authorType: "user", authorUserId: PERSON, body: "And April, please.", createdAt: ago(150 - n) }).returning();
+    const asks = by(said!.id);
+    await earlier(run, 150, 3, { wakeupRequestId: await request(run, { requestedByActorType: "user", requestedByActorId: PERSON, ...asks, payload: { issueId: run.issueId, ...asks.payload } }, 151),
+      contextSnapshot: { issueId: run.issueId, ...context(said!.id) } });
+    return run;
+  }
+  const takesBack = (run: Waits) => db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.issueId, run.issueId));
   const isNew = (at: (minutes: number) => Date) => waits(db, company, 100, { agentId: busy, run: { createdAt: at(100) } });
   /** It waited 100 minutes and some, fell, and its next try has waited the rest of 200 minutes. */
   async function cameBackAt(n: number, at: (minutes: number, ms?: number) => Date, ms: number, runId: string) {
