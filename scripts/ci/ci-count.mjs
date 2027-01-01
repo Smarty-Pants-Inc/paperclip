@@ -68,8 +68,10 @@ export const errorShape = (text) => text.replace(/\/tmp\/[^\s'"`]+/g, tempPath)
   .replace(/^(AssertionError: )[0-9a-f]{6}( succeeded - session=)/, '$1<id>$2')
   .replace(/\s+/g, ' ').trim();
 
-export const failureKey = ({ title, error, at }) => error?.trim()
-  ? JSON.stringify([plain(title), errorShape(error), plain(at ?? '')]) : null;
+export const failureKey = ({ title, error, at, file }) => error?.trim()
+  ? JSON.stringify([file ?? '', plain(title), errorShape(error), plain(at ?? '')]) : null;
+
+const keyFor = ({ title, file }, shown) => failureKey({ title, file, ...shown });
 
 // A clipped object or a generic assertion heading can describe many different faults.
 // Compare the diff too, without copying its contents into the checked-in list.
@@ -184,11 +186,15 @@ export function readFailures(log, dirs = {}) {
     }));
     // Node repeats a name in a short summary, without an error. Do not let that
     // summary erase a real failure; a missing error in a test report stays unknown.
-    const prior = found.get(title);
+    const key = JSON.stringify([file, title]);
+    // The first Node summary has no path. Replace it with the detailed
+    // report, but never merge reports from different packages.
+    if (node && nodePath) found.delete(JSON.stringify(['', title]));
+    const prior = found.get(key);
     if (node && prior && !nodePath && !errors[0].error) return;
     const before = prior?.errors.filter(shown => !node || shown.error) ?? [];
     const all = [...before, ...errors];
-    found.set(title, { title, file, error: all[0].error, errors: all, suite: Boolean(prior?.suite || (vitest && suites)) });
+    found.set(key, { title, file, error: all[0].error, errors: all, suite: Boolean(prior?.suite || (vitest && suites)) });
   });
   return [...found.values()];
 }
@@ -311,8 +317,14 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
     if (job.log && job.conclusion !== 'skipped') for (const file of filesRun(job.log, dirs, complete)) ran.add(file);
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
     if (job.conclusion !== 'failure') { verdict.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`); continue; }
-    if (known.summaryJobs?.includes(job.name) || known.summaryJobs?.includes(job.name.replace(/^suite \/ /, ''))) continue;
     if (!job.log) { verdict.unread.push(`${job.name}: no log`); continue; }
+    if (known.summaryJobs?.includes(job.name) || known.summaryJobs?.includes(job.name.replace(/^suite \/ /, ''))) {
+      // Only a validator repeating another failure is redundant. A skipped
+      // required suite or broken plan must not disappear with the summary.
+      const repeated = /actual: 'failure',\s*expected: 'success'/.test(strip(job.log));
+      if (repeated && jobs.some(other => other.conclusion === 'failure' &&
+        !known.summaryJobs.includes(other.name.replace(/^suite \/ /, '')))) continue;
+    }
     // The watchdog of a stuck file cancels the rest of the run (scripts/ci/stalled-file-reporter.mjs).
     if (/^\[stalled-file-reporter\] stopping the run/m.test(strip(job.log))) { verdict.unread.push(`${job.name}: stopped at a stuck file`); continue; }
     for (const failure of readFailures(job.log, dirs)) {
@@ -350,9 +362,9 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
   for (const failure of seen.values()) {
     if (tracked.has(failure.title)) failure.tracking = tracked.get(failure.title);
     if (listed.has(failure.title)) {
-      const newErrors = failure.errors.filter(shown => !shown.error || !standing.has(failureKey({ title: failure.title, ...shown })));
+      const newErrors = failure.errors.filter(shown => !standing.has(keyFor(failure, shown)));
       if (!failure.suite && !newErrors.length) {
-        if (failure.errors.some(shown => review.has(failureKey({ title: failure.title, ...shown })))) verdict.own.push(failure);
+        if (failure.errors.some(shown => review.has(keyFor(failure, shown)))) verdict.own.push(failure);
         else verdict.standing += 1;
         continue;
       }
@@ -361,7 +373,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
       verdict.own.push(changed);
       continue;
     }
-    const keys = failure.errors.map(shown => failureKey({ title: failure.title, ...shown }));
+    const keys = failure.errors.map(shown => keyFor(failure, shown));
     if (!failure.suite && keys.every(key => key && (known.byDesign ?? []).some(row =>
       failureKey(row) === key && row.twin && twinGreen(row.twin)))) {
       verdict.byDesign.push(failure);
@@ -424,15 +436,17 @@ export function learn({ jobs, known, dirs, run, base }) {
   if (incomplete.length) throw new Error(`Not a whole run: ${incomplete.join('; ')}`);
   // Never turn a conditional exception into a permanent one on the next refresh.
   const conditional = new Set([...(known.byDesign ?? []), ...(known.intermittent ?? [])].map(row => plain(row.title)));
-  const tracked = new Map((known.standing ?? []).filter(row => row.reviewOnly).map(row => [row.title, row.tracking]));
-  const rows = new Map();
+  const reviewRows = (known.standing ?? []).filter(row => row.reviewOnly);
+  const tracked = new Map(reviewRows.map(row => [plain(row.title), row.tracking]));
+  // One clean run is not a decision to waive a tracked fault on its return.
+  const rows = new Map(reviewRows.map(row => [failureKey(row), row]));
   for (const failure of learned.own) {
     if (failure.file === undefined || conditional.has(failure.title)) continue;
     if (failure.suite || failure.errors.some(shown => !shown.error)) throw new Error('Cannot learn a suite or a missing error: ' + failure.title);
     for (const shown of failure.errors) {
       const row = { title: failure.title, error: errorShape(shown.error), file: failure.file, at: shown.at };
       if (!hasEvidence(row)) throw new Error('Cannot learn a failure without a line or values: ' + row.title);
-      if (tracked.has(row.title)) Object.assign(row, { reviewOnly: true, tracking: tracked.get(row.title) });
+      if (tracked.has(plain(row.title))) Object.assign(row, { reviewOnly: true, tracking: tracked.get(plain(row.title)) });
       rows.set(failureKey(row), row);
     }
   }

@@ -26,13 +26,14 @@ const red = `  1) ${title}
 ` + ended(configs[0], 1);
 
 // Only GitHub stands in. The count reads a real checkout, fetches the jobs and their logs, and writes its verdict.
-function run(jobs, env = {}, baseline = red, twin) {
+function run(jobs, env = {}, baseline = red, twin, refresh = false) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-count-'));
   const out = join(dir, 'result.json');
   const known = join(dir, 'known.json');
   const standing = readFailures(baseline).flatMap(failure =>
     failure.errors.map(shown => ({ title: failure.title, file: failure.file, ...shown })));
-  writeFileSync(known, JSON.stringify(twin ? { byDesign: standing.map(row => ({ ...row, twin })) } : { standing }));
+  if (refresh) standing.forEach(row => { row.reviewOnly = true; });
+  writeFileSync(known, JSON.stringify(twin ? { byDesign: standing.map(row => ({ ...row, twin })) } : { standing, summaryJobs: ['verify', 'e2e'] }));
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const jobs = JSON.parse(process.env.JOBS);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
@@ -41,7 +42,15 @@ else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2
 else if (path.endsWith('/runs/42')) console.log('abcd1234');
 else throw new Error(path);
 `, { mode: 0o755 });
-  const stdout = execFileSync(process.execPath, [count, '--run', '42', '--repo', 'example/project', '--base', 'abcd1234', '--known', known, '--out', out], {
+  const args = [count, '--run', '42', '--repo', 'example/project', '--base', 'abcd1234', '--known', known];
+  if (refresh) {
+    const clean = [{ name: native, conclusion: 'success', log: green }];
+    execFileSync(process.execPath, [...args, '--learn', known], {
+      env: { PATH: dir + delimiter + process.env.PATH, JOBS: JSON.stringify(clean) },
+    });
+    assert.equal(JSON.parse(readFileSync(known, 'utf8')).standing[0].reviewOnly, true);
+  }
+  const stdout = execFileSync(process.execPath, [...args, '--out', out], {
     encoding: 'utf8', env: { PATH: dir + delimiter + process.env.PATH, JOBS: JSON.stringify(jobs), ...env },
   });
   const result = JSON.parse(readFileSync(out, 'utf8'));
@@ -136,6 +145,36 @@ test('a skipped counterpart cannot clear a by-design failure in a full or partia
     assert.equal(result.byDesign.length, 0);
     assert.equal(result.own.length, 1);
   }
+});
+
+test('a clean refresh does not turn a tracked fault into an exemption when it returns', () => {
+  const log = red + configs.slice(1).map(name => ended(name)).join('');
+  const result = run([{ name: native, conclusion: 'failure', log }], {}, red, undefined, true);
+  assert.equal(result.own.length, 1);
+  assert.equal(result.standing, 0);
+});
+
+test('a skipped required suite is a validator failure, not a redundant summary', () => {
+  const log = "AssertionError [ERR_ASSERTION]: general_tests\n  actual: 'skipped',\n  expected: 'success',\n";
+  const result = run([{ name: native, conclusion: 'success', log: green },
+    { name: 'general_tests', conclusion: 'skipped' }, { name: 'suite / verify', conclusion: 'failure', log }]);
+  assert.equal(result.state, 'failure');
+  assert.match(result.own[0].title, /verify/);
+});
+
+test('same Node title and filename in two directories cannot share a standing row', () => {
+  const log = `test at a/demo.test.mjs:2:1
+✖ same name (1.2ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  1 !== 2
+      at TestContext.<anonymous> (file:///checkout/a/demo.test.mjs:4:5)
+`;
+  const other = log.replaceAll('a/demo', 'b/demo');
+  compare(log, other);
+  const both = run([{ name: 'both', conclusion: 'failure', log: log + other }], { FULL_CI: 'false' }, log);
+  assert.equal(both.state, 'failure');
+  assert.equal(both.standing, 1);
+  assert.deepEqual(both.own.map(entry => entry.file), ['b/demo.test.mjs']);
 });
 
 test('a skipped own-server job is not a result', () => {
