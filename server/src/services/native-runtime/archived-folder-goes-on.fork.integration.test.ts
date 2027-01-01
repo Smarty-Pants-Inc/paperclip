@@ -190,7 +190,8 @@ describeEmbeddedPostgres("a task's folder after the server made a copy of it", (
     } finally { await t.db.execute(sql.raw("drop function hands_over() cascade")); }
   }, 240_000);
 
-  boxIt("is left alone when a save of it was recorded after the copy", async () => {
+  // The server can't let the folder go by itself then. The message gives up what is not saved there, and goes on from the last save.
+  boxIt("takes the person's next message also when a save of it was recorded after the copy", async () => {
     const saved = await saveGivenUp();
     let wrote = false;
     const last = await untilHeard(MAY, async () => {
@@ -201,9 +202,9 @@ describeEmbeddedPostgres("a task's folder after the server made a copy of it", (
         executionWorkspaceId: folder(saved).workspaceId, phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date() });
       await writes(MAY);
     });
-    expect(await copies(), "one copy was made").toBe(1);
-    expect.soft(last.status, await seen()).toBe("succeeded");
-    expect.soft(folder(last).workspaceId).not.toBe(folder(saved).workspaceId);
+    await expectTaskFolder(last, saved);
+    expect.soft(last.nativeSessionId, await seen()).toBe(saved.nativeSessionId);
+    expect.soft((await t.turns()).find(turn => turn.text!.includes(MAY))!.before, "it knows the two turns").toBe(2);
     expect(await t.heard(MAY)).toBe(1);
   }, 240_000);
 
