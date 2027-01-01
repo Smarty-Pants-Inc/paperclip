@@ -494,9 +494,14 @@ test("a waiting message moves at once also while messages wait behind a new sess
     for (const text of [first, second, third, "/new", after]) await send(page, text);
     const chat = await json(await request.get(f.chatPath));
     const queue = async () => json(await request.get(`/api/issues/${chat.id}/queued-comments`));
-    await expect.poll(async () => (await queue()).waitingCommentIds?.length ?? 0, { timeout: 20_000 }).toBeGreaterThanOrEqual(4);
-    const bodies = new Map<string, string>((await json(await request.get(`/api/issues/${chat.id}/comments`))).map((c: { id: string; body: string }) => [c.id, c.body]));
-    const stored = async () => ((await queue()).waitingCommentIds as string[]).map(id => bodies.get(id)!).filter(body => body !== "/new");
+    const stored = async () => {
+      const ids: string[] = (await queue()).waitingCommentIds ?? [];
+      const comments = await json(await request.get(`/api/issues/${chat.id}/comments`));
+      const bodies = new Map<string, string>(comments.map((c: { id: string; body: string }) => [c.id, c.body]));
+      return ids.map(id => bodies.get(id)).filter(body => body !== "/new");
+    };
+    // Four ids can include /new while the last send is still in flight.
+    await expect.poll(stored, { timeout: 20_000 }).toEqual([first, second, third, after]);
     const drawn = () => drawnTexts(page, [first, second, third, after]);
     const up = page.getByRole("button", { name: "Move message up" });
     await expect(up).toHaveCount(2, { timeout: 20_000 });

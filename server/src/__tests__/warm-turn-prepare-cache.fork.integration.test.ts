@@ -3,10 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, authUsers, companies, companyMemberships, companySecretBindings, companySecretVersions, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
-import { companySkillService } from "../services/company-skills.js";
-import * as connectorRuntime from "../services/connector-runtime.js";
+import { heartbeatDatabase } from "./helpers/heartbeat-database.fork.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { ConfigurationSupersededFailure } from "../services/heartbeat/execution-configuration-fence.js";
 import { ConfigurationIncompleteFailure } from "../services/heartbeat/run-preparation.js";
@@ -25,48 +24,26 @@ import { reserveRunBudget } from "../services/budget-reservations.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { secretService } from "../services/secrets.js";
 import type { createAgentIdentityRedactor } from "../services/agent-identity-redaction.js";
-import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
-
-// Runs a test-provided step right after the warm re-check returns, before the cached
-// preparation is used: a configuration change that lands between the check and the use.
-const afterSecretCheck = vi.hoisted(() => ({ step: null as null | (() => Promise<void>) }));
-vi.mock("../services/heartbeat/execution-configuration-fence.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/heartbeat/execution-configuration-fence.js")>();
-  return {
-    ...actual,
-    runtimeSecretManifestIsCurrent: async (...args: Parameters<typeof actual.runtimeSecretManifestIsCurrent>) => {
-      const current = await actual.runtimeSecretManifestIsCurrent(...args);
-      const step = afterSecretCheck.step;
-      afterSecretCheck.step = null;
-      await step?.();
-      return current;
-    },
-  };
-});
-
-const embeddedSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbedded = embeddedSupport.supported ? describe : describe.skip;
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 type Redactor = ReturnType<typeof createAgentIdentityRedactor>;
 
 // Fork guard: a warm follow-up must mask the same secret-backed environment values
 // as the cold preparation, with or without a managed AI binding.
-describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", () => {
+describe("WarmTurnPrepareCache keeps environment secret masks (fork)", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   const oldHome = process.env.PAPERCLIP_HOME;
   let home: string;
+  let service: ReturnType<typeof heartbeatDatabase>;
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("warm-turn-prepare-cache-fork-");
     db = createDb(database.connectionString);
     home = await mkdtemp(path.join(tmpdir(), "paperclip-warm-prepare-cache-fork-"));
     process.env.PAPERCLIP_HOME = home;
+    service = heartbeatDatabase(db);
   }, 90_000);
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
@@ -158,6 +135,7 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
       companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue", status: "running", contextSnapshot: context,
     }).returning();
     let redactor: Redactor | undefined;
+    let failureSecrets: (() => string[]) | undefined;
     const prepared = await prepareHeartbeatExecutionConfiguration(db, {
       run: run!,
       agent: agent!,
@@ -175,33 +153,32 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
         selectedEnvironmentId: null, selectedEnvironmentForConfig: null, existingExecutionWorkspace: null,
         resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput: null,
       },
-      services: {
-        secretsSvc: secretService(db), companySkills: companySkillService(db), appendRunEvent: vi.fn(async () => {}) as never,
-        finalizeAiConnectionBusyDeferral: vi.fn(async () => ({}) as never), warmPrepareCache,
-      },
-      onFailureSecretsResolved: vi.fn(),
-      onManagedAiRuntimeAcquired: vi.fn(),
-      onIdentityRedactorPrepared: ((value: Redactor) => { redactor = value; }) as never,
+      services: { ...service.services, warmPrepareCache },
+      onFailureSecretsResolved(read) { failureSecrets = read; },
+      onManagedAiRuntimeAcquired() { throw new Error("Unexpected managed AI binding"); },
+      onIdentityRedactorPrepared(value) { redactor = value; },
     });
-    return { prepared, redactor, runId: run!.id };
+    const lookup = prepared.prepared
+      ? prepared.nativeRunnerPreparationSpans.find(span => span.name === "warm_prepare_cache")?.attributes?.outcome
+      : undefined;
+    return { prepared, redactor, runId: run!.id, lookup, failureSecrets: failureSecrets?.() };
   }
 
   it("masks a secret-backed environment value on a warm follow-up without a managed AI binding", async () => {
     const secretValue = "deploy-token-warm-fixture-value-0123456789";
     const f = await seedFixture(secretValue);
     const cache = new WarmTurnPrepareCache();
-    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
 
     const cold = await runPrepare(f, cache);
     expect(cold.prepared.prepared).toBe(true);
-    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(cold.lookup).toBe("miss");
     expect(cache.size).toBe(1);
     expect(cold.redactor?.secretSources).toContain(secretValue);
-    connectorSpy.mockClear();
 
     const warm = await runPrepare(f, cache);
     expect(warm.prepared.prepared).toBe(true);
-    expect(connectorSpy).not.toHaveBeenCalled(); // a cache hit
+    expect(warm.lookup).toBe("hit");
+    expect(warm.failureSecrets).toContain(secretValue);
     if (warm.prepared.prepared) expect((warm.prepared.resolvedConfig.env as Record<string, unknown>).DEPLOY_TOKEN).toBe(secretValue);
     // The executor hands secretSources to the run output store and native output masking.
     expect(warm.redactor?.secretSources).toContain(secretValue);
@@ -249,13 +226,15 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
   async function dispatchThroughGate(f: Awaited<ReturnType<typeof seedFixture>>, warm: Awaited<ReturnType<typeof runPrepare>>) {
     if (!warm.prepared.prepared) throw new Error("expected a prepared turn");
     const reservation = await reserveRunBudget(db, f.companyId, warm.runId, null);
-    const handoff = vi.fn(async () => "provider response");
+    let handedOff = false;
     const outcome = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({
       companyId: f.companyId, runId: warm.runId, reservationId: reservation.id, expectedStatus: "running", now: new Date(),
       // An ordinary follow-up, as heartbeat dispatches it: no continuation ownership claim.
-      enforceContinuationOwnership: false, configurationFence: warm.prepared.assertConfigurationCurrent, dispatch: handoff,
+      enforceContinuationOwnership: false, configurationFence: warm.prepared.assertConfigurationCurrent,
+      dispatch: async () => { handedOff = true; return "provider response"; },
     }).then(value => ({ value }), (error: unknown) => ({ error }));
-    return { outcome, handoff };
+    expect(handedOff).toBe(false);
+    return "error" in outcome ? outcome.error : null;
   }
   const servedEnv = (prepared: Awaited<ReturnType<typeof runPrepare>>["prepared"]) =>
     prepared.prepared ? prepared.resolvedConfig.env as Record<string, unknown> : undefined;
@@ -298,13 +277,13 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     expect(servedEnv((await runPrepare(f, cache)).prepared)?.DEPLOY_TOKEN).toBe("deploy-token-first-secret-0123456789");
     expect(cache.size).toBe(1);
 
-    await secretService(db).remove(f.secretId, { authorizeRuntimeRemoval: async () => {} });
+    await db.delete(companySecretBindings).where(eq(companySecretBindings.secretId, f.secretId));
+    await secretService(db).remove(f.secretId);
     const replacement = await secretService(db).create(f.companyId, { name: "DEPLOY_TOKEN", provider: "local_encrypted", value: "deploy-token-second-secret-9876543210" });
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const adapterConfig = agent!.adapterConfig as Record<string, unknown>;
     await db.update(agents).set({ adapterConfig: { ...adapterConfig, env: { DEPLOY_TOKEN: { type: "secret_ref", secretId: replacement.id } } } })
       .where(eq(agents.id, f.agentId));
-    await db.delete(companySecretBindings).where(eq(companySecretBindings.targetId, f.agentId));
     await db.insert(companySecretBindings).values({ companyId: f.companyId, secretId: replacement.id, targetType: "agent", targetId: f.agentId, configPath: "env.DEPLOY_TOKEN" });
 
     const warm = await runPrepare(f, cache);
@@ -329,54 +308,36 @@ describeEmbedded("WarmTurnPrepareCache keeps environment secret masks (fork)", (
     expect(cache.size).toBe(0);
   });
 
-  // A change that lands AFTER the re-check and BEFORE the use. What the use reads: only the cached,
-  // in-memory values the re-check certified (resolvedConfig, secretKeys, manifest); nothing re-reads
-  // the secret tables after the check. So this turn launches with exactly the certified values (never
-  // a mixture) - the same window a cold preparation has between resolving and launching. The production
-  // dispatch gate runs the prepared fence (the same predicate under SHARE locks) inside its final
-  // ownership lock: it refuses the handoff, drops the cached preparation, and the next turn resolves afresh.
-  it("serves the certified values when a rotation lands between the check and the use; the dispatch gate then refuses them", async () => {
+  // Commit the change after a proven warm hit, before the dispatch transaction checks the manifest under lock.
+  it("refuses the certified warm values when a rotation lands before dispatch and refreshes the next turn", async () => {
     const f = await seedFixture("deploy-token-before-race-0123456789");
     const cache = new WarmTurnPrepareCache();
     expect((await runPrepare(f, cache)).prepared.prepared).toBe(true);
     expect(cache.size).toBe(1);
 
-    let rotated = false;
-    afterSecretCheck.step = async () => {
-      await secretService(db).rotate(f.secretId, { value: "deploy-token-after-race-9876543210", preserveAiSessionEpoch: true });
-      rotated = true;
-    };
     const warm = await runPrepare(f, cache);
-    expect(rotated).toBe(true);
-    expect(warm.prepared.prepared).toBe(true);
-    if (!warm.prepared.prepared) return;
+    expect(warm.lookup).toBe("hit");
+    await secretService(db).rotate(f.secretId, { value: "deploy-token-after-race-9876543210", preserveAiSessionEpoch: true });
     expect(servedEnv(warm.prepared)?.DEPLOY_TOKEN).toBe("deploy-token-before-race-0123456789");
     expect(warm.redactor?.secretSources).toContain("deploy-token-before-race-0123456789");
     expect(cache.size).toBe(1);
 
-    const gate = await dispatchThroughGate(f, warm);
-    expect(gate.handoff).not.toHaveBeenCalled();
-    expect("error" in gate.outcome && gate.outcome.error).toBeInstanceOf(ConfigurationSupersededFailure);
+    expect(await dispatchThroughGate(f, warm)).toBeInstanceOf(ConfigurationSupersededFailure);
     expect(cache.size).toBe(0);
 
     const next = await runPrepare(f, cache);
     expect(servedEnv(next.prepared)?.DEPLOY_TOKEN).toBe("deploy-token-after-race-9876543210");
   });
 
-  it("refuses at the dispatch gate a version revoked between the check and the use", async () => {
+  it("refuses a version revoked after a warm hit and before dispatch", async () => {
     const f = await seedFixture("deploy-token-revoked-race-0123456789");
     const cache = new WarmTurnPrepareCache();
     expect((await runPrepare(f, cache)).prepared.prepared).toBe(true);
 
-    afterSecretCheck.step = async () => {
-      await db.update(companySecretVersions).set({ revokedAt: new Date() }).where(eq(companySecretVersions.secretId, f.secretId));
-    };
     const warm = await runPrepare(f, cache);
-    expect(warm.prepared.prepared).toBe(true);
-    if (!warm.prepared.prepared) return;
-    const gate = await dispatchThroughGate(f, warm);
-    expect(gate.handoff).not.toHaveBeenCalled();
-    const refusal = "error" in gate.outcome ? gate.outcome.error : null;
+    expect(warm.lookup).toBe("hit");
+    await db.update(companySecretVersions).set({ revokedAt: new Date() }).where(eq(companySecretVersions.secretId, f.secretId));
+    const refusal = await dispatchThroughGate(f, warm);
     expect(refusal).toBeInstanceOf(ConfigurationIncompleteFailure);
     expect(JSON.stringify(refusal)).not.toContain("deploy-token-revoked-race-0123456789");
     expect(cache.size).toBe(0);
