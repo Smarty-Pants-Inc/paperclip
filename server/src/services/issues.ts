@@ -15547,6 +15547,11 @@ export function issueService(db: Db) {
           .from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
         const row = await claim();
         if (!row || !before) return row;
+        // Fork: what people wrote while nobody had the task waits for the agent that takes it.
+        if (before.assigneeAgentId === null && !row.conversationAgentId) {
+          const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
+          await handOverWaitingStarts(tx as unknown as Db, { companyId, issueId: id, fromAgentId: null, toAgentId: agentId });
+        }
         const patch = await settingsForNewHolder(tx, { task: before, agentId,
           actor: { agentId: options.actorUserId ? null : agentId, userId: options.actorUserId, runId: checkoutRunId } });
         if (Object.keys(patch).length === 0) return row;
@@ -16113,6 +16118,11 @@ export function issueService(db: Db) {
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
+        // Fork: what people wrote waits for the next agent that gets the task.
+        if (!updated.conversationAgentId && existing.assigneeAgentId !== updated.assigneeAgentId) {
+          const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
+          await handOverWaitingStarts(tx as unknown as Db, { companyId: existing.companyId, issueId: id, fromAgentId: existing.assigneeAgentId, toAgentId: null });
+        }
         const [enriched] = await withIssueLabels(tx, [updated]);
         if (
           !updated.conversationAgentId &&
@@ -16151,6 +16161,7 @@ export function issueService(db: Db) {
           .select({
             id: issues.id,
             companyId: issues.companyId,
+            assigneeAgentId: issues.assigneeAgentId,
             checkoutRunId: issues.checkoutRunId,
             executionRunId: issues.executionRunId,
           })
@@ -16195,6 +16206,10 @@ export function issueService(db: Db) {
 
         const [enriched] = await withIssueLabels(tx, [updated]);
         if (options.clearAssignee && !updated.conversationAgentId) {
+          if (existing.assigneeAgentId) {
+            const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js"); // Fork: as with release.
+            await handOverWaitingStarts(tx as unknown as Db, { companyId: existing.companyId, issueId: id, fromAgentId: existing.assigneeAgentId, toAgentId: null });
+          }
           const coordRes = await reconcileDependentsForEntityInTx({
             tx: tx as unknown as Db,
             companyId: updated.companyId,

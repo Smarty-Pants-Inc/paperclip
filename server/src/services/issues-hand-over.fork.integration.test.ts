@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
@@ -577,6 +577,28 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     if (when !== "waits") await ask();
     await settled(s);
     expect((await s.runs()).filter(run => run.startedAt && run.contextSnapshot?.annotationCommentId === question.annotationCommentId).map(run => [run.agentId, run.responsibleUserId])).toEqual([[s.colleague, CLEO]]);
+  }, 90_000);
+
+  it("a start that ends because the task is handed on says so in its run's own record, once", async () => {
+    const s = await scene();
+    await s.write("Please add May.", CLEO);
+    const [start] = await s.runs();
+    await issueService(s.db).update(s.task, { assigneeAgentId: s.colleague, actorUserId: BEN });
+    expect((await s.runs()).find(run => run.id === start!.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    const events = await s.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, start!.id));
+    expect(events.filter(event => event.eventType === "lifecycle" && event.message?.includes("handed on")))
+      .toMatchObject([{ agentId: s.clerk, payload: { issueId: s.task, previousAssigneeAgentId: s.clerk, currentAssigneeAgentId: s.colleague } }]);
+  }, 60_000);
+
+  it.each(["release", "force"])("Cleo's words wait while nobody has the task (%s), and the agent that checks it out hears her once, on her own access", async method => {
+    const s = await scene(), service = issueService(s.db), hers = await s.write("Please add May.", CLEO);
+    if (method === "release") await service.release(s.task);
+    else await service.adminForceRelease(s.task, { clearAssignee: true });
+    await s.work();
+    expect([await s.turns(), await s.waiting(s.clerk)]).toEqual([[], [0, 0]]);
+    await service.checkout(s.task, s.colleague, ["todo", "in_progress"], null);
+    await settled(s);
+    expect((await s.access()).filter(([, ...words]) => words.length)).toEqual([[CLEO, hers]]);
   }, 90_000);
 
   it("a message that Mara took back isn't handed on", async () => {
