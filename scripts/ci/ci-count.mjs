@@ -51,6 +51,48 @@ export function browserPlan(pr) {
   return { base: pr.base, head: pr.head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files };
 }
 
+function checkoutEvidence(log) {
+  const merge = /^Uses: \S+\/fix-line-ci\.yml@refs\/pull\/\d+\/merge \(([a-f0-9]{40})\)\r?$/m.exec(log);
+  const checkout = /^HEAD is now at ([a-f0-9]{7,40}) Merge ([a-f0-9]{40}) into ([a-f0-9]{40})\r?$/m.exec(log);
+  return { merge: merge?.[1], checkout };
+}
+
+// The signer checks every skipped job by ID. Only the trusted reader knows when a job is optional.
+function verifiedSkippedJobIds(jobs, pr, plan) {
+  if (!pr || typeof pr.fullCi !== 'boolean' || ![pr.base, pr.head].every(sha => /^[a-f0-9]{40}$/.test(sha))
+    || !Array.isArray(pr.files) || pr.files.some(changesGate)) return [];
+
+  const nameOf = job => job.name.replace(/^suite \/ /, '');
+  const proof = name => {
+    const [job, ...others] = jobs.filter(j => nameOf(j) === name);
+    if (!job || others.length || job.status !== 'completed' || job.conclusion !== 'success' || job.logError) return;
+    const log = strip(job.log ?? '');
+    const { merge, checkout } = checkoutEvidence(log);
+    if (checkout && merge?.startsWith(checkout[1]) && checkout[2] === pr.head && checkout[3] === pr.base) return { log, merge };
+  };
+  const gate = proof('Full-suite plan');
+  if (!gate) return [];
+  // Fix-line CI leaves the upstream Vitest plan empty. Its own count runs only outside PRs.
+  const allowed = new Set(['Select Vitest files', 'Count of own reds']);
+  if (plan?.shards === 'skip') {
+    // Skipping the matrix does not excuse a missing or skipped individual worker.
+    allowed.add('e2e shard');
+    allowed.add('e2e shard (${{ matrix.shard_label }})');
+    allowed.add('e2e shard (${{ matrix.shard }}/16)');
+  }
+  if (plan?.journeys === 'skip') {
+    allowed.add('fork journeys (own server)');
+    allowed.add('fork journeys (own server) / e2e native');
+  }
+  const release = proof('Check release inputs');
+  if (release?.merge === gate.merge && /^No release inputs changed; skipping Canary Dry Run\.\r?$/m.test(release.log)) {
+    allowed.add('Canary Dry Run');
+  }
+  return jobs.filter(job => job.status === 'completed' && job.conclusion === 'skipped' && !job.logError
+    && Number.isSafeInteger(job.id) && job.id > 0 && allowed.has(nameOf(job))
+    && jobs.filter(other => other.id === job.id || nameOf(other) === nameOf(job)).length === 1).map(job => job.id);
+}
+
 function confirmedPlan(jobs, pr) {
   const gates = jobs.filter(job => GATE.test(job.name));
   if (!pr || gates.length !== 1 || gates[0].conclusion !== 'success') return null;
@@ -58,9 +100,8 @@ function confirmedPlan(jobs, pr) {
   const lines = log.split(/\r?\n/).filter(line => line.startsWith(PLAN));
   if (lines.length !== 1) return null;
   // A signer may have the current base. The checkout of the called workflow records the tested merge.
-  const merge = /^Uses: \S+\/fix-line-ci\.yml@refs\/pull\/\d+\/merge \(([a-f0-9]{40})\)\r?$/m.exec(log);
-  const checkout = /^HEAD is now at ([a-f0-9]{7,40}) Merge ([a-f0-9]{40}) into ([a-f0-9]{40})\r?$/m.exec(log);
-  if (checkout && (!merge?.[1].startsWith(checkout[1]) || checkout[2] !== pr.head)) return null;
+  const { merge, checkout } = checkoutEvidence(log);
+  if (checkout && (!merge?.startsWith(checkout[1]) || checkout[2] !== pr.head)) return null;
   const plan = browserPlan({ ...pr, base: checkout?.[3] ?? pr.base });
   return plan && lines[0] === PLAN + JSON.stringify(plan) ? plan : null;
 }
@@ -285,7 +326,7 @@ export function checkKnown(known) {
 }
 
 /**
- * @param {{ jobs: { name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string>, pr?: {base:string, head:string, files:string[], fullCi:boolean} }} input
+ * @param {{ jobs: { id?: number, status?: string, name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string>, pr?: {base:string, head:string, files:string[], fullCi:boolean} }} input
  */
 export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   const standing = new Map((known.standing ?? []).map((entry) => [plain(entry.title), entry.error]));
@@ -295,6 +336,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
   const full = !!pr || (process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped'));
   const plan = confirmedPlan(jobs, pr);
+  verdict.verifiedSkippedJobIds = verifiedSkippedJobIds(jobs, pr, plan);
   const off = ownTests.length || jobs.some(job => GATE.test(job.name) && job.log?.includes('ci-count: server plan '))
     ? disabledTests() : new Set();
   const changed = Array.isArray(pr?.files) ? pr.files.filter(file => BROWSER.test(file)) : [];
@@ -448,8 +490,8 @@ async function main() {
   const packages = (await exec('git', ['-C', values.root, 'ls-files', 'package.json', '*/package.json'])).stdout.trim().split('\n');
   const dirs = Object.fromEntries(packages.map((path) => [JSON.parse(readFileSync(join(values.root, path), 'utf8')).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
   const { repo, run } = values;
-  const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion}|@json']))
-    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name));
+  const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion,status}|@json']))
+    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name) || job.conclusion === 'skipped');
   const files = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate', '--jq', '.[]|select(.status!="removed")|.filename'])).trim().split('\n') : [];
   const ownTests = files.filter(file => holdsTests(file) || BROWSER.test(file));
   let pr;

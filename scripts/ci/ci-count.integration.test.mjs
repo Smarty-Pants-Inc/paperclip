@@ -37,7 +37,7 @@ const jobs = JSON.parse(process.env.JOBS);
 const files = JSON.parse(process.env.FILES || '[]');
 const base = '${base}', head = '${head}', merge = 'c'.repeat(40);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
-if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion }, id) => console.log(JSON.stringify({ id, name, conclusion })));
+if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion, status = 'completed' }, id) => console.log(JSON.stringify({ id, name, conclusion, status })));
 else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log ?? '');
 else if (path.includes('/files?')) files.forEach(file => console.log(file));
 else if (path.endsWith('/pulls/1')) console.log(JSON.stringify({ head: { sha: head }, labels: process.env.FULL ? [{name:'full-ci'}] : [] }));
@@ -135,6 +135,32 @@ test('a dedicated job can supply trace results; a skip without that result is re
   const incomplete = run(rows, {}, []);
   assert.deepEqual(incomplete.notRun, files);
   assert.equal(incomplete.state, 'failure');
+});
+
+test('the signer gets only completed, verified job IDs from the tested pull request', () => {
+  const checkout = 'Uses: example/project/.github/workflows/fix-line-ci.yml@refs/pull/1/merge (' + 'c'.repeat(40) + ')\n'
+    + 'HEAD is now at cccccccc Merge ' + head + ' into ' + base + '\n';
+  const skipped = name => ({ name, conclusion: 'skipped' });
+  const scoped = { name: 'Check release inputs', conclusion: 'success',
+    log: checkout + 'No release inputs changed; skipping Canary Dry Run.\n' };
+  const suite = [
+    { ...gate(), log: checkout + gate().log },
+    skipped('suite / Select Vitest files'), skipped('Count of own reds'),
+    skipped('suite / e2e shard (${{ matrix.shard }}/16)'), skipped(job),
+    scoped, skipped('Canary Dry Run'), skipped('Build'), skipped('General tests (server (2/2))'),
+    skipped('e2e shard (4/5)'), skipped('unrelated / Count of own reds'),
+  ];
+  const ids = (jobs, env = {}, files = []) => run(jobs, env, files).verifiedSkippedJobIds;
+  assert.deepEqual(ids(suite), [1, 2, 3, 4, 6]);
+  assert.deepEqual(ids(suite, { EVENT: 'workflow_dispatch' }), []);
+  assert.deepEqual(ids(suite, {}, ['.github/workflows/fix-line-ci.yml']), []);
+  assert.deepEqual(ids([{ ...suite[0], conclusion: 'failure' }, ...suite.slice(1)]), []);
+  assert.deepEqual(ids([{ ...suite[0], log: checkout.replace(base, head) + gate().log }, ...suite.slice(1)]), []);
+  assert.deepEqual(ids(suite.map((j, i) => i === 5 ? { ...j, log: checkout } : j)), [1, 2, 3, 4]);
+  assert.deepEqual(ids(suite.map(j => ({ ...j, status: 'queued' }))), []);
+  const changed = ['tests/e2e/pinned-navigation.journey.ts'];
+  assert.deepEqual(ids([{ ...gate(), log: checkout + gate(changed).log }, ...suite.slice(1, 5)], {}, changed), [1, 2, 3]);
+  assert.deepEqual(ids([{ ...gate(), log: checkout + 'The whole suite runs: label full-ci.' }, ...suite.slice(1, 5)], { FULL: '1' }), [1, 2]);
 });
 
 test('a skipped own-server job is not a result', () => {
