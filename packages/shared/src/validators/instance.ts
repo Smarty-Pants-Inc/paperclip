@@ -72,6 +72,7 @@ export const instanceGeneralSettingsSchema = z.object({
   primaryAgentLinksStopped: z.boolean().optional(),
   // A theme the served page offers (its paperclip-ui-themes meta tag); null is the build's own look.
   uiTheme: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).nullable().default(null),
+  productName: z.string().trim().min(1).max(40).regex(/^[^\p{Cc}\p{Cs}]*$/u).nullable().default(null),
   // Fork: per company, the model and effort a task goes on with after a refused turn. Absent or empty = none.
   modelAfterRefusal: z.record(z.string().uuid(), modelAfterRefusalListSchema).optional(),
 }).strict();
