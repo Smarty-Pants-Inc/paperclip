@@ -35,6 +35,8 @@ import {
   draftOwnerChangedSinceRead,
   loadDraft,
   loadDraftAttachments,
+  loadDraftRecoveryKey,
+  preserveDraftInTab,
   saveDraft,
   saveRestoredDraft,
   restoreStoppedCommentDrafts,
@@ -505,7 +507,7 @@ export function TaskChatComposer({
   onPendingAssigneeChange,
   issueStatus,
   mobile = false,
-  draftKey,
+  draftKey: sharedDraftKey,
   queuedEdit = null,
   onQueuedEditChange,
   onSaveQueuedEdit,
@@ -521,6 +523,14 @@ export function TaskChatComposer({
   const streamlined = useStreamlinedTaskChatPresentation();
   const submitKey = useComposerSubmitKey();
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
+  // A different tab may own the task's pending send. Stay with this tab's
+  // recovery draft through reload and send, without adopting the other request.
+  const [recovery, setRecovery] = useState<{ source: string; key: string } | null>(null);
+  const draftKey = useMemo(() => {
+    if (!sharedDraftKey) return sharedDraftKey;
+    if (recovery?.source === sharedDraftKey) return recovery.key;
+    return loadDraftRecoveryKey(sharedDraftKey) ?? sharedDraftKey;
+  }, [sharedDraftKey, recovery]);
   const [draft] = useState(() => createReplyDraft(draftKey ? loadDraft(draftKey) : ""));
   const replyKind = useSyncExternalStore(draft.subscribe, draft.controls, draft.controls);
   const kind = creation ? draftKind(creation.value) : replyKind;
@@ -698,6 +708,14 @@ export function TaskChatComposer({
       return;
     }
     const pending = pendingDraftRef.current;
+    if (!pending && !submittingRef.current && !uncertainSubmission && value.trim() &&
+        draftKey?.startsWith("paperclip:issue-comment-draft:") &&
+        !draftOwnerChangedSinceRead(draftKey) && loadDraftSubmission(draftKey)) {
+      const files = attachmentsRef.current.map(item => ({ ...item, inline: item.inline === true }));
+      const saved = preserveDraftInTab(draftKey, value, files);
+      if (saved.persisted) setRecovery({ source: draftKey, key: saved.key });
+      return;
+    }
     if (!pending || pending.draftKey !== draftKey ||
         loadDraftSubmission(pending.draftKey)?.attemptId !== pending.attemptId) return;
     // Keep text typed during delivery durable too. Navigation may happen before
@@ -837,10 +855,11 @@ export function TaskChatComposer({
   useEffect(() => {
     // A receipt can settle in the layout effect on mount. If its write failed,
     // the fenced storage copy still contains sent text; the editor has only the suffix.
-    if (!draftKey || queuedEdit || unsavedConfirmedDraft.current?.draftKey === draftKey) return;
-    bodyRef.current = loadDraft(draftKey);
-    setBody(bodyRef.current);
-  }, [draftKey, queuedEdit]);
+    // Load only on entry. Closing an edit already restored the live draft;
+    // reading it back here would lose new text if storage refused the write.
+    if (!draftKey || queuedEditRef.current || unsavedConfirmedDraft.current?.draftKey === draftKey) return;
+    setBody(loadDraft(draftKey));
+  }, [draftKey]);
 
   useEffect(() => {
     if (!draftKey) return;
@@ -1656,10 +1675,11 @@ export function TaskChatComposer({
       saved = true;
       // Navigation does not invalidate the server receipt. Settle the captured
       // task before checking whether this composer is still on screen.
+      const nextDraft = newMessageBody();
       if (draftKey && !settleDraftSubmission(draftKey, attemptId,
-        mountedTaskKey.current === draftKey ? bodyRef.current : undefined) && mountedTaskKey.current === draftKey) {
+        mountedTaskKey.current === draftKey ? nextDraft : undefined) && mountedTaskKey.current === draftKey) {
         const retained = loadDraftSubmission(draftKey);
-        if (retained?.attemptId === attemptId) keepConfirmedDraft(retained, bodyRef.current);
+        if (retained?.attemptId === attemptId) keepConfirmedDraft(retained, nextDraft);
       }
       if (mountedTaskKey.current !== draftKey) return;
       if (savedComment?.chatInterrupt?.status === "not_applied" && isCurrentAccount()) setInterruptNoticeDraftKey(draftKey);
@@ -1680,7 +1700,7 @@ export function TaskChatComposer({
       if (mountedTaskKey.current !== draftKey) return;
       if (classifySendFailure(error) === "rejected")
         setActionError(describeError(error, { action: "send this message" }).body);
-      const nextDraft = bodyRef.current;
+      const nextDraft = newMessageBody();
       // Not delivered, or not known to be: keep it and resend with the same
       // ID when the connection allows. The server dedupes by that ID.
       if (attemptId && request && classifySendFailure(error) === "pending") {
@@ -1708,13 +1728,12 @@ export function TaskChatComposer({
       const restoredBody = nextDraft
         ? `${submittedBody}\n\n${nextDraft}`
         : submittedBody;
-      bodyRef.current = restoredBody;
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
         draftTimer.current = null;
       }
       if (draftKey) saveDraft(draftKey, restoredBody, attemptId ?? undefined);
-      setBody(restoredBody);
+      setNewMessageBody(restoredBody);
     } finally {
       if (pendingDraftRef.current?.attemptId === attemptId) pendingDraftRef.current = null;
       setSendingAttachmentIds(null);
@@ -1734,10 +1753,18 @@ export function TaskChatComposer({
     const unsaved = unsavedConfirmedDraft.current;
     return unsaved?.attemptId === attemptId && unsaved.draftKey === draftKey;
   }
+  // While a queued edit owns the editor, receipts for an ordinary send
+  // belong to the draft behind it. Its offset never applies to the edit.
+  function newMessageBody() {
+    return queuedEditBackupRef.current?.body ?? bodyRef.current;
+  }
+  function setNewMessageBody(value: string) {
+    if (queuedEditBackupRef.current) queuedEditBackupRef.current.body = value;
+    else setBody(value);
+  }
   function keepConfirmedDraft(submission: ComposerDraftSubmission, nextDraft: string) {
     unsavedConfirmedDraft.current = { draftKey, attemptId: submission.attemptId };
-    bodyRef.current = nextDraft;
-    setBody(nextDraft);
+    setNewMessageBody(nextDraft);
     setUncertainSubmission(submission);
     setActionError("Message sent, but the next draft could not be saved. Copy it before leaving this task.");
   }
@@ -1745,8 +1772,9 @@ export function TaskChatComposer({
     const settlementKey = JSON.stringify([draftKey, submission.attemptId]);
     if (settledSubmissionIds.current.has(settlementKey)) return;
     const retrying = hasUnsavedConfirmation(submission.attemptId);
-    let nextDraft = retrying ? bodyRef.current
-      : submission.nextDraftOffset === undefined ? "" : bodyRef.current.slice(submission.nextDraftOffset);
+    const body = newMessageBody();
+    let nextDraft = retrying ? body
+      : submission.nextDraftOffset === undefined ? "" : body.slice(submission.nextDraftOffset);
     if (draftKey && loadDraftSubmission(draftKey)?.attemptId === submission.attemptId) {
       if (!settleDraftSubmission(draftKey, submission.attemptId, nextDraft)) {
         keepConfirmedDraft(submission, nextDraft);
@@ -1759,12 +1787,14 @@ export function TaskChatComposer({
     settleSentMode(submission.attemptId);
     setUncertainSubmission(null);
     setActionError(null);
-    bodyRef.current = nextDraft;
-    setBody(nextDraft);
+    setNewMessageBody(nextDraft);
     const submittedIds = submission.submittedAttachmentIds;
-    setAttachments(current => submittedIds
+    const remaining = (current: ComposerAttachment[]) => submittedIds
       ? current.filter(item => !item.attachmentId || !submittedIds.includes(item.attachmentId))
-      : []);
+      : [];
+    const backup = queuedEditBackupRef.current;
+    if (backup) backup.attachments = remaining(backup.attachments);
+    else setAttachments(remaining);
   }
 
   const retainedSendConfirmed = Boolean(uncertainSubmission && (confirmedSubmissionIds?.has(uncertainSubmission.attemptId) ||
