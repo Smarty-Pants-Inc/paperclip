@@ -26,6 +26,14 @@ export function personTaskRetry(issueId: string) {
       and ${pressedByPerson(issueId)})`;
 }
 
+/** Whether a run carries a person's Retry: its own start, or one of the server's next tries of it. */
+export function carriesPersonsRetrySql(issueId: string) {
+  const requestId = sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`;
+  return sql<boolean>`exists (select 1 from ${agentWakeupRequests} asked
+    where asked.id = case when ${requestId} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then (${requestId})::uuid end
+      and asked.company_id = ${heartbeatRuns.companyId} and asked.agent_id = ${heartbeatRuns.agentId} and ${pressedByPerson(issueId)})`;
+}
+
 /** The same for the request that a start carries. The server's own next try of that Retry carries it too, and does what the person chose. */
 export async function carriesPersonsRetry(db: Db, input: { companyId: string; agentId: string; issueId: string; requestId: unknown }): Promise<boolean> {
   if (typeof input.requestId !== "string" || !isUuidLike(input.requestId)) return false;

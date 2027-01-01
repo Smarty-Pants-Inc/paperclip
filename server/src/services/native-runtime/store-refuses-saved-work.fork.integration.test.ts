@@ -20,6 +20,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { savedWorkspaceStored } from "../remote-workspace-snapshot-storage.js";
 
 const REMOTE = "https://git.example.invalid/team/", WORDS = "Check April too.", DRAFT = "never committed\n";
 
@@ -195,21 +196,100 @@ exec /usr/bin/git -c 'url.file://${directory}/.insteadOf=${REMOTE}' -c protocol.
     expect(turns.map(turn => turn.before)).toEqual(turns.map((_, n) => n));
   }, 280_000);
 
-  // Its save is whole, and still no box takes it. The person's first Retry tries it once more. The next one goes on without, as the card says before.
-  boxIt("answers the second Retry in a folder of its own when no box takes the files of a folder that tasks share", async () => {
-    await serverOf(true); await inSharedFolder();
-    const before = await savedAndBoxGone(false);
+  /** From now on no box takes the saved files, until `take` is called. */
+  function noBoxTakesFiles() {
     const manager = t.pluginWorkerManager as unknown as { call(plugin: string, method: string, params: unknown, ...rest: unknown[]): Promise<unknown> }, call = manager.call;
+    const files = { tries: 0, take: () => { manager.call = call; } };
     manager.call = async (plugin, method, params, ...rest) => {
-      if (method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws")) throw new Error("The upload was refused");
+      if (method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws")) { files.tries++; throw new Error("The upload was refused"); }
       return call(plugin, method, params, ...rest);
     };
-    const card = async () => (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction), failed = async () => (await t.runs()).at(-1)!.status === "failed";
+    return files;
+  }
+  const card = async () => (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction), failed = async () => (await t.runs()).at(-1)!.status === "failed";
+  const answered = async (words: string) => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words) > 0;
+  const savedOn = "The files saved on [A-Z][a-z]{2} \\d{1,2}, \\d{4}, \\d{2}:\\d{2} UTC";
+  /** One press, and no time passes but the clock's own. The server starts by itself what is due. Null: no answer within two minutes. */
+  async function pressAndWait() {
+    const pressedAt = Date.now();
+    await press();
+    while (Date.now() - pressedAt < 120_000) {
+      if (await answered(WORDS)) return Date.now() - pressedAt;
+      await t.heartbeat.promoteDueScheduledRetries(new Date()); await ended();
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return null;
+  }
+
+  // Her message and her first Retry found no box that takes the files. Her second Retry tries them once more, and she is answered either way.
+  boxIt.each([["takes them again", "the only server", true, false], ["takes them again", "servers that share their work", true, true],
+    ["still refuses them", "the only server", false, false], ["still refuses them", "servers that share their work", false, true]] as const)(
+    "tries the saved files once more at the second Retry, and a box %s: %s", async (_what, _who, takes, shared) => {
+    await serverOf(shared);
+    const before = await savedAndBoxGone(false), files = noBoxTakesFiles();
+    const saved = async () => (await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, before.snapshotId!)))[0]!;
+    const save = await saved(), conversation = (await t.runs())[0]!.nativeSessionId;
     await t.say(WORDS); await ended(); await serverWorks(24, failed);
     await press(); await serverWorks(24, failed);
     expect(await t.heard(WORDS), await seen()).toBe(0);
-    expect(await card()).toEqual([expect.stringContaining("Press Retry to continue without them: that begins a new conversation in a folder of its own.")]);
-    await press(); await serverWorks(12, async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0);
+    expect.soft(await card()).toEqual([expect.stringMatching(new RegExp(`^${savedOn} could not be put back into a sandbox, so no agent work started\\. `
+      + "Press Retry to try them once more; if that fails, the agent continues without them, in a new conversation\\. Or send a message to try them again\\. That save is kept\\.$"))]);
+    const starts = (await t.runs()).length, tries = files.tries;
+    if (takes) files.take();
+    const waited = await pressAndWait();
+    expect(waited, `an answer within two minutes\n${await seen()}`).not.toBeNull();
+    process.stdout.write(`\nanswered ${Math.round(waited! / 1_000)} s after the second Retry\n`);
+    expect(await t.heard(WORDS)).toBe(1);
+    const own = (await t.runs()).slice(starts), last = own.at(-1)!;
+    if (takes) {
+      expect(own.map(run => run.errorCode), await seen()).toEqual([null]);
+      expect((await workspace()).id).toBe(before.workspaceId);
+      expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe(DRAFT);
+      expect(last.nativeSessionId).toBe(conversation);
+      expect(await card(), "nothing is left to ask").toEqual([]);
+      await serverWorks(3);
+      expect(await t.runs(), await seen()).toHaveLength(starts + 1);
+      return;
+    }
+    expect(own.map(run => run.errorCode), await seen()).toEqual(["remote_workspace_restore_failed", null]);
+    expect(files.tries - tries, "one try").toBe(1);
+    const other = (await workspace()).id;
+    expect(other).not.toBe(before.workspaceId);
+    expect(await readdir(await folder())).not.toContain("draft.txt");
+    // The agent hears it in that turn.
+    const hears = (await t.turns()).at(-1)!.text!;
+    expect.soft(hears).toMatch(/its files are missing here[^"]*the save of [A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2} UTC is good and is kept/);
+    expect.soft(hears).not.toContain("The task and its files are the same");
+    const kept = expect.stringMatching(new RegExp(`^${savedOn} could not be put back into a sandbox\\. The agent continued without them, in a new folder\\. That save is kept\\.$`));
+    expect.soft(await card(), await seen()).toEqual([kept]);
+    // The task is done, so the server's later work closes the card. Its words stay, and nothing starts again.
+    await serverWorks(3);
+    const words = async () => (await t.holds()).filter(hold => hold.nextAction?.startsWith("The files saved on")).map(hold => hold.nextAction);
+    expect.soft(await words()).toEqual([kept]);
+    expect(await t.runs(), await seen()).toHaveLength(starts + 2);
+    // The next turn saves the new folder. The good save is no part of that.
+    await t.say("And June."); await ended(); await serverWorks(12, () => answered("And June."));
+    expect(await t.heard("And June."), await seen()).toBe(1);
+    expect((await workspace()).id).toBe(other);
+    expect((await authority()).snapshotId).not.toBe(before.snapshotId);
+    expect(await saved(), "the good save").toMatchObject({ status: "committed", executionWorkspaceId: before.workspaceId, objectKey: save.objectKey, sha256: save.sha256 });
+    expect(await savedWorkspaceStored(t.db, { companyId: t.companyId, issueId: t.issueId, workspaceId: before.workspaceId, snapshotId: before.snapshotId!, retry: false }), "is in the store").toBe(true);
+    const [left] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, before.workspaceId));
+    expect(left!.metadata!.remoteWorkspace).toMatchObject({ snapshotId: before.snapshotId, dirty: false });
+    expect.soft(await words()).toEqual([kept]);
+    // The agent hears it once.
+    expect((await t.turns()).at(-1)!.text).not.toContain("its files are missing here");
+  }, 400_000);
+
+  boxIt("answers the second Retry in a folder of its own when no box takes the files of a folder that tasks share", async () => {
+    await serverOf(true); await inSharedFolder();
+    const before = await savedAndBoxGone(false);
+    noBoxTakesFiles();
+    await t.say(WORDS); await ended(); await serverWorks(24, failed);
+    await press(); await serverWorks(24, failed);
+    expect(await t.heard(WORDS), await seen()).toBe(0);
+    expect(await card()).toEqual([expect.stringContaining("Press Retry to try them once more; if that fails, the agent continues without them, in a new conversation in a folder of its own.")]);
+    await press(); await serverWorks(12, () => answered(WORDS));
     expect(await t.heard(WORDS), await seen()).toBe(1);
     expect((await workspace()).mode).toBe("isolated_workspace");
     const [shared] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, before.workspaceId));

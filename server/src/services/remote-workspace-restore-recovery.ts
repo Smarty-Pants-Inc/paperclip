@@ -3,7 +3,7 @@ import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { savedFilesMissing, savedFilesMissingText } from "./remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
-import { leavesSaveNextAction } from "./last-save-notice.fork.js";
+import { leavesSaveEvidence, leavesSaveNextAction } from "./last-save-notice.fork.js";
 import { REMOTE_WORKSPACE_RESTORE_NEXT_ACTION } from "./recovery/stranded-notice.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -33,6 +33,7 @@ export async function escalateRemoteWorkspaceRestoreFailure(db: Db, run: Run): P
     if (!issue || TERMINAL_STATUSES.has(issue.status) || STRANDED_RECOVERY_STATUSES.has(issue.status)
       || issue.assigneeUserId || issue.assigneeAgentId !== run.agentId) return false;
     const workspaceId = run.contextSnapshot?.executionWorkspaceId;
+    const leavesSave = missing ? null : await leavesSaveNextAction(tx, { companyId: run.companyId, issueId: issue.id, run }); // Fork
     const action = await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
       companyId: run.companyId,
       sourceIssueId: issue.id,
@@ -47,8 +48,9 @@ export async function escalateRemoteWorkspaceRestoreFailure(db: Db, run: Run): P
         // The run error is the server-built, redacted restore cause.
         restoreFailure: run.error,
         executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        ...leavesSaveEvidence(leavesSave), // Fork
       },
-      nextAction: missing ? savedFilesMissingText(missing) : await leavesSaveNextAction(tx, { companyId: run.companyId, issueId: issue.id, run }) ?? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, // Fork
+      nextAction: missing ? savedFilesMissingText(missing) : leavesSave?.nextAction ?? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, // Fork
       maxAttempts: null,
       wakePolicy: null,
       createOnly: true,

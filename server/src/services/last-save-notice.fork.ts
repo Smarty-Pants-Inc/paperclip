@@ -1,11 +1,11 @@
 // Fork: where Retry goes on in the task's own folder from its last save, although the last run's files could not be recovered,
 // the card says so before, the notice after it, and the agent hears it in that turn. The notice comes from the start that has
 // the restored folder: until then nobody knows whether the save can be opened.
-import { and, eq, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { activityLog, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { CONTINUED_FROM_LAST_SAVE_NOTICE, readRemoteWorkspaceAuthority, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
-import { remoteWorkspaceLeavesSaveNextAction } from "./recovery/stranded-notice.js";
+import { remoteWorkspaceLeavesSaveNextAction, remoteWorkspaceLeftSaveNextAction, savedOn } from "./recovery/stranded-notice.js";
 import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { RETRY_FROM_LAST_SAVE_KEY, savedFilesUnrecoverable, unrecoverableSavedFilesNotice, type SystemRecoveryState } from "./system-recovery-state.js";
 import type { WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
@@ -22,10 +22,15 @@ export async function retryContinuesFromLastSave(db: Db, source: WorkspaceRecove
     && await sourceAllowsOwnFolder(db, run, own, own.writerRunId === run.id) };
 }
 
-/** What the card says after a start that did no work, once the next Retry goes on without the task's last save, because starts could not
+/** On a card that says what Retry does with a save that starts could not open: which save. Always written, so that later words clear it. */
+const CARD_SAVE_KEY = "leavesSave";
+type CardSave = { workspaceId: string; snapshotId: string };
+export const leavesSaveEvidence = (leaves: { save: CardSave } | null) => ({ [CARD_SAVE_KEY]: leaves?.save ?? null });
+
+/** What the card says after a start that did no work, once a next Retry goes on without the task's last save, because starts could not
  * open it. The last start need not be one of them: it asks what Retry asks. Null: the usual words. */
 export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { companyId: string; issueId: string;
-  run: { errorCode?: string | null; resultJson?: unknown } | null | undefined }): Promise<string | null> {
+  run: { errorCode?: string | null; resultJson?: unknown } | null | undefined }): Promise<{ nextAction: string; save: CardSave } | null> {
   const { errorCode, resultJson } = input.run ?? {};
   const nothingDone = (resultJson as { executionRecovery?: { providerWorkStarted?: unknown } } | null | undefined)?.executionRecovery?.providerWorkStarted === false;
   if (errorCode !== REMOTE_WORKSPACE_RESTORE_FAILED_CODE && !nothingDone) return null;
@@ -42,7 +47,53 @@ export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { comp
   if (!snapshotId) return null;
   const { saveNextRetryLeaves } = await import("./remote-workspace-snapshot-storage.js");
   const left = await saveNextRetryLeaves(db as Db, { companyId: input.companyId, issueId: input.issueId, workspaceId: bound.id, snapshotId });
-  return left && remoteWorkspaceLeavesSaveNextAction(left.savedAt, left.canOpen, bound.shared);
+  return left && { nextAction: remoteWorkspaceLeavesSaveNextAction(left, bound.shared), save: { workspaceId: bound.id, snapshotId } };
+}
+
+/** The task's open card that asks what to do with a save that no sandbox took. `runId`: the start that it is about. */
+export async function asksAboutLeftSave(db: Pick<Db, "select">, scope: { companyId: string; issueId: string }) {
+  const [card] = await db.select({ id: issueRecoveryActions.id, save: sql<CardSave>`${issueRecoveryActions.evidence}->${CARD_SAVE_KEY}`,
+    boundTo: issues.executionWorkspaceId, runId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'latestRunId', ${issueRecoveryActions.evidence}->>'runId')`,
+  }).from(issueRecoveryActions).innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+    .where(and(eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]), sql`jsonb_typeof(${issueRecoveryActions.evidence}->${CARD_SAVE_KEY}) = 'object'`)).limit(1);
+  return card ?? null;
+}
+
+/** The agent has answered, so that card has nothing left to ask: with the files it is settled, and without them it only says what is kept.
+ * The caller holds the task. */
+export async function settleLeavesSaveCard(tx: Db, scope: { companyId: string; issueId: string }, card: NonNullable<Awaited<ReturnType<typeof asksAboutLeftSave>>>) {
+  if (card.boundTo === card.save.workspaceId) {
+    const { issueRecoveryActionService } = await import("./issue-recovery-actions.js");
+    await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: scope.companyId, sourceIssueId: scope.issueId, actionId: card.id,
+      status: "resolved", outcome: "restored", resolutionNote: "A later start put the saved files back, and the agent answered." }, tx);
+    return;
+  }
+  const [saved] = await tx.select({ at: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, scope.companyId), sql`${executionWorkspaceSnapshots.id}::text = ${card.save.snapshotId}`));
+  const [lost] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(leftSave(scope), sql`${activityLog.details}->>'snapshotId' = ${card.save.snapshotId}`,
+    sql`${activityLog.details}->>'reason' = ${SAVE_NEVER_OPENS}`)).limit(1);
+  if (saved) await tx.update(issueRecoveryActions).set({ nextAction: remoteWorkspaceLeftSaveNextAction(saved.at, !lost), updatedAt: new Date() })
+    .where(and(eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.id, card.id)));
+}
+
+/** Why `verifyRetryWorkspace` left a save: it is gone or damaged; or it is whole, and no sandbox took it, at the person's second Retry either. */
+export const SAVE_NEVER_OPENS = "save_never_opens", SAVE_REFUSED_AGAIN = "save_refused_again";
+const leftSave = (scope: { companyId: string; issueId: string }) => and(eq(activityLog.companyId, scope.companyId), eq(activityLog.entityType, "issue"),
+  eq(activityLog.entityId, scope.issueId), eq(activityLog.action, "issue.retry_workspace_left"));
+/** What the agent hears in its first turn without the task's files, as long as no turn has ended there. */
+export async function savedFilesLeftBehind(db: Pick<Db, "select">, input: { companyId: string; issueId: string }): Promise<string | null> {
+  const [left] = await db.select({ savedAt: executionWorkspaceSnapshots.createdAt }).from(activityLog)
+    .innerJoin(executionWorkspaceSnapshots, and(eq(executionWorkspaceSnapshots.companyId, input.companyId),
+      sql`${executionWorkspaceSnapshots.id}::text = ${activityLog.details}->>'snapshotId'`))
+    .innerJoin(issues, and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), ne(issues.executionWorkspaceId, executionWorkspaceSnapshots.executionWorkspaceId)))
+    .where(and(leftSave(input), sql`${activityLog.details}->>'reason' = ${SAVE_REFUSED_AGAIN}`,
+      sql`not exists (select 1 from ${heartbeatRuns} ended where ended.company_id = ${input.companyId} and ended.native_issue_id = ${input.issueId}
+        and ended.status = 'succeeded' and (ended.id = ${activityLog.runId} or ended.created_at > ${activityLog.createdAt}))`))
+    .orderBy(desc(activityLog.createdAt)).limit(1);
+  return left ? `Why this conversation is new: no sandbox took the task's saved files, so you work in a new folder without them. The person has been told so. `
+    + `The task is the same, but its files are missing here. Nobody deleted them, and the save of ${savedOn(left.savedAt)} is good and is kept. `
+    + "If the task needs them, tell the person before you make them anew. The history below is what is left of the conversation before." : null;
 }
 
 type Unrecoverable = Parameters<typeof unrecoverableSavedFilesNotice>[0];

@@ -469,9 +469,9 @@ describe("continuing a chat after its saved result was overtaken", () => {
     return run!;
   }
 
-  const LEAVES = "Press Retry to continue without them, in a new conversation";
+  const LEAVES = "Press Retry to try them once more; if that fails, the agent continues without them, in a new conversation";
   /** A card that asks the person, as the end of a start of the server's own left it. Its words do not name the save yet. Then the person's
-   * Retry could not put the files back either: the next one goes on without them, and the end of that start says so. */
+   * Retry could not put the files back either: the next one goes on without them if it fails as well, and the end of that start says so. */
   async function cardWithOldWords() {
     const f = await seed({ task: true });
     // What the queue does at the end of a run that leaves its task without anybody at work.
@@ -554,7 +554,11 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await notices()).toEqual([]);
   }, 60_000);
 
-  // The person's first Retry could not open the task's files. Whether the next one leaves them is the person's choice, by pressing again.
+  const noSandboxTookIt = (f: Awaited<ReturnType<typeof seed>>, runId: string) => db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed",
+    error: "Store unavailable", finishedAt: new Date(), runtimeMode: "legacy",
+    resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, runId));
+  // The person's first Retry could not open the task's files. Whether the next one may leave them is the person's choice, by pressing again. It tries them
+  // once more, and when that fails, the server's next start of it goes on without them.
   it.each(["person", "provider_limit_reset", "restart_recovery", "person_comment"] as const)("leaves the save only at the person's own second press: %s", async source => {
     const f = await seed({ task: true });
     async function admitted(observedRunId: string, initiatedBy?: Exclude<typeof source, "person">) {
@@ -567,14 +571,14 @@ describe("continuing a chat after its saved result was overtaken", () => {
       return run!;
     }
     const first = await admitted(f.c);
-    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed", error: "Store unavailable", finishedAt: new Date(),
-      runtimeMode: "legacy", resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-    }).where(eq(heartbeatRuns.id, first.id));
+    await noSandboxTookIt(f, first.id);
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
     const next = await admitted(first.id, source === "person" ? undefined : source);
-    const folder = await readFreshWorkspaceReadiness(db as never, next);
-    if (source === "person") expect(folder).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
-    else expect(folder, "it goes on in the task's own folder and tries the save again").toBeNull();
+    expect(await readFreshWorkspaceReadiness(db as never, next), "it goes on in the task's own folder and tries the save again").toBeNull();
+    await noSandboxTookIt(f, next.id);
+    const folder = await readFreshWorkspaceReadiness(db as never, { ...next, id: randomUUID(), retryOfRunId: next.id });
+    if (source === "person") expect(folder).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: next.id });
+    else expect(folder, "and so does its next start").toBeNull();
   }, 120_000);
 
   // The same while that failed start still has a recovery that is not settled. Nothing above chooses the task's own folder then. The start
@@ -595,8 +599,13 @@ describe("continuing a chat after its saved result was overtaken", () => {
     const before = await readFreshWorkspaceReadiness(db as never, next!);
     expect(before, "nothing chose the task's own folder yet").toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
     const chosen = await verifyRetryWorkspace(db as never, undefined, next!, f.issueId, f.userId, before!);
-    if (source === "person") expect(chosen).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
-    else expect(chosen, "it goes on in the task's own folder and tries the save again").toMatchObject({ mode: "reuse_issue_workspace", workspaceId: f.workspaceId });
+    expect(chosen, "it goes on in the task's own folder and tries the save again").toMatchObject({ mode: "reuse_issue_workspace", workspaceId: f.workspaceId });
+    await noSandboxTookIt(f, next!.id);
+    const [after] = await db.insert(heartbeatRuns).values({ ...next!, id: randomUUID(), retryOfRunId: next!.id }).returning();
+    const folder = await readFreshWorkspaceReadiness(db as never, after!);
+    if (source !== "person") return void expect(folder, "and so does its next start").toBeNull();
+    expect(folder).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: next!.id });
+    expect(await verifyRetryWorkspace(db as never, undefined, after!, f.issueId, f.userId, folder!)).toMatchObject({ mode: "fresh_isolated_workspace", seenSave: { refusedAgain: true } });
   }, 120_000);
 
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(

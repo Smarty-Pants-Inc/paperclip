@@ -1,6 +1,6 @@
 import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
 import { isPreviousTurnWaitCode, PREVIOUS_TURN_WAIT_CODES } from "../previous-turn-wait.fork.js";
-import { leavesSaveNextAction } from "../last-save-notice.fork.js";
+import { leavesSaveEvidence, leavesSaveNextAction } from "../last-save-notice.fork.js";
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import type { StopGate } from "./stop-gate.js";
@@ -3319,7 +3319,8 @@ export function recoveryService(
     if (isAssignmentRefusal(recoveryCause) && !refusal) return null;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
-    const leavesSave = isProviderQuotaWait ? null : await leavesSaveNextAction(database, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }); // Fork
+    const leaves = isProviderQuotaWait ? null : await leavesSaveNextAction(database, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }); // Fork
+    const leavesSave = leaves?.nextAction ?? null;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const wait = recoveryCause === "stranded_assigned_issue" && input.latestRun?.agentId === input.issue.assigneeAgentId
@@ -3365,6 +3366,7 @@ export function recoveryService(
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
         // Fork: always written, so a later stop of the same task clears an earlier gate.
         stopGate: input.stopGate ?? null,
+        ...leavesSaveEvidence(leaves),
         ...(setupWait ? setupWaitEvidence(setupWait) : {}),
       },
       evidenceOnCreate: refusal
@@ -5106,7 +5108,7 @@ export function recoveryService(
       recoveryCause,
       recoveryActionId: recoveryAction.id,
       // Fork: a waiting card's own words say it already.
-      nextAction: setupWait && retryOffered ? null : await leavesSaveNextAction(tx, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }),
+      nextAction: setupWait && retryOffered ? null : (await leavesSaveNextAction(tx, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }))?.nextAction ?? null,
       retryOffered,
       continuesAutomatically: deliveryOwned && Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && recoveryAction.ownerType === "board" && input.latestRun?.agentId === input.issue.assigneeAgentId

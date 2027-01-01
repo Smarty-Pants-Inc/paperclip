@@ -184,8 +184,8 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     manager.call = (plugin, method, params, ...rest) => call(plugin, method === "environmentReleaseLease" ? "environmentStopLease" : method, params, ...rest);
   }
 
-  // The save is whole, and still no box takes it. A message can only try again, an agent's too. The person's first Retry tries once more.
-  // The card then says what the next one goes on without, and that one answers. The save itself stays in the store.
+  // The save is whole, and still no box takes it. A message can only try again, an agent's too, and so does the person's first Retry.
+  // The card then says what the next one goes on without if it fails as well, and that one answers. The save itself stays in the store.
   boxIt("answers the second Retry in a new folder when no box takes the saved files, and says so before", async () => {
     const first = await firstTurn();
     const [save] = await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, folder(first).snapshotId!));
@@ -203,7 +203,7 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await hours();
     expect(await t.heard(WORDS), "nor had the first Retry").toBe(0);
     const [says] = await card();
-    const date = /^The files saved on (.+) UTC could not be put back into a sandbox, so no agent work started\. Press Retry to continue without them, in a new conversation, or send a message to try them again\. That save is kept\.$/.exec(says ?? "")?.[1];
+    const date = /^The files saved on (.+) UTC could not be put back into a sandbox, so no agent work started\. Press Retry to try them once more; if that fails, the agent continues without them, in a new conversation\. Or send a message to try them again\. That save is kept\.$/.exec(says ?? "")?.[1];
     expect(date, `${says}\n${await seen()}`).toMatch(/^[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{2}:\d{2}$/);
     // The test's clock moves the stored times back, before the card is written and after it.
     const [{ savedAt }] = await t.db.select({ savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, save!.id)) as [{ savedAt: Date }];
@@ -239,12 +239,12 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await press();
     await anHour();
     expect(await t.heard(WORDS), await seen()).toBe(0);
-    expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction)).toEqual([expect.stringContaining("Press Retry to continue without them")]);
+    expect((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction)).toEqual([expect.stringContaining("Press Retry to try them once more; if that fails, the agent continues without them")]);
     return { first, working };
   }
 
   // What the card offers besides Retry.
-  boxIt("goes on from the saved files with a message once a box takes them, although the next Retry would leave them", async () => {
+  boxIt("goes on from the saved files with a message once a box takes them, although the next Retry could leave them", async () => {
     const { first, working } = await retryFailedToo();
     working();
     await t.say(MORE);
@@ -277,7 +277,7 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   }, 300_000);
 
   // The card asks what Retry asks. The server's own next try after that Retry can end for another reason: here nobody had a sandbox.
-  boxIt("says that the next Retry goes on without the save, also when the last start did not get as far as the save", async () => {
+  boxIt("says what the next Retry does with the save, also when the last start did not get as far as the save", async () => {
     const first = await firstTurn();
     releaseStopsBox();
     t.provider.resume = () => "expired";
@@ -292,13 +292,12 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     const last = (await t.runs()).at(-1)!, runs = await seen();
     expect(last, runs).toMatchObject({ status: "failed" });
     expect(last.errorCode, runs).not.toBe("remote_workspace_restore_failed");
-    const says = "Press Retry to continue without them, in a new conversation, or send a message to try them again. That save is kept.";
+    const says = "Press Retry to try them once more; if that fails, the agent continues without them, in a new conversation. Or send a message to try them again. That save is kept.";
     expect.soft((await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction), runs).toEqual([expect.stringContaining(says)]);
     expect.soft((await notices()).at(-1)).toContain(says);
     working();
     await press();
-    const answer = await answered(WORDS);
-    expect(answer.nativeSessionId).not.toBe(first.nativeSessionId);
+    await expectSameConversation(first, await answered(WORDS), [0, 1]);
   }, 300_000);
 
   // The task can have two saves. A start that could not open the older one says nothing about the newer.
@@ -422,6 +421,21 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     expect.soft(said).toContain("Retry continued this task in a new workspace");
     expect(said).not.toContain("continuing from the last save");
   }, 240_000);
+
+  // Between the two Retries the save itself was lost. The second one finds that out, and she is answered all the same. Nobody is told of a good save.
+  boxIt.each(["gone", "damaged"] as const)("answers the second Retry when the saved files that no box took are %s by then", async how => {
+    const { working } = await retryFailedToo();
+    await spoilSavedFiles(how);
+    working();
+    await press();
+    await anHour();
+    const last = (await t.runs()).at(-1)!, runs = await seen();
+    expect(await t.heard(WORDS), runs).toBe(1);
+    expect(last.status, runs).toBe("succeeded");
+    expect((await t.turns()).at(-1)!.text).not.toContain("is good and is kept");
+    const offers = (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction).join("\n");
+    expect(offers).not.toMatch(/message to try them again|That save is kept/);
+  }, 300_000);
 
   // Nobody can see that before the files are opened. The turn cannot start, and nobody is told that it goes on.
   // The provider says that the box has stopped, so all this happens before the card of the start before has aged. That card is about work

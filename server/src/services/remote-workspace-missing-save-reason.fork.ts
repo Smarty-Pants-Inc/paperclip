@@ -1,3 +1,5 @@
+import { sql, type SQLWrapper } from "drizzle-orm";
+
 /** The cause of a restore failure whose saved object the store does not have. */
 export const REMOTE_WORKSPACE_SAVE_MISSING = "remote_workspace_snapshot_object_missing";
 const RETRY_WITHOUT = `${REMOTE_WORKSPACE_SAVE_MISSING}; retry_goes_on_without=`;
@@ -13,6 +15,9 @@ export function retryGoesOnWithout(error: string | null | undefined): string | n
   const at = error?.indexOf(RETRY_WITHOUT) ?? -1;
   return at < 0 ? null : /^[0-9a-f-]{36}/u.exec(error!.slice(at + RETRY_WITHOUT.length))?.[0] ?? null;
 }
+
+/** The same question to the database: whether a start ended so that only a person's own choice goes on without the save. */
+export const personDecidesAboutSave = (error: SQLWrapper) => sql<boolean>`position(${RETRY_WITHOUT} in coalesce(${error}, '')) > 0`;
 
 /** Whether this start ended because many folders had lost their newest save within a short time. */
 export const manyLostTheirSave = (error: string | null | undefined): boolean => retryGoesOnWithout(error) !== null && error!.includes(MANY_AT_ONCE);

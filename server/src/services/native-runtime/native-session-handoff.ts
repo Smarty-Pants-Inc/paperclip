@@ -9,6 +9,7 @@ import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { savedFilesLeftBehind } from "../last-save-notice.fork.js";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_AND_FILES_HANDOFF, UNSAVED_LAST_TURN_HANDOFF, NOT_CONTINUED_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
@@ -290,7 +291,8 @@ export async function buildNativeSessionHandoff(input: {
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
-  const why = !missing && input.lastFilesUnsaved ? UNSAVED_LAST_TURN_AND_FILES_HANDOFF : !missing && (input.lastTurnUnsaved || await lastTurnWasNotSaved(db, input)) ? UNSAVED_LAST_TURN_HANDOFF
+  const filesLeft = missing ? null : await savedFilesLeftBehind(db, input); // Fork: it comes first, as every other reason but one says that the files are the same.
+  const why = filesLeft ? filesLeft : !missing && input.lastFilesUnsaved ? UNSAVED_LAST_TURN_AND_FILES_HANDOFF : !missing && (input.lastTurnUnsaved || await lastTurnWasNotSaved(db, input)) ? UNSAVED_LAST_TURN_HANDOFF
     : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
   return renderNativeSessionHandoff({ why: input.lastTurnLeft ? why?.replace("The task and its files are the same;", "The task is the same;") : why, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),

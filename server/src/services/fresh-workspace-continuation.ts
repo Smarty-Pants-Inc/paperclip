@@ -12,9 +12,11 @@ import { logger } from "../middleware/logger.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { carriesPersonsRetry } from "./saved-conversation-refused.fork.js";
+import { SAVE_NEVER_OPENS, SAVE_REFUSED_AGAIN } from "./last-save-notice.fork.js";
 import { z } from "zod";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
@@ -291,7 +293,7 @@ export async function savedRemoteWorkspaceForRetry(db: Pick<Db, "select">, input
   const saved = authority.snapshotId ? { id: workspace.id, cwd: workspace.cwd, snapshotId: authority.snapshotId } : null;
   const leave = (reason: string): SavedRemoteWorkspaceAnswer => ({ answer: "leave", reason, workspace: saved });
   if (!saved) return leave("no_save");
-  if (input.seen?.snapshotId === saved.snapshotId && !input.seen.stored) return leave("save_never_opens");
+  if (input.seen?.snapshotId === saved.snapshotId && !input.seen.stored) return leave(input.seen.refusedAgain ? SAVE_REFUSED_AGAIN : SAVE_NEVER_OPENS);
   if (bound.pendingSelection) return leave("workspace_selection_pending");
   if (workspace.sourceIssueId !== input.issueId || !reusableWorkspaceStatuses.includes(workspace.status)
     || (workspace.mode === "shared_workspace" && workspace.projectWorkspaceId) || bound.otherBinding) return leave("workspace_not_task_owned");
@@ -417,7 +419,9 @@ async function admittedToOwnFolder(db: Db, input: { companyId: string; issueId: 
   return !!admitted;
 }
 
-export type SeenSave = { workspaceId: string; snapshotId: string; stored: boolean };
+export type SeenSave = { workspaceId: string; snapshotId: string; stored: boolean;
+  /** It is there, but the person's second Retry could not open it either, so this one goes on without it. */
+  refusedAgain?: true };
 /** Fork: the save of the task's own folder and whether it can still be had. It asks the store, so never while the task is locked. */
 export async function lookAtOwnSave(db: Db, input: { companyId: string; issueId: string; retry: boolean }): Promise<SeenSave | null> {
   const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
@@ -425,8 +429,29 @@ export async function lookAtOwnSave(db: Db, input: { companyId: string; issueId:
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
   const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
   if (!snapshotId) return null;
-  const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
-  return { workspaceId: bound.id, snapshotId, stored: await savedWorkspaceStored(db, { ...input, workspaceId: bound.id, snapshotId }) };
+  const { savedWorkspaceStanding } = await import("./remote-workspace-snapshot-storage.js");
+  const standing = await savedWorkspaceStanding(db, { ...input, workspaceId: bound.id, snapshotId });
+  return { workspaceId: bound.id, snapshotId, stored: standing === "stored", ...(standing === "refused" ? { refusedAgain: true } : {}) };
+}
+
+/** Fork: this start was the person's second Retry, or the server's next try of it, and it could not open the save of the task's own folder
+ * either. The server's next start of the same Retry then goes on without that save. It reads the database only. */
+export async function retryLeavesOwnSave(db: Db, input: { companyId: string; issueId: string; agentId: string; requestId: unknown }): Promise<boolean> {
+  if (!await carriesPersonsRetry(db, input)) return false;
+  const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
+  const snapshotId = bound && readRemoteWorkspaceAuthority(bound.metadata)?.snapshotId;
+  if (!snapshotId) return false;
+  const { savedWorkspaceRefusedAgain } = await import("./remote-workspace-snapshot-storage.js");
+  return savedWorkspaceRefusedAgain(db, { companyId: input.companyId, issueId: input.issueId, workspaceId: bound.id, snapshotId });
+}
+
+/** Fork: the same for a run that has just failed because it could not open that save. */
+export async function failedRetryLeavesOwnSave(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "agentId" | "issueId" | "nativeIssueId" | "errorCode" | "contextSnapshot">) {
+  const issueId = run.nativeIssueId ?? run.issueId, requestId = run.contextSnapshot?.taskRetryRequestId;
+  return run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE && issueId !== null && typeof requestId === "string"
+    && retryLeavesOwnSave(db, { companyId: run.companyId, issueId, agentId: run.agentId, requestId });
 }
 
 /** Fork: the task's own folder has a save, and nobody can open it any more. A conversation goes on only in its folder, so a start that
@@ -603,7 +628,7 @@ async function readCarriedRetryReadiness(db: Db, run: Pick<typeof heartbeatRuns.
 
 /** Preparation trusts the committed admission receipt, not a raw wake payload. */
 export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "contextSnapshot" | "runtimeMode" | "runnerProfileJson">): Promise<ContinuationReadiness | null> {
+  "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "contextSnapshot" | "runtimeMode" | "runnerProfileJson" | "retryOfRunId">): Promise<ContinuationReadiness | null> {
   const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return null;
   const admittedInput = run.runnerProfileJson?.nativeExecutionInput;
@@ -641,6 +666,13 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
   if (!action) {
     const carried = await readCarriedRetryReadiness(db, run, issueId);
     if (carried) return carried;
+    // Fork: the start before tried the saved files once more for the person's Retry. This one answers without them.
+    const requestId = run.contextSnapshot?.taskRetryRequestId;
+    if (run.retryOfRunId && typeof requestId === "string" && await retryLeavesOwnSave(db, { companyId: run.companyId, issueId, agentId: run.agentId, requestId })) {
+      const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.retryOfRunId)));
+      return { mode: "fresh_isolated_workspace", retryIntentId: requestId, sourceRunId: run.retryOfRunId, retainedSourceIds: leases.map(lease => lease.id) };
+    }
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.reason, "task_retry"),
@@ -683,7 +715,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
       return null;
     };
     // Fork: the saved folder that such a start never had is still the right one: no other task's, no sandbox in use there, and its save can be had.
-    // At the person's second press a save that no sandbox takes counts as gone (savedWorkspaceStored), so the task doesn't ask for it for ever.
+    // At the person's second press such a save is tried once more, and then it counts as gone (savedWorkspaceStored): the task doesn't ask for it for ever.
     const ownFolderMissed = async () => {
       if (!await endedBeforeItsFolder(db, source, issueId)) return false;
       const retry = !intent.initiatedBy;

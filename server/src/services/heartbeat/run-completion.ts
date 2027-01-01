@@ -80,6 +80,7 @@ import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { isRemoteWorkspaceAuthorityChangedError, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "../remote-workspace-authority-error.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
+import { failedRetryLeavesOwnSave } from "../fresh-workspace-continuation.js";
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
@@ -3122,7 +3123,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           );
         }
         if (livenessRun.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE) {
-          const retry = remoteWorkspaceRestoreFailure?.retryable
+          // Fork: a second Retry goes on without the files, also when trying them again is of no use.
+          const retry = remoteWorkspaceRestoreFailure?.retryable || await failedRetryLeavesOwnSave(db, livenessRun)
             ? await scheduleBoundedRetryForRun(livenessRun, failedAgent).catch((retryError) => {
               logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a retry after a remote workspace restore failure");
               return null;

@@ -111,6 +111,7 @@ import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { readPredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
+import { failedRetryLeavesOwnSave } from "../fresh-workspace-continuation.js";
 import { transferRetryAt } from "../native-runtime/transfer-retry-at.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
@@ -594,6 +595,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
     if (!opts?.retryReason && isPreviousTurnWaitCode(run.errorCode)) // Fork
       opts = { ...previousTurnWaitRetry(executionRetryAttemptCount(run, PREVIOUS_TURN_WAIT_RETRY_REASON)), ...opts };
+    // Fork: the person's second Retry could not put the saved files back either. The same Retry answers without them, and at once.
+    if (!opts?.retryReason && await failedRetryLeavesOwnSave(db, run))
+      opts = { maxAttempts: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS + 1, delayMs: 0, forceFreshSession: true, ...opts };
     // Fork: a refused resume of the saved sandbox takes part when its refusal can pass (it then names its environment).
     if (!opts?.retryReason && (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE || run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE)
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON

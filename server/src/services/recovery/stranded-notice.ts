@@ -28,15 +28,24 @@ export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
 
-/** Fork: once starts could not open the save, the next Retry goes on without it (`saveNextRetryLeaves`). Said before the person presses.
- * A message still tries them, which is no use when they are damaged. */
-export const remoteWorkspaceLeavesSaveNextAction = (savedAt: Date, canOpen: boolean, shared = false) => `The files saved on ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium",
-  timeStyle: "short", hourCycle: "h23", timeZone: "UTC" }).format(savedAt)} UTC could not be put back into a sandbox, so no agent work started. `
-  + (shared
-    ? "Press Retry to continue without them: that begins a new conversation in a folder of its own."
-      + (canOpen ? " Or send a message to try them again." : "")
-    : `Press Retry to continue without them, in a new conversation${canOpen ? ", or send a message to try them again" : ""}.`)
+/** Fork: when a save was made, as the person and the agent read it. */
+export const savedOn = (savedAt: Date) => `${new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", hourCycle: "h23", timeZone: "UTC" }).format(savedAt)} UTC`;
+
+/** Fork: once starts could not open the save, the next Retry goes on without it, or tries it once more before (`saveNextRetryLeaves`). Said
+ * before the person presses. A message still tries them, which is no use when they are damaged. */
+export const remoteWorkspaceLeavesSaveNextAction = ({ savedAt, canOpen, triesFirst }: { savedAt: Date; canOpen: boolean; triesFirst: boolean }, shared = false) =>
+  `The files saved on ${savedOn(savedAt)} could not be put back into a sandbox, so no agent work started. `
+  + (triesFirst
+    ? `Press Retry to try them once more; if that fails, the agent continues without them, in a new conversation${shared ? " in a folder of its own" : ""}. Or send a message to try them again.`
+    : shared
+      ? "Press Retry to continue without them: that begins a new conversation in a folder of its own."
+        + (canOpen ? " Or send a message to try them again." : "")
+      : `Press Retry to continue without them, in a new conversation${canOpen ? ", or send a message to try them again" : ""}.`)
   + " That save is kept.";
+
+/** Fork: the same card once the agent has answered without them. Nothing leads back to that save by itself, so it offers nothing more. */
+export const remoteWorkspaceLeftSaveNextAction = (savedAt: Date, isGood: boolean) =>
+  `The files saved on ${savedOn(savedAt)} could not be put back into a sandbox. The agent continued without them, in a new folder.${isGood ? " That save is kept." : ""}`;
 
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";

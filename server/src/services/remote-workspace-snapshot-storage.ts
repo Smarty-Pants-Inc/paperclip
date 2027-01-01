@@ -11,7 +11,8 @@ import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
-import { personTaskRetry } from "./saved-conversation-refused.fork.js";
+import { carriesPersonsRetrySql } from "./saved-conversation-refused.fork.js";
+import { personDecidesAboutSave } from "./remote-workspace-missing-save-reason.fork.js";
 import { companyMemberships, executionWorkspaceSnapshots, heartbeatRuns, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -72,38 +73,55 @@ const NEVER_OPENS = "remote_workspace_snapshot_(missing|object_missing|object_si
 type SaveOfTask = { companyId: string; issueId: string; workspaceId: string; snapshotId: string;
   /** Asked for a person's Retry, and not for a message: that one always tries this save again. */
   retry?: boolean };
-/** Fork: whether a start of this task could not open this very save, for a reason that stays. For a person's Retry any reason
- * counts once a Retry before it met it and no start has opened the save since: the next one has to answer. The save itself stays. */
-async function savedWorkspaceRefused(db: Db, input: SaveOfTask): Promise<boolean> {
-  const met = input.retry ? sql`(${heartbeatRuns.error} ~ ${NEVER_OPENS} or (${personTaskRetry(input.issueId)} and not exists (
-    select 1 from workspace_operations opened where opened.company_id = ${heartbeatRuns.companyId} and opened.execution_workspace_id = ${input.workspaceId}
-      and opened.phase = 'remote_workspace_restore' and opened.status = 'succeeded'
-      and opened.metadata->>'snapshotId' = ${input.snapshotId} and opened.finished_at > ${heartbeatRuns.createdAt})))` : sql`${heartbeatRuns.error} ~ ${NEVER_OPENS}`;
-  const [refused] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+/** Fork: the person's second Retry tries a refused save once more. When that fails too, the same Retry goes on without it. */
+const RETRIES_THAT_TRY = 2;
+/** Fork: how starts of this task fared with this very save. `never`: one could not open it, for a reason that stays. `retries`: how many of the
+ * person's own Retries could not open it, for whatever reason, since a start last did. The server's next tries of a Retry count with it. One that
+ * ended because the store has lost the save, and a person decides, does not count: to try again is no choice to go on without it. */
+async function savedWorkspaceRefusals(db: Db, input: SaveOfTask): Promise<{ never: boolean; retries: number }> {
+  const [met] = await db.select({
+    never: sql<boolean>`coalesce(bool_or(${heartbeatRuns.error} ~ ${NEVER_OPENS}), false)`,
+    retries: sql<number>`(count(distinct ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId') filter (where ${carriesPersonsRetrySql(input.issueId)} and not ${personDecidesAboutSave(heartbeatRuns.error)} and not exists (
+      select 1 from workspace_operations opened where opened.company_id = ${heartbeatRuns.companyId} and opened.execution_workspace_id = ${input.workspaceId}
+        and opened.phase = 'remote_workspace_restore' and opened.status = 'succeeded'
+        and opened.metadata->>'snapshotId' = ${input.snapshotId} and opened.finished_at > ${heartbeatRuns.createdAt})))::int`,
+  }).from(heartbeatRuns).where(and(
     // Not coalesce(): no index serves that, and each half has one.
     eq(heartbeatRuns.companyId, input.companyId), or(eq(heartbeatRuns.nativeIssueId, input.issueId),
       and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, input.issueId))),
-    eq(heartbeatRuns.errorCode, "remote_workspace_restore_failed"), sql`${heartbeatRuns.resultJson}#>>'{remoteWorkspaceRestore,snapshotId}' = ${input.snapshotId}`, met)).limit(1);
-  return !!refused;
+    eq(heartbeatRuns.errorCode, "remote_workspace_restore_failed"), sql`${heartbeatRuns.resultJson}#>>'{remoteWorkspaceRestore,snapshotId}' = ${input.snapshotId}`));
+  return met ?? { never: false, retries: 0 };
 }
-/** Fork: whether this save can still be had, asked before a turn is promised its files. Only a clear no counts: it is gone from the
- * store, has another size, or starts could not open it (`savedWorkspaceRefused`). A store that does not answer in time says nothing. */
-export async function savedWorkspaceStored(db: Db, input: SaveOfTask): Promise<boolean> {
+/** Fork: whether this save can still be had, asked before a turn is promised its files. Only a clear no counts. `gone`: it is not in the store,
+ * has another size, or a start could not open it for a reason that stays. `refused`: it is there, but the person's Retries tried it often
+ * enough, and now one has to answer; a message always tries it. A store that does not answer in time says nothing. */
+export async function savedWorkspaceStanding(db: Db, input: SaveOfTask): Promise<"stored" | "refused" | "gone"> {
   const ref = await getWorkspaceSnapshot(db, input).catch(error => {
     if (error instanceof Error && error.message.startsWith("remote_workspace_snapshot_")) return null; // An unreadable record.
     throw error;
   });
-  if (!ref || await savedWorkspaceRefused(db, input)) return false;
+  const refusals = ref && await savedWorkspaceRefusals(db, input);
+  if (!ref || !refusals || refusals.never) return "gone";
   const { getStorageService } = await import("../storage/index.js");
   const head = await getStorageService().headObject(ref.companyId, ref.objectKey, { signal: AbortSignal.timeout(5_000) }).catch(() => null);
-  return head === null || head.exists && (head.contentLength === undefined || head.contentLength === ref.byteSize);
+  if (head !== null && !(head.exists && (head.contentLength === undefined || head.contentLength === ref.byteSize))) return "gone";
+  return input.retry && refusals.retries >= RETRIES_THAT_TRY ? "refused" : "stored";
 }
-/** Fork: when the save was made that the next Retry goes on without, because starts could not open it, and whether a message can still open
- * it. Null: that Retry goes on from it. */
-export async function saveNextRetryLeaves(db: Db, input: Omit<SaveOfTask, "retry">): Promise<{ savedAt: Date; canOpen: boolean } | null> {
-  if (!await savedWorkspaceRefused(db, { ...input, retry: true })) return null;
+export async function savedWorkspaceStored(db: Db, input: SaveOfTask): Promise<boolean> {
+  return await savedWorkspaceStanding(db, input) === "stored";
+}
+/** Fork: whether the person's second Retry has tried this save once more and could not open it either. The same Retry then goes on without it.
+ * It reads the database only. */
+export async function savedWorkspaceRefusedAgain(db: Db, input: Omit<SaveOfTask, "retry">): Promise<boolean> {
+  return (await savedWorkspaceRefusals(db, input)).retries >= RETRIES_THAT_TRY;
+}
+/** Fork: when the save was made that the next Retry may go on without, because starts could not open it. `triesFirst`: that Retry tries it once
+ * more before. `canOpen`: a message can still open it. Null: that Retry goes on from it, or fails as the one before. */
+export async function saveNextRetryLeaves(db: Db, input: Omit<SaveOfTask, "retry">): Promise<{ savedAt: Date; canOpen: boolean; triesFirst: boolean } | null> {
+  const { never, retries } = await savedWorkspaceRefusals(db, input);
+  if (!never && retries < RETRIES_THAT_TRY - 1) return null;
   const [save] = await db.select({ at: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots).where(scope(input)).limit(1);
-  return save ? { savedAt: save.at, canOpen: !await savedWorkspaceRefused(db, input) } : null;
+  return save ? { savedAt: save.at, canOpen: !never, triesFirst: !never && retries < RETRIES_THAT_TRY } : null;
 }
 async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
