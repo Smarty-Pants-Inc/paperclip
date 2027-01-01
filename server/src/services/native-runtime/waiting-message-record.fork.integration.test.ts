@@ -14,6 +14,7 @@ import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/cut-line-refusing-sandbox-provider.fork.js";
 import { agentService } from "../agents.js";
@@ -436,23 +437,15 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
   }, 180_000);
 
   boxIt.each(["a new message", "an agent's message"] as const)("%s that joins the waiting next try lets it answer both, over a record that was replaced", async joins => {
-    const w = await waiting(), busy = randomUUID();
+    const w = await waiting();
     w.refuseUploads(1);
     await w.release();
     await w.workerReleases();
     await t.drain();
     await w.change("replaced");
-    // The agent works elsewhere, so the next try waits in the queue.
-    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
-    await t.db.update(agents).set({ runtimeConfig: { ...agent!.runtimeConfig, heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
-    await t.db.insert(issues).values({ id: busy, companyId: t.companyId, title: "Elsewhere", status: "in_progress", priority: "medium",
-      assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
-    await t.waitForInput();
-    t.workOn(busy);
-    await t.say("Work elsewhere.");
-    t.workOn(t.issueId);
-    await expect.poll(() => t.heard("Work elsewhere."), { timeout: 60_000 }).toBe(1);
-    expect(await w.until(5, true)).toMatchObject({ status: "queued" });
+    // Its start is held, so the next try waits in the queue.
+    const start = await holdAgentStarts(t.db, t.agentId);
+    expect(await w.until(4, true)).toMatchObject({ status: "queued" });
     if (joins === "a new message") await w.post(w.writer, "comments", { body: "Are you there?" });
     else {
       const peer = randomUUID(), run = randomUUID();
@@ -464,8 +457,8 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
         requestedByActorId: peer, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" }, contextSnapshot: { issueId: t.issueId,
           taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
     }
-    await t.releaseAnswer();
-    const both = await w.until(5);
+    await start();
+    const both = await w.until(4);
     expect(both.contextSnapshot?.wakeCommentIds).toHaveLength(2);
     expect(both.status, both.error ?? "the answer").toBe("succeeded");
     expect(await Promise.all([WAITING, "Are you there?"].map(t.heard))).toEqual([1, 1]);
