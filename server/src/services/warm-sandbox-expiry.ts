@@ -95,12 +95,33 @@ function warmExpiryDueAtSql() {
  */
 export function warmSandboxExpiryCandidateCondition() {
   return and(
+    warmLeaseCondition(),
+    warmMetadataCondition(),
+    sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
+      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
+      and ${environmentLeases.issueId} is not null
+      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
+  );
+}
+
+function warmLeaseCondition() {
+  return and(
     sql`${environmentLeases.status} = 'retained'`,
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-    sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null and ${environmentLeases.provider} <> 'local'`,
     sql`${environmentLeases.providerLeaseId} is not null`,
+    sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
+      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
+    sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
+      and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
+      and other.status in ('active', 'retained', 'pending_cleanup'))`,
+  );
+}
+
+function warmMetadataCondition() {
+  return and(
+    sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['nativeWorkspaceExportResume',
       'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup',
       'portableTaskSuccessor', 'reusableLeaseSuccessor',
@@ -110,22 +131,30 @@ export function warmSandboxExpiryCandidateCondition() {
       = 'harness_backup_restored_elsewhere'`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
-    sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
-      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
-    sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
-      and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
-      and other.status in ('active', 'retained', 'pending_cleanup'))`,
-    sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
-      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
-      and ${environmentLeases.issueId} is not null
-      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
   );
 }
 
 /** When the next retained warm sandbox's window ends, or null when none waits. */
 export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
+  // For the whole fleet, give the anti-join one equality key per task binding.
+  // The point check above uses the equivalent OR. Null bindings never match;
+  // equal bindings need no deduplication under NOT EXISTS.
+  const noSuccessor = sql`not exists (
+    select 1 from (
+      select id, company_id, unnest(array[issue_id, native_issue_id]) as task_id
+      from heartbeat_runs where status = 'running'
+    ) other where other.company_id = ${environmentLeases.companyId}
+      and other.id <> ${environmentLeases.heartbeatRunId} and other.task_id = ${environmentLeases.issueId})`;
+
+  // Join before the poorly estimated JSON filters. The empty path returns the
+  // entire JSON value unpacked; OFFSET 0 keeps PostgreSQL from inlining that
+  // read into each guard and each term of the deadline.
+  const leases = db.select({
+    lastUsedAt: environmentLeases.lastUsedAt,
+    metadata: sql`${environmentLeases.metadata} #> '{}'`.as("metadata"),
+  }).from(environmentLeases).where(sql`${and(warmLeaseCondition(), noSuccessor)} offset 0`).as("environment_leases");
   const [row] = await db.select({ next: sql<string | null>`min(${warmExpiryDueAtSql()})` })
-    .from(environmentLeases).where(warmSandboxExpiryCandidateCondition());
+    .from(leases).where(warmMetadataCondition());
   return row?.next == null ? null : Number(row.next);
 }
 

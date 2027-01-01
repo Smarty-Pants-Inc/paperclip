@@ -156,9 +156,14 @@ export function pendingCleanupBackoffSql(backoffMs: number, earliest = 0) {
     else greatest(${earliest}::numeric, extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${pendingCleanupBackoffMsSql(backoffMs)}) end`;
 }
 
-export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_CLEANUP_RETRY_MS, earliest = 0): Promise<number | null> {
+export async function nextPendingCleanupAt(db: Db, backoffMs: number, earliest: number): Promise<number | null> {
   const [row] = await db.select({ next: sql<string | null>`min(greatest(${pendingCleanupBackoffSql(backoffMs, earliest)},
     ${pendingCleanupDeadlineSql()}))` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
+  return row?.next == null ? null : Number(row.next);
+}
+
+export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_CLEANUP_RETRY_MS, earliest = 0): Promise<number | null> {
+  const pending = await nextPendingCleanupAt(db, backoffMs, earliest);
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const warmStop = await nextWarmSandboxStopAt(db);
@@ -166,6 +171,6 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   const deadlines = [creation?.next, warmStop, replaced, buffered]
     .filter((value): value is string | number => value != null).map(value => Math.max(earliest, Number(value)));
-  if (row?.next != null) deadlines.push(Number(row.next));
+  if (pending !== null) deadlines.push(pending);
   return deadlines.length ? Math.min(...deadlines) : null;
 }

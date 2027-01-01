@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { ENVIRONMENT_CLEANUP_RETRY_MS, nextEnvironmentCleanupAt, STOP_CHECK_DELAYS_MS } from "./environment-cleanup-state.js";
+import { ENVIRONMENT_CLEANUP_RETRY_MS, nextEnvironmentCleanupAt, nextPendingCleanupAt, STOP_CHECK_DELAYS_MS } from "./environment-cleanup-state.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import {
@@ -42,8 +42,13 @@ export function registerEnvironmentCleanupWork(
 
     // Only a waiting stop can shorten ordinary spacing. If it stays overdue
     // (e.g. all places taken), allow one pass per short gap, not one per wake.
-    async function readDeadline(passStarted?: number) {
-      const due = await deadline(earliest);
+    async function readDeadline(passStarted?: number, passGeneration = requested) {
+      // A new request during runPending guarantees another pass by earliest
+      // (or a full deadline read when the active sweeps finish). Only pending
+      // stops can beat that floor. Still check those on every notification.
+      const due = passGeneration === requested
+        ? await deadline(earliest)
+        : await nextPendingCleanupAt(db, ENVIRONMENT_CLEANUP_RETRY_MS, earliest);
       if (due === null) return null;
       if (due < earliest && queue === DELIVERY_QUEUES.environmentCleanup) {
         const now = Date.now();
@@ -118,7 +123,7 @@ export function registerEnvironmentCleanupWork(
             // Read before sleeping, and again if a commit changes the deadline
             // inside the spacing window. A hint alone cannot bypass spacing.
             const observed = requested;
-            const due = await readDeadline(started).catch(error => {
+            const due = await readDeadline(started, generation).catch(error => {
               // Keep a retry even if we couldn't read the next deadline.
               failure ??= { error };
               return earliest;
