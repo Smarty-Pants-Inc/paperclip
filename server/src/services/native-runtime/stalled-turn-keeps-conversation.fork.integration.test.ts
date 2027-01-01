@@ -25,6 +25,7 @@ import { headlessChannelsSchemasRoutes } from "../../routes/headless-channels-sc
 import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
 import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../../lib/agent-permissions.js";
+import { ANSWER_COMES_NEXT } from "../answers-not-brought.fork.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { crashedTurn } from "./last-saved-turn.fork.js";
@@ -1951,6 +1952,17 @@ child.on('exit', code => process.exit(code ?? 0));
     const opening = (await t.eventsOf(next)).filter(event => event.eventType === "turn.submitted").map(event => JSON.stringify(event.payload)).join();
     expect(opening).toContain(card!.id);
     expect(opening).toContain("month-may");
+    if (hangs) { // The message has this turn. The answer waits for one of its own, this turn is told so, and then it comes, once.
+      expect(opening).toContain(ANSWER_COMES_NEXT);
+      await t.endTurn(((await t.eventsOf(next)).find(event => event.eventType === "turn.accepted")!.payload as { prpEvent: { turnId: string } }).prpEvent.turnId);
+      await waitForCondition("the answer's own turn", async () => { await t.workers(); await t.drain(); return (await t.runs()).length > 3; }, 60_000);
+      for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+      const own = (await t.runs())[3]!;
+      expect(own).toMatchObject({ status: "succeeded", responsibleUserId: t.avery, contextSnapshot: { interactionId: card!.id } });
+      expect(await delivery()).toMatchObject({ status: "delivered", heldAt: null, targetRunId: own.id });
+      expect(await t.runs()).toHaveLength(4);
+      return;
+    }
     expect(await delivery()).toMatchObject({ status: "delivered", heldAt: null, targetRunId: next });
     expect(await t.runs()).toHaveLength(3);
   });
