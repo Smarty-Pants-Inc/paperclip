@@ -366,33 +366,6 @@ describe("a free place goes to the most important waiting task", () => {
     expect(line([run("b", "busy"), run("n", "paused", { agentIdle: true, agentRoom: 0 })])).toEqual(["b", "n"]);
   });
 
-  it("puts one run of a leading agent with nothing at work right behind those that many wait for", () => {
-    const run = (id: string, agentId: string, o: object = {}) => ({ id, agentId, priority: "high", person: false, agentIdle: true, agentRoom: 1, leads: false, ...o });
-    const line = (runs: object[]) => lineUpForSlots(runs as never, new Set()).map(entry => entry.id);
-    const lead = { leads: true, priority: "medium" };
-    // Only its best one, behind what a person asked for, the critical ones and those that many wait for.
-    expect(line([run("h", "other"), run("m2", "lead", lead), run("m1", "lead", { ...lead, cutOff: true }), run("many", "third", { holdsMany: true, priority: "low" }),
-      run("c", "fourth", { priority: "critical" }), run("p", "fifth", { person: true, priority: "low" })])).toEqual(["p", "c", "many", "m1", "h", "m2"]);
-    // Nobody who already works, may not work, or only has something low to do.
-    for (const o of [{ agentIdle: false }, { agentRoom: 0 }, { priority: "low" }]) {
-      expect(line([run("h", "other"), run("m", "lead", { ...lead, ...o })])).toEqual(["h", "m"]);
-    }
-    // A critical or a person's run of its own puts it to work anyway.
-    expect(line([run("h", "other"), run("m", "lead", lead), run("c", "lead", { leads: true, priority: "critical" })])).toEqual(["c", "h", "m"]);
-    expect(line([run("h", "other"), run("m", "lead", lead), run("p", "lead", { leads: true, person: true })])).toEqual(["p", "h", "m"]);
-  });
-
-  it("knows a leading agent by its role or by who reports to it, and starts it before older high tasks", async () => {
-    const high = await waits("high"), byRole = await waits("medium", { agentId: await agent({ role: "pm" }) });
-    const lead = await agent(), left = await agent();
-    const byReport = await waits("medium", { agentId: lead }), alone = await waits("medium", { agentId: left });
-    await agent({ reportsTo: lead });
-    await agent({ reportsTo: left, status: "terminated" });
-    const s = server(4);
-    await s.drain();
-    expect(s.started).toEqual([byRole, byReport, high, alone].map(run => run.runId));
-  }, 120_000);
-
   it("gives a turn that a lost machine or this server cut off its place back before every new start of its priority", async () => {
     const many = { runtimeConfig: { heartbeat: { maxConcurrentRuns: 9 } } }, busy = await agent(many);
     await db.insert(heartbeatRuns).values({ companyId: company, agentId: busy, status: "running", invocationSource: "automation",

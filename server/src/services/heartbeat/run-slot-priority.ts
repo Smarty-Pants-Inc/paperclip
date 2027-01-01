@@ -91,10 +91,6 @@ export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<
 export const checkEndedSql = (context: SQLWrapper) =>
   sql<boolean>`coalesce(${context}->'monitorCheckEnded' = 'true'::jsonb, false)`;
 
-/** Whoever others report to, or a role that decides for others. Their people wait for their word. */
-const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'pm', 'security') or exists (select 1 from ${agents} report
-  where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
-
 /** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
@@ -119,7 +115,6 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
     cutOff: cutOffSql(),
     checkEnded: checkEndedSql(r.contextSnapshot),
-    leads: leadsSql,
     // Terminal roots cannot inherit a priority, so they are absent from the shared walk below.
     holdsMany: sql<boolean>`case when ${i.status} in ('done','cancelled') then ${holdsManySql(r.companyId, i.id)} else false end`,
   }).from(r)
@@ -150,8 +145,7 @@ const priorityRank = (priority: string | null) => priority === "critical" ? 1 : 
  * Within one priority, first such a return or what a lost machine or this server cut off: both had their place already. Then what a
  * reader of finished work has to read; then one
  * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
- * longest wait. Who leads others and has nothing at work comes with its best run right behind those that many wait for, but never
- * with a low one: a low task takes no place from a high one. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
+ * longest wait. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
  * `waiting` comes longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
   const line = waiting.map((run, age) => ({
@@ -163,10 +157,7 @@ export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlyS
   // Only its best run, whatever the rest of its queue: with that one it is at work.
   const served = new Set<string>();
   for (const run of line) {
-    if (run.agentIdle && run.agentRoom > 0 && !served.has(run.agentId) && !run.person) {
-      run.lift ||= 1;
-      if (run.leads && run.priority !== "low") run.rank = Math.min(run.rank, 1.6);
-    }
+    if (run.agentIdle && run.agentRoom > 0 && !served.has(run.agentId) && !run.person) run.lift ||= 1;
     served.add(run.agentId);
   }
   return line.sort((a, b) => a.rank - b.rank || b.lift - a.lift || (a.rank === 0 ? 0 : a.age - b.age));
