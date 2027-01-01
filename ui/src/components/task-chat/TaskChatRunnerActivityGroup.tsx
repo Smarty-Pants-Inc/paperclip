@@ -130,8 +130,8 @@ export function shownActivities(activities: Activity[], full: boolean | undefine
 
 /**
  * Ours: the rows of one fold of a finished reply. A fold's line is named from all its calls, so it must not open to
- * nothing: when a look-up's row stands in another fold, because words or a thought came between its calls, this fold
- * shows it too, once.
+ * nothing: when a look-up's row stands further down, because words or a thought came between its calls, this fold says
+ * once that a look-up was started. How it ended is told only by the row itself.
  */
 export function foldShownActivities(activities: Activity[], full: boolean | undefined): Activity[] {
   if (full) return shownActivities(activities, full);
@@ -140,7 +140,8 @@ export function foldShownActivities(activities: Activity[], full: boolean | unde
     const row = "partOfLookup" in item ? item.partOfLookup : undefined;
     if (!row || rows.has(row)) return item;
     rows.add(row);
-    return { ...item, partOfLookup: undefined };
+    const lookup = lookupOf(item)!;
+    return { ...item, partOfLookup: undefined, lookup: { state: "started" as const, operation: lookup.operation } };
   }), full);
 }
 
@@ -160,6 +161,7 @@ function lookupLabel(lookup: TaskChatLookup, retried: boolean): string {
     return retried ? retriedLabel(failed) : failed;
   }
   if (lookup.state === "stopped") return "Stopped looking something up";
+  if (lookup.state === "started") return "Started a look-up";
   // Only a run that goes on holds a running look-up, whether or not its row is the last one.
   return lookup.state === "running" ? "Looking something up" : "Looked something up";
 }
@@ -509,11 +511,12 @@ function ActivityDetails({ item }: { item: Activity }) {
 function LookupDetails({ lookup }: { lookup: TaskChatLookup }) {
   const outcome = lookup.state === "failed"
     ? `Failed${lookup.httpStatus ? ` (${lookup.httpStatus})` : ""}`
-    : lookup.state === "running" ? "In progress" : lookup.state === "stopped" ? "Stopped" : "Worked";
+    : lookup.state === "running" ? "In progress" : lookup.state === "stopped" ? "Stopped"
+      : lookup.state === "started" ? undefined : "Worked";
   return (
     <>
       {lookup.operation ? <p className="break-all font-mono">{lookup.operation}</p> : null}
-      <p className={lookup.state === "failed" ? "text-destructive" : undefined}>{outcome}</p>
+      {outcome ? <p className={lookup.state === "failed" ? "text-destructive" : undefined}>{outcome}</p> : null}
     </>
   );
 }

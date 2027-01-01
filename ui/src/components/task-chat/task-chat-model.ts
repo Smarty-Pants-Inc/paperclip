@@ -289,7 +289,8 @@ export interface TaskChatFileCall {
 
 /** Ours: a row that shows one look-up, a saved answer together with its download. */
 export interface TaskChatLookup {
-  state: "running" | "done" | "failed" | "stopped";
+  /** `started`: a finished reply's earlier line, for a look-up whose row stands further down. It says no outcome. */
+  state: "running" | "done" | "failed" | "stopped" | "started";
   operation?: string;
   httpStatus?: number;
   /** Shown inside an opened run of look-ups, where the operation tells the rows apart. */
