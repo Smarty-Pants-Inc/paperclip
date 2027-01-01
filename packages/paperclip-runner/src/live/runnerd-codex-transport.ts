@@ -7085,6 +7085,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   }
 
   async #closeAndSettle(): Promise<void> {
+    const tl = (globalThis as any).__tlmark; if (!tl) return this.#closeAndSettleReal();
+    const s = Date.now(), about = { failure: this.#failure?.message?.slice(0, 80) ?? null, started: this.#startupComplete, conns: this.#core?.activeRunnerConnectionCount() ?? null, grace: runnerCloseGraceMs(this.options) };
+    try { await this.#closeAndSettleReal(); } finally { tl("span", { s, name: "transport close", ...about, conns2: this.#core?.activeRunnerConnectionCount() ?? null, timings: { ...this.#closeTimings } }); }
+  }
+  async #closeAndSettleReal(): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
     // Fork: nobody reads on, and the next run takes over only a Runner whose outbox is empty: nothing is held any more.

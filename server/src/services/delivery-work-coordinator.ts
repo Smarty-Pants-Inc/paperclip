@@ -110,6 +110,7 @@ export function createDeliveryWorkCoordinator(input: {
         // Fork: a sweep serves no single request, so its timer must not be made inside one. A settled commit wakes the
         // queue inside the committing request's context, and a timer keeps the context it was made in: the shared timer,
         // every retry it arms and every queue due on it would run under that call's fence, and stall once its lease is gone.
+        (globalThis as any).__tlmark?.("queue", { q: queue, ev: "schedule", at });
         outsideDatabaseRequestFence(() => scheduler.schedule(queue, at, start));
         scheduledAt = at;
       }
@@ -160,6 +161,7 @@ export function createDeliveryWorkCoordinator(input: {
         let runFailed = false;
         controller = attempt;
         if (usesSharedSlot) activeRuns += 1;
+        (globalThis as any).__tlmark?.("queue", { q: queue, ev: "run" });
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
           .then(() => {
             if (workerStopped) return;
@@ -195,6 +197,7 @@ export function createDeliveryWorkCoordinator(input: {
           try { if (!workerStopped) input.onError(failure, queue); } catch { /* Recovery remains scheduled. */ }
         }).finally(() => {
           running = null;
+          (globalThis as any).__tlmark?.("queue", { q: queue, ev: "done" });
           controller = null;
           if (usesSharedSlot) activeRuns = Math.max(0, activeRuns - 1);
           if (dirty) schedule(task.coalesceMs ?? 0);

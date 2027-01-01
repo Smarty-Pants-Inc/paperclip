@@ -43,6 +43,7 @@ export function registerExecutionControlWork(
         if (!canRun()) { requested += 1; next = null; return; }
         const now = Date.now();
         if (now < earliestRunAt) {
+          if (reconciled !== requested) (globalThis as any).__tlmark?.("throttled", { q: duty.queue, until: earliestRunAt });
           if (reconciled !== requested || (next !== null && next <= now)) next = earliestRunAt;
           return;
         }
