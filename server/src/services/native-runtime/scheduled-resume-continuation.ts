@@ -9,6 +9,8 @@ export function sameRunResumeClaimEntry(input: {
   at: Date; controllerBootId: string; providerAttempt: number; failureDetail: Record<string, unknown> | null | undefined;
   /** The generation the claim took, when it took one (cross-process work). */
   controllerGeneration?: number;
+  /** Fork: the run's last receipt at this claim. What the run recorded up to here belongs to the attempts before it. */
+  eventSeq?: number;
 }) {
   const detail = input.failureDetail ?? {};
   return {
@@ -17,6 +19,7 @@ export function sameRunResumeClaimEntry(input: {
     controllerBootId: input.controllerBootId,
     ...(input.controllerGeneration === undefined ? {} : { controllerGeneration: input.controllerGeneration }),
     providerAttempt: input.providerAttempt,
+    ...(input.eventSeq === undefined ? {} : { eventSeq: input.eventSeq }),
     evidence: {
       recoveryMode: detail.recoveryMode ?? null,
       recoverable: detail.recoverable ?? null,
