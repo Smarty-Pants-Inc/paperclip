@@ -1970,12 +1970,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
+  // Fork: the starts that took a guaranteed place, because no ordinary one was left: they are none of the line's places. The claim knows it, under the
+  // lock of the server's limit. One pass can start several of an agent's runs, in places of both kinds.
+  const guaranteedStarts = new WeakSet<object>();
+  const takesPlace = (slots: { guaranteed?: boolean } | undefined, place: { guaranteed: boolean }) => { if (slots) slots.guaranteed = place.guaranteed; };
+
   async function claimQueuedRun(
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-  slots?: { refused: "agent" | "server" | "model" | null; atWork?: number /* Fork: assertStillItsTurn. */ },
+  slots?: { refused: "agent" | "server" | "model" | null; guaranteed?: boolean; atWork?: number /* Fork: assertStillItsTurn. */ },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
     },
@@ -3079,7 +3084,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               });
               if (authoritativeIds.length === 0 && !closed) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                  await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork);
+                  takesPlace(slots, await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork));
                 });
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 const [claimedRun] = await tx
@@ -3167,7 +3172,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
 
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork);
+                takesPlace(slots, await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork));
               });
               // For a configuration supersession, leave the wake to the dispatch fence.
               const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
@@ -3355,7 +3360,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )[1][0] ?? null;
               if (!lockedRun || lockedRun.status !== "queued") return null;
               await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlapAndRunSlotFree(claimTx, run, slots?.atWork);
+                takesPlace(slots, await assertNoExternalOverlapAndRunSlotFree(claimTx, run, slots?.atWork));
               });
               const claimWakeId = parseObject(lockedRun.resultJson?.configurationSupersession).state === "ready"
                 ? null : run.wakeupRequestId;
@@ -4675,11 +4680,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const direct = new Map<string, (typeof own)[number]>(), until = Date.now() + RUN_SLOT_ANSWER_MS;
       for (const run of own) if (run.reserved || await readRunForSlot(db, run.id) === "free") direct.set(run.id, run);
       for (;;) {
-        // Her place is one of those between two for the longest wait. On a full server it's a guaranteed one, which the line doesn't give.
-        const full = own.some(run => !run.reserved) && await serverRunAtCapacity(db);
         const claimed = await requestQueuedDispatch(agentId, { attachSetupRequest, retryRefused, continuesChain: false, triedRunIds: new Set(), reservedOnly: false, inLine: false,
           onlyRunIds: new Set(direct.keys()) });
-        if (!full) for (const { id } of claimed) if (direct.get(id)?.reserved === false) memory.given.add(id);
+        // Her place is one of those between two for the longest wait.
+        for (const start of claimed) if (direct.get(start.id)?.reserved === false && !guaranteedStarts.has(start)) memory.given.add(start.id);
         if (claimed !== NOT_ASKED || direct.size === 0) return;
         // Another server looks at this agent, perhaps for another run.
         if (Date.now() >= until) return comeBackToRunSlots();
@@ -4822,9 +4826,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A start that answers late has its place, too.
       const isRun = ({ id }: { id: string }) => id === run.id;
       const claimed = await offer(run.agentId, new Set([run.id]), answer => {
-        if (!answer.some(isRun)) return;
+        const start = answer.find(isRun);
+        if (!start) return;
         // A guaranteed place is none of those that the line gives.
-        if (full) memory.resting.delete(run.id);
+        if (guaranteedStarts.has(start)) memory.resting.delete(run.id);
         else gaveSlot(memory, run);
       });
       if (claimed === NO_PLACE) {
@@ -5316,6 +5321,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         let claimed: typeof heartbeatRuns.$inferSelect | null;
+        slots.guaranteed = false;
         try {
           if (!localDispatch) {
             claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
@@ -5384,6 +5390,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         claimedRuns.push(claimed);
+        if (slots.guaranteed) guaranteedStarts.add(claimed);
         reservedPlaces--; // Fork
         dispatcher.claimed(candidate);
         declinedAgedClaimAt.delete(candidate.id);

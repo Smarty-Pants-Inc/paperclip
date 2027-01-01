@@ -1139,6 +1139,27 @@ describe("a free place goes to the most important waiting task", () => {
     expect(s.started).not.toContain(second.runId);
   });
 
+  it.each(["at once", "one after the other"])("counts only the ordinary place when a person's two starts take that one and a guaranteed one %s", async how => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "3");
+    const s = server(1);
+    const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 2 } } });
+    const look = async () => { await s.queue.startNextQueuedRunForAgent(agentId); await s.settle(); };
+    const one = await waits("medium", { agentId, asked: "issue_commented" });
+    if (how !== "at once") await look();
+    const two = await waits("medium", { agentId, asked: "issue_commented" });
+    await look();
+    expect([...s.started].sort()).toEqual([one.runId, two.runId].sort());
+    const oldest = await waits("low"), first = await waits("critical"), second = await waits("critical");
+    await s.ends(one.runId);
+    await s.ends(two.runId);
+    await s.drain();
+    expect(s.started.slice(2), "the second of three ordinary places goes by priority").toEqual([first.runId]);
+    await s.ends(first.runId);
+    await s.drain();
+    expect(s.started.slice(2), "the third one to the longest wait").toEqual([first.runId, oldest.runId]);
+    expect(s.started).not.toContain(second.runId);
+  });
+
   it("gives the last ordinary place to the line and the guaranteed one beside it", async () => {
     const s = server(2);
     await works(1);
