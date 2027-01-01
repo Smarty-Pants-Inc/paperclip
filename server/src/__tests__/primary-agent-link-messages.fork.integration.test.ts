@@ -15,14 +15,17 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
-  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
+  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
   primaryAgentLinkAuditEvents, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
 import { createApp } from "../app.js";
+import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
+import type { Config } from "../config.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -33,10 +36,12 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-const SESSION_HEADER = "x-test-session-user";
 const env = {
   PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK: "true",
   PAPERCLIP_AGENT_JWT_SECRET: randomUUID(),
+  BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+  // Disposable databases: many different people sign up on the same loopback listener.
+  PAPERCLIP_AUTH_RATE_LIMIT_ENABLED: "false",
   PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
 } as const;
 
@@ -70,16 +75,15 @@ const support = await getEmbeddedPostgresTestSupport();
     await once(http, "listening");
     const port = (http.address() as AddressInfo).port;
     const origin = `http://127.0.0.1:${port}`;
+    const auth = createBetterAuthInstance(db, { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
+      authPublicBaseUrl: origin, authDisableSignUp: false } as Config, [origin]);
     const app = await createApp(db, {
       uiMode: "none", serverPort: port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
       deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
       authPublicBaseUrl: origin, managedPluginAutoInstall: [], serverMetricsEnabled: false,
       storageService: createStorageService(createLocalDiskStorageProvider(directory)),
-      decisionServiceOptions: { wakeOriginAgent: async () => null },
-      resolveSession: async (req) => {
-        const userId = req.header(SESSION_HEADER);
-        return userId ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: "Made-up person", email: `${userId}@example.test` } } as never : null;
-      },
+      decisionServiceOptions: { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeatService(db).wakeup) },
+      betterAuthHandler: createBetterAuthHandler(auth), resolveSession: (req) => resolveBetterAuthSession(auth, req),
     });
     await app.locals.bundledPluginsStartup;
     // A test may look at an exchange call's answer before it leaves, and cut it off (true) or put a proxy's own page in its place.
@@ -137,12 +141,16 @@ const support = await getEmbeddedPostgresTestSupport();
     };
   }
 
-  // ---- Made-up people, companies and agents, written as the product's own sign-up and hiring would leave them ----
+  // ---- Made-up people sign up on the server itself; companies and agents are written as the product's hiring would leave them ----
 
+  /** Each person's own signed-in browser: the session cookie that the server gave them at their sign-up. */
+  const browsers = new Map<string, string>();
   async function person(s: TestServer, label: string) {
-    const id = `${label}-${randomUUID().slice(0, 8)}`;
-    await s.db.insert(authUsers).values({ id, name: label, email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
-    return id;
+    const res = await request(s.app).post("/api/auth/sign-up/email").set("origin", s.origin)
+      .send({ name: label, email: `${label}-${randomUUID()}@example.test`, password: randomUUID() });
+    expect(res.status, res.text).toBe(200);
+    browsers.set(res.body.user.id, (res.get("set-cookie") ?? []).map((cookie) => cookie.split(";")[0]).join("; "));
+    return res.body.user.id as string;
   }
 
   async function instanceAdmin(s: TestServer) {
@@ -207,7 +215,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   type Run = Awaited<ReturnType<typeof liveRun>>;
   // A signed-in browser session on a loopback address: the board's own development origin is a trusted one.
-  const asPerson = (userId: string) => ({ [SESSION_HEADER]: userId, origin: "http://localhost:3100" });
+  const asPerson = (userId: string) => ({ cookie: browsers.get(userId)!, origin: "http://localhost:3100" });
 
   async function makeLink(s: TestServer, admin: string, companyId: string, userId: string, peer: { server: string; companyId: string; userId: string; companyName: string }) {
     const res = await request(s.origin).post(`/api/companies/${companyId}/primary-agent-links`).set(asPerson(admin))
