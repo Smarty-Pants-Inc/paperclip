@@ -47,8 +47,8 @@ pub(crate) const MAX_PENDING_CALLS: usize = 4_096;
 // cannot replay an old call ID after crossing a turn boundary. At the bound,
 // the backend must reap the idle process before it rotates this ledger.
 const MAX_DURABLE_CALL_RECEIPTS: usize = 4_096;
-// The Pi pack numbers requests per MCP initialization. A fixed-width decimal
-// suffix sorts in request order, even after durable state has been reloaded.
+// The Pi pack numbers requests per MCP initialization. So one number per
+// scope can stand for every older request whose answer was let go.
 const PI_REPLAY_WINDOW: usize = 64;
 
 fn valid_pi_request(scope: &str, number: u64) -> bool {
@@ -315,6 +315,10 @@ pub struct ProviderToolBridge {
     // remaining receipts. Exact pending and completed entries take priority.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired_pi_calls: BTreeMap<String, u64>,
+    // Pi's completed calls in the order of their answers, oldest first. The
+    // scope in a call ID is random, so the ID order says nothing about age.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pi_answer_order: VecDeque<String>,
     #[serde(default)]
     settled_call_filter: DurableReplayFilter,
     // Resource exhaustion stops the active turn. prepare_turn releases bulky
@@ -466,6 +470,7 @@ impl ProviderToolBridge {
         self.completed.clear();
         self.settled_results.clear();
         self.retired_pi_calls.clear();
+        self.pi_answer_order.clear();
         self.retained_result_bytes = 0;
         self.settled_call_ids.clear();
         self.settled_call_filter = DurableReplayFilter::default();
@@ -774,6 +779,7 @@ impl ProviderToolBridge {
         // recovered legacy filter until the owning provider process is reaped.
         self.turn_closed = false;
         self.settled_results.clear();
+        self.pi_answer_order.clear();
         self.retained_result_bytes = 0;
         self.durable_run_receipt_limit_reached = self.replay_history_blocks_admission();
         Ok(())
@@ -946,33 +952,88 @@ impl ProviderToolBridge {
     /// already checked exact result replays. A result is durable before a
     /// subsequent request can retire it; an interrupted save leaves either
     /// the original receipt or its fence, never a gap. Never evict pending
-    /// calls, even if a later request finished first.
+    /// calls, even if a later request finished first. Only an admitted new
+    /// call lets go of old answers: a repeated or refused one changes nothing.
     pub fn begin_pi_call(
         &mut self,
         call_id: String,
         operation_id: String,
         input: Value,
     ) -> Result<PendingToolCall, ProviderBridgeError> {
-        while self.completed.len() >= PI_REPLAY_WINDOW
-            || self.retained_result_bytes > MAX_SETTLED_RESULT_BYTES / 4
-        {
-            let Some((id, receipt, scope, number)) =
-                self.completed.iter().find_map(|(id, receipt)| {
-                    pi_request(id).map(|(scope, number)| (id.clone(), receipt, scope, number))
-                })
-            else {
-                break;
-            };
-            let bytes = retained_result_entry_bytes(&id, receipt)?;
-            self.retained_result_bytes = self
-                .retained_result_bytes
-                .checked_sub(bytes)
-                .ok_or_else(|| ProviderBridgeError::invalid("invalid Pi receipt byte count"))?;
-            let fence = self.retired_pi_calls.entry(scope.to_owned()).or_default();
-            *fence = (*fence).max(number);
-            self.completed.remove(&id);
+        if self.has_call_receipt(&call_id) {
+            return self.begin_call(call_id, operation_id, input);
         }
-        self.begin_call(call_id, operation_id, input)
+        if pi_request(&call_id).is_some_and(|(scope, number)| {
+            self.retired_pi_calls
+                .get(scope)
+                .is_some_and(|&last| number <= last)
+        }) {
+            return Err(ProviderBridgeError {
+                message: "Pi tool request precedes the replay window".to_owned(),
+                safe_provider_message: Some("This request is too old to replay; check its outcome before repeating any change.".to_owned()),
+            });
+        }
+        let retained_result_bytes = self.retained_result_bytes;
+        let old = self.take_old_pi_answers()?;
+        match self.begin_call(call_id, operation_id, input) {
+            Ok(call) => {
+                for id in old.keys() {
+                    if let Some((scope, number)) = pi_request(id) {
+                        let fence = self.retired_pi_calls.entry(scope.to_owned()).or_default();
+                        *fence = (*fence).max(number);
+                    }
+                }
+                let completed = &self.completed;
+                self.pi_answer_order.retain(|id| completed.contains_key(id));
+                Ok(call)
+            }
+            Err(error) => {
+                self.completed.extend(old);
+                self.retained_result_bytes = retained_result_bytes;
+                Err(error)
+            }
+        }
+    }
+
+    /// Take the oldest Pi answers out of `completed` until the newest 64 are
+    /// left, or fewer if their receipts are more than a quarter of the limit.
+    fn take_old_pi_answers(
+        &mut self,
+    ) -> Result<BTreeMap<String, CompletedToolCall>, ProviderBridgeError> {
+        let mut count = self.completed.len();
+        let mut bytes = self.retained_result_bytes;
+        let too_many = |count: usize, bytes: usize| {
+            count > PI_REPLAY_WINDOW || bytes > MAX_SETTLED_RESULT_BYTES / 4
+        };
+        if !too_many(count, bytes) {
+            return Ok(BTreeMap::new());
+        }
+        let ordered = self.pi_answer_order.iter().collect::<BTreeSet<_>>();
+        // State saved before the order was kept has answers without a place.
+        // They are older than every answer that has one.
+        let unordered = self
+            .completed
+            .keys()
+            .filter(|id| pi_request(id).is_some() && !ordered.contains(id));
+        let mut old = Vec::new();
+        for id in unordered.chain(&self.pi_answer_order) {
+            if !too_many(count, bytes) {
+                break;
+            }
+            let Some(receipt) = self.completed.get(id) else {
+                continue;
+            };
+            bytes = bytes
+                .checked_sub(retained_result_entry_bytes(id, receipt)?)
+                .ok_or_else(|| ProviderBridgeError::invalid("invalid Pi receipt byte count"))?;
+            count -= 1;
+            old.push(id.clone());
+        }
+        self.retained_result_bytes = bytes;
+        Ok(old
+            .into_iter()
+            .filter_map(|id| self.completed.remove_entry(&id))
+            .collect())
     }
 
     pub fn begin_call(
@@ -1027,16 +1088,6 @@ impl ProviderToolBridge {
                     "conflicting duplicate provider tool call",
                 ))
             };
-        }
-        if pi_request(&call_id).is_some_and(|(scope, number)| {
-            self.retired_pi_calls
-                .get(scope)
-                .is_some_and(|&last| number <= last)
-        }) {
-            return Err(ProviderBridgeError {
-                message: "Pi tool request precedes the replay window".to_owned(),
-                safe_provider_message: Some("This request is too old to replay; check its outcome before repeating any change.".to_owned()),
-            });
         }
         if self.completed.contains_key(&call_id)
             || self.settled_results.contains_key(&call_id)
@@ -1224,6 +1275,9 @@ impl ProviderToolBridge {
             self.settled_results
                 .insert(result.call_id.clone(), completed);
         } else {
+            if pi_request(&result.call_id).is_some() {
+                self.pi_answer_order.push_back(result.call_id.clone());
+            }
             self.completed.insert(result.call_id.clone(), completed);
         }
         Ok(result.result)

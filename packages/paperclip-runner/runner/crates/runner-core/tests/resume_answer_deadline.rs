@@ -355,7 +355,7 @@ fn without_the_controllers_wait_each_provider_keeps_its_own_limit() {
         let error = attached.outcome.unwrap_err();
         let limit = match provider {
             Provider::Codex => 30,
-            Provider::Pi => 25,
+            Provider::Pi => 48,
         };
         assert!(
             attached.elapsed >= Duration::from_secs(limit)
