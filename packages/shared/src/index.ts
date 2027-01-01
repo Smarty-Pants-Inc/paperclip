@@ -2075,6 +2075,7 @@ export {
   instanceGeneralSettingsSchema,
   patchInstanceGeneralSettingsSchema,
   readSavedModelAfterRefusal,
+  patchRunSlotsByModelSchema,
   type PatchInstanceGeneralSettings,
   instanceExperimentalSettingsSchema,
   instanceExperimentalSettingsWithManagedSchema,
@@ -3324,3 +3325,5 @@ export * from "./validators/primary-agent-link.js";
 export * from "./types/primary-agent-link-message.js";
 export * from "./validators/primary-agent-link-message.js";
 export * from "./microsoft-foundry.js";
+// Fork: the task text page sends a description the way the server keeps it.
+export { normalizeEscapedLineBreaks } from "./validators/text.js";

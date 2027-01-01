@@ -14,7 +14,7 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { AiProviderSetup } from "./AiProviderSetup";
+import { LazyAiProviderSetup } from "@/features/connections/lazy-setup";
 
 export const AI_PROVIDER_CONNECT_EVENT = "paperclip:connect-ai-provider" as const;
 
@@ -184,7 +184,7 @@ export function AiProviderConnectHostDialog() {
               )}
             </DialogHeader>
             <div className="pt-2">
-              <AiProviderSetup
+              <LazyAiProviderSetup
                 key={requestState.id}
                 companyId={request.companyId}
                 initialAgentIds={request.agentIds}

@@ -830,7 +830,7 @@ second-line\" status=401`,
       argv: ["--api-key", "command-secret"],
     });
 
-    expect(result?.args).toEqual(["--api-key", "not-a-command-secret"]);
+    expect(result?.args).toEqual(["--api-key", REDACTED_EVENT_VALUE]); // Fork: arguments can hold a key, too.
     expect(result?.argv).toEqual(["--api-key", REDACTED_EVENT_VALUE]);
   });
 

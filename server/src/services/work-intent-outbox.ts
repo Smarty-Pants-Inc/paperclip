@@ -155,13 +155,17 @@ export async function saveUndeliveredUserComments(db: Db, input: {
   source?: string | null; triggerDetail?: string | null;
   /** Names why the receipt waits and what promotes it. */
   executionWait?: Record<string, unknown>;
+  /** Fork: when the message asked for its wake; a later message must not overtake it. */
+  requestedAt?: Date;
   reopenAgentClosedDone?: boolean;
   explicitResumeCommentIds?: readonly string[];
+  /** Recheck the caller's evidence in a fresh statement after acquiring the issue lock. */
+  stillEligible?: (tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">) => Promise<boolean>;
 }): Promise<string | null> {
   if (input.commentIds.length === 0) return null;
   let publication: ActivityPublication | undefined;
   const savedId = await db.transaction(async tx => {
-    const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+    const [issue] = await tx.select({ id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
       conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     // A reassigned or cancelled task ends the intent; a conversation keeps
@@ -200,11 +204,13 @@ export async function saveUndeliveredUserComments(db: Db, input: {
       inArray(issueComments.id, remaining), recordedSwarmRequestSql(input.companyId, sql`${issueComments}`)))
       .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
     const swarmMarker = swarmRequest ? { antigravitySwarmCommentId: swarmRequest.id } : {};
-    await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
+    if (input.stillEligible && !await input.stillEligible(tx as unknown as Db, issue)) return null;
+    await notifyDeferredExecutionWork(tx, { companyId: input.companyId }, agentResume ? null : input.issueId);
     await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
     const [saved] = await tx.insert(agentWakeupRequests).values({
       companyId: input.companyId, agentId: input.agentId, source: input.source ?? "automation",
       triggerDetail: input.triggerDetail ?? "system", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedAt: input.requestedAt,
       requestedByActorType: agentResume ? "agent" : "user",
       requestedByActorId: agentResume ? resumingAgentId : input.requestedByActorId
         ?? [...remaining].reverse().map(id => live.find(row => row.id === id)?.authorUserId).find(Boolean) ?? null,

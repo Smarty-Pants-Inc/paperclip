@@ -27,7 +27,6 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
@@ -444,12 +443,12 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     }
     await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
-    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.includes(NATIVE_FRESH_SESSION_MARKER));
+    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.startsWith("New session ·"));
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
     if (then === "still shows it") {
       // A conversation that lacks the last turn is not gone on with, and the person reads that this is a new one.
       expect(last.thread).not.toBe(opened!.thread);
-      expect(told).toHaveLength(1);
+      expect(told.map(comment => comment.body), "which of the lines it is depends on what was lost").toEqual([expect.stringMatching(/^New session · .*Earlier messages are still available\.$/)]);
       expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
     } else {
       expect(last).toMatchObject({ thread: opened!.thread, before: 2 });
@@ -579,8 +578,10 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const card = () => issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId);
     await expect.poll(async () => { await pass(); return card(); }, { timeout: 60_000 }).toMatchObject({ cause: "native_checkpoint_resume_refused", ownerType: "board",
       nextAction: "Your message is saved, so you don’t need to send it again. Press Retry to get an answer. Your agent may have to start fresh and no longer remember what’s above. If something in it still matters, remind it." });
-    const answer = await pressRetry();
-    expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded" });
+    await pressRetry();
+    // The press waits while the failed start's files are still being saved, and then starts by itself.
+    await expect.poll(async () => { const runs = await pass(); return [runs.length, runs.at(-1)!.status]; }, { timeout: 120_000 }).toEqual([4, "succeeded"]);
+    const answer = (await t.runs()).at(-1)!;
     expect(answer.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
     const lines = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => comment.body).filter(body => body.startsWith("New session"));

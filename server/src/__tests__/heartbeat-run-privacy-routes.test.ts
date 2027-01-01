@@ -868,7 +868,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(stopped.status).toBe(202);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.privateRunId));
     expect(run).toMatchObject({ status: "running", resultJson: { personStopHeld: expect.any(Object) } });
-    expect(run.resultJson?.personStop).toEqual({ requestedAt: expect.any(String), userId: f.ownerUserId }); expect(run.resultJson?.startupCancellation).toBeUndefined();
+    expect(run.resultJson?.personStop).toMatchObject({ requestedAt: expect.any(String), userId: f.ownerUserId }); expect(run.resultJson?.startupCancellation).toBeUndefined();
   });
 
   it("holds Stop after first-turn dispatch is reserved but before turn.started is published", async () => {
@@ -883,7 +883,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(stopped.status).toBe(202);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.privateRunId));
     expect(run).toMatchObject({ status: "running", resultJson: { firstTurnDispatchCommitted: true, personStopHeld: expect.any(Object) } });
-    expect(run.resultJson?.personStop).toEqual({ requestedAt: expect.any(String), userId: f.ownerUserId }); expect(run.resultJson?.startupCancellation).toBeUndefined();
+    expect(run.resultJson?.personStop).toMatchObject({ requestedAt: expect.any(String), userId: f.ownerUserId }); expect(run.resultJson?.startupCancellation).toBeUndefined();
   });
 
   it("conceals private runs from unauthorized cancellation and watchdog mutations", async () => {

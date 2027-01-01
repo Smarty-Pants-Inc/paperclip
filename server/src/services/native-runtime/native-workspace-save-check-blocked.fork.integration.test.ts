@@ -18,8 +18,8 @@ const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
 /**
- * Ours: the finish's workspace save check on a finish that reports the task blocked. A filtered fetch from a folder leaves
- * a partial-clone remote with no url; the save after the turn refuses it and holds the task. The agent must hear that
+ * Ours: the finish's workspace save check on a finish that reports the task blocked. A partial clone's filter names a
+ * file of its source, which the save does not carry; the save after the turn refuses it and holds the task. The agent must hear that
  * once, with the repair, while it can still repair it, and its blocked report must still go through after the repair or
  * after that one hand-back. Every finish records the check's outcome, a skip included.
  * The real check script runs on a real Git repository in a temporary workspace; the sandbox's command runner is a local
@@ -30,8 +30,7 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
   let db: ReturnType<typeof createDb>;
   const made: string[] = [];
   const companyId = randomUUID(), agentId = randomUUID();
-  // A full URL as the name is a portable remote and is saved. A folder as the name is not, and is refused.
-  const source = "/srv/source.git", url = "https://example.invalid/source.git";
+  const url = "https://example.invalid/source.git";
 
   const runner: Pick<CommandManagedRuntimeRunner, "execute"> = {
     async execute(input) {
@@ -61,13 +60,14 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
     await temporary?.cleanup();
   });
 
-  /** A box whose workspace root is a repository that a filtered fetch from a folder left with a promisor named after it. */
+  /** A box whose workspace root is a partial clone with a filter that the save does not carry. */
   async function seed() {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "blocked-save-check-"));
     made.push(workspace);
     await git(workspace, "init", "-q");
-    await git(workspace, "config", `remote.${source}.promisor`, "true");
-    await git(workspace, "config", `remote.${source}.partialclonefilter`, "blob:none");
+    await git(workspace, "config", "remote.origin.url", url);
+    await git(workspace, "config", "remote.origin.promisor", "true");
+    await git(workspace, "config", "remote.origin.partialclonefilter", "sparse:oid=main:list");
     const runId = randomUUID(), workspaceId = randomUUID(), leaseId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", startedAt: new Date() });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, mode: "isolated_workspace", strategyType: "remote_sandbox",
@@ -89,7 +89,7 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
     return { workspace, runId, finish, outcomes };
   }
 
-  const repair = /a filtered fetch by URL recorded a partial-clone remote with no url setting/;
+  const repair = /the setting remote\.origin\.partialclonefilter has a value the save does not carry/;
 
   it("RED: hands the refusal back once with the repair, then lets the blocked report go through", async () => {
     const box = await seed();
@@ -97,16 +97,16 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
     const second = await box.finish({ blocked: true });
     expect({ first: repair.test(first) && first.startsWith("handed back"), second, outcomes: await box.outcomes() }, first).toEqual({
       first: true, second: "went through",
-      outcomes: ["refused:unsupported_git_setting:promisor_remote_without_url", "refused:unsupported_git_setting:promisor_remote_without_url"] });
+      outcomes: ["refused:unsupported_git_setting:filter_not_supported", "refused:unsupported_git_setting:filter_not_supported"] });
   }, 60_000);
 
-  it("RED: a blocked report goes through once the agent names the remote", async () => {
+  it("RED: a blocked report goes through once the agent corrects the filter", async () => {
     const box = await seed();
     const first = await box.finish({ blocked: true });
-    await git(box.workspace, "config", `remote.${source}.url`, url);
+    await git(box.workspace, "config", "remote.origin.partialclonefilter", "blob:none");
     const second = await box.finish({ blocked: true });
     expect({ first: repair.test(first), second, outcomes: await box.outcomes() }, first).toEqual({
-      first: true, second: "went through", outcomes: ["refused:unsupported_git_setting:promisor_remote_without_url", "passed"] });
+      first: true, second: "went through", outcomes: ["refused:unsupported_git_setting:filter_not_supported", "passed"] });
   }, 60_000);
 
   // The hand-back's mark is the run's own record. When the database cannot answer whether the refusal was already
@@ -139,7 +139,7 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
         .map(row => row.payload as Record<string, unknown>);
       expect({ result, records: records.map(({ outcome, reason, disposition, handedBack, handedBackReason }) =>
         ({ outcome, reason, disposition, handedBack, handedBackReason })) }).toEqual({ result: "went through",
-        records: [{ outcome: "refused", reason: "unsupported_git_setting:promisor_remote_without_url", disposition: "blocked",
+        records: [{ outcome: "refused", reason: "unsupported_git_setting:filter_not_supported", disposition: "blocked",
           handedBack: false, handedBackReason: "check_unreadable" }] });
     } finally {
       await via.$client.end({ timeout: 1 });

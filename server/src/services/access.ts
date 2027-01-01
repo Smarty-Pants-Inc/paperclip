@@ -29,10 +29,11 @@ import {
   userSecretDeclarations,
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { conflict } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
@@ -51,6 +52,14 @@ type GrantInput = {
   permissionKey: PermissionKey;
   scope?: Record<string, unknown> | null;
 };
+
+// Only the named, instance-admin grant route may assign this permission. Company grant replacements
+// can neither create it nor remove it as a side effect of saving unrelated permissions.
+function assertCompanyGrants(grants: Pick<GrantInput, "permissionKey">[]) {
+  if (grants.some(grant => grant.permissionKey === "run_slots:manage")) {
+    throw forbidden("Use the individual agent permission grant route to delegate instance run slots");
+  }
+}
 
 type MemberArchiveInput = {
   reassignment?: {
@@ -530,6 +539,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(grants);
     await assertInboxReadGrantScopes(db, companyId, grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
@@ -544,6 +554,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, found.principalType),
             eq(principalPermissionGrants.principalId, found.principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (grants.length > 0) {
@@ -582,6 +593,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(data.grants);
     await assertInboxReadGrantScopes(db, companyId, data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
@@ -667,6 +679,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, existing.principalType),
             eq(principalPermissionGrants.principalId, existing.principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (data.grants.length > 0) {
@@ -816,6 +829,14 @@ export function accessService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, companyId);
+      if (assignmentPatch.assigneeAgentId) {
+        const moving = await tx.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
+          assigneeAdapterOverrides: issues.assigneeAdapterOverrides }).from(issues).where(assignedOpenIssueWhere).for("update");
+        for (const task of moving) {
+          const patch = await settingsForNewHolder(tx, { task, agentId: assignmentPatch.assigneeAgentId, actor: {} });
+          if (Object.keys(patch).length > 0) await tx.update(issues).set(patch).where(eq(issues.id, task.id));
+        }
+      }
       const resetInProgress = await tx
         .update(issues)
         .set({
@@ -1097,6 +1118,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(grants);
     await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
       await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
@@ -1107,6 +1129,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, principalType),
             eq(principalPermissionGrants.principalId, principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (grants.length === 0) return;
@@ -1187,6 +1210,7 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
     scope?: Record<string, unknown> | null,
   ) {
+    assertCompanyGrants([{ permissionKey }]);
     if (!enabled) {
       await db
         .delete(principalPermissionGrants)

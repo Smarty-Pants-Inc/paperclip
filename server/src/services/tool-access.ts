@@ -19,6 +19,7 @@ import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionAwaitsFirstSignIn, connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
+import { reconnectKeepsAccess } from "./tool-access/profiles/taken-away-access.fork.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
 import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
@@ -2711,6 +2712,8 @@ export function toolAccessService(
             : {}),
         }
       : {};
+    // Fork: this setup renews a shared sign-in that ended. It replaces the config, so carry the mark that says so.
+    const renewsEndedSignIn = Boolean(retainedConnection && await reconnectKeepsAccess(db, retainedConnection));
     const retainedCustomMcpHasSavedProfile = Boolean(
       !galleryEntry
       && retainedConnection
@@ -2756,7 +2759,7 @@ export function toolAccessService(
           ...(remoteMcpConnector ? {
             mcpSessionRequired: true,
             mcpAuthMode: input.authMode ?? "auto",
-            mcpPreserveAccess: Boolean(retainedConnection && (retainedConnection.status === "active" || asRecord(retainedConnection.config).mcpPreserveAccess === true)),
+            mcpPreserveAccess: Boolean(retainedConnection && (retainedConnection.status === "active" || renewsEndedSignIn || asRecord(retainedConnection.config).mcpPreserveAccess === true)),
           } : {}),
           ...(galleryEntry.slug === "posthog" ? { safeDefault: true } : {}),
           ...(galleryEntry.plugin?.legacyTools ? { legacyPluginTools: true } : {}),
@@ -2839,6 +2842,9 @@ export function toolAccessService(
         clientCompanyId: companyId,
         ...(manualClientRedirectUri ? { clientRedirectUri: manualClientRedirectUri } : {}),
       };
+    }
+    if (renewsEndedSignIn) {
+      config.oauth = { ...asRecord(config.oauth), reauthorizationRequiredAt: now().toISOString() };
     }
     if (isGoogleSheetsRobotMethod) {
       const availability = googleSheetsRobotEmailFromEnv();
@@ -3920,7 +3926,8 @@ export function toolAccessService(
       const [profile] = await db.select().from(toolProfiles).where(and(
         eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
       )).limit(1);
-      if (profile || !preservesCustomMcpAccess) {
+      // Rules that are archived or gone aren't in force: the save that follows makes them anew, or it would save nothing.
+      if (connection.status === "draft" ? profile || !preservesCustomMcpAccess : profile?.status === "active") {
         if (!profile) throw conflict("The saved connection permissions could not be found");
         const config = { ...connection.config };
         delete config.mcpPreserveAccess;

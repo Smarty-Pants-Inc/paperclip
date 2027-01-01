@@ -67,6 +67,12 @@
       "journeys": true
     },
     {
+      "config": "playwright-chat-report-takes-a-message.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
@@ -91,6 +97,19 @@
       "server": "authenticated",
       "port": 3105,
       "reason": "needs an authenticated-mode server; start-e2e-server.ts only writes local_trusted"
+    },
+    {
+      "config": "playwright-agent-retry-switch.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-no-computer-wait.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-stop-then-send.config.ts",
+      "mode": "strict",
+      "native": true
     }
   ]
 }

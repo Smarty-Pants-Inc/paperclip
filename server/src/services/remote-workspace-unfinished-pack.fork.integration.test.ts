@@ -243,7 +243,7 @@ describe.skipIf(process.platform === "win32")("saving a repository in which a fe
     // The last byte belongs to the pack's own checksum: every object can still be read.
     bytes[bytes.length - 1]! ^= 1;
     await fs.chmod(file, 0o600); await fs.writeFile(file, bytes);
-    await expect(run.save()).rejects.toThrow(/exit=\d+ program=git/u);
+    await expect(run.save()).rejects.toThrow(/^remote_workspace_archive_git_repository_unreadable: repo=repository$/u);
   }, 120_000);
 
   it("still refuses a repository that needs the pack without an index", async () => {

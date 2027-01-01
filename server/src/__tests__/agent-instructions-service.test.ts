@@ -127,7 +127,7 @@ describe("agent instructions service", () => {
     });
     const select = () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [agent] }) }) });
     const svc = agentInstructionsService({ select,
-      transaction: async (run: (tx: { select: typeof select }) => Promise<unknown>) => run({ select }),
+      transaction: async (run: (tx: { select: typeof select; execute: () => Promise<unknown[]> }) => Promise<unknown>) => run({ select, execute: async () => [] }),
     } as never);
 
     const result = await svc.updateBundle(agent, { mode: "managed" });

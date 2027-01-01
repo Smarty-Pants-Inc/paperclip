@@ -8,6 +8,7 @@ import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-hand
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
 import { primaryAgentPolicy, primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
+import { taskReaderGate } from "./routes/task-reader-gate.fork.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -893,7 +894,9 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
-  // Apply the conversation gate before dispatching any /issues/:id route.
+  // Fork: before every router, only a reader of the task passes.
+  api.use(taskReaderGate(db));
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
   api.use(primaryConversationWriteGate(db));
   const primaryPolicy = primaryAgentPolicy(db);
   const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
