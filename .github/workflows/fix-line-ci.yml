@@ -9,8 +9,8 @@ name: Fix-line CI
 # a pull request sees. Re-sync the jobs from upstream when pr-trusted.yml
 # changes, but keep the fork-specific parts: the gate job below, the two hosted
 # fan-out limits of 30 (general tests and the Runner checks; upstream bounds each
-# matrix at 4), and the eighteen native server lanes with their hosted limit of
-# 120 minutes.
+# matrix at 4), the eighteen native server lanes with their hosted limit of 120
+# minutes, and the memory settings of the server builds in Build and Canary Dry Run.
 on:
   push:
     branches: [fix-line, future-line]
@@ -1614,12 +1614,14 @@ jobs:
       - name: Build Runner Evalbook viewer
         run: pnpm --filter @paperclipai/paperclip-runner build:issue-thread
 
-      # On ordinary PRs, Typecheck + Release Registry checks every server type in
-      # parallel, so server build only needs JS emit (`PAPERCLIP_TSC_EMIT_ONLY=1`).
-      # Full-CI / release builds emit full declarations and re-check types.
+      # Typecheck + Release Registry checks every server type in parallel, and
+      # Canary Dry Run builds the server with its types and declarations, so this
+      # build only needs JS emit, as on an ordinary upstream pull request. With
+      # types the server build needs more than 15 GB on four cores; a hosted
+      # machine has 16 and was lost in this step.
       - name: Build
         env:
-          PAPERCLIP_TSC_EMIT_ONLY: ${{ !true && '1' || '' }}
+          PAPERCLIP_TSC_EMIT_ONLY: '1'
         run: pnpm build
 
       # Always verify the production runtime bundle builds cleanly (~4s).
@@ -1973,7 +1975,13 @@ jobs:
       # PRs), so stage any changed lockfile into an ephemeral local commit:
       # release.sh then sees a clean tree and its workspace build sees a
       # lockfile that matches the manifests.
+      # This is the one full server build in the suite, types and declarations
+      # included. Four checkers need more than 15 GB for it, and a hosted machine
+      # has 16. One checker under Go's soft memory limit peaks at about 10 GB.
       - name: Release canary dry run via release.sh internal build
+        env:
+          PAPERCLIP_TYPECHECK_LOW_MEMORY: '1'
+          GOMEMLIMIT: 10GiB
         run: |
           git checkout -B master HEAD
           if git diff --quiet pnpm-lock.yaml; then
