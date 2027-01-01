@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { desc, eq, ne } from "drizzle-orm";
+import { desc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
-import { agents, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, issueComments, issues } from "@paperclipai/db";
+import { agents, agentTaskSessions, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -86,6 +86,36 @@ describeEmbeddedPostgres("a start that can't open the task's saved folder, and t
     const before = await unopened(); await before.back();
     await t.say("Check July."); await t.drain();
     expect(await outcome(before.workspaceId)).toMatchObject({ status: "succeeded", ownFolder: true, draft: "never committed\n" });
+  }, 280_000);
+
+  // The sandbox was lost before a conversation was saved from it. Each start in the old folder asks for it again.
+  boxIt("begins anew in a new sandbox when the old one is lost and no conversation was saved from it", async () => {
+    t.provider.stopsAtRelease = true;
+    await t.say("Check March."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded"]);
+    await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'nativeHarnessBackup'` }).where(eq(environmentLeases.companyId, t.companyId));
+    await t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, t.companyId));
+    const before = (await workspace()).id, lost = [...t.boxes.keys()];
+    t.provider.resume = id => lost.includes(id) ? "expired" : undefined;
+    await t.say("Check May."); await t.drain();
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "failed", errorCode: "setup_failed", error: expect.stringContaining("runner_harness_backup_unavailable") });
+    expect((await press()).status).toBe(202);
+    expect(await outcome(before)).toMatchObject({ status: "succeeded", ownFolder: false, turns: 2 });
+    expect([...t.boxes.keys()].filter(id => !lost.includes(id))).toHaveLength(1);
+  }, 280_000);
+
+  boxIt("gets out with the next press also after a Retry that fell there", async () => {
+    await t.say("Check March."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+    const before = (await workspace()).id;
+    await t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.companyId, t.companyId));
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    t.provider.before = method => { if (method === "environmentAcquireLease") throw new Error('runner_harness_backup_unavailable: reusable sandbox "box" was confirmed lost, but no complete verified failover backup is available'); };
+    await t.say("Check May."); await t.drain();
+    await press();
+    expect((await t.runs()).map(run => run.errorCode)).toEqual([null, "setup_failed", "setup_failed"]);
+    t.provider.before = undefined;
+    expect((await press()).status).toBe(202);
+    expect(await outcome(before)).toMatchObject({ status: "succeeded", ownFolder: false, turns: 2 });
   }, 280_000);
 
   boxIt("never lets the agent begin in an empty folder while the save is still missing", async () => {

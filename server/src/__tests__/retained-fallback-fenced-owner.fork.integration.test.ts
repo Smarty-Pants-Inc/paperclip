@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { asc, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -15,6 +19,13 @@ import { deliverReconciledExecutions } from "../services/execution-recovery-reso
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
 import { readRemoteWorkspaceAuthority } from "../services/remote-workspaces.js";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
 
 // A native run's remote workspace is held by a retained-file hold whose source can never be verified, and its
 // saved-work recovery is exhausted. The fallback continues the task from the last committed save. The run's
@@ -237,6 +248,135 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
     expect(after.task.status).toBe(status);
   });
+
+  // The same crash after a person's Stop: the run ends as failed, and nothing goes on by itself.
+  it.each(["continues from the last save", "was saved by a sibling"])("a run that a person stopped keeps the block of its interruption's hold when it %s", async how => {
+    const f = await seed("fenced");
+    const { task: before, hold, run } = await readFacts(f);
+    const pressedAt = new Date(hold.createdAt.getTime() - 1_000).toISOString();
+    await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, personStop: { requestedAt: pressedAt, userId: "responsible-user" } } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ blockedTransitionAt: new Date(hold.createdAt.getTime() + 300_000) }).where(eq(issues.id, f.issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "native_session_interrupted", fingerprint: randomUUID(), status: "cancelled", outcome: "cancelled", ownerType: "system",
+      nextAction: "The workspace recovery holds this run.", resolvedAt: hold.createdAt, evidence: { runId: f.runId, supersedingRecoveryActionId: f.actionId,
+        nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) } } });
+    if (how === "was saved by a sibling") await savedBySibling(f);
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(after.hold.evidence.continuationDelivery, "this hold starts nothing").not.toBe("pending");
+    expect(after.task.status).toBe("blocked");
+  });
+
+  /** The same crash with everything around it that a person can use: the board's own routes, the sweep and an agent that can run. */
+  async function crashWithPerson(stop: "no stop" | "not recorded" | "pending" | "unconfirmed" | "acknowledged" | "no_turn", of: "a later turn" | "the first turn" | "a chat" = "a later turn") {
+    const f = await seed("fenced"), { companyId, issueId, agentId, runId } = f, userId = "responsible-user";
+    await db.insert(authUsers).values({ id: userId, name: "Task owner", email: "owner@example.invalid", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(issues).set({ responsibleUserId: userId, identifier: `D${issueId.slice(0, 6)}-1`, issueNumber: 1,
+      ...(of === "a chat" ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) }).where(eq(issues.id, issueId));
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "console.log('task-turn')"], cwd: process.cwd() },
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    const { task: before, hold, run } = await readFacts(f);
+    if (of === "the first turn") await db.update(heartbeatRuns).set({ contextSnapshot: {}, issueId: null, nativeIssueId: null }).where(eq(heartbeatRuns.id, f.earlierRunId));
+    if (stop !== "no stop") await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, personStop: { userId,
+      requestedAt: new Date(hold.createdAt.getTime() - 1_000).toISOString(), ...(stop === "not recorded" ? {} : { interrupt: { state: stop } }) } } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ blockedTransitionAt: new Date(hold.createdAt.getTime() + 300_000) }).where(eq(issues.id, issueId));
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "native_session_interrupted", fingerprint: randomUUID(), status: "cancelled", outcome: "cancelled", ownerType: "system",
+      nextAction: "The workspace recovery holds this run.", resolvedAt: hold.createdAt, evidence: { runId, supersedingRecoveryActionId: f.actionId,
+        nativeFailureBlock: { runId, statusVersion: Number(before.statusVersion) } } });
+    const server = express();
+    server.use(express.json());
+    server.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    server.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+    server.use(errorHandler);
+    const post = async (path: string, body: object) => {
+      const response = await request(server).post(`/api/issues/${issueId}${path}`).send(body);
+      expect(response.status, JSON.stringify(response.body)).toBeLessThan(300);
+      return response.body as { id: string };
+    };
+    const servers = [heartbeatService(db), heartbeatService(db)];
+    const quiet = async () => {
+      for (const server of servers) await server.resumeQueuedRuns();
+      for (const server of servers) await server.drainActiveRunExecutions();
+      await expect.poll(async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+        .filter(row => ["queued", "running"].includes(row.status)).length, { timeout: 20_000 }).toBe(0);
+    };
+    /** Both servers look at the task at the same time, `minutes` from now. */
+    const sweep = async (minutes: number) => {
+      await Promise.all(servers.map(async heartbeat => {
+        await assignedWorkSweep(db, { enqueueWakeup: heartbeat.wakeup, pacing: createAutomaticFollowUpPacing(), now: () => new Date(Date.now() + minutes * 60_000) })
+          .checkIssue({ companyId, issueId });
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+      }));
+      await quiet();
+    };
+    const ask = (kind: "question" | "card") => issueThreadInteractionService(db).create({ id: issueId, companyId }, { ...(kind === "question"
+      ? { kind: "ask_user_questions" as const, payload: { version: 1 as const, questions: [{ id: "scope", prompt: "Which?", selectionMode: "single" as const, required: true,
+        options: [{ id: "one", label: "One" }, { id: "all", label: "All" }] }] } }
+      : { kind: "request_confirmation" as const, payload: { version: 1 as const, prompt: "Go on?" } }),
+      resolverPolicy: "anyone", continuationPolicy: "wake_assignee", sourceRunId: runId } as Parameters<ReturnType<typeof issueThreadInteractionService>["create"]>[1], { agentId });
+    const later = async () => (await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`).orderBy(asc(heartbeatRuns.createdAt)))
+      .filter(row => row.id !== runId && row.id !== f.earlierRunId);
+    /** The finished turns that were given this message or card. */
+    const heard = async (id: string) => (await later()).filter(row => row.status === "succeeded" && (row.contextSnapshot?.interactionId === id
+      || [row.contextSnapshot?.wakeCommentId, ...(row.contextSnapshot?.wakeCommentIds as string[] | undefined ?? [])].includes(id))).length;
+    return { ...f, post, quiet, sweep, ask, later, heard };
+  }
+
+  // What the person asks for after the Stop ends it. While the files are still held such a request waits, and only the settling or the sweep can start it.
+  it.each((["message", "question", "card"] as const).flatMap(what => (["before", "during", "after"] as const).map(when => ({ what, when }))))(
+    "hears a person's $what once that comes $when the settling of a stopped turn's files", async ({ what, when }) => {
+      const f = await crashWithPerson("acknowledged");
+      const id = what === "message" ? "" : (await f.ask(what)).id;
+      const say = async () => what === "message" ? (await f.post("/comments", { body: "Please go on." })).id
+        : (await f.post(`/interactions/${id}/${what === "card" ? "accept" : "respond"}`, what === "card" ? {} : { answers: [{ questionId: "scope", optionIds: ["one"] }] }), id);
+      let said = when === "before" ? await say() : "";
+      if (when === "during") [said] = await Promise.all([say(), settle(f)]); else expect(await settle(f)).toBe(true);
+      if (when === "after") said = await say();
+      await f.quiet();
+      for (const minutes of [20, 60, 600]) await f.sweep(minutes);
+      const runs = (await f.later()).map(row => `${row.status} ${row.errorCode ?? ""} ${row.contextSnapshot?.wakeReason}`);
+      console.info("heard", what, when, runs);
+      if (what === "question" && when === "after") expect(runs.some(run => run.startsWith("succeeded")), "the task goes on and its history has the answer").toBe(true);
+      else expect(await f.heard(said), runs.join("; ")).toBe(1);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId))).filter(row => row.status === "deferred_issue_execution")).toEqual([]);
+    }, 90_000);
+
+  it("hears a message that waits in a chat whose later turn a person stopped", async () => {
+    const f = await crashWithPerson("acknowledged", "a chat");
+    const said = (await f.post("/comments", { body: "Please go on.", clientRequestId: randomUUID() })).id;
+    expect(await settle(f)).toBe(true);
+    await f.quiet();
+    for (const minutes of [20, 60]) await f.sweep(minutes);
+    expect(await f.heard(said)).toBe(1);
+  }, 90_000);
+
+  // No conversation is saved yet. A start would look for the lost computer and fall, and the person's Retry would repeat that one.
+  it("starts nothing for a message that waits in the first turn: Retry of the stopped turn begins anew", async () => {
+    const f = await crashWithPerson("acknowledged", "the first turn");
+    await f.post("/comments", { body: "Please go on.", clientRequestId: randomUUID() });
+    expect(await settle(f)).toBe(true);
+    await f.quiet();
+    for (const minutes of [20, 60]) await f.sweep(minutes);
+    expect(await f.later()).toEqual([]);
+    expect((await readFacts(f)).task.status).toBe("blocked");
+  }, 90_000);
+
+  it.each([["not recorded", 0], ["pending", 0], ["unconfirmed", 0], ["acknowledged", 0], ["no_turn", 1], ["no stop", 1]] as const)(
+    "starts by itself only without a Stop that holds: %s", async (stop, starts) => {
+      const f = await crashWithPerson(stop);
+      expect(await settle(f)).toBe(true);
+      await f.quiet();
+      for (const minutes of [20, 60]) await f.sweep(minutes);
+      expect((await f.later()).filter(row => row.contextSnapshot?.wakeReason === "issue_continuation_needed" || row.contextSnapshot?.wakeReason === "issue_recovery_action_restored").length).toBe(starts);
+      expect((await readFacts(f)).task.status === "blocked").toBe(!starts);
+    }, 90_000);
 
   // An open hold still looks after its run: its own next start knows why a saved conversation can't go on, and tells the person.
   it.each(["continues from the last save", "was saved by a sibling"])("a run that %s leaves the block to its interruption's hold while that one is open", async how => {

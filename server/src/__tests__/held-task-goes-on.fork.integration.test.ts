@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -265,6 +265,45 @@ describe("a task on hold after a failed setup", () => {
     expect(swept).toBe(true);
     expect((await f.continuations()).map(run => run.status)).toEqual([]);
     expect((await f.task()).status).toBe("blocked");
+  }, 120_000);
+
+  it.each([{ earlier: false }, { earlier: true }])("stays where a person stopped it when the run fell after that (an earlier run finished: $earlier)", async ({ earlier }) => {
+    const f = earlier ? await heldTask() : await fixture();
+    if (!earlier) await f.failSetup();
+    const stopped = (await f.runs()).at(-1)!, pressedAt = new Date(stopped.finishedAt!.getTime() - 1_000).toISOString();
+    await db.update(heartbeatRuns).set({ resultJson: { ...stopped.resultJson, personStop: { requestedAt: pressedAt, userId },
+      personStopPresses: [{ pressId: randomUUID(), userId, requestId: null, pressedAt, target: "turn", attemptId: null }] } }).where(eq(heartbeatRuns.id, stopped.id));
+    f.machines.available = true;
+    await f.sweep();
+    await f.sweep(60);
+    expect.soft((await f.continuations()).map(run => run.status), "nobody has written").toEqual([]);
+    expect((await f.task()).status).toBe("blocked");
+    await f.heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user",
+      requestedByActorId: userId, payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId } });
+    await f.heartbeat.resumeQueuedRuns();
+    await f.heartbeat.drainActiveRunExecutions();
+    expect((await f.runs()).at(-1), "the person's own start").toMatchObject({ status: "succeeded" });
+  }, 120_000);
+
+  // The settling of a stopped turn's files leaves a saved message on a blocked task where it is. Two servers sweep at the same time.
+  it.each([{ interrupt: "acknowledged" }, { interrupt: "pending" }])("hears once what a person writes after the Stop, also behind the server's own note of the status (interrupt: $interrupt)", async ({ interrupt }) => {
+    const f = await heldTask();
+    const stopped = (await f.runs()).at(-1)!;
+    await db.update(heartbeatRuns).set({ resultJson: { ...stopped.resultJson, personStop: { userId, interrupt: { state: interrupt },
+      requestedAt: new Date(stopped.finishedAt!.getTime() - 1_000).toISOString() } } }).where(eq(heartbeatRuns.id, stopped.id));
+    f.machines.available = true;
+    await f.sweep();
+    expect.soft((await f.runs()).filter(run => run.createdAt > stopped.createdAt).map(run => run.status), "nobody has written").toEqual([]);
+    const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: userId, authorType: "user",
+      body: "Please go on." }).returning();
+    const payload = { issueId: f.issueId, commentId: comment!.id, mutation: "comment", _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
+      wakeReason: "issue_commented", commentId: comment!.id, wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] } };
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId, payload });
+    await Promise.all([f.sweep(), f.sweep()]);
+    await f.sweep(60);
+    const heard = (await f.runs()).filter(run => run.status === "succeeded" && ((run.contextSnapshot?.wakeCommentIds ?? []) as string[]).includes(comment!.id));
+    expect(heard).toHaveLength(1);
   }, 120_000);
 
   it("goes on although an agent repeats the status without a word", async () => {
