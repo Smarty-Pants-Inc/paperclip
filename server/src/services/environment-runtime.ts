@@ -5786,7 +5786,7 @@ export function environmentRuntimeService(
                 // Fork: such a run owned nothing in this sandbox. Its end stops nothing before that server is done there.
                 if (closesElsewhere) continue;
                 if (peer) {
-                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId, ownerRunId: peer.runId, providerLeaseId },
+                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId, ownerRunId: peer.runId },
                     "kept sandbox running until the peer controller that holds its warm session closes it");
                   continue;
                 }

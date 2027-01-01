@@ -12,6 +12,8 @@ const LEASE_RELEASE_RETRY_BASE_MS = 30_000;
 const LEASE_RELEASE_RETRY_MAX_MS = 15 * 60_000;
 export const LEASE_RELEASE_FAST_ATTEMPTS = 6;
 export const LEASE_RELEASE_SLOW_RETRY_MS = 60 * 60_000;
+/** Fork: the `retryAt` by which one server makes another one's release due: past on every server's clock. */
+export const LEASE_RELEASE_DUE_NOW = new Date(0).toISOString();
 
 export type LeaseReleaseDeferral = {
   reason: string;

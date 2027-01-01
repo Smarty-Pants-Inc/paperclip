@@ -68,7 +68,9 @@ writers and another server process are not covered by these process-local signal
 ## Stopping a borrowed warm sandbox
 
 A run can borrow a sandbox and be cancelled before it starts its own Runner.
-Look back to the last native run that actually did work on that allocation.
+Look back to the last native run that actually did work on that allocation. Until
+its wait is recorded, a follow-up carries the process number of the run before it.
+That number is no work of its own.
 
 The active borrower's `warmCloseOwed` mark holds the original stop for up to
 five minutes. A live peer is asked to close through the existing hand-over
@@ -77,7 +79,10 @@ Without either it looks again at its own retry times, and at the deadline at the
 latest; it does not extend the deadline. A current dispatch lease or fence grace still
 counts. The coordinator keeps the proven close across status settlement. An
 owner that has already let go can instead answer on this lease for its exact
-run and boot. That answer ends the wait, but is **not** a close or a save.
+run and boot. That answer ends the wait, but is **not** a close or a save. It is
+written into the very mark that was read, so it belongs to that hold alone. Its
+time is the owner's own and is never compared with the time of the hold.
+A budget's stop is held like a person's, whether the wait was recorded or not.
 Older holds without a run ID still use the close, liveness and deadline checks.
 Neither a wake nor a stop request is a provider receipt.
 

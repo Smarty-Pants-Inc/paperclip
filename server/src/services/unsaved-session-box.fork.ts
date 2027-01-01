@@ -5,10 +5,12 @@ import { proveControllerInstance } from "./controller-instance-lease.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
+import { LEASE_RELEASE_DEFERRAL_KEY, LEASE_RELEASE_DUE_NOW } from "./environment-lease-release-deferral.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
 import { warmOwnerHandoverHint } from "./native-runtime/native-controller-recovery.js";
+import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
 import { warmSessionOwnerClosed } from "./native-runtime/native-restart-recovery.js";
+import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { BORROWED_CLOSE_RECHECK_MS, readWarmCloseOwed, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY } from "./warm-sandbox-expiry.js";
 
@@ -24,7 +26,15 @@ type Box = Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatR
 
 /** Whether the run did work of its own: it started a Runner, or left a result although no launch event of it was kept. */
 async function workedInSession(db: Db, runId: string, companyId: string): Promise<boolean> {
-  if (!await nativeRunNeverLaunchedRunner(db, runId, companyId)) return true;
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
+    processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  // A follow-up carries the process number of the run before it, until its wait is recorded. Exactly that number is not its own.
+  if (!run || (run.processPid || run.processGroupId) && !await carriesInheritedRunnerIdentity(db, run)) return true;
+  const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), executionStartedEventPredicate())).limit(1);
+  if (started) return true;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
   return Boolean(result);
@@ -168,12 +178,11 @@ export async function answerAbsentWarmOwner(db: Db, owner: { companyId: string; 
 
 async function wakeHeldRelease(db: Db, lease: { id: string; companyId: string; runId: string | null },
   held: ReturnType<typeof and>, absent = false) {
-  const now = sql`to_jsonb(${new Date().toISOString()}::text)`;
   const metadata = absent
-    ? sql`jsonb_set(${environmentLeases.metadata}, ${`{${WARM_CLOSE_OWED_KEY},ownerAbsentAt}`}::text[], ${now})`
+    ? sql`jsonb_set(${environmentLeases.metadata}, ${`{${WARM_CLOSE_OWED_KEY},ownerAbsentAt}`}::text[], to_jsonb(${new Date().toISOString()}::text))`
     : environmentLeases.metadata;
   await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     metadata: sql`case when jsonb_typeof(${environmentLeases.metadata}->${LEASE_RELEASE_DEFERRAL_KEY}) = 'object'
-      then jsonb_set(${metadata}, ${`{${LEASE_RELEASE_DEFERRAL_KEY},retryAt}`}::text[], ${now}) else ${metadata} end`,
+      then jsonb_set(${metadata}, ${`{${LEASE_RELEASE_DEFERRAL_KEY},retryAt}`}::text[], to_jsonb(${LEASE_RELEASE_DUE_NOW}::text)) else ${metadata} end`,
   }).where(and(eq(environmentLeases.id, lease.id), held)), { companyId: lease.companyId, runId: lease.runId ?? undefined, leaseId: lease.id });
 }

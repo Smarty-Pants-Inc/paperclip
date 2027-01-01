@@ -1,4 +1,7 @@
+import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
@@ -24,14 +27,27 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
   const environment = nativeRestartFixture();
   afterEach(() => { vi.unstubAllEnvs(); });
 
+  /** A second server process, 20 seconds behind this one, that holds no session. */
+  async function absentOwner() {
+    const child = fork(join(import.meta.dirname, "../../__tests__/fixtures/absent-warm-owner.fork.ts"), {
+      execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      env: { ...process.env, DATABASE_URL: environment.current.temporary.connectionString, CLOCK_BEHIND_MS: "20000" } });
+    const [{ bootId }] = await once(child, "message") as [{ bootId: string }];
+    return { bootId, ask: (owner: { companyId: string; runId: string }) => { child.send(owner); return once(child, "message"); },
+      stop: async () => { const exit = once(child, "exit"); child.disconnect(); await exit; } };
+  }
+
   it.each([["no mark", "close"], ["boot only", "stop"], ["boot and run", "fence"],
-    ["boot and run", "absence"], ["boot only", "deadline"]] as const)(
+    ["boot and run", "absence"], ["boot only", "deadline"],
+    // The follow-up carries the process number of the run before it, as it does until its wait is recorded.
+    ["no mark, number carried over", "close"], ["no mark", "answer of a server whose clock is behind"]] as const)(
     "keeps a borrowed sandbox while the expired owner renews (%s) until %s", async (mark, end) => {
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
       vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "false");
       const { companyId, agentId, temporary } = environment.current;
       const { db, issueId, runId } = await environment.seedRun(randomUUID());
-      const bootId = randomUUID(), environmentId = randomUUID(), providerLeaseId = randomUUID();
+      const owner = end === "answer of a server whose clock is behind" ? await absentOwner() : null;
+      const bootId = owner?.bootId ?? randomUUID(), environmentId = randomUUID(), providerLeaseId = randomUUID();
       const borrower = randomUUID(), leaseId = randomUUID();
       const past = new Date(0), since = new Date(Date.now() - WARM_CLOSE_HOLD_MS / 2).toISOString();
       await db.insert(controllerInstances).values({ bootId, processSpace: "peer", pid: 1,
@@ -42,6 +58,12 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
       await db.insert(heartbeatRuns).values({ companyId, agentId, id: borrower, status: "cancelled", finishedAt: new Date(),
         invocationSource: "assignment", contextSnapshot: { issueId } });
+      if (mark === "no mark, number carried over") {
+        const process = { processPid: 4242, processGroupId: 4242, processStartedAt: past };
+        const [first] = await db.update(heartbeatRuns).set(process).where(eq(heartbeatRuns.id, runId)).returning();
+        await db.update(heartbeatRuns).set({ ...process, runtimeMode: "native", nativeSessionId: first!.nativeSessionId, startedAt: new Date() })
+          .where(eq(heartbeatRuns.id, borrower));
+      }
       await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "sandbox" });
       const box = { companyId, issueId, environmentId, provider: "test-only", providerLeaseId, leasePolicy: "reuse_by_environment" };
       const owed = { leaseId, since, failedCloses: 0, borrowedCloseBootId: bootId,
@@ -49,7 +71,7 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
       await db.insert(environmentLeases).values([
         { ...box, heartbeatRunId: runId, status: "released", createdAt: past, metadata: { warmSandboxIdleTimeoutMs: WARM_CLOSE_HOLD_MS } },
         { ...box, heartbeatRunId: borrower, id: leaseId, metadata: { driver: "sandbox", pluginId: randomUUID(), agentId,
-          ...(mark === "no mark" ? {} : { warmCloseOwed: owed }) } },
+          ...(mark.startsWith("no mark") ? {} : { warmCloseOwed: owed }) } },
       ]);
       const runtime = environmentRuntimeService(db), peer = createDb(temporary.connectionString, { maxConnections: 1 });
       const target = eq(environmentLeases.id, leaseId);
@@ -75,7 +97,7 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
       expect(held.status).toBe("active");
       expect(held.metadata?.sandboxStopAndRetain).toBeUndefined();
       expect(errors).toEqual([]);
-      if (mark === "no mark") {
+      if (mark.startsWith("no mark")) {
         expect(held.metadata?.warmCloseOwed).toMatchObject({ leaseId, borrowedCloseBootId: bootId, borrowedCloseRunId: runId });
       } else expect(held.metadata?.warmCloseOwed).toEqual(owed);
 
@@ -85,6 +107,29 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
       if (end === "absence" || end === "deadline") {
         const change = end === "absence" ? { ownerAbsentAt: new Date().toISOString() } : { since: past.toISOString() };
         await db.update(environmentLeases).set({ metadata: { ...held.metadata, warmCloseOwed: { ...owed, ...change } } }).where(target);
+      }
+      if (owner) {
+        // An answer to an earlier hold of this sandbox comes too late: meanwhile the hold is a new one.
+        const mark = held.metadata!.warmCloseOwed as { since: string }, earlier = { ...mark, since: past.toISOString() };
+        const hold = (warmCloseOwed: object) => ({ metadata: { ...held.metadata, warmCloseOwed } });
+        await db.update(environmentLeases).set(hold(earlier)).where(target);
+        const answered = await peer.transaction(async tx => {
+          await tx.select().from(environmentLeases).where(target).for("update");
+          const answer = owner.ask({ companyId, runId });
+          await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+            where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+          await tx.update(environmentLeases).set(hold(mark)).where(target);
+          return { answer };
+        });
+        await answered.answer;
+        await runtime.releaseRunLeases(borrower, "expired");
+        expect((await lease())).toMatchObject({ status: "active", metadata: { warmCloseOwed: mark } });
+        expect((await lease()).metadata!.warmCloseOwed).not.toHaveProperty("ownerAbsentAt");
+
+        await owner.ask({ companyId, runId });
+        await owner.stop();
+        const { ownerAbsentAt } = (await lease()).metadata!.warmCloseOwed as { ownerAbsentAt: string };
+        expect(Date.parse(ownerAbsentAt), "by its own clock it answered before it was asked").toBeLessThan(Date.parse(mark.since));
       }
       // No provider installed: observe the durable intent, not a successful provider stop.
       await runtime.releaseRunLeases(borrower, "expired");

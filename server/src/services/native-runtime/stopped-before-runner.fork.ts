@@ -21,7 +21,9 @@ const object = (value: unknown): Record<string, unknown> =>
  * others have a proof and a rule of their own and are left to them: one that waited for the turn before it to be saved
  * (nativeRunOnlyWaitedForPredecessor), and one that no executor had claimed yet (personStartupStopDidNoProviderWork).
  */
-export async function nativeRunAskedForNoRunner(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<boolean> {
+export async function nativeRunAskedForNoRunner(db: Pick<Db, "select">, input: { companyId: string; runId: string;
+  /** For a caller that leaves the decision to the teardown of the closed run, which a run without a claim gets as well. */
+  unclaimedToo?: boolean }): Promise<boolean> {
   const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt, runtimeMode: heartbeatRuns.runtimeMode,
     processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
@@ -39,7 +41,7 @@ export async function nativeRunAskedForNoRunner(db: Pick<Db, "select">, input: {
   if (started) return false;
   const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, ofRun.companyId), eq(nativeRunFinalizations.runId, ofRun.runId))).limit(1);
-  if (!coordinator || coordinator.attempt === 0) return false;
+  if (!coordinator || coordinator.attempt === 0 && !input.unclaimedToo) return false;
   const [journal] = await db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, ofRun.companyId), eq(nativeRunnerCheckpoints.runId, ofRun.runId))).limit(1);
   if (journal) return false;
