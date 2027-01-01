@@ -3,7 +3,8 @@
 // conversation-keep-rule.fork.integration.test.ts has the closed list of reasons that end a conversation.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it as vitestIt, vi } from "vitest";
+import { inParts } from "./helpers/test-parts.fork.js";
 import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, plugins, projects, runIdentityContexts } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
@@ -24,6 +25,8 @@ import { PaperclipRunnerToolAuthority } from "../services/native-runtime/papercl
 import { READ_PREVIOUS_SESSION } from "../services/native-runtime/previous-session-tool.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { ENV_KEY, settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
+
+const it = inParts(vitestIt, 2);
 
 describe.skipIf(!support.supported)("a change of settings starts the process anew, never the conversation (fork)", () => {
   const { seed, offeredActions, expectStarted, expectSameConversation, expectNewConversation } = settingsChangeFixture();

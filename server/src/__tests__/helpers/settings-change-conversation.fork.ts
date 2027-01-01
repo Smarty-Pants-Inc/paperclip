@@ -197,9 +197,13 @@ export function settingsChangeFixture() {
     return { factory, turns, programs, gate };
   }
 
-  async function seed(options: { warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string; pluginWorkerManager?: HeartbeatServiceOptions["pluginWorkerManager"] } = {}) {
-    const { companyId, temporary } = fixture.current;
+  async function seed(options: { separateCompany?: boolean; warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string; pluginWorkerManager?: HeartbeatServiceOptions["pluginWorkerManager"] } = {}) {
+    const { temporary } = fixture.current;
     const db = createDb(temporary.connectionString, { maxConnections: 6 });
+    const companyId = options.separateCompany ? randomUUID() : fixture.current.companyId;
+    if (options.separateCompany) await db.insert(companies).values({
+      id: companyId, name: "Isolated settings", issuePrefix: `SET${companyId.slice(0, 8).toUpperCase()}`, requireBoardApprovalForNewAgents: false,
+    });
     const envKey = options.envKey ?? ENV_KEY;
     const agentId = randomUUID(), issueId = randomUUID(), projectId = randomUUID(), owner = randomUUID();
     const fake = provider(db, envKey);
