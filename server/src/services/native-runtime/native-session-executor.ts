@@ -117,6 +117,7 @@ import {
   type PluginTaskOperationErrorMetadata,
 } from "../environment-task-runtime.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { isRunnerArtifactCode, refusedStartDetail, runnerArtifactRefusal, RUNNER_ARTIFACT_WAIT_RETRY, type RunnerArtifactCode } from "../runner-artifact-wait.fork.js";
 import {
   findPermanentWorkspaceProviderFailureCode,
   findRetryableWorkspaceStorageSetupCode,
@@ -146,6 +147,7 @@ import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
+import { nativeRunNeverBegan } from "./refused-start.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError, readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
@@ -13822,16 +13824,19 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "dot_remote_workspace_access_unavailable";
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
+  // Fork: a turn that was cut off meets the damaged file when its own run starts again. It keeps the name of the cause to the end, so that no
+  // new conversation follows (continuation-cause.ts).
+  const damagedFile = isRunnerArtifactCode(sourceFailureCode);
   return {
     phase: exhausted
       ? ("terminal_failure" as const)
       : ("retryable_failure" as const),
-    failureCode: permanentFailure || permissionDeclined || sourceFailureCode === "native_governed_wait_settlement_pending"
+    failureCode: permanentFailure || permissionDeclined || damagedFile && exhausted || sourceFailureCode === "native_governed_wait_settlement_pending"
       ? sourceFailureCode!
       : exhausted
         ? ("native_session_retry_exhausted" as const)
         : ("native_session_interrupted" as const),
-    nextAttemptAt: exhausted ? null : new Date(now.getTime() + 30_000),
+    nextAttemptAt: exhausted ? null : new Date(now.getTime() + (damagedFile ? RUNNER_ARTIFACT_WAIT_RETRY.delayMs : 30_000)),
   };
 }
 
@@ -14253,6 +14258,7 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
   | typeof NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE
   | typeof RUNNER_REVISION_MISMATCH_CODE
+  | RunnerArtifactCode
   | WorkspaceStorageRetryCode
   | typeof WORKSPACE_PROVIDER_FAILED_CODE
   | typeof NATIVE_CHECKPOINT_RESUME_REFUSED
@@ -14282,6 +14288,8 @@ function classifyNativeSessionFailure(
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
   if (isRunnerRevisionMismatch(error)) return RUNNER_REVISION_MISMATCH_CODE;
+  const artifactRefusal = runnerArtifactRefusal(error);
+  if (artifactRefusal) return artifactRefusal.code;
   const retryableWorkspaceCode = findRetryableWorkspaceStorageSetupCode(error);
   if (retryableWorkspaceCode) return retryableWorkspaceCode;
   const permanentWorkspaceCode = findPermanentWorkspaceProviderFailureCode(error);
@@ -21063,9 +21071,13 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
       }
+      // Fork: a damaged file of this server stopped the start. Nothing of this run may have reached the conversation before.
+      const artifactRefusal = turnStartedAtMs === null ? runnerArtifactRefusal(error) : null;
+      if (artifactRefusal) artifactRefusal.beforeFirstTurn = await nativeRunNeverBegan(input.db, input.execution.binding);
       const preTurnPluginFailureCode = turnStartedAtMs === null
         ? (isRunnerRevisionMismatch(error)
           ? RUNNER_REVISION_MISMATCH_CODE
+          : artifactRefusal?.beforeFirstTurn ? artifactRefusal.code
           : (findRetryableWorkspaceStorageSetupCode(error) ?? findPermanentWorkspaceProviderFailureCode(error)))
         : null;
       if (preTurnPluginFailureCode !== null) {
@@ -21078,6 +21090,7 @@ async function executePaperclipNativeSessionAttempt(
         const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
           phase: "terminal_failure",
           failureCode: preTurnPluginFailureCode,
+          ...(artifactRefusal?.beforeFirstTurn ? { failureDetail: refusedStartDetail(artifactRefusal.code) } : {}), // Fork
           nextAttemptAt: null,
           leaseOwner: null,
           leaseExpiresAt: null,

@@ -56,7 +56,7 @@ import {
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
-  RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
+  RUNNER_ARTIFACT_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import type {
   IssueListInterruptionSubphase,
   ObservedPhaseAttributes,
@@ -89,7 +89,7 @@ import {
 // scheduled past its retry time. Retry cannot free the resource either.
 // Fork: built when asked, not while the files load: opened in some orders, these reasons are not there yet.
 const resourceWaitRetryReasons = () => new Set<string>([WORKSPACE_BUSY_RETRY_REASON, AI_CONNECTION_BUSY_RETRY_REASON,
-  AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
+  AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, RUNNER_ARTIFACT_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
   AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON]);
 
 // A due same-run resume dispatches within seconds; past this, offer Retry.

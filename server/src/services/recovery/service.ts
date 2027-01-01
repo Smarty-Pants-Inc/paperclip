@@ -36,6 +36,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-u
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { RUNNER_ARTIFACT_CODES } from "../runner-artifact-wait.fork.js";
 import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import {
@@ -1002,7 +1003,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_RUNTIME_UPDATING_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
-  RUNNER_REVISION_MISMATCH_CODE,
+  RUNNER_REVISION_MISMATCH_CODE, ...RUNNER_ARTIFACT_CODES,
   MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
   REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE,
   "low_trust_isolation_unavailable",

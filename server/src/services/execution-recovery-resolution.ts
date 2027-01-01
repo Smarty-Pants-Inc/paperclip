@@ -45,6 +45,7 @@ import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { SAVED_CONVERSATION_UNREAD_ACTION } from "./native-runtime/unread-saved-conversation.fork.js";
+import { isRunnerArtifactCode, REFUSED_ARTIFACT_KEY, runnerArtifactWords } from "./runner-artifact-wait.fork.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
@@ -1362,7 +1363,9 @@ export async function settleUnrecoverableExecutions(
             freshLimitReached = true;
           }
         }
+        const refusedFor = coordinator?.failureDetail?.[REFUSED_ARTIFACT_KEY] as string | undefined;
         const note = current && coordinator?.failureDetail?.savedConversationUnread ? SAVED_CONVERSATION_UNREAD_ACTION
+          : current && isRunnerArtifactCode(refusedFor) ? runnerArtifactWords(refusedFor, "stopped") // Fork
           : executionRecoverySettlementNote({ current, cause: action.cause,
           workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });

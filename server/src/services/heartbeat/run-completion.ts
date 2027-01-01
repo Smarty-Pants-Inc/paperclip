@@ -92,6 +92,7 @@ import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorag
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
+import { isRunnerArtifactCode, runnerArtifactRefusal, runnerArtifactWords, runnerWaitRetry } from "../runner-artifact-wait.fork.js";
 import {
   RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
   RUNNER_REVISION_MISMATCH_HELD_MESSAGE,
@@ -2136,6 +2137,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : null;
     const storageUnavailable = isStorageUnavailableError(err);
     const runnerRevisionMismatch = nativeTerminalFailureCode === null && isRunnerRevisionMismatch(err);
+    const artifactRefusal = nativeTerminalFailureCode === null ? runnerArtifactRefusal(err)?.code ?? null : null;
     const workspaceStorageRetryCode = nativeTerminalFailureCode === null ? findRetryableWorkspaceStorageSetupCode(err) : null;
     const permanentWorkspaceProviderCode = nativeTerminalFailureCode === null ? findPermanentWorkspaceProviderFailureCode(err) : null;
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
@@ -2164,6 +2166,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       nativeTerminalFailureCode ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
+      artifactRefusal ??
       workspaceStorageRetryCode ??
       permanentWorkspaceProviderCode ??
       remoteWorkspacePreparationTimeout?.code ??
@@ -2183,6 +2186,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       // A refused /swarm explains itself in one plain sentence (its provider failure); the
       // Runner's command JSON stays in the run's log and recovery history, not in the error.
       : failureErrorCode === NATIVE_TURN_START_REFUSED && turnStartRefusal ? turnStartRefusal
+      // Fork: what the check found stays in the log; the task gets a sentence.
+      : isRunnerArtifactCode(failureErrorCode) ? runnerArtifactWords(failureErrorCode)
       : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
         ? redactFailureText(providerFailure.message.trim())
       : !storageUnavailable ? thrownMessage
@@ -2234,7 +2239,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const stopSnapshot = stoppedDuringFailure ? latestRunAtFailure : null;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
-    const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    const deferRunnerRevisionReport = !stoppedDuringFailure && runnerWaitRetry(failureErrorCode) !== null;
     // An unretired predecessor is reported only when no fresh-sandbox retry owns it.
     const deferPredecessorRetirementReport = !stoppedDuringFailure && Boolean(predecessorRetirementFallback)
       && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
@@ -2360,7 +2365,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // The terminal write deferred this report: send it once, with the wait decision.
     // The native projection can commit a pre-turn Runner mismatch's failed status
     // first; it leaves that report to this decision too (`reportRunFailure`).
-    const nativeRunnerRevisionTerminal = nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE
+    const nativeRunnerRevisionTerminal = runnerWaitRetry(nativeTerminalFailureCode) !== null
       && failedRun?.status === "failed";
     let runnerRevisionReportRun = deferRunnerRevisionReport && (failedRunWrite.updated || nativeRunnerRevisionTerminal)
       ? failedRun : null;
@@ -2425,7 +2430,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
         // Fork: such a start changed no file. With the folder handed on, its next try finds no hold for unsaved files. Nor does a Retry
         // of the start that gave the conversation up.
-        if (isUnreadSave(err) || isLostSave(err)) preserveFailedWorkspace = !await releaseUnchangedFallbackWorkspace(db, livenessRun).catch(() => false);
+        if (isUnreadSave(err) || isLostSave(err) || runnerArtifactRefusal(err)?.beforeFirstTurn) preserveFailedWorkspace = !await releaseUnchangedFallbackWorkspace(db, livenessRun).catch(() => false);
         const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
           // Fork: a start that couldn't read its saved conversation has already settled its coordinator (unread-saved-conversation.fork.ts).
           && (nativeTerminalFailureCode === null || isUnreadSave(err))
@@ -2434,10 +2439,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             return null;
           })
           : null;
+        const runnerWait = runnerWaitRetry(livenessRun.errorCode);
         const runnerRevisionWait = storageWait !== null ? null
-          : livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
-            && (nativeTerminalFailureCode === null || nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE)
-            ? await scheduleBoundedRetryForRun(livenessRun, agent, RUNNER_REVISION_MISMATCH_RETRY).catch((retryError) => {
+          : runnerWait && (nativeTerminalFailureCode === null || nativeTerminalFailureCode === livenessRun.errorCode)
+            ? await scheduleBoundedRetryForRun(livenessRun, agent, runnerWait).catch((retryError) => {
               logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a runner revision wait after a Runner mismatch");
               return null;
             })
@@ -2461,7 +2466,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                 eq(nativeRunFinalizations.companyId, livenessRun.companyId),
                 eq(nativeRunFinalizations.runId, livenessRun.id),
                 eq(nativeRunFinalizations.phase, "terminal_failure"),
-                eq(nativeRunFinalizations.failureCode, RUNNER_REVISION_MISMATCH_CODE),
+                eq(nativeRunFinalizations.failureCode, livenessRun.errorCode!),
                 isNull(nativeRunFinalizations.resultId),
               ),
             )
@@ -2657,7 +2662,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       failedRun?.runtimeMode === "native" &&
       (nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator) &&
       !(
-        nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE &&
+        runnerWaitRetry(nativeTerminalFailureCode) !== null &&
         (runnerRevisionWaitOutcome === "scheduled" || runnerRevisionWaitOutcome === "retry_exhausted")
       )
     ) {
@@ -2702,19 +2707,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     run: typeof heartbeatRuns.$inferSelect,
     wait: { outcome: string } | null | undefined,
   ) {
-    if (run.errorCode !== RUNNER_REVISION_MISMATCH_CODE || wait?.outcome === "scheduled") return;
-    const error = wait?.outcome === "retry_exhausted"
+    const code = run.errorCode, artifact = isRunnerArtifactCode(code);
+    if (!code || !runnerWaitRetry(code) || wait?.outcome === "scheduled") return;
+    const error = artifact ? runnerArtifactWords(code, wait?.outcome === "retry_exhausted" ? "stopped" : "none")
+      : wait?.outcome === "retry_exhausted"
       ? RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE
       : RUNNER_REVISION_MISMATCH_HELD_MESSAGE;
     await db.update(heartbeatRuns).set({ error, updatedAt: new Date() })
-      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.errorCode, RUNNER_REVISION_MISMATCH_CODE)))
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.errorCode, code)))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to record why no runner revision wait follows"));
     await db.update(heartbeatRunEvents).set({ message: error })
       .where(and(
         eq(heartbeatRunEvents.companyId, run.companyId),
         eq(heartbeatRunEvents.runId, run.id),
         eq(heartbeatRunEvents.eventType, "error"),
-        eq(heartbeatRunEvents.message, RUNNER_REVISION_MISMATCH_MESSAGE),
+        eq(heartbeatRunEvents.message, artifact ? runnerArtifactWords(code) : RUNNER_REVISION_MISMATCH_MESSAGE),
       ))
       .catch((writeError: unknown) => logger.warn({ err: writeError, runId: run.id }, "failed to correct the runner revision failure event"));
   }

@@ -38,6 +38,7 @@ import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { piModelRefusedBeforeTurn } from "./failed-before-provider-turn.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { RUNNER_ARTIFACT_CODES } from "../runner-artifact-wait.fork.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 
@@ -524,7 +525,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 }
 
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
-  RUNNER_REVISION_MISMATCH_CODE,
+  RUNNER_REVISION_MISMATCH_CODE, ...RUNNER_ARTIFACT_CODES,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
   "native_continuation_requires_reconciliation",
   WORKSPACE_PROVIDER_FAILED_CODE,

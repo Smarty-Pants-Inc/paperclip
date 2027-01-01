@@ -15,6 +15,7 @@ import {
   WORKSPACE_STORAGE_PENDING_CODE,
 } from "./workspace-provider-failure.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { RUNNER_ARTIFACT_CODES } from "./runner-artifact-wait.fork.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
@@ -115,6 +116,7 @@ const CHECKPOINT_REFUSAL_TEXT_SQL = [
  */
 export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   RUNNER_REVISION_MISMATCH_CODE,
+  ...RUNNER_ARTIFACT_CODES, // Fork: `runner_artifact_wait`
   WORKSPACE_RUNTIME_UPDATING_CODE,
   STORAGE_UNAVAILABLE_CODE,
   WORKSPACE_STORAGE_PENDING_CODE,

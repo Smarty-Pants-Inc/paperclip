@@ -30,7 +30,7 @@ import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "./plugin-runner-task-cleanup-pending-error.js";
-import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { runnerWaitRetry } from "./runner-artifact-wait.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { readProviderFailure } from "@paperclipai/shared";
 import { isAiAuthenticationRepairable } from "./ai-auth-failure.js";
@@ -420,7 +420,7 @@ function isScheduledProjectAuthCheckRetry(run: HeartbeatRun, options: RunFailure
  * unscheduled wait stays reportable.
  */
 function isScheduledRunnerRevisionRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
-  return run.status === "failed" && run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
+  return run.status === "failed" && runnerWaitRetry(run.errorCode) !== null &&
     options.runnerRevisionRetry === "scheduled";
 }
 
@@ -449,7 +449,7 @@ function isScheduledPredecessorRetirementRetry(run: HeartbeatRun, options: RunFa
  * first; its undecided report stays local.
  */
 function isUndecidedNativeRunnerRevisionMismatch(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
-  return run.status === "failed" && run.runtimeMode === "native" && run.errorCode === RUNNER_REVISION_MISMATCH_CODE
+  return run.status === "failed" && run.runtimeMode === "native" && runnerWaitRetry(run.errorCode) !== null
     && options.runnerRevisionRetry === undefined;
 }
 

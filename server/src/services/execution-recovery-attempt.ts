@@ -1,4 +1,5 @@
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
+import { RUNNER_ARTIFACT_WAIT_RETRY_REASON } from "./runner-artifact-wait.fork.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.js";
@@ -33,7 +34,7 @@ export const SERVER_RESTART_RETRY_WINDOW_MS = 60 * 60_000;
 
 /** Retry lanes that keep their own counter and never spend failures. */
 const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
-  "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
+  "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, RUNNER_ARTIFACT_WAIT_RETRY_REASON,
   INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, RUNTIME_UPDATE_WAIT_RETRY_REASON,
   // Fork: a run that reached the tool-call limit made progress; its continuations keep their own count, saved

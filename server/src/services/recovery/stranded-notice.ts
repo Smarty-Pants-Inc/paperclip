@@ -1,3 +1,4 @@
+import { RUNNER_ARTIFACT_CODES, runnerArtifactWords } from "../runner-artifact-wait.fork.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, NATIVE_TURN_START_REFUSED_ACTION, NATIVE_TURN_START_REFUSED_TITLE } from "../native-runtime/native-turn-start-refusal.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
@@ -155,6 +156,9 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
     tone: "danger",
   },
+  // Fork: a damaged file of the server (runner-artifact-wait.fork.ts).
+  ...Object.fromEntries(RUNNER_ARTIFACT_CODES.map((code): [string, StrandedRecoveryNoticeSeed] => [code, { title: "A file on the server is damaged",
+    body: runnerArtifactWords(code, "stopped"), nextAction: "Put the file on the server right, then retry the task.", tone: "danger" }])),
   binding_not_allowed: {
     title: "Secret not allowed by the low-trust boundary",
     body: "This task runs under a low-trust boundary, and its agent, project, routine or environment settings use a secret "

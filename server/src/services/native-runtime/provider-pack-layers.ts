@@ -15,6 +15,7 @@ import {
   type ProviderPackIdentity,
 } from "./provider-pack-compatibility.js";
 import { providerPackExtractionProbe } from "./provider-pack-extraction.js";
+import { PROVIDER_ARCHIVE_INVALID_CODE, RunnerArtifactRefusedError } from "../runner-artifact-wait.fork.js";
 import { providerPackExtractionFailed } from "./provider-pack-extraction-retry.fork.js";
 
 type Archive = { sha256: string; bytes: number };
@@ -35,7 +36,7 @@ const validArchive = (value: unknown): value is Archive => {
 // The run report keeps only the outer message. Name the failed check with a
 // fixed reason so a recurrence is diagnosable without exposing private paths.
 export const invalidArchive = (reason: string, cause?: unknown) =>
-  new Error(`runner_remote_provider_archive_invalid: ${reason}`, cause === undefined ? undefined : { cause });
+  new RunnerArtifactRefusedError(PROVIDER_ARCHIVE_INVALID_CODE, reason, cause === undefined ? undefined : { cause });
 
 const verifiedArchives = new Set<string>();
 const archiveIdentity = (path: string, expected: Archive, metadata: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }) =>

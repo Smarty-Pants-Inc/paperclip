@@ -17,6 +17,8 @@ export type Controller = {
   say(words: string, by?: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** The clock of the server's own look for due tries shows the time of the next one. */
+  nextTry(): Promise<Run>;
   /** From now on this server shares its work with others through the database. */
   shareWork(): Promise<void>;
   /** One round of what every server does again and again. */
@@ -124,6 +126,13 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       return settled();
     },
+    async nextTry() {
+      const [next] = await db.select({ at: heartbeatRuns.scheduledRetryAt }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      if (!next?.at) throw new Error("No try is waiting");
+      await heartbeat.promoteDueScheduledRetries(new Date(next.at.getTime() + 1));
+      return settled();
+    },
     async stop() {
       const [{ id }] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"))) as [{ id: string }];
@@ -199,9 +208,9 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       return failed;
     },
     async serve() {
-      const [{ default: express }, { agentRoutes }, { issueRoutes }, { errorHandler }, { getStorageService }] = await Promise.all([
+      const [{ default: express }, { agentRoutes }, { issueRoutes }, { errorHandler }, { getStorageService }, { healthRoutes }] = await Promise.all([
         import("express"), import("../../routes/agents.js"), import("../../routes/issues.js"), import("../../middleware/error-handler.js"),
-        import("../../storage/index.js")]);
+        import("../../storage/index.js"), import("../../routes/health.js")]);
       const app = express();
       app.use(express.json());
       app.use((req, _res, next) => {
@@ -211,6 +220,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
           : { type: "board", userId: byPerson ?? owner, source: "local_implicit", isInstanceAdmin: true, companyIds: [companyId] }) as never;
         next();
       });
+      app.use("/api/health", healthRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: true }));
       app.use("/api", agentRoutes(db, { pluginWorkerManager }), issueRoutes(db, getStorageService(), { pluginWorkerManager }));
       app.use(errorHandler);
       const server = createServer(app);

@@ -11,6 +11,7 @@ import { BOUNDED_LOG_FIELDS, boundedErrorFields } from "../../lib/bounded-log.js
 import { logger } from "../../middleware/logger.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import type { StorageService } from "../../storage/types.js";
+import { isRunnerArtifactCode, REFUSED_ARTIFACT_KEY, RUNNER_ARTIFACT_WAIT_RETRY_REASON } from "../runner-artifact-wait.fork.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 
 /** This start had the task's files already. What it waits for is only what the agent remembers. */
@@ -68,11 +69,11 @@ export function unreadSave(error: unknown): "away" | "refused" | "gone" {
 /** Somebody else looked at the save, and couldn't read it. That says nothing yet: the start that needs it reads it itself, waits, and judges (unreadSaveError). */
 export const saveIsReadByStart = (error: unknown): boolean => !(error instanceof DrizzleQueryError);
 
-/** For a look back over the runs of a conversation: leaves such starts out. None of them used it (unreadSaveError), and a day of them is longer than
- * such a look. `run` is the table or alias that the look reads. */
+/** For a look back over the runs of a conversation: leaves such starts out, and those refused for a damaged file of the server
+ * (runner-artifact-wait.fork.ts). None of them used it (unreadSaveError), and a day of them is longer than such a look. `run` is the table or alias that the look reads. */
 export const notUnreadStart = (run: SQL = sql`${heartbeatRuns}`) => sql`not exists (select 1 from ${nativeRunFinalizations} unread_start
   where unread_start.company_id = ${run}.company_id and unread_start.run_id = ${run}.id and unread_start.phase = 'terminal_failure'
-    and unread_start.failure_detail->>'savedConversationUnread' in ('away', 'refused', 'gone'))`;
+    and (unread_start.failure_detail->>'savedConversationUnread' in ('away', 'refused', 'gone') or unread_start.failure_detail ? '${sql.raw(REFUSED_ARTIFACT_KEY)}'))`;
 
 const mark = sql<string | null>`${nativeRunFinalizations.failureDetail}->>'savedConversationUnread'`;
 const runOf = and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id));
@@ -158,13 +159,15 @@ export async function savedConversationRetry(run: typeof heartbeatRuns.$inferSel
   return { ...STORAGE_UNAVAILABLE_RETRY, maxAttempts: MOST_TRIES, delayMs: 60_000 * (tried < 10 ? 1 : PAUSES_AFTER_TEN[tried - 10] ?? 60) };
 }
 
-/** For a failed run that is such a start: `waits` while its next try is scheduled, else `stopped`. */
+/** For a failed run that is such a start, or one refused for a damaged file of the server: `waits` while its next try is scheduled, else `stopped`. */
 export async function unreadSaveOf(db: Pick<Db, "select">, run: { id: string; companyId: string; errorCode?: string | null }): Promise<"waits" | "stopped" | null> {
-  if (run.errorCode !== STORAGE_UNAVAILABLE_CODE) return null;
+  const refused = isRunnerArtifactCode(run.errorCode);
+  if (!refused && run.errorCode !== STORAGE_UNAVAILABLE_CODE) return null;
   const [start] = await db.select({ wait: heartbeatRuns.id }).from(nativeRunFinalizations).leftJoin(heartbeatRuns, and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.status, "scheduled_retry"),
-    eq(heartbeatRuns.scheduledRetryReason, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON))).where(and(
-    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), inArray(mark, ["away", "refused", "gone"]))).limit(1);
+    eq(heartbeatRuns.scheduledRetryReason, refused ? RUNNER_ARTIFACT_WAIT_RETRY_REASON : STORAGE_UNAVAILABLE_WAIT_RETRY_REASON))).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+    refused ? sql`${nativeRunFinalizations.failureDetail} ? ${REFUSED_ARTIFACT_KEY}` : inArray(mark, ["away", "refused", "gone"]))).limit(1);
   return start ? start.wait ? "waits" : "stopped" : null;
 }
 
@@ -176,9 +179,9 @@ export async function savedConversationWasLost(db: Db, input: { companyId: strin
   return run?.mark === "lost";
 }
 
-/** Whether this run's start couldn't read the saved conversation. Then all it did in the folder was to restore and to compare. */
+/** Whether this run's start couldn't read the saved conversation, or was refused for a damaged file of the server. Then all it did in the folder was to restore and to compare. */
 export async function startCouldNotReadSave(db: Pick<Db, "select">, run: { id: string; companyId: string }): Promise<boolean> {
-  const [start] = await db.select({ mark }).from(nativeRunFinalizations).where(and(
+  const [start] = await db.select({ mark, detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
-  return !!start?.mark;
+  return !!start?.mark || !!start?.detail?.[REFUSED_ARTIFACT_KEY];
 }

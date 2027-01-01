@@ -24,6 +24,7 @@ import { findHeartbeatRunCompletionComment, resolveHeartbeatRunResponse } from "
 import { readBoundBoardFinal } from "./native-board-response-wait.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { RUNNER_ARTIFACT_CODES } from "../runner-artifact-wait.fork.js";
 
 /** Remote provider-pack checks that fail before the executor launches a runner (native-session-executor.ts
  * definitelyPreSession). */
@@ -31,6 +32,7 @@ const REMOTE_PROVIDER_PRE_LAUNCH_FAILURES: ReadonlySet<string> = new Set([
   "runner_remote_provider_verification_unavailable",
   "runner_remote_provider_artifact_incompatible",
   "runner_remote_provider_launch_unprepared",
+  ...RUNNER_ARTIFACT_CODES, // Fork
 ]);
 
 /** A manual Pause stopped this run before any provider work (#23245): its Runner may have

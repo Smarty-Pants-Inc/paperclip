@@ -48,7 +48,7 @@ import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-err
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unavailable-error.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
-import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
+import { runnerWaitRetry } from "../runner-artifact-wait.fork.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
@@ -220,8 +220,9 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
   // A restart or replacement is not a failure: only its own bound applies
   // (the same lane choice as scheduleBoundedRetryForRun).
   if (usesServerRestartLane(run)) return serverRestartBudgetSpent(run, now);
-  return run.errorCode === RUNNER_REVISION_MISMATCH_CODE
-    ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
+  const runnerWait = runnerWaitRetry(run.errorCode);
+  return runnerWait
+    ? executionRetryAttemptCount(run, runnerWait.retryReason) >= runnerWait.maxAttempts
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
       : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
@@ -432,7 +433,7 @@ function isRetryableInteractionContinuationInfrastructureFailure(
     run.errorCode === "process_lost" ||
     run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE ||
     isInteractionOwnedTransientSetupCode(run.errorCode) ||
-    run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+    runnerWaitRetry(run.errorCode) !== null ||
     run.errorCode === STORAGE_UNAVAILABLE_CODE
   ) {
     return true;
@@ -586,7 +587,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         opts = { ...opts, retryReason: opts?.retryReason ?? "interrupted_preparation" };
       }
     }
-    if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
+    if (!opts?.retryReason && runnerWaitRetry(run.errorCode)) opts = { ...runnerWaitRetry(run.errorCode)!, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
     // Fork: a refused resume of the saved sandbox takes part when its refusal can pass (it then names its environment).

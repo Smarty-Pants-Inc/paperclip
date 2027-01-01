@@ -40,6 +40,7 @@ import { currentConversationCommentCondition, isConversation, isConversationRese
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
+import { isRunnerArtifactCode, runnerArtifactWords } from "../../../services/runner-artifact-wait.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -1665,7 +1666,7 @@ async function recordNativeTerminalRecoveryIfNeeded(
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
         ...(supersededReview ? { [AWAITS_REVIEW_STOP_KEY]: true } : {}) }, // Fork: cleared by the proof of its stop.
-      nextAction: unread ? SAVED_CONVERSATION_UNREAD_ACTION : refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
+      nextAction: unread ? isRunnerArtifactCode(run.errorCode) ? runnerArtifactWords(run.errorCode, "stopped") : SAVED_CONVERSATION_UNREAD_ACTION : refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -2525,7 +2526,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           && issueRow.status === "blocked" && issueRow.assigneeAgentId === run.agentId) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        // Fork: a start that only couldn't read the saved conversation, in an outage, tries again by itself.
+        // Fork: a start that only couldn't read the saved conversation, in an outage, or that met a damaged file, tries again by itself.
         // There is nothing to reconcile, and an incident would cancel that wait.
         if (!runSnapshot.configurationRestored && !handoffAssigneeAgentId && await unreadSaveOf(tx, run) === "waits") {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };

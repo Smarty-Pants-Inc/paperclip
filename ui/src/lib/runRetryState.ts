@@ -39,6 +39,7 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   workspace_busy: "Waiting for workspace",
   runtime_update_wait: "Waiting for computer update",
   runner_revision_wait: "Waiting for Runner update",
+  runner_artifact_wait: "Waiting for a file on the server",
   environment_provider_wait: "Waiting for sandbox provider",
   interaction_continuation_infra_retry: "Temporary interruption",
   native_safe_replacement: "Fresh session continuation",

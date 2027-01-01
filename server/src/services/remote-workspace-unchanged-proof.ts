@@ -11,6 +11,7 @@ import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherite
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
+import { startWasRefused } from "./native-runtime/refused-start.fork.js";
 import { startCouldNotReadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { attachmentNeverLeft } from "./native-runtime/undelivered-attachment.fork.js";
@@ -112,8 +113,11 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     if (!proof || !("retiredLeases" in proof) || !proof.retiredLeases.some(lease =>
       lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
   }
+  // Fork: a start refused for a damaged file of the server launched no Runner. It may have taken over the idle one of the run before it, only to
+  // save that conversation and to close it: that process is on record here, and got no order of this run.
+  const refusedStart = await startWasRefused(tx, run);
   const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
-    || neverHadRunner || await runnerEndpointNeverAcquired(tx, run);
+    || neverHadRunner || refusedStart || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
   // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).

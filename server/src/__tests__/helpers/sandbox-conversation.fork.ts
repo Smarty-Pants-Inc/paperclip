@@ -46,7 +46,7 @@ export const boxSupported = process.platform === "linux" && existsSync(defaultCa
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
-async function sealPack(root: string, shared: string, modelArgs: readonly string[] | null) {
+async function sealPack(root: string, shared: string, modelArgs: readonly string[] | null, previous?: string) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -152,13 +152,25 @@ child.on("exit", code => process.exit(code ?? 0));
 `);
   const piExecutable = await artifact("pi-runtime/cli.js", "// Pi\n");
   await artifact("pi-resources/addon.js", "// resources\n");
+  // A later pack of the same Pi has another driver, names the pack before it, and comes with an archive.
+  if (previous) await artifact("dist/cli/later.txt", "A later pack.\n");
   const tree = (path: string) => ({ path, sha256: sha256DirectoryTree(join(root, path)) });
+  const prior = previous ? JSON.parse(await readFile(join(previous, "provider-pack.json"), "utf8")) : undefined;
   const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
+    ...(prior ? { predecessors: [{ digest: prior.digest, piRuntimeSha256: prior.payload.pi_rpc.runtime.sha256 }] } : {}),
     runnerSourceRevision: "a".repeat(40), target: { platform: process.platform, architecture: process.arch },
     pi_rpc: { version: "fixture", runtime: tree("pi-runtime"), resources: tree("pi-resources") },
     artifacts: { nodeCommand, productionLock, piProxy, piExecutable }, distDigest: tree("dist").sha256 };
-  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload,
-    digest: sha(canonicalProviderPackJson(payload)) }));
+  const digest = sha(canonicalProviderPackJson(payload));
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload, digest }));
+  if (previous) {
+    await mkdir(`${root}.archives`);
+    const path = `${root}.archives/overlay.tar.zst`;
+    execFileSync("tar", ["--zstd", "-cf", path, "-C", root, "."]);
+    const bytes = await readFile(path);
+    await writeFile(`${root}.archive.json`, JSON.stringify({ schema: "paperclip-runner/provider-pack-archive/v2", encoding: "tar+zstd",
+      providerPackDigest: digest, files: [], overlay: { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } }));
+  }
   return root;
 }
 
@@ -263,6 +275,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
 
   const boxes = new Map<string, Box>();
   /** When a sandbox was stopped, and when one that had been stopped was started again. */
+  const uploads: string[] = [];
   const stops: { box: string; at: number }[] = [], restarted = new Map<string, string>(), asleep = new Set<string>();
   let loseNextSave = false, filesRefused = false, refuseBoxes = false, nextMove: (() => Promise<void>) | null = null;
   // The pack check on a box whose files are still coming back: how much reading is left, and the time each try was given.
@@ -302,6 +315,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
           loseNextSave = false;
           throw new Error("Boat signed download failed");
         }
+        if (direction === "in") uploads.push(file.targetPath);
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -400,26 +414,36 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
   const controllers = new Set<ReturnType<typeof fork>>();
-  /** A server process with a data folder of its own. */
-  async function startController() {
+  /** A server process with a data folder of its own. `settings`: more of its environment variables, or others. */
+  async function startController(settings: Record<string, string | undefined> = {}) {
     const home = join(root, `controller-${controllers.size}`);
     const worker = fork(join(import.meta.dirname, "sandbox-conversation.fork.test-worker.ts"), [], {
-      execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")], stdio: ["inherit", "pipe", "inherit", "ipc"],
       env: { ...process.env, PAPERCLIP_HOME: home, PAPERCLIP_RUNNER_STATE_DIR: join(home, "sessions"), NODE_EXTRA_CA_CERTS: join(root, "c"),
-        PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: pack, PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: defaultCapabilityRunnerdBinary() } });
+        PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: pack, PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: defaultCapabilityRunnerdBinary(), ...settings } });
     controllers.add(worker);
+    let log = "";
+    worker.stdout!.on("data", chunk => { log += chunk; process.stdout.write(chunk); });
     const ask = saves.heard(channel(worker, (method, [params]) => provider(method, params)));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
+    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), nextTry: () => ask("nextTry"),
+      /** What this server has written into its log, one entry a line, without colours. */
+      log: () => log.replaceAll(/\x1b\[[\d;]*m/g, "").split("\n"), pass: () => ask("pass"), work: () => ask("work"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
-      }, shareWork: () => ask("shareWork"), round: () => ask("round") } as Controller & { kill(): Promise<void> };
+      }, shareWork: () => ask("shareWork"), round: () => ask("round") } as Controller & { kill(): Promise<void>; log(): string[] };
   }
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; files?: string[]; folder?: string; at: number }) : [];
-  return { db, companyId, agentId, issueId, owner, startController, stops,
+  return { db, companyId, agentId, issueId, owner, environmentId, startController, stops,
+    /** A folder of this task for files of the test, and the pack that a server takes unless it is told otherwise. */
+    root, pack,
+    /** A later pack for the same conversations, put here with its archive beside it. */
+    laterPack: (folder: string) => sealPack(folder, shared, modelArgs, pack),
+    /** Every file and folder that a server has sent into a sandbox, as the sandbox names it. */
+    uploads,
     openedAt: async () => (await model()).filter(e => e.event !== "turn").map(({ at }) => at),
     /** The box slept: reading its pack takes this long from now on. */
     coolPack: (ms: number) => { coldPack = ms; silentFrom = Infinity; packChecks.length = 0; },
