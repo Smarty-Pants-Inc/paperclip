@@ -3,7 +3,7 @@ import { connectionActorUserId } from "../actor.js";
 import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
 import { CONNECTION_INTENT_POLICY_TYPES, deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolPolicy } from "@paperclipai/shared";
@@ -37,13 +37,25 @@ export function toPolicy(row: typeof toolPolicies.$inferSelect): ToolPolicy {
 }
 
 /**
- * With owner-only shared content, a refresh by anybody else brings new actions and decides nothing about them. The next one
- * that may decide gives them what a new action gets: those that are newer than the last change of the profile.
+ * With owner-only shared content, a refresh by anybody else brings new actions and decides nothing about them. Each carries
+ * this mark next to its status until somebody who may decides: by a refresh, which adds it as a new action, or by saving
+ * which actions the connection's profile allows. Another change of the profile, such as its description, decides nothing.
  */
-async function arrivedUndecided(db: ToolAccessMutationDb, profile: typeof toolProfiles.$inferSelect, activeCatalogEntryIds: string[]): Promise<string[]> {
-  if (!ownerOnlySharedContentEnabled() || !activeCatalogEntryIds.length) return [];
-  return (await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries).where(and(
-    inArray(toolCatalogEntries.id, activeCatalogEntryIds), gt(toolCatalogEntries.firstSeenAt, profile.updatedAt)))).map((entry) => entry.id);
+export const UNDECIDED_ACTION = "arrived_undecided";
+
+/** Somebody who may has decided about these actions, or about all of the connection's. */
+export async function actionsDecided(db: ToolAccessMutationDb, companyId: string, connectionId: string, catalogEntryIds?: string[]): Promise<void> {
+  if (!ownerOnlySharedContentEnabled() || catalogEntryIds?.length === 0) return;
+  await db.update(toolCatalogEntries).set({ quarantineReason: null }).where(and(eq(toolCatalogEntries.companyId, companyId),
+    eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.quarantineReason, UNDECIDED_ACTION),
+    catalogEntryIds ? inArray(toolCatalogEntries.id, catalogEntryIds) : undefined));
+}
+
+/** The same for a change of what a tool profile allows, if the profile is the connection's own. */
+export async function profileActionsDecided(db: ToolAccessMutationDb, profile: Pick<typeof toolProfiles.$inferSelect, "companyId" | "profileKey" | "metadata">, catalogEntryIds?: Array<string | null>) {
+  const connectionId = asRecord(profile.metadata).connectionId;
+  if (typeof connectionId !== "string" || profile.profileKey !== `app:${connectionId}`) return;
+  await actionsDecided(db, profile.companyId, connectionId, catalogEntryIds?.filter((id): id is string => id !== null));
 }
 
 function policyNameForApp(
@@ -207,6 +219,7 @@ export function createCatalogDefaultAccess(db: Db) {
       }, dbClient);
     }
 
+    await actionsDecided(dbClient, input.connection.companyId, input.connection.id);
     // A new or revived connection starts with every discovered action enabled.
     // Later refreshes extend an active managed profile only for genuinely new
     // actions, so an action the operator deliberately turned off remains off.
@@ -214,7 +227,7 @@ export function createCatalogDefaultAccess(db: Db) {
       ...new Set(
         createdProfile || resetToRecommendedDefaults
           ? input.activeCatalogEntryIds
-          : [...input.newCatalogEntryIds, ...await arrivedUndecided(dbClient, profile, input.activeCatalogEntryIds)],
+          : input.newCatalogEntryIds,
       ),
     ];
     if (candidateIds.length === 0) return;

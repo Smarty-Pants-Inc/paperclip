@@ -9,7 +9,7 @@ import { ADD_APP_URL, CREDENTIAL_DESTINATION_CHANGED } from "../../connection-cr
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
-import { connectionMethodForConnection } from "../connection-methods.js";
+import { connectionMethodForConnection, projectedConnectionHeaders } from "../connection-methods.js";
 import { stableHash, descriptorHash } from "../../tool-catalog-hash.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
@@ -36,15 +36,18 @@ import { isRailwayEndpoint, isRailwayToolBlocked } from "../../railway.js";
 import type { ToolAccessAudit } from "../audit.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
-import type { CatalogDefaultAccess } from "./default-access.js";
+import { UNDECIDED_ACTION, type CatalogDefaultAccess } from "./default-access.js";
 import type { ConnectionHealth } from "./health.js";
 import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
+import type { ConnectionRef } from "./contracts.js";
+import { ConnectionEditedDuringCheck, type WithMatchingRead } from "./matching-read.js";
+import { assertIssuedForAddress } from "../../connection-address-current.js";
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
 import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
 import { NEW_WRITE_TOOL_REASON } from "./new-write-tool.fork.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation } from "./failures.js";
-import { asServerUpkeep } from "../../owner-only-shared-content.js";
+import { asServerUpkeep, ownerOnlySharedContentEnabled } from "../../owner-only-shared-content.js";
 import { mayDecideAccess } from "../../shared-content-write-guard.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -58,6 +61,8 @@ type PublicationDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   discoverTools: ToolCatalogDiscovery["discoverTools"];
   discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
+  /** Fork: runs a refresh on a connection and the grant that belongs with it. Without it, discovery reads the grant itself. */
+  withMatchingRead?: WithMatchingRead;
   assertConnectorConnectionSetupEnabled: ConnectionSetupPolicy["assertConnectorConnectionSetupEnabled"];
   updateConnectionHealth: ConnectionHealth["updateConnectionHealth"];
   vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
@@ -65,7 +70,23 @@ type PublicationDependencies = {
   enableCatalogEntriesByDefault: CatalogDefaultAccess["enableCatalogEntriesByDefault"];
 };
 
-export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
+export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
+  /** What a refresh reads a connection's tools, skills and held headers with. */
+  type RefreshReaders = {
+    discoverTools: ToolCatalogDiscovery["discoverTools"];
+    discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
+    headersHeldByGrant?: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
+  };
+  async function onMatchingRead<T>(
+    ref: ConnectionRef, actor: ActorInfo | undefined,
+    refresh: (connection: typeof toolConnections.$inferSelect, readers: RefreshReaders) => Promise<T>,
+  ): Promise<T> {
+    if (!withMatchingRead) return refresh(await getConnectionRow(ref.id, ref.companyId), { discoverTools, discoverSkills });
+    return withMatchingRead(ref, actor, (connection, { credentials, discovery }) => refresh(connection, {
+      discoverTools: discovery.discoverTools, discoverSkills: discovery.discoverSkills, headersHeldByGrant: credentials.resolveCredentialHeadersHeldByGrant,
+    }));
+  }
+
   /**
    * MCP Skills: list the skills a server publishes and reconcile them. A
    * skill problem never fails the tool catalog refresh it rides on.
@@ -73,7 +94,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
   async function refreshSkills(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
     if (!discoverSkills) return;
     try {
-      const listed = await discoverSkills(connection, actor);
+      const listed = await onMatchingRead(connection, actor, async (current, readers) => readers.discoverSkills?.(current, actor));
       if (!listed?.fresh) return;
       await mcpSkillsService(db).reconcileListing(connection, listed.entries, actor?.actorId
         ? { actorType: actor.actorType ?? "user", actorId: actor.actorId }
@@ -83,23 +104,39 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     }
   }
 
+  type RefreshOptions = {
+    enableAllByDefault?: boolean;
+    restoreDraftDefaults?: boolean;
+    /** Keep first managed OAuth discovery quarantined without changing generic draft refresh semantics. */
+    quarantineManagedOAuthDraft?: boolean;
+    skipDefaultProfileSync?: boolean;
+    credentialHeaders?: Record<string, string>;
+    /** Fork: the connection as it was when `credentialHeaders` was issued for it. They go to no other address. */
+    credentialHeadersFor?: Pick<typeof toolConnections.$inferSelect, "config">;
+  };
+
+  // Every read of a refresh names the company. A caller that has only an id gets it looked up once, here.
   const refreshCatalog = (...input: Parameters<typeof readCatalogAgain>) => asServerUpkeep("action lists", () => readCatalogAgain(...input));
 
   async function readCatalogAgain(
-    connectionId: string,
+    connection: string | ConnectionRef,
     actor?: ActorInfo,
-    refreshOptions: {
-      enableAllByDefault?: boolean;
-      restoreDraftDefaults?: boolean;
-      /** Keep first managed OAuth discovery quarantined without changing generic draft refresh semantics. */
-      quarantineManagedOAuthDraft?: boolean;
-      skipDefaultProfileSync?: boolean;
-      credentialHeaders?: Record<string, string>;
-    } = {},
+    refreshOptions: RefreshOptions = {},
   ): Promise<ToolCatalogRefreshResult> {
     await actor?.managementContext?.reauthorize();
-    const connection = await getConnectionRow(connectionId);
+    const ref = typeof connection === "string" ? await getConnectionRow(connection) : connection;
+    return onMatchingRead(ref, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
+  }
+
+  /** The refresh itself, on a connection and the grant that belongs with it. */
+  async function refreshMatchingRead(
+    connection: typeof toolConnections.$inferSelect,
+    { discoverTools, headersHeldByGrant }: RefreshReaders,
+    actor: ActorInfo | undefined,
+    refreshOptions: RefreshOptions,
+  ): Promise<ToolCatalogRefreshResult> {
     if (connection.connectionPurpose === "ai") throw unprocessable("AI connections do not have a tool catalog");
+    if (refreshOptions.credentialHeadersFor) assertIssuedForAddress(refreshOptions.credentialHeadersFor, connection);
     await assertConnectorConnectionSetupEnabled(connection);
     const refreshedAt = now();
     // On a connection that the whole company shares, a refresh by anybody but an owner brings the new list and nothing else:
@@ -110,11 +147,17 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     try {
       descriptors = await discoverTools(
         connection,
-        refreshOptions.credentialHeaders,
+        refreshOptions.credentialHeaders ?? (restConnectorFor(connection)
+          ? await headersHeldByGrant?.(connection, actor)
+          : connection.transport === "mcp_remote"
+            ? await headersHeldByGrant?.(connection, actor)
+              .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers })
+            : undefined),
         actor,
         unavailableServices,
       );
     } catch (error) {
+      if (error instanceof ConnectionEditedDuringCheck) throw error;
       if (isCallerAuthorizationFailure(error, actor)) throw error;
       if (
         error instanceof HttpError &&
@@ -318,8 +361,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         quarantineReason: existing
           // Fork: a new write tool keeps its reason when an ordinary rule holds it too (a managed reconnect's draft quarantine, or changed metadata at
           // a later refresh): the bulk activation of a setup hold must never reach it.
-          ? status === "quarantined" ? shouldQuarantine ? (existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined ? NEW_WRITE_TOOL_REASON : "pending_review") : existing.quarantineReason : null
-          : shouldQuarantine ? (newRiskyTool ? NEW_WRITE_TOOL_REASON : "pending_review") : null,
+          ? status === "quarantined" ? shouldQuarantine ? (existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined ? NEW_WRITE_TOOL_REASON : "pending_review") : existing.quarantineReason
+            : status === "active" && existing.quarantineReason === UNDECIDED_ACTION && ownerOnlySharedContentEnabled() ? UNDECIDED_ACTION : null
+          : shouldQuarantine ? (newRiskyTool ? NEW_WRITE_TOOL_REASON : "pending_review") : status === "active" && !decides ? UNDECIDED_ACTION : null,
         updatedAt: existing ? refreshedAt : new Date(),
       });
     }
@@ -328,7 +372,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     for (let index = 0; index < catalogValues.length; index += 500) {
       const chunk = catalogValues.slice(index, index + 500);
       catalogRows.push(...await publish(async tx => {
-        const current = await tx.select({ name: toolCatalogEntries.name, status: toolCatalogEntries.status })
+        const current = await tx.select({ name: toolCatalogEntries.name, status: toolCatalogEntries.status, reason: toolCatalogEntries.quarantineReason })
           .from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connection.id), inArray(toolCatalogEntries.name, chunk.map(entry => entry.name))));
         const existingNonQuarantinedNames = new Set(current.filter(entry => entry.status !== "quarantined").map(entry => entry.name));
         // Fork: the values above were computed from rows read before this lock. A new write tool that was held then and has been reviewed since
@@ -336,6 +380,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         // (active, unless the ordinary rule holds a changed entry).
         const releasedSinceRead = new Set(current.filter(entry => entry.status !== "quarantined"
           && existingByName.get(entry.name)?.status === "quarantined" && existingByName.get(entry.name)?.quarantineReason === NEW_WRITE_TOOL_REASON).map(entry => entry.name));
+        // The same for an action about which somebody has decided since.
+        const undecided = new Set(current.filter(entry => entry.reason === UNDECIDED_ACTION).map(entry => entry.name));
+        for (const value of chunk) if (value.id && value.quarantineReason === UNDECIDED_ACTION && !undecided.has(value.name)) value.quarantineReason = null;
         for (const value of chunk) {
           if (!releasedSinceRead.has(value.name) || value.status !== "quarantined") continue;
           if (ordinaryHoldNames.has(value.name)) { value.quarantineReason = "pending_review"; continue; }
@@ -427,7 +474,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         // Discovery must not re-enable actions the operator turned Off,
         // including curated MCP connections during API-key replacement.
         newCatalogEntryIds: activeEntries
-          .filter((entry) => newCatalogEntryIds.has(entry.id))
+          .filter((entry) => newCatalogEntryIds.has(entry.id) || entry.quarantineReason === UNDECIDED_ACTION)
           .map((entry) => entry.id),
         activeCatalogEntryIds: activeEntries.map((entry) => entry.id),
         restoreDraftDefaults: refreshOptions.restoreDraftDefaults || preserveMcpAccess,

@@ -119,7 +119,7 @@ async function somebodyElsePutSomethingOn(db: ReadDb, { companyId, agentId, user
     db.select({ id: documentAnnotationComments.id }).from(documentAnnotationComments).where(and(eq(documentAnnotationComments.companyId, companyId),
       eq(documentAnnotationComments.issueId, issueId), elses(documentAnnotationComments.authorUserId, documentAnnotationComments.authorAgentId))).limit(1),
     db.select({ id: issueAttachments.id }).from(issueAttachments).innerJoin(assets, eq(assets.id, issueAttachments.assetId))
-      .where(and(eq(issueAttachments.companyId, companyId), eq(issueAttachments.issueId, issueId),
+      .where(and(eq(issueAttachments.companyId, companyId), eq(assets.companyId, companyId), eq(issueAttachments.issueId, issueId),
         elses(assets.createdByUserId, assets.createdByAgentId))).limit(1),
     db.select({ id: approvalComments.id }).from(approvalComments).where(and(eq(approvalComments.companyId, companyId), linked(sql`${approvalComments.approvalId}`),
       elses(approvalComments.authorUserId, approvalComments.authorAgentId))).limit(1),

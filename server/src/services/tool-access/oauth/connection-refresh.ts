@@ -4,14 +4,15 @@ import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
 import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
+import { namesOtherSecretsAt, withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { oauthConfig, normalizeOauthScopes } from "./metadata.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../../assigned-mcp-invalidation-guard.js";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, toolConnections } from "@paperclipai/db";
 import { conflict, HttpError, unprocessable } from "../../../errors.js";
-import { secretService } from "../../secrets.js";
+import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "../../secrets.js";
 
 import type { OAuthCredentialStore } from "./credential-store.js";
 import { withoutOAuthRefreshLease, type OAuthRefreshLeases } from "./refresh-leases.js";
@@ -44,6 +45,22 @@ export function createLegacyOAuthRefresh(db: Db, { now, secrets, store, leases, 
 const oauthRefreshFlights = new Map<string, Promise<unknown>>();
   const { createOrRotateOAuthSecret, oauthClientForConnection, syncCredentialBindings } = store;
   const { acquireOAuthRefreshLease, clearOAuthRefreshLease } = leases;
+  /**
+   * The connection as it stands under its lock, or null when the refresh that
+   * read `connection` no longer owns it: its lease ended, the connection was
+   * removed, or another write put another sign-in's token at one of the paths
+   * the refresh writes.
+   */
+  async function lockOwnedConnection(tx: Pick<Db, "select">, connection: typeof toolConnections.$inferSelect, leaseId: string) {
+    const [owned] = await tx.select().from(toolConnections).where(and(
+      eq(toolConnections.id, connection.id),
+      eq(toolConnections.companyId, connection.companyId),
+      ne(toolConnections.status, "archived"),
+      sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
+    )).for("update");
+    return owned && !namesOtherSecretsAt(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, owned.credentialSecretRefs, connection.credentialSecretRefs) ? owned : null;
+  }
+
   async function markOAuthReauthorizationRequired(
     connection: typeof toolConnections.$inferSelect,
     guard: {
@@ -53,25 +70,18 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
       accessEndedAtProvider: boolean;
     },
   ) {
-    const oauth = oauthConfig(connection);
-    const nextCredentialSecretRefs = connection.credentialSecretRefs.filter(
-      (ref) =>
-        ref.configPath !== "oauth.access_token" &&
-        ref.configPath !== "oauth.refresh_token",
-    );
-    const nextCredentialRefs = connection.credentialRefs.filter(
-      (ref) => ref.name !== "oauth.access_token",
-    );
-    const nextConfig = {
-      ...connection.config,
-      oauth: {
-        ...withoutOAuthRefreshLease(oauth),
-        expiresAt: null,
-        reauthorizationRequiredAt: now().toISOString(),
-      },
-    };
-    const [updated] = await writeToolConnectionHealthChange(db, connection, async tx => {
-      const rows = await tx
+    const updated = await writeToolConnectionHealthChange(db, connection, async tx => {
+      const owned = await lockOwnedConnection(tx, connection, guard.leaseId);
+      if (!owned) return null;
+      const nextConfig = {
+        ...owned.config,
+        oauth: {
+          ...withoutOAuthRefreshLease(oauthConfig(owned)),
+          expiresAt: null,
+          reauthorizationRequiredAt: now().toISOString(),
+        },
+      };
+      const [marked] = await tx
       .update(toolConnections)
       .set({
         status: "draft",
@@ -82,15 +92,14 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         lastError: "oauth_reauthorization_required",
         config: nextConfig,
         transportConfig: nextConfig,
-        credentialSecretRefs: nextCredentialSecretRefs,
-        credentialRefs: nextCredentialRefs,
+        credentialSecretRefs: withOwnRefs(owned.credentialSecretRefs, { "oauth.access_token": null, "oauth.refresh_token": null }),
+        credentialRefs: withAccessTokenHeader(owned.credentialRefs, null),
         updatedAt: now(),
       })
       .where(
         and(
           eq(toolConnections.id, connection.id),
           eq(toolConnections.companyId, connection.companyId),
-          sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${guard.leaseId}`,
           sql`exists (
           select 1 from ${companySecrets}
           where ${companySecrets.id} = ${guard.refreshSecretId}
@@ -100,14 +109,13 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         ),
       )
       .returning();
-      if (rows[0] && guard.accessEndedAtProvider) await deleteGoogleContentWhenAccessEnds(tx, rows[0], "provider_access_ended");
-      return rows;
+      if (!marked) return null;
+      if (guard.accessEndedAtProvider) await deleteGoogleContentWhenAccessEnds(tx, marked, "provider_access_ended");
+      await syncCredentialBindings(marked, [], tx);
+      return marked;
     });
-    if (updated) {
-      await syncCredentialBindings(updated);
-      emitConnectionUpdated(updated, connection, "credential_refresh");
-    }
-    return updated ?? null;
+    if (updated) emitConnectionUpdated(updated, connection, "credential_refresh");
+    return updated;
   }
 
   async function refreshOAuthCredentials(
@@ -290,71 +298,61 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
       value: token.accessToken,
       actor,
     });
-    const nextCredentialSecretRefs = [
-      ...connection.credentialSecretRefs.filter(
-        (ref) =>
-          ref.configPath !== "oauth.access_token" &&
-          (!nextRefreshRef || ref.configPath !== "oauth.refresh_token"),
-      ),
-      accessRef,
-      ...(nextRefreshRef ? [nextRefreshRef] : []),
-    ];
     const expiresAt = token.expiresIn
       ? new Date(Date.now() + token.expiresIn * 1000).toISOString()
       : null;
-    const nextConfig = {
-      ...connection.config,
-      oauth: {
-        ...withoutOAuthRefreshLease(oauth),
-        grantType:
-          grantType === "client_credentials"
-            ? grantType
-            : (oauth.grantType ?? "authorization_code"),
-        expiresAt,
-        scope: token.scope ?? oauth.scope ?? null,
-        tokenType: token.tokenType,
-        refreshedAt: new Date().toISOString(),
-      },
-      providerMetadata: {
-        ...asRecord(connection.config.providerMetadata),
+    const updated = await db.transaction(async (tx) => {
+      const owned = await lockOwnedConnection(tx, connection, leaseId);
+      if (!owned) return null;
+      const currentOauth = oauthConfig(owned);
+      const nextConfig = {
+        ...owned.config,
         oauth: {
+          ...withoutOAuthRefreshLease(currentOauth),
+          grantType:
+            grantType === "client_credentials"
+              ? grantType
+              : (currentOauth.grantType ?? "authorization_code"),
           expiresAt,
-          scope: token.scope ?? oauth.scope ?? null,
+          scope: token.scope ?? currentOauth.scope ?? null,
           tokenType: token.tokenType,
+          refreshedAt: new Date().toISOString(),
         },
-      },
-    };
-    const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
-      db
-        .update(toolConnections)
-        .set({
-          config: nextConfig,
-          transportConfig: nextConfig,
-          credentialSecretRefs: nextCredentialSecretRefs,
-          credentialRefs: [
-            ...connection.credentialRefs.filter(
-              (ref) => ref.name !== "oauth.access_token",
+        providerMetadata: {
+          ...asRecord(owned.config.providerMetadata),
+          oauth: {
+            expiresAt,
+            scope: token.scope ?? currentOauth.scope ?? null,
+            tokenType: token.tokenType,
+          },
+        },
+      };
+      const credentialSecretRefs = withOwnRefs(owned.credentialSecretRefs, {
+        "oauth.access_token": accessRef, ...(nextRefreshRef ? { "oauth.refresh_token": nextRefreshRef } : {}),
+      });
+      const [committed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        tx
+          .update(toolConnections)
+          .set({
+            config: nextConfig,
+            transportConfig: nextConfig,
+            credentialSecretRefs,
+            credentialRefs: withAccessTokenHeader(owned.credentialRefs, accessRef),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(toolConnections.id, connection.id),
+              eq(toolConnections.companyId, connection.companyId),
             ),
-            {
-              name: "oauth.access_token",
-              secretId: accessRef.secretId,
-              version: "latest" as const,
-              placement: "header" as const,
-              key: "Authorization",
-              prefix: "Bearer ",
-            },
-          ],
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(toolConnections.id, connection.id),
-            eq(toolConnections.companyId, connection.companyId),
-            sql`${toolConnections.config} -> 'oauth' -> 'refreshLease' ->> 'id' = ${leaseId}`,
-          ),
-        )
-        .returning(),
-    );
+          )
+          .returning(),
+      );
+      // A new token secret needs its binding. Every other write rebuilds the bindings of what it changed itself.
+      if (committed && namesOtherSecretsAt(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, owned.credentialSecretRefs, credentialSecretRefs))
+        await syncCredentialBindings(committed, [], tx);
+      return committed ?? null;
+    });
     if (!updated) {
       throw conflict(
         "OAuth credentials changed while refresh was in progress. Retry the request.",
@@ -364,20 +362,6 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         },
       );
     }
-    const previousBindingKeys = new Set(
-      connection.credentialSecretRefs.map(
-        (ref) => `${ref.secretId}:${ref.configPath}`,
-      ),
-    );
-    const nextBindingKeys = new Set(
-      nextCredentialSecretRefs.map(
-        (ref) => `${ref.secretId}:${ref.configPath}`,
-      ),
-    );
-    const bindingsChanged =
-      previousBindingKeys.size !== nextBindingKeys.size ||
-      [...previousBindingKeys].some((key) => !nextBindingKeys.has(key));
-    if (bindingsChanged) await syncCredentialBindings(updated);
     return updated;
   }
 

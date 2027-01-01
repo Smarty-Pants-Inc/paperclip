@@ -21,6 +21,7 @@ import {
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
+import { profileActionsDecided } from "../catalog/default-access.js";
 import { isCompanyManagedProfile } from "./native-assignment.js";
 import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
@@ -238,6 +239,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .update(toolProfiles)
         .set({ newToolsReviewedAt: nowAt, updatedAt: nowAt })
         .where(eq(toolProfiles.id, profile.id));
+      await profileActionsDecided(tx, profile, decisionIds);
     });
 
     return {
@@ -547,6 +549,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
               .where(eq(toolProfiles.id, profileId));
             if (input.entries) {
               await replaceProfileEntries(existing.companyId, profileId, input.entries, tx);
+              await profileActionsDecided(tx, current);
             }
             // Fork: use the locked, pre-edit identity even if this update also replaces the key or metadata.
             const scope = connectionIntentProfileScope(current);
@@ -798,6 +801,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
         .where(eq(toolProfiles.id, profile.id));
+      await profileActionsDecided(tx, profile, [row.catalogEntryId]);
       return toProfileEntry(row);
     }),
 
@@ -854,6 +858,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
         .where(eq(toolProfiles.id, existing.profileId));
+      await profileActionsDecided(tx, profile, [existing.catalogEntryId, row.catalogEntryId]);
       return toProfileEntry(row);
     }),
 
@@ -878,6 +883,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
         .where(eq(toolProfiles.id, row.profileId));
+      if (profile) await profileActionsDecided(tx, { ...profile, companyId: row.companyId }, [row.catalogEntryId]);
       return toProfileEntry(row);
     }),
 

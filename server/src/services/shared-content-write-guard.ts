@@ -35,11 +35,13 @@ type Rule = {
   reported?: boolean;
 } & (
   /** Each row is shared content by itself: `view` is the part that counts, or null. */
-  | { view: (tx: Tx, row: Row) => unknown }
+  | { view: (tx: Tx, row: Row, co: Companies) => unknown }
   /** The row belongs to something shared: `within` names it, `state` reads what the company gets of it. */
   | (Belongs & { /** What else the row can change by standing there. */ also?: Belongs })
 );
-type Belongs = { reads: string; within: (tx: Tx, rows: Rows) => Promise<string[]>; state: (tx: Tx, id: string) => Promise<unknown> };
+type Belongs = { reads: string; within: (tx: Tx, rows: Rows, co: Companies) => Promise<string[]>; state: (tx: Tx, id: string, co: Companies) => Promise<unknown> };
+/** The companies that a write's rows stand in, as a rule one. Everything the check reads for it is read in these only. */
+type Companies = string[];
 
 const strings = (values: unknown[]) => [...new Set(values.filter((value): value is string => typeof value === "string" && value !== ""))];
 const pick = (row: Row, keys: readonly string[]) => Object.fromEntries(keys.map(key => [key, row[key] ?? null]));
@@ -50,15 +52,17 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_key, part)
 
 // ---- What the whole company gets ----
 
-async function secretState(tx: Tx, ids: string[]) {
-  if (!ids.length) return [];
-  const secrets = await tx.select().from(companySecrets).where(inArray(companySecrets.id, ids)).orderBy(companySecrets.id);
-  const versions = await tx.select({ secretId: companySecretVersions.secretId, version: companySecretVersions.version,
+async function secretState(tx: Tx, named: string[], co: Companies) {
+  if (!named.length) return [];
+  const secrets = await tx.select().from(companySecrets).where(and(inArray(companySecrets.companyId, co), inArray(companySecrets.id, named))).orderBy(companySecrets.id);
+  // A version has no company of its own: it is read through the secrets of this one.
+  const ids = secrets.map(secret => secret.id);
+  const versions = !ids.length ? [] : await tx.select({ secretId: companySecretVersions.secretId, version: companySecretVersions.version,
     status: companySecretVersions.status, value: companySecretVersions.valueSha256 })
     .from(companySecretVersions).where(inArray(companySecretVersions.secretId, ids)).orderBy(companySecretVersions.secretId, companySecretVersions.version);
   const vaultIds = strings(secrets.map(secret => secret.providerConfigId));
   const vaults = vaultIds.length ? await tx.select().from(companySecretProviderConfigs)
-    .where(inArray(companySecretProviderConfigs.id, vaultIds)).orderBy(companySecretProviderConfigs.id) : [];
+    .where(and(inArray(companySecretProviderConfigs.companyId, co), inArray(companySecretProviderConfigs.id, vaultIds))).orderBy(companySecretProviderConfigs.id) : [];
   return [secrets.map(secret => pick(secret, ["id", "provider", "status", "externalRef", "providerConfigId", "latestVersion", "deletedAt"])),
     versions, vaults.map(vault => pick(vault, ["id", "provider", "status", "config"]))];
 }
@@ -90,10 +94,10 @@ const ACTION_PARTS = ["id", "name", "toolName", "title", "description", "inputSc
 const profilesWithConnection = (tx: Tx, connection: Row, targetType: "company" | "agent") =>
   tx.select({ targetId: toolProfileBindings.targetId }).from(toolProfileBindings)
     .innerJoin(toolProfileEntries, eq(toolProfileEntries.profileId, toolProfileBindings.profileId))
-    .where(and(eq(toolProfileBindings.companyId, connection.companyId), eq(toolProfileBindings.targetType, targetType),
+    .where(and(eq(toolProfileBindings.companyId, connection.companyId), eq(toolProfileEntries.companyId, connection.companyId), eq(toolProfileBindings.targetType, targetType),
       eq(toolProfileEntries.effect, "include"), or(eq(toolProfileEntries.connectionId, connection.id),
         eq(toolProfileEntries.applicationId, connection.applicationId), inArray(toolProfileEntries.catalogEntryId,
-          tx.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connection.id))))));
+          tx.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries).where(and(eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, connection.id)))))));
 
 /** An email inbox or another channel has no share of its own: a tool profile for the whole company gives it to everybody. */
 const channelReachesCompany = async (tx: Tx, connection: Row) => (await profilesWithConnection(tx, connection, "company").limit(1)).length > 0;
@@ -112,16 +116,16 @@ async function connectionReachesCompany(tx: Tx, connection: Row): Promise<boolea
 }
 
 /** What the company gets of a connection: itself, its app, the company's accounts on it, and their secrets. Null: nothing. */
-async function connectionState(tx: Tx, id: string, actions = false) {
-  const [connection] = await tx.select().from(toolConnections).where(eq(toolConnections.id, id));
+async function connectionState(tx: Tx, id: string, co: Companies, actions = false) {
+  const [connection] = await tx.select().from(toolConnections).where(and(inArray(toolConnections.companyId, co), eq(toolConnections.id, id)));
   if (!connection || !await connectionReachesCompany(tx, connection)) return null;
-  const [application] = await tx.select().from(toolApplications).where(eq(toolApplications.id, connection.applicationId));
+  const [application] = await tx.select().from(toolApplications).where(and(eq(toolApplications.companyId, connection.companyId), eq(toolApplications.id, connection.applicationId)));
   const accounts = await tx.select().from(connectionGrants)
-    .where(and(eq(connectionGrants.connectionId, id), eq(connectionGrants.kind, "organization"))).orderBy(connectionGrants.id);
+    .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, id), eq(connectionGrants.kind, "organization"))).orderBy(connectionGrants.id);
   const members = accounts.length ? await tx.select({ grantId: connectionGrantMembers.grantId, subjectId: connectionGrantMembers.subjectId })
-    .from(connectionGrantMembers).where(inArray(connectionGrantMembers.grantId, accounts.map(account => account.id)))
+    .from(connectionGrantMembers).where(and(eq(connectionGrantMembers.companyId, connection.companyId), inArray(connectionGrantMembers.grantId, accounts.map(account => account.id))))
     .orderBy(connectionGrantMembers.grantId, connectionGrantMembers.subjectId) : [];
-  const [pool] = connection.connectionPurpose === "ai" ? await tx.select({ config: aiConnectionPools.config }).from(aiConnectionPools).where(eq(aiConnectionPools.id, id)) : [];
+  const [pool] = connection.connectionPurpose === "ai" ? await tx.select({ config: aiConnectionPools.config }).from(aiConnectionPools).where(and(eq(aiConnectionPools.companyId, connection.companyId), eq(aiConnectionPools.id, id))) : [];
   const template = typeof connection.config.templateId === "string" ? await tx.select().from(toolStdioCommandTemplates)
     .where(and(eq(toolStdioCommandTemplates.companyId, connection.companyId), eq(toolStdioCommandTemplates.templateKey, connection.config.templateId))) : [];
   return {
@@ -129,10 +133,10 @@ async function connectionState(tx: Tx, id: string, actions = false) {
     connection: { ...pick(connection, CONNECTION_PARTS), config: settings(connection.config), transportConfig: settings(connection.transportConfig) } as Row, application: application ? pick(application, APPLICATION_PARTS) : null,
     accounts: accounts.map(account => pick(account, ["id", "status", "isDefault", "credentialSecretRefs", "externalCredential"])),
     members, pool,
-    secrets: await secretState(tx, strings([...secretIdsIn(pick(connection, CONNECTION_PARTS)), ...accounts.flatMap(account => secretIdsIn(account.credentialSecretRefs))])),
-    skills: actions ? (await tx.select().from(toolMcpSkills).where(eq(toolMcpSkills.connectionId, id)).orderBy(toolMcpSkills.id))
+    secrets: await secretState(tx, strings([...secretIdsIn(pick(connection, CONNECTION_PARTS)), ...accounts.flatMap(account => secretIdsIn(account.credentialSecretRefs))]), [connection.companyId]),
+    skills: actions ? (await tx.select().from(toolMcpSkills).where(and(eq(toolMcpSkills.companyId, connection.companyId), eq(toolMcpSkills.connectionId, id))).orderBy(toolMcpSkills.id))
       .map(skill => pick(skill, SKILL_PARTS)) : null,
-    actions: actions ? (await tx.select().from(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, id)).orderBy(toolCatalogEntries.id))
+    actions: actions ? (await tx.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, id))).orderBy(toolCatalogEntries.id))
       .map(entry => pick(entry, ACTION_PARTS)) : null,
   };
 }
@@ -168,16 +172,16 @@ function onlyReported(before: Shared, after: Shared): boolean {
       return action.status !== "active" || !was || was.status === "active" || REMOVED_BY_SERVICE.includes(was.quarantineReason); });
 }
 
-const isSharedConnection = async (tx: Tx, id: string) => await connectionState(tx, id) !== null;
+const isSharedConnection = async (tx: Tx, id: string, co: Companies) => await connectionState(tx, id, co) !== null;
 
-async function connectionsOfGrants(tx: Tx, grantIds: unknown[]) {
+async function connectionsOfGrants(tx: Tx, grantIds: unknown[], co: Companies) {
   const ids = strings(grantIds);
-  return ids.length ? strings((await tx.select({ id: connectionGrants.connectionId }).from(connectionGrants).where(inArray(connectionGrants.id, ids))).map(row => row.id)) : [];
+  return ids.length ? strings((await tx.select({ id: connectionGrants.connectionId }).from(connectionGrants).where(and(inArray(connectionGrants.companyId, co), inArray(connectionGrants.id, ids)))).map(row => row.id)) : [];
 }
 
-async function connectionsOfApplications(tx: Tx, applicationIds: unknown[]) {
+async function connectionsOfApplications(tx: Tx, applicationIds: unknown[], co: Companies) {
   const ids = strings(applicationIds);
-  return ids.length ? (await tx.select({ id: toolConnections.id }).from(toolConnections).where(inArray(toolConnections.applicationId, ids))).map(row => row.id) : [];
+  return ids.length ? (await tx.select({ id: toolConnections.id }).from(toolConnections).where(and(inArray(toolConnections.companyId, co), inArray(toolConnections.applicationId, ids)))).map(row => row.id) : [];
 }
 
 /** An insert that meets a saved row changes that one: find it by its key. */
@@ -202,11 +206,11 @@ async function connectionsOfCommands(tx: Tx, rows: Rows) {
 }
 
 /** The connections that use one of these secrets, in their settings or through a company account. */
-async function connectionsOfSecrets(tx: Tx, secretIds: unknown[]) {
+async function connectionsOfSecrets(tx: Tx, secretIds: unknown[], co: Companies) {
   const ids = strings(secretIds);
   const found: string[] = [];
   for (const id of ids) {
-    const [secret] = await tx.select({ companyId: companySecrets.companyId }).from(companySecrets).where(eq(companySecrets.id, id));
+    const [secret] = await tx.select({ companyId: companySecrets.companyId }).from(companySecrets).where(and(inArray(companySecrets.companyId, co), eq(companySecrets.id, id)));
     if (!secret) continue;
     const names = `%${id}%`;
     found.push(...(await tx.select({ id: toolConnections.id }).from(toolConnections).where(and(eq(toolConnections.companyId, secret.companyId),
@@ -219,13 +223,13 @@ async function connectionsOfSecrets(tx: Tx, secretIds: unknown[]) {
 }
 
 /** A tool profile for the whole company, with its entries. Null: it is for single agents, or for nobody. */
-async function profileState(tx: Tx, id: string): Promise<unknown> {
-  const [profile] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, id));
+async function profileState(tx: Tx, id: string, co: Companies): Promise<unknown> {
+  const [profile] = await tx.select().from(toolProfiles).where(and(inArray(toolProfiles.companyId, co), eq(toolProfiles.id, id)));
   if (!profile) return null;
-  const bindings = await tx.select().from(toolProfileBindings).where(and(eq(toolProfileBindings.profileId, id), eq(toolProfileBindings.targetType, "company")))
+  const bindings = await tx.select().from(toolProfileBindings).where(and(eq(toolProfileBindings.companyId, profile.companyId), eq(toolProfileBindings.profileId, id), eq(toolProfileBindings.targetType, "company")))
     .orderBy(toolProfileBindings.id);
   if (!bindings.length) return null;
-  const entries = await tx.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, id)).orderBy(toolProfileEntries.id);
+  const entries = await tx.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, profile.companyId), eq(toolProfileEntries.profileId, id))).orderBy(toolProfileEntries.id);
   return { profile: pick(profile, ["profileKey", "name", "description", "status", "defaultAction", "newToolsReviewedAt", "metadata"]),
     bindings: bindings.map(binding => pick(binding, ["targetId", "priority"])),
     entries: entries.map(entry => pick(entry, ["selectorType", "effect", "applicationId", "connectionId", "catalogEntryId", "toolName", "riskLevel", "conditions"])) };
@@ -235,8 +239,8 @@ async function profileState(tx: Tx, id: string): Promise<unknown> {
  * A connection reaches everybody without a share, until an active tool profile stands for it that is assigned to nobody:
  * then every agent is told that it isn't installed. Null: the whole company doesn't get this connection.
  */
-async function takenByProfile(tx: Tx, id: string): Promise<boolean | null> {
-  const [connection] = await tx.select().from(toolConnections).where(eq(toolConnections.id, id));
+async function takenByProfile(tx: Tx, id: string, co: Companies): Promise<boolean | null> {
+  const [connection] = await tx.select().from(toolConnections).where(and(inArray(toolConnections.companyId, co), eq(toolConnections.id, id)));
   if (!connection || !await connectionReachesCompany(tx, connection)) return null;
   const found = await readConnectionAccessBoundaries(tx, { companyId: connection.companyId, agentId: null, connectionIds: [id] });
   return found.get(id)!.requiresInstall;
@@ -244,9 +248,9 @@ async function takenByProfile(tx: Tx, id: string): Promise<boolean | null> {
 const uuids = (ids: string[]) => ids.filter(id => /^[0-9a-f-]{36}$/i.test(id));
 /** The connection that a tool profile is for. */
 const connectionsNamedBy = (profiles: Rows) => uuids(strings(profiles.map(profile => profile.metadata?.connectionId)));
-const profilesIn = async (tx: Tx, ids: string[]): Promise<Rows> => ids.length ? tx.select().from(toolProfiles).where(inArray(toolProfiles.id, ids)) : [];
-const takesConnection = (profilesOf: (tx: Tx, rows: Rows) => Promise<Rows>): Belongs =>
-  ({ reads: "access without a share", within: async (tx, rows) => connectionsNamedBy(await profilesOf(tx, rows)), state: takenByProfile });
+const profilesIn = async (tx: Tx, ids: string[], co: Companies): Promise<Rows> => ids.length ? tx.select().from(toolProfiles).where(and(inArray(toolProfiles.companyId, co), inArray(toolProfiles.id, ids))) : [];
+const takesConnection = (profilesOf: (tx: Tx, rows: Rows, co: Companies) => Promise<Rows>): Belongs =>
+  ({ reads: "access without a share", within: async (tx, rows, co) => connectionsNamedBy(await profilesOf(tx, rows, co)), state: takenByProfile });
 
 /** What a rule's selector names, as selectorMatches reads it: one text, a list of texts, or null for "any". */
 function named(selectors: unknown, one: string, many: string): string[] | null {
@@ -260,16 +264,16 @@ function named(selectors: unknown, one: string, many: string): string[] | null {
  * A tool rule that reaches a shared connection, or every connection: whatever it says, and whichever agents it names. One
  * that lets something run is as much a change as one that stops it, because the first rule that fits decides.
  */
-async function policyView(tx: Tx, row: Row): Promise<unknown> {
+async function policyView(tx: Tx, row: Row, co: Companies): Promise<unknown> {
   if (row.enabled === false) return null;
   const connections = named(row.selectors, "connectionId", "connectionIds");
   const applications = named(row.selectors, "applicationId", "applicationIds");
   const actions = named(row.selectors, "catalogEntryId", "catalogEntryIds");
   if (connections || applications || actions) {
-    const reached = connections ? uuids(connections) : applications ? await connectionsOfApplications(tx, uuids(applications))
-      : (await tx.select({ id: toolCatalogEntries.connectionId }).from(toolCatalogEntries).where(inArray(toolCatalogEntries.id, uuids(actions!)))).map(entry => entry.id);
+    const reached = connections ? uuids(connections) : applications ? await connectionsOfApplications(tx, uuids(applications), co)
+      : (await tx.select({ id: toolCatalogEntries.connectionId }).from(toolCatalogEntries).where(and(inArray(toolCatalogEntries.companyId, co), inArray(toolCatalogEntries.id, uuids(actions!))))).map(entry => entry.id);
     let shared = false;
-    for (const id of strings(reached)) shared ||= await isSharedConnection(tx, id);
+    for (const id of strings(reached)) shared ||= await isSharedConnection(tx, id, co);
     if (!shared) return null;
   }
   // A trust rule counts its own uses.
@@ -284,8 +288,8 @@ const CONNECTION = "a connection that is shared with the whole company";
 const PROFILE = "a tool profile that decides what the whole company gets";
 const COUNTERS = ["starCount", "installCount", "forkCount", "updatedAt"] as const;
 const everything = (_tx: Tx, row: Row) => row;
-const ofConnection = (what: string, key: string | undefined, within: (tx: Tx, rows: Rows) => Promise<string[]>, actions = false): Rule =>
-  ({ what, key, within, reads: actions ? "connection and actions" : "connection", state: (tx, id) => connectionState(tx, id, actions) });
+const ofConnection = (what: string, key: string | undefined, within: Belongs["within"], actions = false): Rule =>
+  ({ what, key, within, reads: actions ? "connection and actions" : "connection", state: (tx, id, co) => connectionState(tx, id, co, actions) });
 
 const rules = new Map<Table, Rule>([
   [companySkills, { what: SKILLS, view: (_tx, row) => without(row, COUNTERS) }],
@@ -299,29 +303,29 @@ const rules = new Map<Table, Rule>([
   // Whoever may change a project may take its repository off it. That only ends the updates from there.
   [projectSkillSources, { what: SKILLS, mayEnd: true, view: (_tx, row) => row.active === false ? null : row }],
   [toolConnections, { ...ofConnection(CONNECTION, "id", async (_tx, rows) => strings(rows.map(row => row.id))), reported: true }],
-  [toolApplications, ofConnection(CONNECTION, undefined, async (tx, rows) => connectionsOfApplications(tx, await savedApplications(tx, rows)))],
+  [toolApplications, ofConnection(CONNECTION, undefined, async (tx, rows, co) => connectionsOfApplications(tx, await savedApplications(tx, rows), co))],
   [connectionGrants, { ...ofConnection(CONNECTION, "connectionId", async (_tx, rows) => strings(rows.map(row => row.connectionId))), reported: true }],
-  [connectionGrantMembers, ofConnection(CONNECTION, "grantId", (tx, rows) => connectionsOfGrants(tx, rows.map(row => row.grantId)))],
+  [connectionGrantMembers, ofConnection(CONNECTION, "grantId", (tx, rows, co) => connectionsOfGrants(tx, rows.map(row => row.grantId), co))],
   [toolConnectionInstalls, ofConnection("which connections the whole company shares", "connectionId", async (_tx, rows) => strings(rows.map(row => row.connectionId)))],
   [toolCatalogEntries, { ...ofConnection(CONNECTION, "connectionId", async (_tx, rows) => strings(rows.map(row => row.connectionId)), true), reported: true }],
   [toolMcpSkills, { ...ofConnection("a skill of a connection that is shared with the whole company", "connectionId", async (_tx, rows) => strings(rows.map(row => row.connectionId)), true), reported: true }],
   [aiConnectionPools, ofConnection(CONNECTION, "id", async (_tx, rows) => strings(rows.map(row => row.id)))],
-  [companySecrets, { ...ofConnection("a secret that a shared connection uses", undefined, (tx, rows) => connectionsOfSecrets(tx, rows.map(row => row.id))), reported: true }],
-  [companySecretVersions, { reported: true, ...ofConnection("a secret that a shared connection uses", "secretId", (tx, rows) => connectionsOfSecrets(tx, rows.map(row => row.secretId))),
+  [companySecrets, { ...ofConnection("a secret that a shared connection uses", undefined, (tx, rows, co) => connectionsOfSecrets(tx, rows.map(row => row.id), co)), reported: true }],
+  [companySecretVersions, { reported: true, ...ofConnection("a secret that a shared connection uses", "secretId", (tx, rows, co) => connectionsOfSecrets(tx, rows.map(row => row.secretId), co)),
     companyOf: async (tx, rows) => (await tx.select({ id: companySecrets.companyId }).from(companySecrets)
       .where(inArray(companySecrets.id, strings(rows.map(row => row.secretId))))).map(row => row.id) }],
-  [companySecretProviderConfigs, ofConnection("a vault that a shared connection uses", undefined, async (tx, rows) => connectionsOfSecrets(tx,
-    (await tx.select({ id: companySecrets.id }).from(companySecrets).where(inArray(companySecrets.providerConfigId, strings(rows.map(row => row.id))))).map(row => row.id)))],
+  [companySecretProviderConfigs, ofConnection("a vault that a shared connection uses", undefined, async (tx, rows, co) => connectionsOfSecrets(tx,
+    (await tx.select({ id: companySecrets.id }).from(companySecrets).where(and(inArray(companySecrets.companyId, co), inArray(companySecrets.providerConfigId, strings(rows.map(row => row.id)))))).map(row => row.id), co))],
   [companySecretBindings, { what: "a secret that a shared connection uses", reads: "secret bindings", reported: true,
     within: async (_tx, rows) => strings(rows.filter(row => row.targetType === "tool_connection").map(row => row.targetId)),
-    state: async (tx, id) => await isSharedConnection(tx, id) ? (await tx.select().from(companySecretBindings)
-      .where(and(eq(companySecretBindings.targetType, "tool_connection"), eq(companySecretBindings.targetId, id))))
+    state: async (tx, id, co) => await isSharedConnection(tx, id, co) ? (await tx.select().from(companySecretBindings)
+      .where(and(inArray(companySecretBindings.companyId, co), eq(companySecretBindings.targetType, "tool_connection"), eq(companySecretBindings.targetId, id))))
       .map(binding => canonical(pick(binding, ["secretId", "configPath"]))).sort() : null }],
   [toolProfiles, { what: PROFILE, reads: "profile", within: async (tx, rows) => strings(await savedProfiles(tx, rows)), state: profileState,
-    also: takesConnection(async (tx, rows) => [...rows, ...await profilesIn(tx, await savedProfiles(tx, rows))]) }],
+    also: takesConnection(async (tx, rows, co) => [...rows, ...await profilesIn(tx, await savedProfiles(tx, rows), co)]) }],
   [toolProfileEntries, { what: PROFILE, reads: "profile", key: "profileId", within: async (_tx, rows) => strings(rows.map(row => row.profileId)), state: profileState }],
   [toolProfileBindings, { what: PROFILE, reads: "profile", key: "profileId", within: async (_tx, rows) => strings(rows.map(row => row.profileId)), state: profileState,
-    also: takesConnection((tx, rows) => profilesIn(tx, strings(rows.map(row => row.profileId)))) }],
+    also: takesConnection((tx, rows, co) => profilesIn(tx, strings(rows.map(row => row.profileId)), co)) }],
   [toolPolicies, { what: "a tool rule on a connection that is shared with the whole company", view: policyView }],
   [toolStdioCommandTemplates, ofConnection("a command that a shared connection runs", "templateKey", connectionsOfCommands)],
   [companies, { what: "the opening text for new agents", companyOf: async (_tx, rows) => strings(rows.map(row => row.id)),
@@ -355,12 +359,12 @@ const readRows = (tx: Tx, table: Table, where: SQL | undefined, lock = false): P
 };
 
 /** What a transaction still has to answer for when it ends: what the company got before its first write to it. */
-type Pending = Map<string, { what: string; belongs: Belongs; label: string; id: string; earlier: string }>;
+type Pending = Map<string, { what: string; belongs: Belongs; co: Companies; label: string; id: string; earlier: string }>;
 type Open = { pending: Pending; error?: unknown };
 
 async function settle(tx: Tx, open: Open) {
-  for (const { what, belongs, label, id, earlier } of open.pending.values()) {
-    if (canonical(await belongs.state(tx, id)) !== earlier) refuse(what, label);
+  for (const { what, belongs, co, label, id, earlier } of open.pending.values()) {
+    if (canonical(await belongs.state(tx, id, co)) !== earlier) refuse(what, label);
   }
   open.pending.clear();
 }
@@ -373,7 +377,8 @@ async function checked<T>(tx: Tx, write: Write, open: Open, run: () => Promise<T
   const inserted = kind === "insert" ? insertedRows(config) : null;
   if (kind === "insert" ? !inserted : config.from || config.withList?.length || config.joins?.length) return refuse(rule.what, `${label}, which cannot be read before it runs`);
   if (inserted && "key" in rule && rule.key && inserted.some(row => !row[rule.key!])) return refuse(rule.what, `${label} without ${rule.key}`);
-  // Rows an insert may meet and change instead of adding one.
+  // Rows an insert may meet and change instead of adding one. By id alone on purpose: a row of another company has to be
+  // seen here, because then the caller has to be an owner there too.
   const met = inserted && config.onConflict && "view" in rule ? await readRows(tx, table, inArray(idOf(table), strings(inserted.map(row => row.id)))) : [];
   const before = inserted ? met : await readRows(tx, table, config.where, true);
   const rows = inserted ? [...inserted, ...met] : before;
@@ -384,7 +389,7 @@ async function checked<T>(tx: Tx, write: Write, open: Open, run: () => Promise<T
   if (owner) return run();
 
   if ("view" in rule) {
-    const view = async (row: Row) => canonical(await rule.view(tx, row) ?? null);
+    const view = async (row: Row) => canonical(await rule.view(tx, row, companyIds) ?? null);
     if (inserted) for (const row of rows) if (await view(row) !== "null") return refuse(rule.what, label);
     const earlier = new Map<string, string>();
     for (const row of before) earlier.set(row.id, await view(row));
@@ -400,17 +405,17 @@ async function checked<T>(tx: Tx, write: Write, open: Open, run: () => Promise<T
   // An update can move a row from one connection or profile to another: look at both.
   const target = kind === "update" ? rows.map(row => ({ ...row, ...Object.fromEntries(Object.entries(config.set as Row).map(([key, value]) => [key, plainValue(value)])) })) : [];
   const named = async (belongs: Belongs) => {
-    const ids = strings([...await belongs.within(tx, rows), ...await belongs.within(tx, target)]).sort();
+    const ids = strings([...await belongs.within(tx, rows, companyIds), ...await belongs.within(tx, target, companyIds)]).sort();
     // Whoever shares, switches off or signs in at the same moment waits here: the check sees the state the write lands on.
     if (belongs.state !== profileState && ids.length) await tx.select({ id: toolConnections.id }).from(toolConnections)
-      .where(inArray(toolConnections.id, ids)).orderBy(toolConnections.id).for("update");
+      .where(and(inArray(toolConnections.companyId, companyIds), inArray(toolConnections.id, ids))).orderBy(toolConnections.id).for("update");
     return ids;
   };
   if (rule.reported && onlyReports()) {
     // Each statement of a report answers for itself. The list of a connection's secrets follows from its settings.
     if (rule.reads === "secret bindings") return run();
     const ids = await named(rule);
-    const states = async () => { const found: Shared[] = []; for (const id of ids) found.push(await rule.state(tx, id) as Shared); return found; };
+    const states = async () => { const found: Shared[] = []; for (const id of ids) found.push(await rule.state(tx, id, companyIds) as Shared); return found; };
     const earlier = await states();
     const result = await run();
     if ((await states()).some((state, index) => !onlyReported(earlier[index]!, state))) return refuse(rule.what, label);
@@ -418,7 +423,7 @@ async function checked<T>(tx: Tx, write: Write, open: Open, run: () => Promise<T
   }
   for (const belongs of rule.also ? [rule, rule.also] : [rule]) for (const id of await named(belongs)) {
     const key = `${belongs.reads}:${id}`;
-    if (!open.pending.has(key)) open.pending.set(key, { what: rule.what, belongs, label, id, earlier: canonical(await belongs.state(tx, id)) });
+    if (!open.pending.has(key)) open.pending.set(key, { what: rule.what, belongs, co: companyIds, label, id, earlier: canonical(await belongs.state(tx, id, companyIds)) });
   }
   return run();
 }
@@ -429,8 +434,8 @@ async function checked<T>(tx: Tx, write: Write, open: Open, run: () => Promise<T
  */
 export async function assertMayChangeSharedConnection(db: Db, companyId: string, of: { connectionId: string } | { secretId: string }): Promise<void> {
   if (await mayChangeSharedContent(db, companyId) || onlyReports()) return;
-  for (const id of "connectionId" in of ? [of.connectionId] : await connectionsOfSecrets(db, [of.secretId])) {
-    if (await isSharedConnection(db, id)) refuse("connectionId" in of ? CONNECTION : "a secret that a shared connection uses", "work outside the database");
+  for (const id of "connectionId" in of ? [of.connectionId] : await connectionsOfSecrets(db, [of.secretId], [companyId])) {
+    if (await isSharedConnection(db, id, [companyId])) refuse("connectionId" in of ? CONNECTION : "a secret that a shared connection uses", "work outside the database");
   }
 }
 
@@ -460,7 +465,7 @@ export const fixedStatement = <T>(send: () => T): T => pass(send);
 
 /** May this caller decide what agents may do with this connection? Always, unless the whole company shares it. */
 export async function mayDecideAccess(db: Db, connection: { id: string; companyId: string }): Promise<boolean> {
-  return await mayChangeSharedContent(db, connection.companyId) || !await isSharedConnection(db, connection.id);
+  return await mayChangeSharedContent(db, connection.companyId) || !await isSharedConnection(db, connection.id, [connection.companyId]);
 }
 
 /**
@@ -483,7 +488,7 @@ export async function firstProfileTargets<T extends { targetType: "company" | "a
 export async function connected(db: Db, connection: { id: string; companyId: string }): Promise<{ status?: "active"; enabled?: true }> {
   const on = { status: "active", enabled: true } as const;
   if (!ownerOnlySharedContentEnabled()) return on;
-  const [row] = await db.select({ status: toolConnections.status, enabled: toolConnections.enabled }).from(toolConnections).where(eq(toolConnections.id, connection.id));
+  const [row] = await db.select({ status: toolConnections.status, enabled: toolConnections.enabled }).from(toolConnections).where(and(eq(toolConnections.companyId, connection.companyId), eq(toolConnections.id, connection.id)));
   return row?.enabled && row.status === "active" || await mayDecideAccess(db, connection) ? on : {};
 }
 
@@ -530,7 +535,7 @@ function watch(handle: Row, transaction: (work: (tx: Row) => Promise<unknown>) =
         const waiting = [...open.pending];
         await settle(tx, open);
         const result = free ? await run(placeholders) : await checked(tx, write, open, () => run(placeholders));
-        for (const [key, entry] of waiting) if (!open.pending.has(key)) open.pending.set(key, { ...entry, earlier: canonical(await entry.belongs.state(tx, entry.id)) });
+        for (const [key, entry] of waiting) if (!open.pending.has(key)) open.pending.set(key, { ...entry, earlier: canonical(await entry.belongs.state(tx, entry.id, entry.co)) });
         return result;
       } catch (error) {
         if (isRefusal(error)) open.error ??= error;

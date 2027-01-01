@@ -504,6 +504,21 @@ describe("only an owner changes what every agent of a company gets", () => {
       expect(await listed(), "a member adds nothing").toEqual(["read_notes"]);
       done(await ana.call("POST", `${shared.path}/catalog/refresh`, {}), "the owner presses refresh");
       expect(await listed()).toEqual([offered, "read_notes"].sort());
+      // The owner changes something else of the profile in between. That decides nothing about the new action.
+      const [described, refusedOne] = [`described_${short()}`, `refused_${short()}`], profile = await profileOf(shared);
+      server.app.actions.push(described);
+      done(await cam.call("POST", `${shared.path}/catalog/refresh`, {}));
+      done(await ana.call("PATCH", `/tool-profiles/${profile.id}`, { description: "For the bakery" }), "the owner changes the description");
+      done(await ana.call("POST", `${shared.path}/catalog/refresh`, {}), "and presses refresh");
+      const all = [described, offered, "read_notes"].sort();
+      expect(await listed(), "it is added").toEqual(all);
+      // The owner sees the next one on the page and saves the list without it. That decides.
+      server.app.actions.push(refusedOne);
+      done(await cam.call("POST", `${shared.path}/catalog/refresh`, {}));
+      const ids = (await rows(sql`select id from tool_catalog_entries where connection_id = ${shared.id} and tool_name in ('read_notes', ${offered}, ${described})`)).map(row => row.id);
+      done(await ana.call("POST", `/companies/${co}/tools/apps/${shared.id}/finish`, { enabledCatalogEntryIds: ids, askFirstCatalogEntryIds: [], access: "all_agents" }), "the owner saves the list without it");
+      done(await ana.call("POST", `${shared.path}/catalog/refresh`, {}));
+      expect(await listed(), "it stays off").toEqual(all);
     } finally { server.app.actions.splice(1); }
   });
 
