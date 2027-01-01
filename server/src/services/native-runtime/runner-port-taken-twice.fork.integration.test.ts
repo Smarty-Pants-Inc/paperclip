@@ -2,7 +2,7 @@
 // run ends after three and nobody is asked for anything. After the second fall the task goes to another sandbox: a new conversation
 // with the next run, a saved one when that run falls as well. Never while the old sandbox could hold the only copy of a turn or of
 // files. Real queue, PostgreSQL, object store, executor and Runner; the provider and the model are stand-ins.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { and, eq, like, ne, sql } from "drizzle-orm";
@@ -14,6 +14,8 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { holdSandboxForHome } from "../home-left-out.fork.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "../remote-workspace-epoch-abandonment.js";
+import { turnsInSandbox } from "../replaced-sandbox-cleanup.js";
+import { lastTurnsOpen } from "../reusable-sandbox-resume-replacement.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
@@ -200,6 +202,48 @@ describeEmbeddedPostgres("a sandbox whose Runner port stays taken", () => {
     expect(await t.runs()).toHaveLength(1);
     expect(t.boxes.size).toBe(1);
     expect(await t.heard(WORDS)).toBe(1);
+  }, 400_000);
+
+  boxIt("starts again in the same run and sandbox, as after any other failure, when nobody holds the port and the Runner may not listen on it", async () => {
+    // The kernel keeps the ports below this one for programs with a right that the Runner does not have here.
+    const closePortsBelow = (box: string, port: number) => execFileSync("nsenter", ["--preserve-credentials", "--user", "--net", "--target", String(t.boxes.get(box)!.pid), "--",
+      "sh", "-c", `echo 60001 65000 > /proc/sys/net/ipv4/ip_local_port_range && echo ${port} > /proc/sys/net/ipv4/ip_unprivileged_port_start`]);
+    const closed = new Set<string>();
+    t.provider.noClosedPorts = true;
+    t.provider.before = async (method, box) => {
+      if (method !== "environmentExecute" || !box || closed.has(box)) return;
+      closed.add(box);
+      closePortsBelow(box, 60_000);
+    };
+    await t.say(WORDS);
+    await t.drain();
+    for (let falls = 1; falls <= 2; falls++) {
+      const [run] = await t.runs(), [state] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run!.id));
+      expect(state, `after fall ${falls}`).toMatchObject({ phase: "retryable_failure", attempt: 1,
+        failureDetail: { message: expect.stringContaining("failed to bind listener: Permission denied"), runnerExitedBeforeSessionOpen: true, providerEventsExist: false } });
+      if (falls < 2) await pass();
+    }
+    closePortsBelow([...closed][0]!, 1_024);
+    await pass();
+    const [run] = await t.runs();
+    expect(run!.status, run!.error ?? "answer").toBe("succeeded");
+    expect(await t.runs()).toHaveLength(1);
+    expect(t.boxes.size).toBe(1);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 400_000);
+
+  boxIt("takes a later save of a conversation for its last turn only when that save opens", async () => {
+    const { first, box } = await turnInSleepingBox();
+    const [lease] = await t.db.select().from(environmentLeases).where(and(eq(environmentLeases.heartbeatRunId, first.id), eq(environmentLeases.providerLeaseId, box)));
+    const turns = await turnsInSandbox(t.db, lease!);
+    if (typeof turns === "string") throw new Error(`The turn is in no save: ${turns}`);
+    // The store let the save go that this sandbox had made, and has the one that is asked for as the later one.
+    const asked = turns.map(turn => ({ ...turn, stamp: { ...turn.stamp, manifestSha256: `sha256:${"0".repeat(64)}` } }));
+    expect(await lastTurnsOpen(t.db, lease!, asked), "a later save that opens").toBe(true);
+    // The object is whole, as its sum says, and its key does not open it.
+    await t.db.update(nativeHarnessBackups).set({ reference: sql`jsonb_set(${nativeHarnessBackups.reference}, '{material,tag}', '"AAAAAAAAAAAAAAAAAAAAAA=="'::jsonb)` })
+      .where(eq(nativeHarnessBackups.runId, first.id));
+    expect(await lastTurnsOpen(t.db, lease!, asked).catch(() => "nobody knows"), "a later save that does not open").not.toBe(true);
   }, 400_000);
 
   boxIt.each(["the last turn, whose save is gone from the store", "files that were given up unsaved", "folders that a save left out"])("stays in the sandbox while only that has %s", async what => {

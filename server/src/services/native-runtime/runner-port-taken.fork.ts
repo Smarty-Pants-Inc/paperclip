@@ -4,6 +4,7 @@
 // in one run. A saved one gets the same sandbox for one more run first.
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
 import { abandonedWorkspaceFilesHeldOnLease } from "../remote-workspace-abandoned-files-hold.js";
@@ -28,7 +29,7 @@ export async function leaveSandboxWithTakenPort(db: Db, input: { companyId: stri
       [LEFT_FOR_TAKEN_PORT_KEY]: { runId: input.runId, recordedAt: new Date().toISOString() } })}::jsonb` }).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id), eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.leasePolicy, "retain_on_failure")));
   } catch (error) {
-    logger.warn({ err: error, runId: input.runId }, "whether a sandbox with a taken port holds the only copy of something could not be read; the task keeps it");
+    logger.warn({ ...boundedErrorFields(error), runId: input.runId }, "whether a sandbox with a taken port holds the only copy of something could not be read; the task keeps it");
   }
 }
 
@@ -49,7 +50,7 @@ async function fellTwice(db: Db, input: { companyId: string; issueId: string; ru
  * newest of each session opens from it. No turn can be missing from the record. And the sandbox has no files that were given up, still
  * wait for a save, or were left out of one. */
 async function nothingOnlyHere(db: Db, runId: string, lease: Lease): Promise<boolean> {
-  if (await abandonedWorkspaceFilesHeldOnLease(db, lease) || await nativeWorkspaceExportPendingForResource(db, lease, runId)
+  if (await abandonedWorkspaceFilesHeldOnLease(db, lease) || await nativeWorkspaceExportPendingForResource(db, lease, runId, lease.companyId)
     || await homeLeftOutHeld(db, lease) || await turnCanBeUnrecorded(db, lease) || await earlierConversationUnsaved(db, lease)) return false;
   const turns = await turnsInSandbox(db, lease);
   return turns === "none" || turns !== "only here" && await lastTurnsOpen(db, lease, turns);

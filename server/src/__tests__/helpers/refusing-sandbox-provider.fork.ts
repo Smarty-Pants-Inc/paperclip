@@ -595,6 +595,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     handsBack?: boolean;
     /** Commands run as an ordinary user: a file that its owner closed can't be read. */
     ordinaryUser?: boolean;
+    /** Commands run without the right to listen on a port that is closed to ordinary users. */
+    noClosedPorts?: boolean;
     /** A stop is over when this is. */
     stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -663,9 +665,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (late) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
       return { ...JSON.parse(text) as { exitCode: number | null; signal: string | null; stdout: string; stderr: string }, timedOut: false };
     }
+    const without = [...(provider.ordinaryUser ? ["-dac_override", "-dac_read_search"] : []), ...(provider.noClosedPorts ? ["-net_bind_service"] : [])];
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? HOME}`, "--",
-      ...(provider.ordinaryUser ? ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      ...(without.length ? ["setpriv", `--bounding-set=${without}`, "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });

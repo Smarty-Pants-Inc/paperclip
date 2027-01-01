@@ -348,7 +348,7 @@ export async function lastTurnsOpen(db: Db, lease: Pick<EnvironmentLease, "compa
     const [newer] = storage ? await db.select({ manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, lease.companyId),
       eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.status, "current"), gt(nativeHarnessBackups.createdAt, lastTurn))) : [];
     if (!newer || newer.manifestSha256 === stamp.manifestSha256 || !await verifyDurableNativeHarnessBackup({ db, storage: storage!, companyId: lease.companyId,
-      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256 }).catch(notDamaged)) return false;
+      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256, beforeRemoval: true }).catch(notDamaged)) return false;
   }
   return true;
 }

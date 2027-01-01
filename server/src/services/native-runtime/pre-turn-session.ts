@@ -413,8 +413,10 @@ export function missedRunnerSignIns(recoveryHistory: ReadonlyArray<unknown> | nu
 }
 
 /** Fork: the Runner ended because something else held its port. Its own last words say so: its saved state also lists those of its
- * earlier starts, and the same code is on other refusals of the way in. */
-export const saysPortTaken = (message: string): boolean => /^paperclip-runnerd: runner_ingress_bind_conflict: failed to bind listener\b/m.test(message);
+ * earlier starts, and the same code is on other refusals of the way in. The same words stand before every cause, and only 98, "address
+ * in use" on Linux, says that somebody holds the port. */
+export const saysPortTaken = (message: string): boolean =>
+  /^paperclip-runnerd: runner_ingress_bind_conflict: failed to bind listener: [^\n]*\(os error 98\)/m.test(message);
 
 /** Fork: the sandbox in which this failure of a run met a taken port. Null: it was another failure, or no failure. */
 export function portTakenIn(recoveryEntry: unknown): string | null {
