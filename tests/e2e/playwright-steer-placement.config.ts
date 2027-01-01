@@ -15,7 +15,7 @@ const server = base.webServer as Exclude<typeof base.webServer, unknown[] | unde
 
 export default defineConfig({
   ...base,
-  testMatch: "steer-placement.journey.ts",
+  testMatch: ["steer-placement.journey.ts", "chat-growing-answer.journey.ts"],
   workers: 1,
   fullyParallel: false,
   timeout: 120_000,

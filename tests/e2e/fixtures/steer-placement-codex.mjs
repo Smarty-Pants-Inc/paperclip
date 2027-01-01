@@ -62,6 +62,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     event("item/started", { item });
     event("item/agentMessage/delta", { itemId: item.id, delta: text });
     event("item/completed", { item: { ...item, text } });
+    // A case can ask for an answer that grows, ten pieces a second, until the turn is stopped.
+    if (!probe && existsSync(join(dir, "grow"))) {
+      const id = randomUUID(), turn = turnId;
+      event("item/started", { item: { id, type: "agentMessage", phase: "final_answer", text: "" } });
+      let piece = 0;
+      const growing = setInterval(() => {
+        if (turnId !== turn) return clearInterval(growing);
+        piece += 1;
+        event("item/agentMessage/delta", { itemId: id, delta: piece % 25 ? `word${piece} grows here ` : "\n\n" });
+      }, 100);
+    }
     if (probe) {
       event("turn/completed", { turn: { id: turnId, status: "completed" } });
       signal("verified");
@@ -74,5 +85,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   } else if (method === "turn/interrupt") {
     reply({});
     event("turn/completed", { turn: { id: turnId, status: "interrupted" } });
+    turnId = undefined;
   } else if (id != null) reply({});
 });
