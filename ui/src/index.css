@@ -2578,6 +2578,8 @@ html[data-fixed-task-viewport] #root {
 }
 .dark .task-chat-status-line { --task-chat-status-ink: var(--muted-foreground); }
 .task-chat-status-label { font-weight: inherit; white-space: nowrap; }
+.task-chat-status-line[data-wrap] { height: auto; }
+.task-chat-status-line[data-wrap] .task-chat-status-label { white-space: normal; }
 .task-chat-status-clock { color: inherit; font-weight: inherit; font-size: inherit; }
 /* The band through the words while the agent works: a copy of the words, seen through a soft window that slides
    across while the copy slides back. Only transforms move, so nothing is repainted per frame. The copy is a faint wash
@@ -6558,12 +6560,12 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .coordinator-workspace [data-testid="task-chat-scroller"] ~ button {
     bottom: calc(var(--task-composer-dock-height, 0px) + var(--task-chat-status-space, 0px) + var(--spacing) * 3);
   }
-  /* A block that already reserves the dock below the scroller lifts the scroller clear of it:
-     the thread then pads only for what still overlaps, which is nothing. */
-  .coordinator-workspace [data-testid="task-chat-thread"]:has([data-reserves-dock]) [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+  /* The paused notice below the scroller already reserves the dock, so the thread pads only its normal spacing.
+     The mark is on the thread itself: a :has() here restyles the whole page at each new word of an answer. */
+  .coordinator-workspace [data-testid="task-chat-thread"][data-reserves-dock] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
     padding-bottom: calc(var(--spacing) * 4);
   }
-  .coordinator-workspace [data-testid="task-chat-thread"]:has([data-reserves-dock]) [data-testid="task-chat-scroller"] ~ button {
+  .coordinator-workspace [data-testid="task-chat-thread"][data-reserves-dock] [data-testid="task-chat-scroller"] ~ button {
     bottom: calc(var(--spacing) * 3);
   }
 }

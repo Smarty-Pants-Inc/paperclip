@@ -839,7 +839,7 @@ export type EnvironmentCustomImageSetupConnectionType =
 export const ROUTINE_STATUSES = ["active", "paused", "archived"] as const;
 export type RoutineStatus = (typeof ROUTINE_STATUSES)[number];
 
-export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active"] as const;
+export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active", "join_waiting"] as const;
 export type RoutineConcurrencyPolicy = (typeof ROUTINE_CONCURRENCY_POLICIES)[number];
 
 export const ROUTINE_CATCH_UP_POLICIES = ["skip_missed", "enqueue_missed_with_cap"] as const;
@@ -1287,6 +1287,7 @@ export const PERMISSION_KEYS = [
   // Fork: read (never change) another person's Mine inbox. Granted as data, never by default; only a
   // board user grants it. Unscoped (every member) or exactly { userId }; see inbox-read-grant-scope.ts.
   "inbox:read",
+  "run_slots:manage",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",

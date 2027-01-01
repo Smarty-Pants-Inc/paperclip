@@ -8,8 +8,8 @@ import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
 import { SAVED_CONVERSATION_LOST_REASON, savedConversationWasLost } from "../native-runtime/unread-saved-conversation.fork.js";
-import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
-import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { lastTurnWasNotSaved, unsavedLastTurnReason } from "../native-runtime/unsaved-last-turn.fork.js";
+import { FOLDER_RESET_REASON, SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
 
 export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
@@ -188,11 +188,14 @@ export async function describeFreshSessionSelection(db: Db, input: {
   // Fork: the last turn could not be saved. That is the cause behind each general reason.
   const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
   // Fork: the saved conversation is missing or damaged (unread-saved-conversation.fork.ts). Then that is the cause.
-  const lost = general && isUuidLike(input.taskKey) && await savedConversationWasLost(db, { companyId: run.companyId, agentId: run.agentId,
+  const damaged = general && isUuidLike(input.taskKey) && await savedConversationWasLost(db, { companyId: run.companyId, agentId: run.agentId,
     issueId: input.taskKey, before: run.createdAt }) ? SAVED_CONVERSATION_LOST_REASON : undefined;
-  const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
-    issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
-  return { freshWithPriorConversation: true, reason: lost ?? unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  // A new folder was taken because the old one, with that turn in it, could never be saved.
+  const moved = !credentialResetReason && reportedResetReason === undefined && refusedReason === FOLDER_RESET_REASON;
+  const lost = (general || moved) && isUuidLike(input.taskKey) ? await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
+    issueId: input.taskKey, before: run.createdAt }) : null;
+  const unsaved = lost && (general || lost === "files") ? unsavedLastTurnReason(lost) : undefined;
+  return { freshWithPriorConversation: true, reason: damaged ?? unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

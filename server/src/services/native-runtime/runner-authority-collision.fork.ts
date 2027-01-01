@@ -428,15 +428,19 @@ export async function conversationHoldsSave({ runner, runnerDirectory, savedHist
   if (sawLess) throw new SavedHistoryOutOfSightError();
 }
 
+/** How long each command of the move may take: as long as Pi may take to open the conversation. A slow disk is not a
+ * refusal, and a cut move loses the conversation. A second try instead could meet the first one still at work. */
+export const AUTHORITY_MOVE_LIMIT_MS = 48_000;
+
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
-  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
+  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run; limitMs?: number;
 }): Promise<Record<string, unknown> | null> {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
   if (authorityArchiveKey(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
-      bypassSession: true, timeoutMs: 10_000 });
+      bypassSession: true, timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS });
     if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_authority_archive_failed");
     return result.stdout;
   };
@@ -473,6 +477,6 @@ export async function resolveRunnerAuthorityCollision(input: {
 export async function showArchivedState(runner: Pick<CommandManagedRuntimeRunner, "execute">, live: string, archived: string): Promise<void> {
   const shown = await runner.execute({ command: "sh", args: ["-c",
     'set -eu; umask 077; test -f "$2" && test ! -L "$2" && test ! -e "$1" && test ! -L "$1"; cp -- "$2" "$1.shown"; ln -- "$1.shown" "$1"; rm -f -- "$1.shown"',
-    "paperclip-runner-archived-state-show", live, archived], bypassSession: true, timeoutMs: 10_000 });
+    "paperclip-runner-archived-state-show", live, archived], bypassSession: true, timeoutMs: AUTHORITY_MOVE_LIMIT_MS });
   if (shown.exitCode !== 0 || shown.timedOut) throw new Error("runner_remote_authority_archive_failed");
 }

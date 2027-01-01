@@ -125,10 +125,21 @@ export function legacyExecutionNeedsReconciliation(
   if (normalizeMaxTurnStopReason(run.resultJson?.stopReason) ?? normalizeMaxTurnStopReason(run.errorCode)) return false;
   const evidence = run.resultJson?.executionRecovery as
     Record<string, unknown> | undefined;
+  const stop = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
   if (run.status === "cancelled" && evidence?.kind === "interrupted"
       && evidence.providerStopped === true && evidence.sessionPreserved === true
-      && evidence.actionOutcomes === "settled"
-      && (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state === "acknowledged") return false;
+      && evidence.actionOutcomes === "settled" && stop?.state === "acknowledged") return false;
+  // The hand-over asks for a new assignment, not a replay. The caller supplies
+  // the intent before stopping the process; only its acknowledgement proves it stopped.
+  if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "issue_reassigned"
+      && run.resultJson?.reassignmentStopConfirmed === true && stop?.state === "acknowledged" && stop.forced !== true
+      // A person who presses Stop while the hand-over waits for the process keeps the task held.
+      && run.resultJson.cancelledByActorType == null && run.resultJson.cancelledByUserId == null && run.resultJson.personStop == null
+      && evidence === undefined && !hasWorkspaceRestoreFailure(run.resultJson) && !run.resultJson.workspaceRestoreRecovery
+      && run.resultJson.acpToolInventoryComplete !== false && (run.resultJson.acpPendingToolCount ?? 0) === 0) {
+    const cancellation = readRunCancellation(run.resultJson);
+    if (cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system") return false;
+  }
   // Waiting for a subscription or workspace precedes provider execution. It is
   // a resource wait, not a failed provider attempt or permission to replay work.
   if (isPreDispatchResourceWait(run)) return false;

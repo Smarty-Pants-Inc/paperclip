@@ -1284,6 +1284,9 @@ function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEn
 
 const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
 
+/** How many access records the page of one secret gets. */
+export const SECRET_ACCESS_EVENT_LIST_LIMIT = 500;
+
 export function secretService(db: Db | DbTransaction) {
   if (db && typeof db === "object") {
     const cached = secretServiceCache.get(db);
@@ -5865,12 +5868,15 @@ function createSecretService(db: Db | DbTransaction) {
       }));
     },
 
+    // Newest first and never all: a sandbox's key is read so often that one secret can have tens of millions of records,
+    // and the whole list in memory would bring the server down.
     listAccessEvents: (companyId: string, secretId: string) =>
       db
         .select()
         .from(secretAccessEvents)
         .where(and(eq(secretAccessEvents.companyId, companyId), eq(secretAccessEvents.secretId, secretId)))
-        .orderBy(desc(secretAccessEvents.createdAt)),
+        .orderBy(desc(secretAccessEvents.createdAt))
+        .limit(SECRET_ACCESS_EVENT_LIST_LIMIT),
 
     listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
       options?.includeCoverage

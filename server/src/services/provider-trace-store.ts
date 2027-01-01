@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { providerTraceRecords } from "@paperclipai/db";
 import type {
@@ -16,12 +16,12 @@ import { loadStorageConfig } from "../storage/config.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logActivity } from "./activity-log.js";
 
+import {
+  keepProviderTraces, PROVIDER_TRACE_RETENTION_MS, providerTraceExpired, retainedTraceDeadline, traceWithinRetention,
+} from "./provider-trace-policy.js";
+
+export { PROVIDER_TRACE_RETENTION_MS };
 export const PROVIDER_TRACE_MAX_BYTES = 64 * 1024 * 1024;
-// Seam 0271: raw provider traces are kept (0) unless PAPERCLIP_PROVIDER_TRACE_RETENTION_MS sets an expiry in ms.
-const retentionOverride = process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS?.trim();
-export const PROVIDER_TRACE_RETENTION_MS = retentionOverride ? Number(retentionOverride) : 0;
-if (!Number.isSafeInteger(PROVIDER_TRACE_RETENTION_MS) || PROVIDER_TRACE_RETENTION_MS < 0)
-  throw new Error("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS must be a whole number of milliseconds (0 keeps traces)");
 const EXPIRED_PROVIDER_TRACE_REF = "00000000-0000-0000-0000-000000000000.ndjson";
 
 export function providerTraceRequiredChannels(provider: string): string[] {
@@ -69,7 +69,8 @@ function asMetadata(row: TraceRow): ProviderTraceMetadata {
     reason: row.reason,
     requestedBy: row.requestedBy,
     createdAt: row.createdAt,
-    expiresAt: row.expiresAt,
+    // The inspector and status badge use this date to decide whether a trace is available.
+    expiresAt: keepProviderTraces && !row.deletedAt ? new Date(retainedTraceDeadline) : row.expiresAt,
     deletedAt: row.deletedAt,
   };
 }
@@ -300,7 +301,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     let expired = row;
     let newlyExpired = false;
     if (!row.deletedAt) {
-      if (row.expiresAt.getTime() > now.getTime()) return null;
+      if (!providerTraceExpired(row.expiresAt, now)) return null;
       const updated = await db
         .update(providerTraceRecords)
         .set({
@@ -318,7 +319,9 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
       if (!updated) return null;
       expired = updated;
       newlyExpired = true;
-    } else if (row.expiresAt.getTime() > now.getTime()) {
+    } else if (!providerTraceExpired(row.expiresAt, now)) {
+      // A prior expiry is not permission to unlink bytes under keep. An
+      // explicit object deletion, however, must still finish after a restart.
       if (row.status !== "deleted" || !providerTraceCleanupRef(row.traceRef)) return null;
       await removeTraceFiles(row.traceRef, signal);
       const [cleaned] = await db.update(providerTraceRecords).set({ traceRef: EXPIRED_PROVIDER_TRACE_REF, updatedAt: now })
@@ -365,14 +368,18 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     return expired;
   }
 
+  function pendingObjectDeletion() {
+    return and(eq(providerTraceRecords.status, "deleted"), isNotNull(providerTraceRecords.deletedAt),
+      or(sql`${providerTraceRecords.traceRef} like 's3-segments-v1:%'`, sql`${providerTraceRecords.traceRef} like 's3-import-v1:%'`));
+  }
+
   async function cleanupExpired(now = new Date(), signal?: AbortSignal) {
     const expired = await db
       .select()
       .from(providerTraceRecords)
       .where(
         and(
-          or(lte(providerTraceRecords.expiresAt, now), and(eq(providerTraceRecords.status, "deleted"),
-            or(sql`${providerTraceRecords.traceRef} like 's3-segments-v1:%'`, sql`${providerTraceRecords.traceRef} like 's3-import-v1:%'`))),
+          or(keepProviderTraces ? undefined : lte(providerTraceRecords.expiresAt, now), pendingObjectDeletion()),
           or(isNull(providerTraceRecords.deletedAt), ne(providerTraceRecords.traceRef, EXPIRED_PROVIDER_TRACE_REF)),
         ),
       ).orderBy(asc(providerTraceRecords.expiresAt)).limit(100);
@@ -405,7 +412,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     if (existing) {
       if (importingProviderTraceRef(existing.traceRef)) throw new Error("provider_trace_import_in_progress");
       const now = new Date();
-      const expired = existing.expiresAt.getTime() <= now.getTime();
+      const expired = providerTraceExpired(existing.expiresAt, now);
       if (expired) await expireRow(existing, now);
       if (existing.deletedAt || expired) {
         throw new Error("provider_trace_unavailable");
@@ -430,7 +437,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const handle = await fs.open(filePath, "wx", 0o600);
     await handle.close();
     await fs.chmod(filePath, 0o600);
-    const expiresAt = new Date(PROVIDER_TRACE_RETENTION_MS === 0 ? Date.parse("9999-12-31T23:59:59Z") : Date.now() + PROVIDER_TRACE_RETENTION_MS);
+    const expiresAt = new Date(keepProviderTraces ? retainedTraceDeadline : Date.now() + PROVIDER_TRACE_RETENTION_MS);
     const values = {
       runId: input.runId, companyId: input.companyId, status: "capturing", provider: input.provider,
       traceRef, requestedBy: input.requestedBy, expiresAt,
@@ -466,20 +473,11 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const row = await getByRun(runId, companyId);
     if (!row) return null;
     const now = new Date();
-    if (row.deletedAt) {
-      if (
-        row.expiresAt.getTime() <= now.getTime()
-        && row.traceRef !== EXPIRED_PROVIDER_TRACE_REF
-      ) {
-        await expireRow(row, now);
-      }
+    if (providerTraceExpired(row.expiresAt, now)) {
+      if (!row.deletedAt || row.traceRef !== EXPIRED_PROVIDER_TRACE_REF) await expireRow(row, now);
       return null;
     }
-    if (row.expiresAt.getTime() <= now.getTime()) {
-      await expireRow(row, now);
-      return null;
-    }
-    return row;
+    return row.deletedAt ? null : row;
   }
 
   async function listMetadataForRuns(companyId: string, runIds: string[]) {
@@ -508,7 +506,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
   ) {
     // A seal-only worker must never invoke the read path's expiry cleanup.
     const row = sealOnly ? await getByRun(runId, companyId) : await getReadableByRun(runId, companyId);
-    if (!row || (sealOnly && (row.status !== "capturing" || row.deletedAt || row.expiresAt <= new Date()))) return null;
+    if (!row || (sealOnly && (row.status !== "capturing" || row.deletedAt || providerTraceExpired(row.expiresAt, new Date())))) return null;
     let bytes: Buffer;
     try {
       if (objectProviderTraceRef(row.traceRef)) {
@@ -530,7 +528,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         .where(and(
           eq(providerTraceRecords.id, row.id),
           isNull(providerTraceRecords.deletedAt),
-          gt(providerTraceRecords.expiresAt, updatedAt),
+          traceWithinRetention(updatedAt),
         ))
         .returning()
         .then((rows) => rows[0] ?? null);
@@ -574,7 +572,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         eq(providerTraceRecords.id, row.id),
         sealOnly ? eq(providerTraceRecords.status, "capturing") : undefined,
         isNull(providerTraceRecords.deletedAt),
-        gt(providerTraceRecords.expiresAt, updatedAt),
+        traceWithinRetention(updatedAt),
       ))
       .returning()
       .then((rows) => rows[0] ?? null);
@@ -650,8 +648,9 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
   async function nextRetentionDeadline() {
     const [row] = await db.select({ at: providerTraceRecords.expiresAt, deletedAt: providerTraceRecords.deletedAt })
       .from(providerTraceRecords).where(and(ne(providerTraceRecords.traceRef, EXPIRED_PROVIDER_TRACE_REF),
-        or(isNull(providerTraceRecords.deletedAt), lte(providerTraceRecords.expiresAt, new Date()),
-          sql`${providerTraceRecords.traceRef} like 's3-segments-v1:%'`, sql`${providerTraceRecords.traceRef} like 's3-import-v1:%'`)))
+        keepProviderTraces ? pendingObjectDeletion()
+          : or(isNull(providerTraceRecords.deletedAt), lte(providerTraceRecords.expiresAt, new Date()),
+            sql`${providerTraceRecords.traceRef} like 's3-segments-v1:%'`, sql`${providerTraceRecords.traceRef} like 's3-import-v1:%'`)))
       .orderBy(asc(sql`case when ${providerTraceRecords.deletedAt} is not null then 0 else 1 end`), asc(providerTraceRecords.expiresAt)).limit(1);
     return row ? row.deletedAt ? Date.now() : row.at.getTime() : null;
   }

@@ -5,6 +5,7 @@ import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PAR
 import { lockLeaseAllocation } from "./environment-lease-handoff.js";
 import { nativeRunNeverLaunchedRunner, runLeftNoTurnInSandbox } from "./environment-lease-release-deferral.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { backupSavedThrough } from "./native-runtime/native-backup-saved-through.fork.js";
 import { readNativeHarnessBackupStamp, runOfSaveOnThisServer, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
 import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
@@ -133,7 +134,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
   // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
   if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
-  const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
+  const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
+  const savedAt = stamp ? await backupSavedThrough(db, lease.companyId, stamp) : Number.NaN;
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;

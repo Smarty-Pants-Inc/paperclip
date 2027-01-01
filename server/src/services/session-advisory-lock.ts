@@ -2,6 +2,7 @@ import { recordDatabaseStatement, withDedicatedDbConnection, type Db, type Dedic
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { liftSessionLimits, limitSession, limitTransaction } from "./transaction-limits.js";
 
 type ReservedSql = Awaited<ReturnType<Db["$client"]["reserve"]>>;
 
@@ -320,6 +321,8 @@ export async function withSingleAdvisoryLock<T>(
     dedicatedOptions?: DedicatedDbConnectionOptions;
     /** Fork: the action writes nothing through `lock`, so the transaction that keeps the lock behind a pooler can be read only. */
     readOnly?: boolean;
+    /** Fork: how long to wait for the lock, and how long this process may stop while it holds the lock before PostgreSQL ends the session. */
+    limits?: { lockMs: number; idleMs: number };
   },
   action: (context: { lock: Db; assertHeld: () => Promise<boolean> }) => Promise<T>,
 ): Promise<T> {
@@ -328,6 +331,8 @@ export async function withSingleAdvisoryLock<T>(
       db,
       (dedicated) =>
         dedicated.transaction(async (tx) => {
+          // First, so that the keepalive below holds the idle limit off for as long as this process runs.
+          if (options.limits) await limitTransaction(tx, options.limits);
           const lockExpr = options.tryOnly
             ? sql`pg_try_advisory_xact_lock(hashtextextended(${key}, 0))`
             : sql`pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
@@ -356,6 +361,7 @@ export async function withSingleAdvisoryLock<T>(
   return withReservedSessionConnection(
     db,
     async ({ dedicated, sessionDb, markDirty }) => {
+      if (options.limits) await limitSession(sessionDb, options.limits);
       const lockExpr = options.tryOnly
         ? sql`pg_try_advisory_lock(hashtextextended(${key}, 0))`
         : sql`pg_advisory_lock(hashtextextended(${key}, 0))`;
@@ -382,6 +388,7 @@ export async function withSingleAdvisoryLock<T>(
         unregisterSessionAdvisoryLockTracker(sessionDb);
         const clean = await tracker.unlockAll();
         if (!clean) markDirty();
+        else if (options.limits) await liftSessionLimits(sessionDb).catch(markDirty);
       }
     },
     options.dedicatedOptions,

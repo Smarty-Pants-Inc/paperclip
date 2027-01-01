@@ -13,7 +13,7 @@ export type RunnerApiResponseBody = Buffer | { path: string; byteSize: number; s
 export async function captureRunnerApiResponse(response: Response, inlineBytes: number, controller: AbortController, idleTimeoutMs: number, checkAuthority?: () => Promise<void>, options: {
   maxBytes?: number;
   deadlineMs?: number;
-  beforeSpill?: () => Promise<void>;
+  beforeSpill?: (bufferedBytes: number) => Promise<void>;
 } = {}) {
   const maxBytes = options.maxBytes ?? RUNNER_API_RESPONSE_MAX_BYTES;
   const deadline = Date.now() + (options.deadlineMs ?? RUNNER_API_RESPONSE_DEADLINE_MS);
@@ -63,7 +63,7 @@ export async function captureRunnerApiResponse(response: Response, inlineBytes: 
         if (!Number.isSafeInteger(byteSize + chunk.length)) throw new Error("API response byte offset exceeds numeric precision");
         hash.update(chunk);
         if (!file && byteSize + chunk.length > inlineBytes) {
-          await options.beforeSpill?.();
+          await options.beforeSpill?.(byteSize + chunk.length);
           directory = await mkdtemp(join(tmpdir(), "paperclip-api-response-"));
           path = join(directory, "body");
           file = await open(path, "wx+", 0o600);

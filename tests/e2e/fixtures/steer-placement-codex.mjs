@@ -12,12 +12,14 @@ if (process.argv.includes("--version")) {
 // own log, never the next case's. Record method names and signals, not request bodies.
 const dir = readFileSync(join(process.argv[2], "current"), "utf8");
 const note = (step) => appendFileSync(join(dir, "provider.log"), `${Date.now()} ${step}\n`);
-// A case can name made-up texts; the log then says which request brought one of them, still without the request itself.
+// A case can name made-up texts; the log then says which request brought one of them, and what a steer said in full. Of any
+// other request it still says only the name.
 const names = join(dir, "texts.json");
 const noteTexts = (method, params) => {
   if (!existsSync(names)) return;
   const sent = JSON.stringify(params ?? {});
   for (const text of JSON.parse(readFileSync(names, "utf8"))) if (sent.includes(text)) note(`${method} brought: ${text}`);
+  if (method === "turn/steer") note(`${method} input: ${JSON.stringify(params?.input)}`);
 };
 const signal = (name) => {
   note(name);
@@ -54,6 +56,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     turnId = randomUUID();
     reply({ turn: { id: turnId, status: "inProgress" } });
     event("turn/started", { turn: { id: turnId, status: "inProgress" } });
+    // The message that opened the turn is reported first, as Codex does; the page takes the first report for it.
+    const opening = { id: randomUUID(), type: "userMessage", content: [] };
+    event("item/started", { item: opening });
+    event("item/completed", { item: opening });
     const probe = JSON.stringify(params.input).includes("Respond only with hello");
     const text = probe ? "hello" : "Checking the plan now.";
     const item = { id: randomUUID(), type: "agentMessage", phase: probe ? "final_answer" : "commentary", text: "" };

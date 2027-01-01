@@ -4,6 +4,7 @@ import { stopSandboxesOpenedInDoubt } from "../sandbox-open-in-doubt-stop.fork.j
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { readTaskDrain } from "../task-admission.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
 import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
@@ -24,13 +25,21 @@ import { retainedNativeSessionCleanupWork } from "../native-runtime/retained-nat
 import { reconcileRetainedNativeSessionCleanups } from "../native-runtime/retained-native-session-cleanup.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import {
+  ENVIRONMENT_CLEANUP_RETRY_MS,
+  FIRST_ORDINARY_TRY_AFTER_CHECKS_MS,
   PENDING_CLEANUP_ATTEMPTS_METADATA_KEY,
   PENDING_CLEANUP_SWEEP_ATTEMPT_CAP,
+  STOP_CHECK_DELAYS_MS,
+  isPendingCleanupInFlight,
   pendingCleanupAttemptsSql,
+  pendingCleanupBackoffMsSql,
+  pendingCleanupBackoffSql,
   pendingCleanupDeadlineSql,
   pendingCleanupMetadataObjectSql,
-  recoveredCleanupFirstAttemptSql,
+  pendingStopCheckSql,
 } from "../environment-cleanup-state.js";
+import { PENDING_CLEANUP_SWEEP_CONCURRENCY } from "../environment-cleanup-work.js";
+import { firstCleanupReasonSql } from "../cleanup-first-reason.fork.js";
 import { currentControllerProcess, readControllerProcess } from "../controller-process-identity.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "../native-runtime/native-execution-lease.js";
@@ -40,8 +49,9 @@ import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
-import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
-import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
+import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue, warmCloseOverdue } from "../warm-sandbox-expiry.js";
+import { registerEmergencySandboxStops } from "../own-sandbox-stop.fork.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   hasStopOnlyCleanup,
@@ -86,6 +96,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import {
   agents,
   environmentLeases,
@@ -250,29 +261,79 @@ const NATIVE_OWNERSHIP_UNVERIFIED_MESSAGE =
 
 const EARLY_NATIVE_HAND_OFF_DRAIN_WAIT_MS = 30_000;
 
-// The reaper sweeps at most this many pending_cleanup leases per tick.
+// Read this many pending_cleanup leases per page.
 const PENDING_CLEANUP_SWEEP_PAGE_SIZE = 20;
 // An environment delete tries each of that environment's cleanups once, from
 // one snapshot, so the request does not stop after a sweep page.
 const ENVIRONMENT_CLEANUP_RETRY_LIMIT = 1_000;
-// A provider stop takes seconds. Stop this many sandboxes at once, and drain up
-// to this many full pages in one pass, so a large backlog (a paused agent with
-// dozens of sandboxes) is not stopped one sandbox at a time.
-const PENDING_CLEANUP_SWEEP_CONCURRENCY = 8;
+// Drain a bounded backlog of full pages per pass.
 const PENDING_CLEANUP_SWEEP_MAX_PAGES = 10;
 
-/** Run `work` for every row with bounded concurrency. Rows that name the same
- * provider resource run in their listed order, never at the same time. Every
- * row runs; the first failure is rethrown after all have settled. */
-async function forEachPendingCleanupResource<Row extends { id: string; provider: string | null; providerLeaseId: string | null }>(
-  rows: readonly Row[], work: (row: Row) => Promise<void>,
-) {
-  const groups = new Map<string, Row[]>();
+type CleanupRow = typeof environmentLeases.$inferSelect & { stopCheck: number | null };
+const pendingCleanupAttemptsInFlight = new Map<string, { resource: string; capped: boolean; startedAt: number }>();
+const cleanupSlotWaiters = new Set<() => void>();
+
+// One capped retry normally suffices. If it hangs for a minute, allow one more without taking the places for fresh stops.
+function cappedRetryBusy(starts: number[]) {
+  return starts.length > 1 || (starts.length === 1 && starts[0]! + 60_000 > Date.now());
+}
+
+// Match pendingCleanupAttemptsSql, including malformed and out-of-range numbers.
+function readPendingCleanupRetryAttempts(metadata: Record<string, unknown> | null): number {
+  const value = metadata?.[PENDING_CLEANUP_ATTEMPTS_METADATA_KEY];
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(Math.floor(value), PENDING_CLEANUP_SWEEP_ATTEMPT_CAP);
+}
+
+function cleanupResource(row: Pick<CleanupRow, "id" | "provider" | "providerLeaseId">) {
+  return row.provider && row.providerLeaseId ? `${row.provider}\0${row.providerLeaseId}` : `lease\0${row.id}`;
+}
+
+// Readiness probes can overlap (including two Retry clicks). Reserve only
+// when ready to claim, before any provider call. An automatic pass leaves
+// excess work due in the database rather than building a queue in memory.
+async function reserveCleanupSlot(row: CleanupRow, attempts: number, waitUntil: number) {
+  const resource = cleanupResource(row), capped = attempts >= PENDING_CLEANUP_SWEEP_ATTEMPT_CAP;
+  while (!pendingCleanupAttemptsInFlight.has(row.id)) {
+    const busy = [...pendingCleanupAttemptsInFlight.values()];
+    if (busy.length < PENDING_CLEANUP_SWEEP_CONCURRENCY && !busy.some(slot => slot.resource === resource)
+      && !(capped && cappedRetryBusy(busy.filter(slot => slot.capped).map(slot => slot.startedAt)))) {
+      pendingCleanupAttemptsInFlight.set(row.id, { resource, capped, startedAt: Date.now() });
+      return () => {
+        pendingCleanupAttemptsInFlight.delete(row.id);
+        for (const wake of cleanupSlotWaiters) wake();
+        cleanupSlotWaiters.clear();
+      };
+    }
+    // A Retry click can wait briefly for a place, not queue indefinitely behind an unrelated provider call.
+    const remaining = waitUntil - performance.now();
+    if (remaining <= 0 || cleanupSlotWaiters.size >= 32) break;
+    await new Promise<void>(resolve => {
+      const wake = () => { clearTimeout(timer); cleanupSlotWaiters.delete(wake); resolve(); };
+      const timer = setTimeout(wake, Math.ceil(remaining));
+      cleanupSlotWaiters.add(wake);
+    });
+  }
+  return null;
+}
+
+/** Keep the rows for each provider resource in order and join this page's own attempts. */
+async function forEachPendingCleanupResource(rows: readonly CleanupRow[], work: (row: CleanupRow) => Promise<void>) {
+  const groups = new Map<string, CleanupRow[]>();
   for (const row of rows) {
-    const key = row.provider && row.providerLeaseId ? `${row.provider}\0${row.providerLeaseId}` : `lease\0${row.id}`;
-    groups.set(key, [...(groups.get(key) ?? []), row]);
+    if (isPendingCleanupInFlight(row.metadata)) continue;
+    const key = cleanupResource(row);
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
   }
   const queue = [...groups.values()];
+  // Keep the oldest first, but give one place to the newest first attempt on a
+  // crowded page. Its caller need not wait for an entire wave of unknown stops.
+  const newest = queue.findLastIndex(group => readPendingCleanupRetryAttempts(group[0]!.metadata) === 0);
+  if (newest >= PENDING_CLEANUP_SWEEP_CONCURRENCY) {
+    queue.splice(PENDING_CLEANUP_SWEEP_CONCURRENCY - 1, 0, ...queue.splice(newest, 1));
+  }
   const failures: unknown[] = [];
   await Promise.all(Array.from({ length: Math.min(PENDING_CLEANUP_SWEEP_CONCURRENCY, queue.length) }, async () => {
     for (let group = queue.shift(); group; group = queue.shift()) {
@@ -281,8 +342,6 @@ async function forEachPendingCleanupResource<Row extends { id: string; provider:
   }));
   if (failures.length) throw failures[0];
 }
-
-const pendingCleanupAttemptsInFlight = new Set<string>();
 
 // The reaper stores its retry state in the lease metadata (the attempt cap and
 // count key live in environment-cleanup-state.ts).
@@ -1101,7 +1160,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();
     try {
-      const dispositions = await claimNativeRestartRecoveries({
+      // Fork: a server that starts nothing may finish what it has, but not take over another's turn. It would put it back into the
+      // line, where nobody looks for a turn at work. Every other server has heard of the hand-over, too.
+      const drained = options?.trigger !== "same_run_retry" && readTaskDrain(new Date()) !== null;
+      const dispositions = drained ? [] : await claimNativeRestartRecoveries({
         onClaim: (claim, scope) => {
           if (!scope.remote) return;
           // Start before the rest of the batch or its event writes can delay dispatch.
@@ -1643,24 +1705,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     };
   }
 
-  // Clamp the stored attempt count to the range [0, cap]. The SQL reader
-  // `pendingCleanupAttemptsSql` clamps to the same range, so both readers yield
-  // the same value for every input. The claim predicate compares the two values,
-  // so this alignment lets the claim match for a malformed lease.
-  function readPendingCleanupRetryAttempts(
-    metadata: Record<string, unknown>,
-  ): number {
-    const value = metadata[PENDING_CLEANUP_ATTEMPTS_METADATA_KEY];
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
-      return 0;
-    return Math.min(Math.floor(value), PENDING_CLEANUP_SWEEP_ATTEMPT_CAP);
-  }
-
   // Atomically claim one retry attempt on a pending_cleanup lease. The update
   // only matches when the lease is still pending_cleanup and its stored attempt
-  // count still equals `expectedAttempts`. Two concurrent sweeps read the same
-  // count, but Postgres serializes the two updates on the row and only the first
-  // matches the guard. The loser gets zero rows and skips the lease. The persisted in-flight deadline also prevents a later tick
+  // count still equals `expectedAttempts`. Quick checks don't advance that
+  // count, so they also compare the previous attempt identity. Postgres
+  // serializes the updates. The persisted in-flight deadline prevents a later tick
   // from starting another attempt while this one is still running.
   // Returns the attempt identity only for the sweep that won the claim, with
   // the metadata of the row it claimed.
@@ -1670,36 +1719,63 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   // survives. The guard reads the stored count through the safe SQL reader, so a
   // malformed value never throws.
   async function claimPendingCleanupRetryAttempt(
-    leaseId: string,
+    row: CleanupRow,
     expectedAttempts: number,
     manualAttempt?: { previousId: unknown },
-  ): Promise<{ attemptId: string; metadata: Record<string, unknown> } | null> {
-    const now = new Date();
+  ): Promise<{ attemptId: string; metadata: Record<string, unknown>; attempts: number } | null> {
+    const { stopCheck } = row;
+    const countedAttempt = stopCheck === null || stopCheck === 0;
+    const attempts = expectedAttempts + Number(countedAttempt);
+    const nextStopCheck = stopCheck !== null && stopCheck <= STOP_CHECK_DELAYS_MS.length ? stopCheck + 1 : undefined;
     const attemptId = randomUUID();
     const controller = await currentControllerProcess();
-    const claimed = await db
-      .update(environmentLeases)
-      .set({
-        metadata: sql`jsonb_set(${pendingCleanupMetadataObjectSql()}, array[${PENDING_CLEANUP_ATTEMPTS_METADATA_KEY}], to_jsonb(${expectedAttempts + 1}::int), true)
-          || ${JSON.stringify({ ...(manualAttempt ? { pendingCleanupManualAttemptId: randomUUID() } : {}),
-            pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
-            pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
-            pendingCleanupController: { ...controller, attemptId, countedAttempt: true },
-          })}::jsonb`,
-        lastUsedAt: cleanupLastUsedAt(now),
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(environmentLeases.id, leaseId),
+    return db.transaction(async tx => {
+      // Serialize admission, not provider I/O. Read after the lock so we see
+      // claims committed while we waited. Quick checks cost a place even when
+      // they don't cost an attempt (including the last, without nextStopCheck).
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:pending-cleanup-admission', 0))`);
+      const claims = await tx.select({ id: environmentLeases.id, provider: environmentLeases.provider, updatedAt: environmentLeases.updatedAt,
+        providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata })
+        .from(environmentLeases).where(and(sql`${environmentLeases.status} = 'pending_cleanup'`,
+          sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+          sql`${environmentLeases.metadata}#>>'{pendingCleanupController,attemptId}' = ${environmentLeases.metadata}->>'pendingCleanupAttemptId'`));
+      const active = claims.filter(claim => isPendingCleanupInFlight(claim.metadata));
+      const resource = cleanupResource(row);
+      // Only a retry after the cap stores the clamped count plus one above it.
+      if (active.length >= PENDING_CLEANUP_SWEEP_CONCURRENCY || active.some(claim => claim.id === row.id || cleanupResource(claim) === resource)
+        || (expectedAttempts >= PENDING_CLEANUP_SWEEP_ATTEMPT_CAP && cappedRetryBusy(active.filter(claim =>
+          claim.metadata?.[PENDING_CLEANUP_ATTEMPTS_METADATA_KEY] === PENDING_CLEANUP_SWEEP_ATTEMPT_CAP + 1)
+          .map(claim => claim.updatedAt.getTime())))) return null;
+      const now = new Date();
+      // Quick checks rewrite releasedAt. Keep the original five-minute deadline across slow replies and changes of controller.
+      const ordinaryAt = stopCheck === null ? undefined : stopCheck === 0 ? now.getTime() + ENVIRONMENT_CLEANUP_RETRY_MS
+        : stopCheck === 1 ? row.releasedAt!.getTime() + ENVIRONMENT_CLEANUP_RETRY_MS
+        : (row.metadata?.pendingCleanupController as { ordinaryAt?: number } | undefined)?.ordinaryAt;
+      const [claimed] = await tx.update(environmentLeases)
+        .set({
+          metadata: sql`jsonb_set(${pendingCleanupMetadataObjectSql()}, array[${PENDING_CLEANUP_ATTEMPTS_METADATA_KEY}], to_jsonb(${attempts}::int), true)
+            || ${JSON.stringify({ ...(manualAttempt ? { pendingCleanupManualAttemptId: randomUUID() } : {}),
+              pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
+              pendingCleanupLeaseExpiresAtMs: now.getTime() + 15 * 60_000,
+              pendingCleanupController: { ...controller, attemptId, countedAttempt, nextStopCheck, ordinaryAt },
+            })}::jsonb || ${firstCleanupReasonSql()}`,
+          lastUsedAt: cleanupLastUsedAt(now),
+          updatedAt: now,
+        })
+        .where(and(
+          eq(environmentLeases.id, row.id),
+          sql`${environmentLeases.provider} is not distinct from ${row.provider}`,
+          sql`${environmentLeases.providerLeaseId} is not distinct from ${row.providerLeaseId}`,
           eq(environmentLeases.status, "pending_cleanup"),
           sql`${pendingCleanupAttemptsSql()} = ${expectedAttempts}`,
+          stopCheck !== null ? sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${row.metadata?.pendingCleanupAttemptId}
+            and ${pendingStopCheckSql()} = ${stopCheck}` : undefined,
           manualAttempt ? sql`coalesce(${environmentLeases.metadata}->'pendingCleanupManualAttemptId', 'null'::jsonb) is not distinct from ${JSON.stringify(manualAttempt.previousId ?? null)}::jsonb` : undefined,
           pendingCleanupRetryDueSql(Boolean(manualAttempt)),
-        ),
-      )
-      .returning({ metadata: environmentLeases.metadata });
-    return claimed[0] ? { attemptId, metadata: claimed[0].metadata ?? {} } : null;
+        ))
+        .returning({ metadata: environmentLeases.metadata });
+      return claimed ? { attemptId, attempts, metadata: claimed.metadata ?? {} } : null;
+    }, { isolationLevel: "read committed" });
   }
 
   // Atomically claim the one-time cap warning for a lease. The update only
@@ -1813,9 +1889,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return false;
+    // Fork: waits for the run's own server. It is no attempt: after a few, the next one would come an hour later.
+    const peerHoldEnds = await peerWarmCloseHoldEnds(db, lease);
+    if (peerHoldEnds !== null) {
+      onDeferredDeadline?.(Math.min(Date.now() + 30_000, peerHoldEnds));
+      return false;
+    }
     // A cancelled preparation can still be legacy: it never entered native dispatch.
     const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
-    if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
+    // Fork: nobody put this release off, and nobody else comes back to it. Files still to be saved have their own road.
+    const overdue = !deferral && !borrowedClose && await warmCloseOverdue(db, lease) && !await nativeWorkspaceExportPendingForLease(db, lease);
+    if (!deferral && !borrowedClose && !overdue && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
     const heldUntil = Math.max(run.controllerLeaseExpiresAt?.getTime() ?? 0,
@@ -1826,7 +1910,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
       status: run.status, failureReason: run.error ?? undefined,
-      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
+      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : overdue ? "stop_and_retain" : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     if (after?.status !== "active") {
@@ -1977,9 +2061,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   // Retry the leases stranded in "pending_cleanup". A failed destroy leaves a
   // lease in that state forever without this sweep. The reaper tick runs the
-  // sweep. The backoff equals the reaper staleness threshold, so a lease waits
-  // for that period between attempts. The sweep reads and writes the attempt
-  // count in the lease metadata. It warns once when a lease reaches the attempt
+  // sweep. Emergency STOP shortens the normal backoff for that company's leases.
+  // The sweep counts attempts in the lease metadata. It warns once at the
   // threshold, then continues with slower retries. Live attempts renew their
   // cleanup claim; after controller loss, exact-resource destruction may repeat.
   async function sweepPendingCleanupLeases(opts?: {
@@ -1999,9 +2082,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     capped: number;
   }> {
     const backoffMs = opts?.backoffMs ?? 0;
-    const now = new Date();
-    const cutoff = new Date(now.getTime() - backoffMs);
     const manualRetry = Boolean(opts?.explicitRetry || opts?.environmentRetry);
+    const slotWaitUntil = manualRetry ? performance.now() + 1_000 : 0;
 
     let deferredFlushFailed = false;
     // Flush the in-process orphan-cleanup buffer first. A failed acquire buffers
@@ -2033,9 +2115,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "teardown_claim_settle_failed" }, "teardown claim settle failed; a later sweep retries");
     });
 
-    if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
-      logger.warn({ errorKind: "abandoned_workspace_files_expiry_failed" }, "abandoned workspace file expiry failed; a later sweep retries");
-    });
     // A warm sandbox whose warm window ended is handed to the stop-only cleanup
     // here, so the rows read below already include its first stop.
     if (!manualRetry) await stopWarmSandboxesPastWindowWhenDue(db).catch(() => {
@@ -2052,7 +2131,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     });
 
     const selectPage = () => db
-      .select()
+      .select({ ...getTableColumns(environmentLeases), stopCheck: manualRetry ? sql<null>`null` : pendingStopCheckSql() })
       .from(environmentLeases)
       .where(
         and(
@@ -2061,7 +2140,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
           pendingCleanupRetryDueSql(manualRetry),
-          backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
+          manualRetry ? undefined : sql`${pendingCleanupBackoffSql(backoffMs)} <= ${Date.now()}`,
         ),
       )
       .orderBy(asc(pendingCleanupAttemptsSql()), asc(environmentLeases.updatedAt))
@@ -2072,8 +2151,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     let capped = 0;
     let swept = 0;
     let claimedAny = false;
-    const sweepRow = async (row: Awaited<ReturnType<typeof selectPage>>[number]) => {
-      if (pendingCleanupAttemptsInFlight.has(row.id)) return;
+    const sweepRow = async (row: CleanupRow) => {
+      if (pendingCleanupAttemptsInFlight.has(row.id) ||
+        (!manualRetry && pendingCleanupAttemptsInFlight.size >= PENDING_CLEANUP_SWEEP_CONCURRENCY)) return;
       if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
         await deferPendingCleanupLease(row.id, deferMs);
@@ -2083,9 +2163,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
-      const metadata = { ...(row.metadata ?? {}) } as Record<string, unknown>;
-      const attempts = readPendingCleanupRetryAttempts(metadata);
-
       const environment = row.environmentId
         ? await environmentsSvc.getById(row.environmentId)
         : null;
@@ -2104,7 +2181,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // environment still exists tears down through `destroyRunLease`. That
       // path uses the provider and configuration recorded on the lease first;
       // the environment is lifecycle context and only a legacy fallback.
-      const isOrphanEphemeralLease = lease.leasePolicy === "ephemeral";
 
       // Do not consume a finite cleanup attempt while the provider plugin is
       // briefly unavailable. A plugin worker restart, a plugin reload, or a
@@ -2139,13 +2215,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await deferPendingCleanupLease(row.id, Math.min(deferMs, 30_000));
         return;
       }
+      const attempts = readPendingCleanupRetryAttempts(row.metadata);
+      const release = await reserveCleanupSlot(row, attempts, slotWaitUntil);
+      if (!release) return;
+      try { await retryReadyLease(row, environment, lease, attempts); }
+      finally { release(); }
+    };
 
-      // Atomically claim the attempt before the retry. Only the winning sweep
-      // increments the count and tears the sandbox down, so an overlapping sweep
-      // cannot start another attempt while this one holds the cleanup lease.
-      // The deadline survives a server restart; the counter saturates at the
-      // escalation threshold while attempt identities remain unique.
-      const claim = await claimPendingCleanupRetryAttempt(row.id, attempts,
+    const retryReadyLease = async (row: CleanupRow, environment: Environment | null, lease: EnvironmentLease, attempts: number) => {
+      const metadata = row.metadata ?? {};
+      // Only the winning sweep can ask the provider while it holds the cleanup lease.
+      const claim = await claimPendingCleanupRetryAttempt(row, attempts,
         manualRetry ? { previousId: metadata.pendingCleanupManualAttemptId } : undefined);
       if (!claim) return;
       const claimed = claim.attemptId;
@@ -2158,9 +2238,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await environmentsSvc.releaseLease(row.id, "retained", { expectedPendingCleanupAttemptId: claimed, cleanupStatus: "success" });
         return;
       }
-      const useRecordedTeardown = isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
+      const useRecordedTeardown = lease.leasePolicy === "ephemeral" || !environment || hasStopOnlyCleanup(lease) ||
         (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release");
-      pendingCleanupAttemptsInFlight.add(row.id);
       let activeRenewal: Promise<void> | null = null;
       let providerStopFailure: PluginEnvironmentStopFailure | null = null;
       const renewal = setInterval(() => {
@@ -2209,7 +2288,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           const guardStop = stopOnly && (lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: unknown } | undefined)
             ?.warmSessionBackupOwed === true;
           const terminationState = (released?.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
-          if (released && (!guardStop || terminationState === "destroyed")) {
+          if (released && released.status !== "pending_cleanup" && (!guardStop || terminationState === "destroyed")) {
             destroyed += 1;
             await recordAbandonedWorkspaceFilesRemoved(db, row);
           }
@@ -2230,10 +2309,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       } catch (error) {
         providerStopFailure = readEnvironmentStopFailure(error);
         // The recorded-data teardown throws on failure, so revert the lease to
-        // pending_cleanup for a later sweep. The claimed attempt still counts
-        // for backoff, so requests stay bounded. The `destroyRunLease`
-        // path reverts the lease itself, so this revert only runs for the
-        // recorded-data teardown path.
+        // pending_cleanup for a later sweep. `destroyRunLease` reverts its own lease.
         if (useRecordedTeardown) {
           await environmentsSvc.releaseLease(lease.id, "pending_cleanup", {
             expectedPendingCleanupAttemptId: claimed,
@@ -2251,17 +2327,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             ...(providerStopFailure ? { providerStopFailure: providerStopFailure.reason } : {}),
             leaseId: row.id,
             environmentId: row.environmentId,
-            attempts: attempts + 1,
+            attempts: claim.attempts,
           },
           "pending_cleanup lease retry failed",
         );
       } finally {
-        clearInterval(renewal);
-        // A hung renewal must not retain process-local cleanup ownership.
         // Late renewals are attempt-fenced and never write the retry cooldown.
-        pendingCleanupAttemptsInFlight.delete(row.id);
+        clearInterval(renewal);
       }
-      const escalated = attempts + 1 >= PENDING_CLEANUP_SWEEP_ATTEMPT_CAP || providerStopFailure?.terminal === true;
+      const escalated = claim.attempts >= PENDING_CLEANUP_SWEEP_ATTEMPT_CAP || providerStopFailure?.terminal === true;
       if (escalated) {
         capped += 1;
         // Warn once, then continue automatic cleanup with backoff. The atomic claim
@@ -2277,14 +2351,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           }
         }
       }
+      const ordinaryAt = (claim.metadata.pendingCleanupController as { ordinaryAt?: number } | undefined)?.ordinaryAt;
+      const delay = row.stopCheck === null ? Math.min(30 * 60_000, Math.max(30_000, backoffMs))
+        : STOP_CHECK_DELAYS_MS[row.stopCheck] ?? Math.max(STOP_CHECK_DELAYS_MS[0], Math.min(FIRST_ORDINARY_TRY_AFTER_CHECKS_MS,
+          typeof ordinaryAt === "number" ? ordinaryAt - Date.now() : Infinity));
       // Persist the cooldown independently of process memory. A crash before
       // this write leaves the bounded in-flight lease for a later sweep.
+      const retryMs = escalated ? 30 * 60_000 : pendingCleanupBackoffMsSql(delay);
       await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-        metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
-          pendingCleanupInFlight: false,
-          pendingCleanupRetryAfterMs: Date.now() + (escalated
-            ? 30 * 60_000 : Math.min(30 * 60_000, Math.max(30_000, backoffMs))),
-        })}::jsonb`,
+        metadata: sql`${pendingCleanupMetadataObjectSql()} || jsonb_build_object(
+          'pendingCleanupInFlight', false, 'pendingCleanupRetryAfterMs', ${Date.now()}::bigint + ${retryMs})`,
       }).where(and(eq(environmentLeases.id, lease.id),
         sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`)), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
       if (lease.heartbeatRunId) {
@@ -3453,6 +3529,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   function registerResidualRecoveryWork(coordinator: Parameters<typeof registerLiveRecoveryWork>[1],
     canRun: () => boolean, enabled: () => Promise<boolean>) {
+    registerEmergencySandboxStops(db, coordinator, canRun, () => sweepPendingCleanupLeases({ backoffMs: ENVIRONMENT_CLEANUP_RETRY_MS }),
+      releaseEnvironmentLeasesForRun);
     return registerLiveRecoveryWork(db, coordinator, {
       native: scope => resumeRetryableNativeProcessSessions(scope),
       question: recoverQuestionCancellationRequests,
