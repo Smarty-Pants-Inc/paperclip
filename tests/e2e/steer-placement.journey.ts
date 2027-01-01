@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { createLocalAgentJwt } from "../../server/src/agent-auth-jwt";
 import { json } from "./agent-chat.shared";
 
 // pnpm exec playwright test --config tests/e2e/playwright-steer-placement.config.ts
@@ -415,6 +416,116 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
       await inOrder();
       await page.reload();
       await expectOrder(page, [queued, next]);
+    } finally {
+      await chat.stop();
+    }
+  });
+}
+
+// Ours. A card answer that waits has one place: its bubble. A Stop holds it, and the bubble then offers what a waiting message
+// offers. Only a real Runner shows this: the simple test agent never offers to send what a Stop holds.
+
+/** Every row above the message box, and whether any frame showed the answer as the text for the agent, on every load. */
+async function watchCardAnswer(page: Page) {
+  const rows: string[] = [];
+  const raw: string[] = [];
+  await page.exposeFunction("sawRow", (text: string) => { if (!rows.includes(text)) rows.push(text); });
+  await page.exposeFunction("sawRaw", (text: string) => { if (!raw.length) raw.push(text); });
+  await page.addInitScript(() => {
+    const look = () => {
+      // A row has buttons. The one sentence that says an answer is saved has none.
+      for (const row of document.querySelectorAll<HTMLElement>('[data-testid^="task-chat-queued-message-"]:has(button)')) (window as any).sawRow(row.innerText);
+      const log = document.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]')?.innerText ?? "";
+      if (/interactionId|optionIds/.test(log)) (window as any).sawRaw(log);
+      requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  });
+  return { rows, raw };
+}
+
+/** The agent asks from its own running reply, as it does for real, and the person answers while it runs. */
+async function answerWhileTheReplyRuns(page: Page) {
+  const chat = await openChat(page, {});
+  await chat.send("Please review the plan.");
+  await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+  const conversation = await chat.conversation();
+  const queue = () => page.request.get(`/api/issues/${conversation.id}/queued-comments`).then(json);
+  writeFileSync(join(chat.dir, "texts.json"), JSON.stringify(["Soup"]));
+  const [run] = await json(await page.request.get(`/api/issues/${conversation.id}/live-runs`));
+  const token = createLocalAgentJwt(conversation.conversationAgentId, conversation.companyId, "paperclip_runner", run.id);
+  await json(await page.request.post(`/api/issues/${conversation.id}/interactions`, { headers: { Authorization: `Bearer ${token}`, "X-Paperclip-Run-Id": run.id }, data: {
+    kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
+    payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+      id: "lunch", prompt: "Which lunch?", required: true, answerMode: "single_select", options: [{ id: "a", label: "Soup" }, { id: "b", label: "Salad" }],
+    }] } },
+  } }));
+  const card = page.getByTestId("task-chat-composer-takeover");
+  await card.getByText("Soup").click({ timeout: 20_000 });
+  await card.getByRole("button", { name: /submit|send|answer/i }).last().click();
+  await expect.poll(async () => (await queue()).entries[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
+  const history = page.getByTestId("task-chat-history-content");
+  await expect(history.getByText("Answered questions")).toHaveCount(1);
+  const stopReply = async () => {
+    await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+    await expect.poll(async () => (await json(await page.request.get(`/api/issues/${conversation.id}/live-runs`))).length, { timeout: 60_000 }).toBe(0);
+  };
+  return { chat, conversation, queue, history, stopReply };
+}
+
+for (const [size, viewport] of [["desktop", { width: 1280, height: 852 }], ["phone", { width: 393, height: 852 }]] as const) {
+  test(`a card answer that a Stop holds is sent from the answer itself (${size})`, async ({ page }, info) => {
+    await page.setViewportSize(viewport);
+    const seen = await watchCardAnswer(page);
+    const { chat, queue, history, stopReply } = await answerWhileTheReplyRuns(page);
+    const given = () => readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n").filter((line) => line.endsWith("brought: Soup")).length;
+    const sendNow = history.getByRole("button", { name: "Send queued messages" });
+    try {
+      await expect(sendNow).toHaveCount(0);
+      await page.screenshot({ path: info.outputPath("waiting.png") });
+      await stopReply();
+      // Without a reload, too, the answer says where it stands: it waits, or it offers to send itself.
+      await expect(history.getByText("Waiting", { exact: true }).or(sendNow)).toBeVisible({ timeout: 20_000 });
+      await page.screenshot({ path: info.outputPath("stopped-no-reload.png") });
+      await page.reload();
+      await expect(history.getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
+      await expect(sendNow).toBeVisible({ timeout: 20_000 });
+      await expect(sendNow).toHaveText("Send now");
+      expect(given(), "the agent has not been given the answer yet").toBe(0);
+      await page.screenshot({ path: info.outputPath("stopped.png") });
+
+      const sent = page.waitForResponse((response) => /\/queued-comments\/interrupt$/.test(response.url()) && response.request().method() === "POST");
+      await sendNow.click();
+      expect((await sent).status()).toBe(200);
+      await expect.poll(given, { timeout: 60_000 }).toBe(1);
+      await expect.poll(async () => (await queue()).entries.length, { timeout: 30_000 }).toBe(0);
+      await expect(sendNow).toHaveCount(0);
+      await expect(history.getByText("Answered questions")).toHaveCount(1);
+      await page.screenshot({ path: info.outputPath("sent.png") });
+      await page.reload();
+      await expect(history.getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
+      await expect(sendNow).toHaveCount(0);
+      expect(given(), "the agent was given the answer once").toBe(1);
+      expect(seen.rows, "rows above the message box").toEqual([]);
+      expect(seen.raw, "the text for the agent in the chat").toEqual([]);
+    } finally {
+      await chat.stop();
+    }
+  });
+
+  test(`pausing a chat does not show the waiting answer as the text for the agent (${size})`, async ({ page }, info) => {
+    await page.setViewportSize(viewport);
+    const seen = await watchCardAnswer(page);
+    const { chat, conversation, history, stopReply } = await answerWhileTheReplyRuns(page);
+    try {
+      await stopReply();
+      // The pause reaches the page before its next read of the queue does, as on a slow line: it still has the waiting answer.
+      await page.route(/\/queued-comments$/, (route) => route.abort());
+      await json(await page.request.post(`/api/issues/${conversation.id}/tree-holds`, { data: { mode: "pause", reason: "A break." } }));
+      await expect(page.getByRole("button", { name: "Resume task" }).first()).toBeVisible({ timeout: 30_000 });
+      await expect(history.getByText("Answered questions")).toHaveCount(1);
+      await page.screenshot({ path: info.outputPath("paused.png") });
+      expect(seen.raw, "the text for the agent in the chat").toEqual([]);
     } finally {
       await chat.stop();
     }

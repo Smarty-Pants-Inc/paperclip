@@ -1214,6 +1214,9 @@ function TaskRetryInlineControl({ control, onPlacement }: {
     {control.pending ? "Retrying…" : "Retry"}</Button>;
 }
 
+/** Under a message of one's own that the server has and the agent has not. */
+const WAITING_WORDS = <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span>;
+
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -1927,24 +1930,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return segments.map(items => items.filter(item => item.kind !== "message" || kept.has(item.id)));
   };
 
-  // A saved answer to a question card waits in the queue as a receipt until a run reads it, while its answered bubble
-  // already shows in the thread. The status line does not call it a message on its way, and its queue row says what
-  // it is rather than reading like another sent message.
-  const { waitingAnswerIds, waitingAnswerCommentIds } = useMemo(() => {
+  // A card answer waits in the queue as a receipt while its answered bubble already shows. It is no new message on its
+  // way. With the bubble shown, a chat leaves it out of the strip (the bubble is its one place) and a task page relabels
+  // its row. Without the bubble the row stays as it is: the answer must never be nowhere.
+  const { waitingAnswerIds, waitingAnswerCommentIds, stripHiddenCommentIds } = useMemo(() => {
     const bubbles = new Set(projectedComments.map(comment => comment.id));
     const waitingAnswerIds = new Set<string>();
     const waitingAnswerCommentIds = new Set<string>();
+    let stripHiddenCommentIds = hiddenQueuedCommentIds;
     for (const { source, comment } of [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]) {
       if (source?.kind !== "interaction" || source.interactionKind !== "ask_user_questions") continue;
-      // IssueDetail reconciles the queue comment into the thread even when only the answer bubble is visible.
-      // Neither copy is a new send. Only relabel the row when its bubble is present.
       const bubbleId = `interaction-response:${source.interactionId}`;
-      waitingAnswerCommentIds.add(comment.id);
-      waitingAnswerCommentIds.add(bubbleId);
-      if (bubbles.has(bubbleId)) waitingAnswerIds.add(source.interactionId);
+      waitingAnswerCommentIds.add(comment.id).add(bubbleId);
+      if (!bubbles.has(bubbleId)) continue;
+      waitingAnswerIds.add(source.interactionId);
+      if (conversationMode) stripHiddenCommentIds = new Set(stripHiddenCommentIds).add(comment.id);
     }
-    return { waitingAnswerIds, waitingAnswerCommentIds };
-  }, [projectedComments, queuedMessageQueue]);
+    return { waitingAnswerIds, waitingAnswerCommentIds, stripHiddenCommentIds };
+  }, [projectedComments, queuedMessageQueue, hiddenQueuedCommentIds, conversationMode]);
   const answerReaderName = (issueAssigneeAgentId ? agentMap?.get(issueAssigneeAgentId)?.name : null) ?? "the agent";
   const commentItems = useMemo(
     () =>
@@ -6377,6 +6380,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     : undefined;
   const runLineShown = conversationMode && runStatusLine != null;
+  // Fork: where the strip says a saved answer in one sentence, with no row and no button, that sentence stays.
+  const chatAnswerReader = conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending ? answerReaderName : undefined;
+  const answerSentenceShown = Boolean(chatAnswerReader) &&
+    [undefined, "first_turn_pending", "execution_recovery"].includes(queuedMessageQueue?.executionWait?.reason);
   const handleCancelRun = useMemo(() => {
     // Fork: wherever the line says that the agent works, the person can stop it.
     if (!onCancelRun || (liveRun ? tailEnded || (tailHasFinalResponse && !runLineShown) : !optimisticRunnerStartup)) return undefined;
@@ -7371,7 +7378,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // owns the queue: it says what may be done now, with its own guards, and does it (TaskChatQueuedMessages, onRowActions).
   // Null while nothing waits, so that a streaming reply redraws no message for this.
   const [queuedRowActions, setQueuedRowActions] = useState<QueuedRowActions | null>(null);
-  const offersOwnMessageActions = Boolean(waitingInLogCommentIds.size) && !stopPending && !stoppingReply && !composerPause;
+  const offersOwnMessageActions = Boolean(waitingInLogCommentIds.size || waitingAnswerIds.size) && !stopPending && !stoppingReply && !composerPause;
   const nextQueuedId = queuedMessageQueue?.entries[0]?.comment.id;
   const nextQueuedHasFiles = Boolean(nextQueuedId && attachments?.some(attachment => attachment.issueCommentId === nextQueuedId));
   const nextQueuedWithdrawn = queuedInterruptUnavailableReason(queuedMessageQueue?.entries[0]?.comment.chatDeliveryIntent);
@@ -7381,9 +7388,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const { entries, targetRunId } = queuedMessageQueue;
     const firstTurnIds = new Set(queuedMessageQueue.firstTurnCommentIds);
     const { busy, run } = queuedRowActions;
-    return (item: TaskChatMessageItem) => {
-      const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
+    return (bubble: TaskChatMessageItem) => {
+      // The queue lists a card's answer under the card's own id, not its bubble's. It has only Send now: a running reply takes no action on it.
+      const entry = entries.find(({ comment, source }) => source ? waitingAnswerIds.has(source.interactionId) && bubble.id === `interaction-response:${source.interactionId}`
+        : waitingInLogCommentIds.has(bubble.id) && comment.id === bubble.id);
       if (!entry || entry.comment.authorUserId !== currentUserId) return null;
+      const item = entry.comment;
       // Only the next message in line can be delivered by hand.
       const isNext = item.id === nextQueuedId;
       const offered = isNext ? queuedRowActions.delivery(item.id) : null;
@@ -7396,8 +7406,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The server marks this message as held.
           : entry.automaticHold === "next_run" && !entry.steeringPending && !firstTurnIds.has(item.id) &&
             targetRunId && targetRunId === replyingRunId
-            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
-        onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
+            ? WAITING_WORDS : undefined,
+        onHover: entry.source ? undefined : <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
           onMoveUp={(onReorderQueuedComments && queuedRowActions.moveUp(item.id)) || undefined}
@@ -7405,8 +7415,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />,
       };
     };
-  }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
+  }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, waitingAnswerIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
     nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId, replyingRunId]);
+  // Fork: a card answer whose row is gone says that it waits, while it has no action and no sentence above the box says so.
+  const answerActions = useMemo(() => {
+    if (!conversationMode || (answerSentenceShown && !composerPause) || !waitingAnswerCommentIds.size) return ownMessageActions;
+    return (bubble: TaskChatMessageItem) => {
+      const own = ownMessageActions?.(bubble) ?? null;
+      return own?.always || !waitingAnswerCommentIds.has(bubble.id) ? own : { ...own, always: WAITING_WORDS };
+    };
+  }, [conversationMode, answerSentenceShown, composerPause, waitingAnswerCommentIds, ownMessageActions]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
@@ -7432,7 +7450,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatInterruptedRuns.Provider value={interruptedRuns}><TaskChatOpenAnswer.Provider value={openAnswer}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatNewestMessage.Provider value={commentItems.findLast(item => item.kind === "message" && !item.optimistic)?.id}>
-    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={ownMessageActions}>
+    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={answerActions}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <TaskChatSeenCardsContext.Provider value={seenCards}>
@@ -7744,9 +7762,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           executionRecoveryPending={executionRecoveryPending}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
-                          chatAnswerReader={conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending ? answerReaderName : undefined}
+                          chatAnswerReader={chatAnswerReader}
                           chatReplyUnderway={runLineShown && statusLineRun?.status === "running" && !statusLineBeforeTurn}
-                          hiddenCommentIds={hiddenQueuedCommentIds}
+                          hiddenCommentIds={answerSentenceShown ? hiddenQueuedCommentIds : stripHiddenCommentIds}
                           currentUserId={currentUserId}
                           agentMap={agentMap}
                           userLabelMap={userLabelMap}
