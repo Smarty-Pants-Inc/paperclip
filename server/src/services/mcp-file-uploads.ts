@@ -561,11 +561,11 @@ export function mcpFileCallNeverRan(call: EarlierFileCall): boolean {
 
 /** What the same call with the same file reads when the earlier one may have run. Null when that one has an answer. */
 export function mcpFileCallNotRepeatedMessage(call: EarlierFileCall): string | null {
-  const next = "Make sure in the app that it did not run, then copy the file to a new name and send that.";
+  const next = "Make sure in the app that it did not run, then copy the file to a new name, or attach it again, and send that.";
   if (["authorized", "executing"].includes(call.status) && call.resultSummary == null) {
     return `This exact call with this file was already sent in this run and has no result yet: it is still running, or it was cut off. It was NOT sent again, because it may go through. ${next}`;
   }
   if (!["failed", "timed_out", "rate_limited"].includes(call.status)) return null;
-  return `This exact call with this file already failed in this run and was NOT sent again, because the action may have run. The earlier error: ${
+  return `This exact call with this file already failed and was NOT sent again, because the action may have run. The earlier error: ${
     call.errorMessage ?? call.errorCode ?? "not recorded"} ${next}`;
 }

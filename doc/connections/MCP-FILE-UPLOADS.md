@@ -73,8 +73,10 @@ For a write, the bytes of each named file are part of which call it is:
   the arguments does not matter.
 - After a failure that certainly left the action undone, the same call goes out
   again. The call's record says so (`mcpFileAction: "not_run"`).
-- After an unknown outcome it does not. The agent is told to check in the app,
-  and to send the file under a new name if the action did not run.
+- After an unknown outcome (`"unknown"`) it does not. The agent is told to check
+  in the app, and to send the file under a new name, or attached again, if the
+  action did not run. If a person had approved the call, this holds for every
+  later run on the task: no second approval is asked for the same call.
 
 An answer a person gave, and the app's state, go out at most once after the app
 has used them or may have used them.
@@ -109,7 +111,9 @@ the call before it has the files, the action did not run.
 | The deadline passed before the repeat | `tool_timeout` | No |
 | The app did not answer before it had the files | `mcp_file_app_unreachable` | No |
 | A question waited after the upload, and the server restarted | `mcp_file_session_expired` | No |
-| The repeat, or a later call of the same upload, got no usable answer (including Stop or deadline), or an error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
+| The repeat, or a later call of the same upload, got no answer (including Stop or deadline), a malformed one, or a JSON-RPC error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
+| The app says that its action failed | `tool_error`, or the app's own stable code | Not known. Paperclip never repeats the call. |
+| The answer may not reach the agent, or could not be saved | `prompt_injection_blocked`, `tool_execution_failed` | Not known. Paperclip never repeats the call. |
 
 The stored execution evidence of a failed call holds the host, the HTTP
 status, method, and the byte count of each transfer, and nothing else of the target.

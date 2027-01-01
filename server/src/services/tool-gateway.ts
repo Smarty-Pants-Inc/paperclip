@@ -933,6 +933,11 @@ function mcpFileActionMayHaveRun(error: unknown) {
     : new ToolGatewayHttpError(502, message, "tool_execution_failed");
 }
 
+/** Keeps with the call whether its action ran: one that did not may go out again, one that may have must not. */
+function withMcpFileAction(fileAction: RemoteHttpExecutionResult["fileAction"]) {
+  return fileAction ? { policyExplanation: sql`coalesce(${toolInvocations.policyExplanation}, '{}'::jsonb) || jsonb_build_object('mcpFileAction', ${fileAction}::text)` } : {};
+}
+
 /** The files a call names, opened and hashed, or the reason one of them can't be. */
 type OpenedMcpFiles = { call: McpPreparedFileCall; error?: undefined } | { call?: undefined; error: unknown };
 
@@ -13166,6 +13171,8 @@ export function createToolGatewayService(
     claimUpdatedAt: Date;
     expectedInvocationStatus: "awaiting_approval" | "executing";
     error: unknown;
+    /** For a call with files that went out: whether its action ran. */
+    fileAction?: RemoteHttpExecutionResult["fileAction"];
   }) {
     const reasonCode =
       (input.error instanceof ToolGatewayHttpError || input.error instanceof ToolContentValidationError)
@@ -13213,6 +13220,7 @@ export function createToolGatewayService(
           idempotencyKey: null,
           errorCode: reasonCode,
           errorMessage: message,
+          ...withMcpFileAction(input.fileAction),
           completedAt: now,
           updatedAt: now,
         })
@@ -13756,6 +13764,7 @@ export function createToolGatewayService(
       return resultValidation.value;
     } catch (failure) {
       const error = fileAction === "unknown" ? mcpFileActionMayHaveRun(failure) : failure;
+      fileAction ??= executionAuditFromError(failure)?.fileAction;
       // The provider is still working on the approved action. Keep the
       // approval: the next execution attaches to the same task instead of
       // asking the person again or starting the work twice.
@@ -13775,6 +13784,7 @@ export function createToolGatewayService(
         claimUpdatedAt: claimed.updatedAt,
         expectedInvocationStatus: "executing",
         error,
+        fileAction,
       });
       await writeToolCallEvent({
         invocationId: invocation.id,
@@ -13884,7 +13894,8 @@ export function createToolGatewayService(
       if (intent && isNewHumanIntentAfterToolRejection({ session: input.session, rejection: match.actionRequest,
         invocation: match.invocation, ...intent })) return null;
     }
-    if (match.actionRequest.status === "failed" && match.invocation.errorCode !== "provider_interaction_required") return null;
+    if (match.actionRequest.status === "failed" && match.invocation.errorCode !== "provider_interaction_required"
+      && match.invocation.policyExplanation?.mcpFileAction !== "unknown") return null;
     // The gateway builds an ask-first request in two steps inside one call: it
     // inserts the row with a null signature and a null expiry, then signs the
     // row and sets the expiry. A concurrent matching call can observe the row in
@@ -13959,6 +13970,11 @@ export function createToolGatewayService(
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
     const { actionRequest, invocation } = match;
+    if (actionRequest.status === "failed" && invocation.errorCode !== "provider_interaction_required") {
+      // A person's yes covered one try, and that one may have run. Asking for another yes would hide it, in this run and in later ones.
+      throw new ToolGatewayHttpError(409, mcpFileCallNotRepeatedMessage(invocation) ?? ACTION_MAY_HAVE_RUN, "failed_call_not_repeated",
+        { invocationId: invocation.id, actionRequestId: actionRequest.id });
+    }
     if (input.runDigest && invocation.policyExplanation?.runOperationDigest !== input.runDigest) {
       const newRequest = input.session.runId !== invocation.runId ||
         (input.idempotencyKey && input.idempotencyKey !== invocation.idempotencyKey);
@@ -17734,9 +17750,7 @@ export function createToolGatewayService(
                   : "failed",
             errorCode: reasonCode,
             errorMessage: message,
-            // The action certainly did not run: the same call may go out again, in this run and in one that continues it.
-            ...((fileAction ?? executionAuditFromError(normalizedError)?.fileAction) === "not_run"
-              ? { policyExplanation: sql`coalesce(${toolInvocations.policyExplanation}, '{}'::jsonb) || '{"mcpFileAction":"not_run"}'::jsonb` } : {}),
+            ...withMcpFileAction(fileAction ?? executionAuditFromError(normalizedError)?.fileAction),
             completedAt,
             updatedAt: completedAt,
           })

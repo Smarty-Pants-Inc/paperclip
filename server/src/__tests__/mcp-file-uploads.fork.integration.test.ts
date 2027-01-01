@@ -677,8 +677,9 @@ const support = await getEmbeddedPostgresTestSupport();
     await expectNoSecretIn(error);
   }, 60_000);
 
-  it.each(unusable)("records that an approved upload may have run when the app answers it with %s", async (kind, replies) => {
+  it.each([...unusable, ["silence", undefined] as const])("records that an approved upload may have run when the app answers it with %s, and never asks for it again", async (kind, replies) => {
     app.behaviour.replies = replies;
+    app.behaviour.dropsTheAnswer = !replies;
     const run = await startRun();
     const [entry] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, run.connectionId), eq(toolCatalogEntries.toolName, "save_clip")));
     await db.insert(toolPolicies).values({ companyId: run.companyId, name: "Ask", priority: 1, policyType: "require_approval", selectors: { catalogEntryIds: [entry!.id] } });
@@ -690,7 +691,34 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(row?.status).toBe("failed");
     expect(row?.errorMessage).toMatch(/may have run/);
     if (/error|failure/.test(kind)) expect(row?.errorMessage).toContain("Our database is full");
+    app.behaviour.replies = undefined;
+    app.behaviour.dropsTheAnswer = false;
+    const again = () => run.use("save_clip", { file: { attachmentId }, folder: "songs" });
+    await expect(again()).rejects.toThrow(/NOT sent again.*may have run/);
+    // The agent's next run on the task: the approved call belongs to an earlier one.
+    const [earlier] = await db.insert(heartbeatRuns).values({ companyId: run.companyId, agentId: run.agentId, status: "succeeded", createdAt: new Date(0) }).returning();
+    await db.update(toolInvocations).set({ runId: earlier!.id }).where(eq(toolInvocations.id, request!.invocationId));
+    await expect(again()).rejects.toThrow(/NOT sent again.*may have run/);
+    expect(await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, run.companyId))).toHaveLength(1);
     expect(app.ran).toHaveLength(1);
+  }, 60_000);
+
+  it("asks a person again for an approved upload that certainly did not run", async () => {
+    app.behaviour.storeRefuses = true;
+    const run = await startRun();
+    const [entry] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, run.connectionId), eq(toolCatalogEntries.toolName, "save_clip")));
+    await db.insert(toolPolicies).values({ companyId: run.companyId, name: "Ask", priority: 1, policyType: "require_approval", selectors: { catalogEntryIds: [entry!.id] } });
+    const clip = randomBytes(900), attachmentId = await attachClip(run, clip);
+    const askAndApprove = async () => {
+      await expect(run.use("save_clip", { folder: "songs", file: { attachmentId } })).rejects.toThrow();
+      const [request] = await db.select().from(toolActionRequests).where(and(eq(toolActionRequests.companyId, run.companyId), eq(toolActionRequests.status, "pending")));
+      await run.gateway.approveActionRequest({ companyId: run.companyId, actionRequestId: request!.id, actor: { userId: "board-user" } });
+    };
+    await askAndApprove();
+    expect(app.ran).toHaveLength(0);
+    app.behaviour.storeRefuses = false;
+    await askAndApprove();
+    expect(app.ran).toEqual([sha256(clip)]);
   }, 60_000);
 
   it("says so too when the app's answer can't be saved", async () => {
