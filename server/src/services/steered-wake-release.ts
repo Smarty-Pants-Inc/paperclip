@@ -144,7 +144,8 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
 /**
  * Fork: the messages, of these, that a person's Stop gave back to their input box. Such a message is the person's to send
  * again: no path moves it toward a run. Read it under the row lock of the run that gives the message up, which is the
- * lock a Stop's hand-back takes to record it.
+ * lock a Stop's hand-back takes to record it. As in takenBackByStop: a Pause of the task leaves the same receipt and takes
+ * nothing back, and a message sent later than the one that was given back is a new one.
  */
 export async function returnedByPersonStop(tx: Pick<Db, "execute">, companyId: string, commentIds: readonly string[]): Promise<Set<string>> {
   if (!commentIds.length) return new Set();
@@ -152,7 +153,8 @@ export async function returnedByPersonStop(tx: Pick<Db, "execute">, companyId: s
     join heartbeat_runs stopped on stopped.company_id = message.company_id and stopped.native_issue_id = message.issue_id
     cross join lateral jsonb_array_elements_text(coalesce(stopped.result_json #> '{personStop,returned}', '[]'::jsonb)) as returned(id)
     where message.company_id = ${companyId} and message.id in (${sql.join(commentIds.map(id => sql`${id}::uuid`), sql`, `)})
-      and stopped.result_json ? 'personStop' and returned.id = message.id::text`);
+      and stopped.result_json ? 'personStop' and stopped.result_json->'treeHoldTurnStop' is null and returned.id = message.id::text
+      and message.created_at <= coalesce((stopped.result_json #> '{personStop,returnedSentAt}' ->> returned.id)::timestamptz, message.created_at)`);
   return new Set(rows.map(row => row.id));
 }
 
