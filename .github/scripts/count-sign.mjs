@@ -5,7 +5,7 @@ import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { repeatPrefix, resolveRepeats, verifiedChances } from './count-repeat.mjs';
+import { repeatPrefix, repeatHints } from './count-repeat.mjs';
 
 const exec = promisify(execFile);
 const { REPO, RUN, ATTEMPT, HEAD_SHA, TIP, LINE, SOURCE, ENDED } = process.env;
@@ -23,8 +23,7 @@ export async function reader(line) {
   const paths = (await exec('git', ['-C', line, 'ls-files', '-z', 'package.json', '*/package.json'])).stdout;
   const dirs = Object.fromEntries(paths.split('\0').filter(Boolean).map(path =>
     [json(resolve(line, path)).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
-  // A line-side intermittent record is not an approval from master. Let
-  // the planner and signer see those failures as candidates for repeats.
+  // Keep intermittent failures for a person even when repeats pass.
   return { counter, known: { ...known, intermittent: (known.intermittent ?? []).filter(row => row.reviewOnly) }, dirs };
 }
 
@@ -86,7 +85,7 @@ function hasTrailingError(log) {
   return false;
 }
 
-export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs, approvals }) {
+export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs }) {
   const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
   const ownTests = paths.filter(counter.holdsTests);
   const pr = run && pull && planContext(run, pull, paths, files);
@@ -104,15 +103,11 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
     return { ...job, name, logError };
   });
   const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
-  const notes = [];
   // This contract also applies on clean runs with no repeat jobs or skips.
   if (!Array.isArray(verdict.open) || !Array.isArray(verdict.verifiedSkippedJobIds)) {
     verdict.unread.push('The reader did not report open failures and verified skips.');
   } else if (!pr) {
     verdict.unread.push('Could not confirm the tested pull request.');
-  } else if (repeats) {
-    notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits,
-      { counter, known, dirs, ownTests, suite, approvals }));
   }
   // An API record proves that a job was skipped, not that skipping it was
   // allowed. Only the trusted reader can confirm that from this run's plan.
@@ -153,22 +148,25 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
       (failures.length && failures.every(job => known.summaryJobs.includes(job.name)))) {
     verdict.unread.push('The run result is not explained by the test jobs.');
   }
-  const missing = verdict.unread.length + verdict.notRun.length;
+  // No repeat can reduce OWN, supply a missing original job, or grant success.
   const fresh = verdict.own.length;
+  const { notes, problem } = repeatHints(verdict.own, repeats);
+  if (problem) verdict.unread.push('Check repeats: ' + problem);
+  const missing = verdict.unread.length + verdict.notRun.length;
   const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
   // Older readers do not report open failures. Never infer zero or copy titles into a status.
   const counts = `${fresh} OWN` + (Array.isArray(verdict.open) ? `, ${verdict.open.length} open on the line` : '');
-  const description = restoreFailures.size ? `${counts}. Native runtime changed. Review failed session restores by hand.`
-    : state === 'success' ? `${counts}. All required results are present.`
-    : `${counts}, ${missing} missing or unverified results. Read the job summary.`;
-  return { state, description, verdict, report: [counter.report(verdict, description), ...notes].join('\n') };
+  const description = state === 'success' ? `${counts}. All required results are present.`
+    : `${counts}, ${missing} missing or unverified. ${fresh + missing} to read by hand.` +
+      (restoreFailures.size ? ' Check session restores.' : '');
+  return { state, description, verdict, report: [...notes, counter.report(verdict, description)].join('\n') };
 }
 
 // Job names alone cannot authenticate a repeat. Require the local reusable
 // workflow at the tested merge and unchanged callers all the way to the base.
 async function verifyRepeats(run, workers) {
-  if (!workers.length) return;
   const path = '.github/workflows/count-repeat.yml';
+  if (!workers.length && !run.referenced_workflows.some(w => w.path.includes('/' + path + '@'))) return;
   const merge = process.env.MERGE;
   const uses = run.referenced_workflows.filter(w => w.path === `${run.repository.full_name}/${path}@${merge}` && w.sha === merge);
   if (uses.length !== 1) throw Error('No unique tested repeat workflow');
@@ -178,7 +176,7 @@ async function verifyRepeats(run, workers) {
     if (!before || before !== after) throw Error('The pull request changes the repeat workflow');
   }));
   for (const job of workers) {
-    if (!finished(job) || !job.steps.some(step => step.name === 'Complete job' && step.conclusion === 'success') ||
+    if (!finished(job) || !job.steps?.some(step => step.name === 'Complete job' && step.conclusion === 'success') ||
         !/^[\dT:.-]+Z Cleaning up orphan processes\r?$/m.test(job.log ?? '')) job.logError = 'Incomplete repeat';
   }
   return { jobs: workers, commits: { merge, base: TIP } };
@@ -208,8 +206,10 @@ async function main() {
       if (finished(job)) job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
     }));
   }
-  const repeats = await verifyRepeats(run, jobs.filter(job => job.name.startsWith(repeatPrefix)));
-  if (repeats) source.approvals = await verifiedChances(pull, api);
+  // Failed workflow verification withholds success and all hints, not the
+  // original failure report. Never send a failed API response to the summary.
+  const repeats = await verifyRepeats(run, jobs.filter(job => job.name.startsWith(repeatPrefix)))
+    .catch(() => ({ problem: 'Could not verify the tested repeat workflow' }));
   const original = jobs.filter(job => !job.name.startsWith(repeatPrefix));
   return count({ jobs: original, files, conclusion: ENDED, run, pull, repeats }, source);
 }
