@@ -228,8 +228,8 @@ test("an agent wears the colour of its role, and a chosen look is not lost", asy
       await page.getByRole("main").getByRole("button", { name: "New Agent", exact: true }).click();
       const dialog = page.getByRole("dialog");
       await expect(dialog.getByRole("heading", { name: "Meet your next agent" })).toBeVisible();
-      // The window shows a new agent asleep and grey until it is saved, whatever its palette. So the colour the window
-      // holds for it shows in what it sends with the name, and on screen from the moment the agent is saved.
+      // The window shows a new agent asleep and grey until it is saved, whatever its palette. The server gives it the
+      // colour of its role, so that colour is on screen from the moment the agent is saved.
       await wears(still(dialog), set, "muted-dream");
       await shot("03-new-agent-window");
       await page.setViewportSize(PHONE);
@@ -237,10 +237,7 @@ test("an agent wears the colour of its role, and a chosen look is not lost", asy
       await shot("03-new-agent-window-phone");
       await page.setViewportSize(DESKTOP);
       await dialog.getByRole("textbox", { name: "Agent name" }).fill("Fern");
-      const sent = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === `/api/companies/${company.id}/agents`);
       await dialog.getByRole("button", { name: "Choose adapter", exact: true }).click();
-      // Soft, so that a failing run goes on to the colour a person sees.
-      expect.soft((await sent).postDataJSON(), "the look the window sends for the new agent").toMatchObject({ role: "general", appearance: look("cap-v1", general) });
       await dialog.locator('label:has(input[value="gemini_local"])').click();
       await dialog.getByRole("button", { name: "Configure agent" }).click();
       // The page has two buttons of this name. The header's only leads to this page; the one in the note finishes the setup.
@@ -257,7 +254,7 @@ test("an agent wears the colour of its role, and a chosen look is not lost", asy
     });
 
     await test.step("a hire through the API gets the colour of its role, whatever palette came with it", async () => {
-      // The window above already sends the role's palette. This hire sends another one, so the colour comes from the server.
+      // The window above sends a random palette, by chance perhaps the right one. This hire never sends the right one.
       const agent = await make("Wren", otherRole, look("cap-v1", chosen));
       expect.soft(await saved(agent.id), "the look the server saves for the hire").toMatchObject({ role: otherRole, appearance: look("cap-v1", other) });
       await bothShow(listed, agent, "Wren", set, other, "05-hired-through-the-api");
