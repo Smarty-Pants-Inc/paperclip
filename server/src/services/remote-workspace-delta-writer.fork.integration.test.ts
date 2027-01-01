@@ -512,17 +512,32 @@ describe("a save that keeps only what has changed", () => {
     const ended = async (id: string) => { await expect.poll(async () => outcome(await save(id))?.reason, { timeout: 30_000 }).not.toBe("server_ended"); return outcome(await save(id)); };
     /** Whoever asks it waits until it is opened. */
     const gate = () => { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); return { open, opened }; };
-    /** Somebody else holds a save's row from now on, until the answer is called. */
-    async function holdsRow(id: string) {
-      const held = gate(), free = gate();
-      const over = db.transaction(async tx => { await tx.select({ id: snapshots.id }).from(snapshots).where(eq(snapshots.id, id)).for("update"); held.open(); await free.opened; });
+    /** Somebody else holds something in the database from now on, until the answer is called. */
+    async function holds(take: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => PromiseLike<unknown>) {
+      const held = gate(), free = gate(), over = db.transaction(async tx => { await take(tx); held.open(); await free.opened; });
       await Promise.race([held.opened, over]); return async () => { free.open(); await over; };
     }
+    const holdsRow = (id: string) => holds(tx => tx.select({ id: snapshots.id }).from(snapshots).where(eq(snapshots.id, id)).for("update"));
     const waitingForRows = sql`from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike '%execution_workspace_snapshots%'`;
     /** The one question of the documentation. */
-    const counted = async (work: Work) => (await db.execute<{ result: string; reason: string | null; pairs: number }>(sql`select coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result', 'not yet') as result,
-      coalesce(metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason, count(*)::int as pairs from execution_workspace_snapshots
+    const counted = async (work: Work) => (await db.execute<{ result: string; reason: string | null; pairs: number }>(sql`with found as (
+        select details->>'snapshotId' as save, min(details->>'reason') as reason from activity_log
+        where company_id = ${work.companyId} and action = 'workspace.snapshot_trial_different' group by 1)
+      select case when found.save is not null then 'different' else coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result',
+          case when metadata->'beside' ? 'comparing' then 'unfinished' else 'not yet' end) end as result,
+        coalesce(found.reason, metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason, count(*)::int as pairs
+      from execution_workspace_snapshots left join found on found.save = id::text
       where company_id = ${work.companyId} and metadata ?| array['beside', 'besideResult'] group by 1, 2 order by 1, 2`)).map(({ result, reason, pairs }) => [result, reason, pairs]);
+    /** The other question: the saves whose trial nobody knows the end of. */
+    const unresolved = async (work: Work) => (await db.execute<{ id: string }>(sql`select id, created_at from execution_workspace_snapshots
+      where company_id = ${work.companyId} and (metadata->'besideResult'->>'reason' = 'server_ended' or metadata->'beside' ? 'comparing' and not metadata->'beside' ? 'compared')
+        and not exists (select 1 from activity_log where activity_log.company_id = execution_workspace_snapshots.company_id
+          and action = 'workspace.snapshot_trial_different' and details->>'snapshotId' = execution_workspace_snapshots.id::text)`)).map(({ id }) => id);
+    async function flipped(work: Work, key: string, at: number) {
+      const parts: Buffer[] = []; for await (const part of (await boxes.storage.getObject(work.companyId, key)).stream) parts.push(Buffer.from(part));
+      const bytes = Buffer.concat(parts); bytes[bytes.length + at]! ^= 1;
+      await boxes.storage.putFile({ companyId: work.companyId, namespace: "workspace-snapshots", objectKey: key, originalFilename: null, contentType: "application/octet-stream", body: bytes });
+    }
 
     it("lies the delta of the same moment, which makes the same folder and which nothing else ever asks for", async () => {
       const work = await wholeSaved("beside", { [`${SETTING}_MAX_SAVES`]: "2" }), pairs = [];
@@ -563,7 +578,7 @@ describe("a save that keeps only what has changed", () => {
     }, 120_000);
 
     it.each(["the store doesn't answer about the base", "the box takes too long to make it", "the box doesn't hand it over", "the store doesn't take it", "the store has it and doesn't say so", "the store doesn't say how long it is",
-      "somebody else holds the save's row"])("holds the turn for ten seconds at most, and is given up then: %s", async where => {
+      "somebody else holds the save's row", "somebody else holds the save's row, and then the whole table"])("holds the turn for ten seconds at most, and is given up then: %s", async where => {
       const work = await wholeSaved("beside"), hang = gate(), searched = process.env.PATH!; let fetched = 0, partOf = "", free: (() => Promise<void>) | undefined;
       const bin = path.join(boxes.directory, randomUUID()), inventories = path.join(bin, "inventories"), real = (await exec("sh", ["-c", "command -v git"])).stdout.trim(); await fs.mkdir(bin);
       await fs.writeFile(path.join(bin, "git"), `#!/bin/sh\ncase " $* " in *" --batch-all-objects "*) echo one >> ${inventories};; esac\nexec ${real} "$@"\n`, { mode: 0o755 }); vi.stubEnv("PATH", `${bin}:${searched}`);
@@ -573,7 +588,10 @@ describe("a save that keeps only what has changed", () => {
         if (where.includes("the base") && method === "HEAD" && key === work.base.objectKey) return hang.opened;
         if (!key.startsWith(keysBeside(work))) return;
         if (method === "PUT" && (where.includes("take it") || where.includes("say so") && at === "stored") || method === "HEAD" && where.includes("how long")) return hang.opened;
-        if (method === "PUT" && at === "stored" && where.includes("row")) free = await holdsRow((await current(work)).snapshotId!);
+        if (method !== "PUT" || at !== "stored" || !where.includes("row")) return;
+        const row = await holdsRow((await current(work)).snapshotId!); free = row; if (!where.includes("table")) return;
+        // As while an index is made. The row is free after three seconds, and the table only after the turn.
+        free = await holds(tx => tx.execute(sql`lock table execution_workspace_snapshots in share mode`)); setTimeout(() => void row(), 3_000);
       };
       try {
         // The whole archive comes first, then the delta.
@@ -600,6 +618,18 @@ describe("a save that keeps only what has changed", () => {
           .then(() => new Promise(resolve => setTimeout(resolve, 3_000))).finally(() => free!()); };
       const row = await turn(work); expect(free).toBeDefined(); expect(outcome(row)).toBeUndefined();
       expect((beside(row) as unknown as { heldMs: number }).heldMs).toBeGreaterThanOrEqual(3_000); expect((beside(row) as unknown as { heldMs: number }).heldMs).toBeLessThan(10_000);
+    }, 120_000);
+
+    it("has its difference on record at once, also while somebody else holds the save's row", async () => {
+      const work = await wholeSaved("beside"); let free: (() => Promise<void>) | undefined;
+      // The list of the base is damaged in the store. The server reads it only for the trial, when the whole save counts already.
+      await flipped(work, work.base.objectKey!, 100 - work.base.byteSize!);
+      store.onRequest = async ({ method, key }) => { if (method === "GET" && key === work.base.objectKey && !free) free = await holdsRow((await current(work)).snapshotId!); };
+      const row = await turn(work); expect(row).toMatchObject(WHOLE); expect(free).toBeDefined(); expect(outcome(row)).toMatchObject({ result: "given_up", reason: "server_ended" });
+      // A server that ends now could no longer write it to the row.
+      expect(await counted(work)).toEqual([["different", "base", 1]]);
+      await free!(); expect(await ended(row.id)).toMatchObject({ result: "different", reason: "base" }); expect(await counted(work)).toEqual([["different", "base", 1]]);
+      expect(await opened(row.id)).toEqual(await tree(work.root));
     }, 120_000);
 
     it.each<[string, (root: string) => Promise<unknown>]>([
@@ -654,7 +684,7 @@ describe("a save that keeps only what has changed", () => {
           bytes: { whole: row.byteSize, delta: beside(row)!.byteSize, base: work.base.byteSize } });
         expect(await counted(work)).toEqual([["equal", null, 2]]); expect((await save(first.id)).metadata).not.toHaveProperty("besideResult");
         // Nothing of it stays on the server's disk, and the rest of the row is as it was.
-        const { compared: _, ...left } = beside(await save(first.id))!; expect(left).toEqual(beside(first));
+        const { compared: _, comparing: __, ...left } = beside(await save(first.id))! as Beside & { comparing?: string }; expect(left).toEqual(beside(first));
         await opens(work);
       }, 240_000);
 
@@ -675,11 +705,6 @@ describe("a save that keeps only what has changed", () => {
         await breaks(work, row); compares(); compareLater(db, await pairOf(work, row));
         expect(await compared(row.id)).toMatchObject(expected);
       }, 180_000);
-      async function flipped(work: Work, key: string, at: number) {
-        const parts: Buffer[] = []; for await (const part of (await boxes.storage.getObject(work.companyId, key)).stream) parts.push(Buffer.from(part));
-        const bytes = Buffer.concat(parts); bytes[bytes.length + at]! ^= 1;
-        await boxes.storage.putFile({ companyId: work.companyId, namespace: "workspace-snapshots", objectKey: key, originalFilename: null, contentType: "application/octet-stream", body: bytes });
-      }
 
       it("finds a whole save whose bytes don't fit its own list, though both sums are the same", async () => {
         const work = await wholeSaved("beside"); compares();
@@ -752,6 +777,32 @@ describe("a save that keeps only what has changed", () => {
           expect(beside(await save(row.id))!.compared).toBeUndefined();
         } finally { await free(); }
         expect(await compared(row.id)).toMatchObject({ result: "equal" });
+      }, 240_000);
+
+      it.each([["lives on", "different"], ["ends before the row is free", "different"], ["ends before it could write anything", "unfinished"]])("and a difference that it has found is never counted as a pair that nobody has looked at: the server %s (%s)", async (how, result) => {
+        const work = await wholeSaved("beside"); compares(); const run = await work.start(work.box); await fs.writeFile(path.join(run.root, "turn.txt"), "one");
+        const { child, gone } = await ownProcess(work, run, "saved"), free: Array<() => Promise<void>> = []; let id = "", stored: "good" | "being damaged" | "damaged" = "good";
+        store.onRequest = async ({ method, key, at }) => {
+          if (!key.startsWith(keysBeside(work))) return;
+          if (method === "PUT" && at === "stored" && stored === "good") { stored = "being damaged"; await flipped(work, key, -40); stored = "damaged"; return; }
+          // The server has begun to compare. From now on somebody holds the row, and in one case nobody can write to the activity log either.
+          if (method !== "GET" || stored !== "damaged" || id) return;
+          id = (await current(work)).snapshotId!; free.push(await holdsRow(id));
+          if (result === "unfinished") free.push(await holds(tx => tx.execute(sql`lock table activity_log in exclusive mode`)));
+        };
+        try { try {
+          // It has found the difference once its write waits.
+          await expect.poll(async () => id && (await db.execute(sql`select 1 ${waitingForRows} and query ilike 'update%'`)).length, { timeout: 90_000, interval: 50 }).toBeGreaterThan(0);
+          if (result === "different") await expect.poll(() => counted(work), { timeout: 10_000 }).toEqual([["different", "delta", 1]]);
+          if (how === "lives on") await expect.poll(async () => (await db.execute(sql`select pg_cancel_backend(pid) ${waitingForRows} and query ilike 'update%'`)).length, { interval: 50 }).toBeGreaterThan(0);
+          else { child.kill("SIGKILL"); await gone; }
+        } finally { for (const release of free) await release(); }
+        if (how === "lives on") { expect(await compared(id)).toMatchObject({ result: "different", reason: "delta" }); } else expect(beside(await save(id))!.compared).toBeUndefined();
+        } finally { child.kill("SIGKILL"); await gone; }
+        store.onRequest = undefined; expect(await counted(work)).toEqual([[result, result === "different" ? "delta" : null, 1]]);
+        expect(await unresolved(work)).toEqual(result === "unfinished" ? [id] : []);
+        // The next save of the same folder changes nothing about that.
+        await run.end(); vi.stubEnv(`${SETTING}_COMPARE`, "off"); await turn(work); expect(await counted(work)).toContainEqual([result, result === "different" ? "delta" : null, 1]);
       }, 240_000);
 
       it("in a process that ends with its server and leaves nothing on the disk", async () => {

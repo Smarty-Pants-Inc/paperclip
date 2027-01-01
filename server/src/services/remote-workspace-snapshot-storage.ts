@@ -949,13 +949,13 @@ async function assertDeltaOf(input: Pick<WorkspaceSnapshotUpload, "storage" | "a
 
 /** What a whole save's row says of the trial delta that lies beside it. It isn't a save: no row names its base, and nothing keeps that. */
 export type BesideDelta = UploadAttempt & { schema: "paperclip.workspace-snapshot-beside.v1"; id: string; base: { snapshotId: string; manifestDigest: string }; uploadedAt: string; heldMs?: number;
-  /** What the server found when it compared the two (remote-workspace-delta-compare.fork.ts). Absent until then. */
-  compared?: Record<string, unknown> };
+  /** When the server began to compare the two (remote-workspace-delta-compare.fork.ts), and what it found. Absent until then. */
+  comparing?: string; compared?: Record<string, unknown> };
 export function wholeReference(row: SnapshotRow): WorkspaceSnapshotRef { return reference(row); }
 export function besideReference(row: SnapshotRow): WorkspaceSnapshotRef | null {
   const beside = row.metadata?.beside as BesideDelta | undefined;
   if (beside?.schema !== "paperclip.workspace-snapshot-beside.v1") return null;
-  const { base: _base, uploadedAt: _at, heldMs: _held, compared: _compared, ...own } = beside;
+  const { base: _base, uploadedAt: _at, heldMs: _held, comparing: _comparing, compared: _compared, ...own } = beside;
   return { ...own, schema: SCHEMA, companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true };
 }
 
@@ -966,7 +966,7 @@ export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "st
   sending: (objectKey: string) => void;
   /** How long the trial may still take, in milliseconds, and whether the save's row still waits for its result. */
   left: () => number; stillOpen: SQL;
-  /** Told once nothing can come between the result and the row any more. It says how long the trial has held the turn. */
+  /** Told once this has every lock that the result needs. It says how long the trial has held the turn. */
   publishing: () => number;
 }): Promise<{ id: string; byteSize: number } | null> {
   await assertDeltaOf(input, input.base, input.before);
@@ -980,15 +980,20 @@ export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "st
     await verifyStoredSize(storage, { schema: SCHEMA, ...identity, ...attempt }, signal);
     const own = scope({ ...identity, snapshotId: row.id });
     return await input.db.transaction(async tx => {
-      // Somebody else can hold the row. This waits for it no longer than the trial may take, and then looks at the clock once more.
-      await tx.execute(sql`select set_config('lock_timeout', ${`${Math.max(1, Math.ceil(input.left()))}ms`}, true)`);
-      const [open] = await tx.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots)
-        .where(and(own, inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]), input.stillOpen)).for("update");
+      // Somebody else can hold the row or the table. Each statement gets only what is left of the trial's time, whatever it waits for:
+      // a limit for locks would begin anew with each lock.
+      const within = async () => { signal.throwIfAborted(); await tx.execute(sql`select set_config('statement_timeout', ${`${Math.max(1, Math.ceil(input.left()))}ms`}, true)`); };
+      await within();
+      // This changes nothing, but it waits for every lock that the result needs. So the time that stands in the result has that wait in it.
+      const [open] = await tx.update(executionWorkspaceSnapshots).set({ metadata: sql`${executionWorkspaceSnapshots.metadata}` })
+        .where(and(own, inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]), input.stillOpen)).returning({ id: executionWorkspaceSnapshots.id });
       if (!open) return null;
-      signal.throwIfAborted();
+      await within();
       const beside: BesideDelta = { ...attempt, schema: "paperclip.workspace-snapshot-beside.v1", id: identity.id,
         base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString(), heldMs: input.publishing() };
       await tx.update(executionWorkspaceSnapshots).set({ metadata: sql`(${executionWorkspaceSnapshots.metadata} - 'besideResult') || ${JSON.stringify({ beside })}::jsonb` }).where(own);
+      // Nobody waits for the trial any more, so what comes now is taken back.
+      signal.throwIfAborted();
       return { id: identity.id, byteSize: attempt.byteSize };
     });
   } finally { await rm(scratch, { recursive: true, force: true }); }
