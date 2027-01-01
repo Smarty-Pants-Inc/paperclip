@@ -84,17 +84,28 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       const target = window as TaskWindow;
       if (location.href !== taskPage || target.taskProbe) return;
       const channel = crypto.randomUUID();
-      // Observe the boxes that contain the comment text, not their possibly visible wrappers.
+      // A highlight can split the comment across text nodes. Map each occurrence
+      // back to its text runs, skipping display:contents wrappers that own no box.
       const markers = () => {
-        const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        const matches: Element[] = [];
-        for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
-          if (node.textContent === body && node.parentElement) matches.push(node.parentElement);
+        const text = document.body.textContent ?? "";
+        const matches: (Element | null)[][] = [];
+        for (let at = text.indexOf(body); at !== -1; at = text.indexOf(body, at + body.length)) {
+          const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          const parts: (Element | null)[] = [];
+          let offset = 0;
+          for (let node = nodes.nextNode(); node && offset < at + body.length; node = nodes.nextNode()) {
+            offset += node.textContent?.length ?? 0;
+            if (offset <= at || !node.textContent) continue;
+            let box = node.parentElement;
+            if (box && getComputedStyle(box).visibility !== "visible") box = null;
+            while (box && getComputedStyle(box).display === "contents") box = box.parentElement;
+            parts.push(box?.checkVisibility({ visibilityProperty: true, opacityProperty: true }) ? box : null);
+          }
+          if (parts.length) matches.push(parts);
         }
         return matches;
       };
-      const rendered = (node: Element) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true });
-      const visible = () => markers().some(rendered);
+      const visible = () => markers().some(parts => parts.some(Boolean));
       target.taskProbe = { channel, visible };
       const returns: Observation[] = [];
       window.addEventListener("pageshow", event => {
@@ -113,20 +124,21 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
         // Read the browser's intersection records instead of the DOM in either callback.
         let frame: number;
         let pending: IntersectionObserver | undefined;
-        const candidates = new Set<Element>();
-        const record = (entries: IntersectionObserverEntry[]) => {
-          // isVisible proves visibility, not invisibility: even slight transparency or
-          // a dot over an empty part of the box can make it false for readable text.
-          const shown = entries.find(entry => entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0 &&
-            (("isVisible" in entry && entry.isVisible) || candidates.has(entry.target)));
-          if (shown && result.textAfterMs === null) {
-            result.stayedHidden = false;
-            result.textAfterMs = Math.round(shown.time - start);
+        let observed: ReturnType<typeof markers> = [];
+        const record = (entries: IntersectionObserverEntry[], matches: ReturnType<typeof markers>) => {
+          const inView = entries.filter(entry => entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0);
+          if (!inView.length) return;
+          // A partly covered or translucent run is enough to fail the hidden check.
+          // Only an unobscured, complete comment proves the signed-in case.
+          result.stayedHidden = false;
+          const clear = new Set(inView.filter(entry => "isVisible" in entry && entry.isVisible).map(entry => entry.target));
+          if (result.textAfterMs === null && matches.some(parts => parts.every(box => box && clear.has(box)))) {
+            result.textAfterMs = Math.round(inView[0]!.time - start);
           }
         };
         const drain = () => {
           if (!pending) return;
-          record(pending.takeRecords());
+          record(pending.takeRecords(), observed);
           pending.disconnect();
         };
         const stop = () => {
@@ -143,11 +155,11 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
           drain();
           // The API requires delay >= 100 for repeat notifications. Use just the initial
           // snapshot of a fresh observer for each frame, without waiting for repeats.
-          pending = new IntersectionObserver(record, { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
-          candidates.clear();
-          for (const node of markers()) {
-            if (rendered(node)) candidates.add(node);
-            pending.observe(node);
+          observed = markers();
+          pending = new IntersectionObserver(entries => record(entries, observed),
+            { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
+          for (const parts of observed) {
+            for (const box of parts) if (box) pending.observe(box);
           }
         };
         // Re-arm on edits, including an ancestor hiding the marker before paint.
