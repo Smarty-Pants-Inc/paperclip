@@ -24,6 +24,17 @@ export function assertNativeEventOwnerLocks() {
     expect(errors, file).toHaveLength(0);
     const text = (node: Node) => source.slice(node.start, node.end).replace(/\s+/g, "");
     const pipelinedLocks = new Map<Node, number>();
+    // A spread has no key of its own. Check the columns in either arm, not
+    // reads of the generation in a value such as the failure detail.
+    function changesOwner(node: Node): boolean {
+      switch (node.type) {
+        case "ObjectExpression": return (node.properties as Node[]).some(changesOwner);
+        case "SpreadElement": return changesOwner(node.argument as Node);
+        case "ParenthesizedExpression": return changesOwner(node.expression as Node);
+        case "ConditionalExpression": return changesOwner(node.consequent as Node) || changesOwner(node.alternate as Node);
+        default: return identity.test(text((node.key ?? node) as Node));
+      }
+    }
     function visit(node: Node, transaction?: Node) {
       // Only the first query in an awaited batch may establish the coordinator
       // lock. A later heartbeatRuns lock must not satisfy this check.
@@ -45,8 +56,7 @@ export function assertNativeEventOwnerLocks() {
           const arg = (node.arguments as Node[])[0]!;
           const values = upsert ? (arg.properties as Node[]).find(p => text(p.key as Node) === "set")!.value as Node : arg;
           expect(values.type, file).toBe("ObjectExpression");
-          const changesOwner = (values.properties as Node[]).some(p => identity.test(text((p.key ?? p) as Node)));
-          if (changesOwner) {
+          if (changesOwner(values)) {
             const name = file.split(/[\\/]/).pop()!;
             writers.add(name);
             expect(transaction, file).toBeDefined();

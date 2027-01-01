@@ -3,7 +3,8 @@ import { usesLiveApps } from "./app-tool-contract.js";
 import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
-import type { RunToolBinding, ToolGatewayService } from "../tool-gateway.js";
+import { defaultWarmTurnPrepareCache } from "../heartbeat/warm-turn-prepare-cache.js";
+import { RunInstructionsChanged, type RunToolBinding, type ToolGatewayService } from "../tool-gateway.js";
 import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, isPullRequestRead, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
@@ -94,7 +95,11 @@ export function createLiveAssignedMcpTools(input: {
   let deferred = false;
   let reservedDefinitions: AssignedMcpTools["reservedDefinitions"];
   let reservedDigest: string | undefined;
+  // Per-turn overrides replace (rather than append to) the launch text, including on a revert.
+  let refreshedInstructions = new Map<string, string>();
   const directRefs = new Map<string, string>();
+  // References are randomized and run-bound. Compare stable operation identities instead.
+  const catalogActions = () => [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest]);
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
@@ -124,8 +129,12 @@ export function createLiveAssignedMcpTools(input: {
       // References are randomized and run-bound. Compare stable operation identities instead.
       // Fork: the room that a turn's own words take is no part of the catalog. Where it changes what fits, the actions differ. (A message of a
       // start that fell goes along with the next one: two criteria instead of one, and the warm process was given up for that.)
-      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred,
-        [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
+      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred, catalogActions()]);
+    },
+    catalogParts() {
+      const { reservedRunAttachBytes, ...limits } = budget;
+      return { appLimits: hashToolValue(limits), attachBytes: hashToolValue([reservedRunAttachBytes]),
+        appDeferred: hashToolValue(deferred), appActions: hashToolValue(catalogActions()) };
     },
     deferDirectTools() {
       deferred = true;
@@ -167,19 +176,32 @@ export function createLiveAssignedMcpTools(input: {
       const direct = selected?.actions.get(wrapped?.name ?? call.tool);
       const ref = wrapped?.ref ?? direct?.ref;
       if (!ref) throw new Error("assigned_mcp_tool_unknown");
+      // An overlapping call cannot rely on a refusal that has not yet been returned.
+      const delivered = refreshedInstructions;
       const { sessionToken } = await catalog.authenticate();
       let review = false, pullRequestRead = false;
       return executeAssignedAction(() => gateway.executeTool({
         sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
           // Fork: only a listed direct name uses a server-owned reference. A wrapper's ref is always the caller's.
-          ...binding, ref, deliveredInstructions, preparedDirect: wrapped ? undefined : direct,
+          ...binding, ref, deliveredInstructions, refreshedInstructions: delivered, preparedDirect: wrapped ? undefined : direct,
           onResolved(tool) {
             review = tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "submit_review";
             pullRequestRead = isPullRequestRead(tool); // Fork
           },
         },
-      }), onDemand, () => review, () => pullRequestRead);
+      }), onDemand, () => review, () => pullRequestRead).catch((error: unknown) => {
+        if (!(error instanceof RunInstructionsChanged)) throw error;
+        // Fork: as in the tool authority, the next turn must not replay the preparation that these instructions replace.
+        defaultWarmTurnPrepareCache.invalidateAgent(binding.companyId, binding.agentId);
+        refreshedInstructions = new Map(refreshedInstructions).set(error.connectionId, error.instructions);
+        // A normal structured refusal: runner error messages can truncate the end of the block.
+        return {
+          outcome: "refused", code: error.reasonCode,
+          message: "Nothing was executed; read the new connection instructions below and call again.",
+          instructions: error.instructions,
+        };
+      });
     },
     close: catalog.close,
   };

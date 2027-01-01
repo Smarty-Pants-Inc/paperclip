@@ -1496,6 +1496,7 @@ export async function prepareSandboxManagedRuntime(input: {
     repositoryStagingExcludes,
     input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES,
     input.workspaceFileMode === "all" && !gitSnapshot ? [] : [...GIT_ARCHIVE_EXCLUDES],
+    // A turn can lose the sandbox before its private reading copy is removed.
     [".paperclip-runtime"],
     input.preserveAbsentOnRestore,
     input.workspaceExclude,

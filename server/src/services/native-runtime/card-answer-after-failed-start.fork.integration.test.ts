@@ -1,0 +1,133 @@
+import { randomUUID } from "node:crypto";
+import { and, asc, eq } from "drizzle-orm";
+import { expect } from "vitest";
+import { agentWakeupRequests, authUsers, companyMemberships, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
+import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { readBoardQueuedComments } from "../../modules/wake-queue/index.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../question-response-delivery.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
+
+// Fork: a person answers a card, and the start for that answer falls before anything went to the model. Real queue, worker, executor and
+// Runner; only the model is a stand-in. The start is broken where a machine without room breaks it.
+describeEmbeddedPostgres("a card answer whose own start failed", () => {
+  const open = piConversationFixture();
+
+  /** The agent has asked in its first turn, which is over. The next `falls` starts fail. */
+  async function asked(where: "task" | "chat", falls: number) {
+    const t = await open(where === "chat" ? "chat" : undefined), ben = randomUUID(), ada = t.owner, word = `CEDAR${randomUUID().slice(0, 6)}`;
+    await t.db.insert(authUsers).values({ id: ben, name: "Ben", email: `${ben}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: ben, principalType: "user", status: "active", membershipRole: "admin" });
+    const issue = { companyId: t.companyId, id: t.issueId }, cards = issueThreadInteractionService(t.db), during: { lastFall?: () => Promise<unknown> } = {};
+    let starts = 0;
+    t.edits.beforeDispatch = async () => {
+      if (++starts > falls) return;
+      if (starts === falls) await during.lastFall?.();
+      throw new Error("no room on this machine");
+    };
+    const card = await cards.create(issue, { kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId: t.first.id,
+      payload: { version: 1, questions: [{ id: "tree", prompt: "Which tree?", selectionMode: "single", required: true,
+        options: [{ id: "a", label: "Another" }, { id: "own", label: "My own words", freeText: true }] }] } }, { agentId: t.agentId, runId: t.first.id });
+    const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+    return { ...t, ada, ben, during,
+      answer: async (deliver = true) => {
+        await cards.answerQuestions(issue, card.id, { answers: [{ questionId: "tree", optionIds: [], otherText: word }] }, { userId: ada });
+        if (deliver) await questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat }).deliver(card.id);
+        return card.id;
+      },
+      say: async (person: string, body: string) => {
+        // As the board's own route: a person's words open a finished task again.
+        await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.id, t.issueId), eq(issues.status, "done")));
+        const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body }).returning();
+        await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+          requestedByActorId: person, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+          contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      },
+      /** What the servers do by themselves, until nothing more happens. */
+      settle: async () => {
+        for (let pass = 0; pass < 3; pass++) {
+          await t.drain();
+          await t.heartbeat.promoteDueScheduledRetries();
+          await t.heartbeat.reconcileStrandedAssignedIssues();
+          await t.heartbeat.resumeDeferredExecutionReceipts({});
+        }
+        await t.drain();
+      },
+      /** The runs after the one that asked: how each ended, and for whom. */
+      later: async () => (await t.runs()).slice(1).map(run => [run.status, run.responsibleUserId === ben ? "Ben" : "Ada"]),
+      /** For each turn after the one that asked: did the model read the answer in it? */
+      heard: async () => (await t.inputs()).slice(1).map(text => text.includes(word)),
+      delivery: async () => (await t.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id)))[0]!,
+      wakes: () => t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
+        eq(agentWakeupRequests.idempotencyKey, `question-response:${card.id}`))).orderBy(asc(agentWakeupRequests.requestedAt)),
+      /** What waits for the next message, as the page shows it above the input box. */
+      saved: async (person = ada) => {
+        const queue = await readBoardQueuedComments({ executor: t.db, issue: await task(), activeRun: null,
+          actor: { actorType: "user", actorId: person, agentId: null, agentApiKeyId: null, runId: null } });
+        return { message: queue.executionWait?.message, entries: queue.entries.map(entry => entry.comment.id === card.id ? "the answer" : entry.comment.body) };
+      },
+      page: async () => taskInterruptionPresentation(t.db, await task()) };
+  }
+
+  for (const where of ["task", "chat"] as const) {
+    realProcessIt(`${where}: one failed start is made up for by itself, and the agent reads the answer in one turn`, async () => {
+      const t = await asked(where, 1);
+      await t.answer();
+      await t.settle();
+      expect(await t.later()).toEqual([["failed", "Ada"], ["succeeded", "Ada"]]);
+      expect(await t.heard()).toEqual([true]);
+      expect(await t.delivery()).toMatchObject({ status: "delivered", targetRunId: (await t.runs())[2]!.id });
+      expect(await t.wakes()).toMatchObject([{ status: "completed", runId: (await t.runs())[2]!.id }]);
+      await t.say(t.ada, "And one more thing");
+      await t.settle();
+      expect(await t.heard()).toEqual([true, false]);
+    }, 240_000);
+
+    realProcessIt(`${where}: after two failed starts it is shown as saved, with a Retry, and comes along with the next message`, async () => {
+      const t = await asked(where, 2);
+      await t.answer();
+      await t.settle();
+      expect(await t.later(), "no third start by itself").toEqual([["failed", "Ada"], ["failed", "Ada"]]);
+      expect(await t.saved()).toEqual({ message: "Your answer is saved. The agent gets it when you send a message or continue the task.", entries: ["the answer"] });
+      expect(await t.page()).toMatchObject({ state: "failed", canRetry: true });
+      await t.say(t.ada, "Go on, please");
+      await t.settle();
+      expect(await t.heard()).toEqual([true]);
+      expect((await t.delivery()).status).toBe("delivered");
+      expect((await t.saved()).message).toBeUndefined();
+    }, 240_000);
+  }
+
+  realProcessIt("a colleague's turn isn't given the answer, and its author's next message brings it", async () => {
+    const t = await asked("task", 2);
+    // Ben writes while the second start falls: his turn is the next one.
+    t.during.lastFall = () => t.say(t.ben, "Ben asks something else");
+    await t.answer();
+    await t.settle();
+    expect(await t.later()).toEqual([["failed", "Ada"], ["failed", "Ada"], ["succeeded", "Ben"]]);
+    expect(await t.heard(), "Ben's turn, with Ben's access").toEqual([false]);
+    expect((await t.saved()).entries).toEqual(["the answer"]);
+    await t.say(t.ada, "Go on, please");
+    await t.settle();
+    expect(await t.heard()).toEqual([false, true]);
+  }, 240_000);
+
+  // The server before this one kept such an answer in its wake: held by a Stop, or waiting after two failed starts.
+  realProcessIt.each(["heldByPersonStop", "answer_waiting"])("what the server before this one had saved (%s) comes along with the next message", async kept => {
+    const t = await asked("task", 0), stopped = kept === "heldByPersonStop";
+    const card = await t.answer(false);
+    await t.db.update(issueQuestionResponseDeliveries).set({ status: "fallback_queued", deliveryMode: "wake_fallback" }).where(eq(issueQuestionResponseDeliveries.interactionId, card));
+    await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: t.ada, idempotencyKey: `question-response:${card}`, status: stopped ? "cancelled" : "deferred_issue_execution",
+      payload: { issueId: t.issueId, mutation: "interaction", interactionId: card, interactionKind: "ask_user_questions", interactionStatus: "answered", sourceRunId: t.first.id,
+        ...(stopped ? { [kept]: t.first.id } : { answerRetryOfRunId: t.first.id, preDispatchInputOnly: true, executionWait: { reason: kept, message: "The agent couldn't start. Your answer is saved for the next turn." } }) } });
+    await t.settle();
+    expect(await t.heard(), "nothing starts by itself").toEqual([]);
+    await t.say(t.ada, "Go on, please");
+    await t.settle();
+    expect(await t.heard()).toEqual([true]);
+    expect((await t.delivery()).status).toBe("delivered");
+    expect((await t.wakes())[0]!.status).toBe("coalesced");
+  }, 240_000);
+});

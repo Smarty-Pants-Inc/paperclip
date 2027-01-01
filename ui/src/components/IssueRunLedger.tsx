@@ -1,7 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AgentQueueWait } from "./AgentQueueWait";
-import { agentQueueWaitOf, isWaitingToStart } from "../lib/agent-queue-wait";
+import { agentQueueWaitOf, isWaitingToStart, modelWaitOf } from "../lib/agent-queue-wait";
 import type { ActivityEvent, Issue, Agent, ProviderTraceMetadata } from "@paperclipai/shared";
 import {
   isResponsibleUserDenialCode,
@@ -225,12 +225,19 @@ function toIsoString(value: string | Date | null | undefined) {
   return value instanceof Date ? value.toISOString() : value;
 }
 
+// Live reads can explain a model wait before it reaches the history window.
+function ledgerExecution(run: LiveRunForIssue | ActiveRunForIssue, existing?: LedgerRun) {
+  return isWaitingToStart(run) && (!existing || isWaitingToStart(existing)) && modelWaitOf(run.execution)
+    ? run.execution : existing?.execution;
+}
+
 function liveRunToLedgerRun(
   run: LiveRunForIssue | ActiveRunForIssue,
 ): LedgerRun {
   return {
     runId: run.id,
     status: run.status,
+    execution: ledgerExecution(run),
     agentId: run.agentId,
     agentName: run.agentName,
     adapterType: run.adapterType,
@@ -260,6 +267,7 @@ function mergeRuns(
         ? {
             ...existing,
             isLive: true,
+            execution: ledgerExecution(run, existing),
             agentName: run.agentName,
             outputSilence: run.outputSilence,
           }
@@ -272,6 +280,7 @@ function mergeRuns(
       byId.set(activeRun.id, {
         ...existing,
         isLive: isActiveRun(existing) || isActiveRun(activeRun),
+        execution: ledgerExecution(activeRun, existing),
         agentName: activeRun.agentName,
         outputSilence: activeRun.outputSilence,
       });

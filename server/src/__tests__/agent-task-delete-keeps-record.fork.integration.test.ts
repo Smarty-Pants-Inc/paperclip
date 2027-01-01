@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { issueComments } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { processAgent, startServer, terminal, until, WITHOUT_PERIODIC_RECOVERY, type Json, type Server } from "./helpers/moved-task-server.js";
 
@@ -40,12 +42,25 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
     return { status: response.status, body: await response.json() as Json };
   }
   const status = async (url: string) => (await fetch(`${server.base}/api${url}`)).status;
+  /** The agent's delete. For half a minute after a person's message the server names that as the reason; the record is there all the time. */
+  async function agentDeletes(taskId: string) {
+    for (const end = Date.now() + 60_000; ; await new Promise(resolve => setTimeout(resolve, 2_000))) {
+      const answer = await asAgent("DELETE", `/issues/${taskId}`);
+      if (answer.status !== 409 || Date.now() > end) return answer;
+      expect(answer.body.details).toEqual({ code: "person_message_waits" });
+    }
+  }
 
   /** A task with no assignee: no message or card starts a run on it, so it holds only what a case leaves there. */
   async function openTask(title: string) {
     return (await server.api<Json>("create task", "POST", `/companies/${companyId}/issues`, { title, status: "backlog" })).id as string;
   }
-  const say = (taskId: string) => server.api<Json>("post message", "POST", `/issues/${taskId}/comments`, { body: MESSAGE });
+  /** A message that was written a minute ago. What a person wrote just now holds up an agent's delete by a rule of its own (person-message-waits.fork.ts). */
+  async function say(taskId: string) {
+    const message = await server.api<Json>("post message", "POST", `/issues/${taskId}/comments`, { body: MESSAGE });
+    await server.db.update(issueComments).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(issueComments.id, message.id as string));
+    return message;
+  }
   const ask = (taskId: string) => server.api<Json>("ask", "POST", `/issues/${taskId}/interactions`, {
     kind: "request_confirmation", idempotencyKey: randomUUID(), title: "Send it?", continuationPolicy: "none", payload: { version: 1, prompt: "Send the April figures?" },
   });
@@ -84,7 +99,7 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
     const file = await attach(taskId);
     await writeDocument(taskId);
 
-    const refused = await asAgent("DELETE", `/issues/${taskId}`);
+    const refused = await agentDeletes(taskId);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(refused.body.error).toContain("Cancel the task instead");
     expect(refused.body.details).toEqual({ code: "task_record_kept", kept: ["messages", "files", "documents", "runs"] });
@@ -119,11 +134,11 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   ] as const)("RED on base: one record is enough to refuse (%s)", async (kind, leave) => {
     const taskId = await openTask(`Only ${kind}`);
     await leave(taskId);
-    const refused = await asAgent("DELETE", `/issues/${taskId}`);
+    const refused = await agentDeletes(taskId);
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
     expect(refused.body.details).toEqual({ code: "task_record_kept", kept: [kind] });
     expect(await status(`/issues/${taskId}`)).toBe(200);
-  }, 60_000);
+  }, 120_000);
 
   it("control: an agent can still delete a task with nothing on it", async () => {
     const taskId = await openTask("Made by mistake");

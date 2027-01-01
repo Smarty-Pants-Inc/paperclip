@@ -31,8 +31,9 @@ const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 /**
  * A blob:none clone of a small public repository, with made-up data, drives the real workspaceArchive and the real
  * finish save check. An agent that runs `git fetch --refetch origin` while the clone still has its filter, then unsets
- * remote.origin.promisor and remote.origin.partialclonefilter, leaves missing blobs. The check must refuse that
- * workspace with a named, agent-actionable reason; capture must name the same refusal instead of an unnamed Git exit.
+ * remote.origin.promisor and remote.origin.partialclonefilter, leaves missing blobs that were never fetched: both pass.
+ * When the repository also lost an object of its own, the check must refuse the workspace with a named, agent-actionable
+ * reason; capture must name the same refusal instead of an unnamed Git exit.
  */
 describe.skipIf(process.platform === "win32")("the finish save check runs the capture's Git connectivity check", () => {
   let root: string;
@@ -73,10 +74,10 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
       .split("\n").filter(line => line.startsWith("?"));
   }
 
-  /** The fault: refetch while the filter is still set, then unset both keys, leaving missing blobs with no promisor. */
+  /** Refetch while the filter is still set, then unset both keys, leaving missing blobs with no promisor. */
   async function missingBlobsWithoutPromisor(name: string) {
     const { workspace } = await blobNoneClone(name);
-    await git(workspace, ["fetch", "--refetch", "origin"]);
+    await git(workspace, ["-c", "maintenance.auto=false", "fetch", "--refetch", "origin"]);
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     await git(workspace, ["config", "--unset", "remote.origin.partialclonefilter"]);
     await portableOrigin(workspace);
@@ -86,16 +87,28 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
   const check = (workspace: string) => workspaceArchive({ kind: "check", cwd: workspace, archivePath: "" });
   const capture = (workspace: string, archivePath: string) => workspaceArchive({ kind: "capture", cwd: workspace, archivePath });
 
-  it("refuses a repository with missing blobs and no promisor in check and capture, and names the agent's repair", async () => {
-    const workspace = await missingBlobsWithoutPromisor("missing-blobs");
+  it("passes check and capture when the blobs that no promisor names any more were never fetched", async () => {
+    const workspace = await missingBlobsWithoutPromisor("never-fetched");
     expect(await missingObjects(workspace)).toHaveLength(3);
+    await expect(check(workspace)).resolves.toMatchObject({ schema: "paperclip.remote-workspace-archive.v1" });
+    await expect(capture(workspace, path.join(root, "never-fetched.pcws"))).resolves.toMatchObject({ entries: expect.any(Number) });
+  }, 60_000);
+
+  it("refuses a repository that lost an object of its own in check and capture, and names the agent's repair", async () => {
+    const workspace = await missingBlobsWithoutPromisor("missing-blobs");
+    await fs.writeFile(path.join(workspace, "own.txt"), "own work\n");
+    await git(workspace, ["add", "own.txt"]);
+    await git(workspace, ["commit", "-qm", "Own work"]);
+    const lost = await git(workspace, ["rev-parse", "HEAD:own.txt"]);
+    await fs.rm(path.join(workspace, ".git", "objects", lost.slice(0, 2), lost.slice(2)));
+    expect(await missingObjects(workspace)).toHaveLength(4);
     await expect(check(workspace)).rejects.toThrow(/^remote_workspace_archive_git_object_missing$/);
     const refusal = await capture(workspace, path.join(root, "missing.pcws")).then(() => null, (error: Error) => error);
-    expect(refusal?.message).toBe("remote_workspace_archive_git_object_missing");
+    expect(refusal?.message).toBe("remote_workspace_archive_git_object_missing: repo=.");
     expect(remoteWorkspaceCaptureFailureMessage({ message: "remote_workspace_archive_git_object_missing" }))
       .toBe("remote_workspace_archive_git_object_missing");
     // The save's failure survives transport redaction, names the cause, and rests for the agent instead of a retry.
-    expect(remoteWorkspaceFailureCause(refusal)).toBe("remote_workspace_archive_git_object_missing");
+    expect(remoteWorkspaceFailureCause(refusal)).toBe("remote_workspace_archive_git_object_missing: repo=.");
     expect(workspaceSaveRestCause(refusal)).toBe("git_object_missing");
 
     // The real check script runs workspaceArchive in a sandbox-like process; the finish reads its refusal back.
@@ -159,7 +172,7 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
   it("passes check and capture after a real conversion that downloads every blob", async () => {
     const { workspace } = await blobNoneClone("converted");
     await git(workspace, ["config", "--unset", "remote.origin.partialclonefilter"]);
-    await git(workspace, ["fetch", "--refetch", "origin"]);
+    await git(workspace, ["-c", "maintenance.auto=false", "fetch", "--refetch", "origin"]);
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     await portableOrigin(workspace);
     expect(await missingObjects(workspace)).toEqual([]);
@@ -222,10 +235,15 @@ describeEmbeddedPostgres("the finish hands back a missing-object refusal to a bl
     }
     const workspace = path.join(root, "workspace");
     await git(root, ["clone", "-q", "--filter=blob:none", `file://${origin}`, workspace]);
-    await git(workspace, ["fetch", "--refetch", "origin"]);
+    await git(workspace, ["-c", "maintenance.auto=false", "fetch", "--refetch", "origin"]);
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     await git(workspace, ["config", "--unset", "remote.origin.partialclonefilter"]);
     await git(workspace, ["remote", "set-url", "origin", "https://example.invalid/public/repo.git"]);
+    await fs.writeFile(path.join(workspace, "own.txt"), "own work\n");
+    await git(workspace, ["add", "own.txt"]);
+    await git(workspace, ["commit", "-qm", "Own work"]);
+    const lost = await git(workspace, ["rev-parse", "HEAD:own.txt"]);
+    await fs.rm(path.join(workspace, ".git", "objects", lost.slice(0, 2), lost.slice(2)));
     const runId = randomUUID(), workspaceId = randomUUID(), leaseId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", startedAt: new Date() });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, mode: "isolated_workspace", strategyType: "remote_sandbox",

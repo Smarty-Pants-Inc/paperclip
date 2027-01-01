@@ -31533,6 +31533,14 @@ describe("runnerd provider runtime wiring", () => {
         await cp(file.sourcePath, file.targetPath, { recursive: true });
       }
     });
+    // A sandbox's files are read through its provider, as they are at HQ.
+    const syncOut = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
+      for (const operation of operations) for (const file of operation.files) {
+        confined(file.sourcePath);
+        await mkdir(dirname(file.targetPath), { recursive: true });
+        await cp(file.sourcePath, file.targetPath, { recursive: true });
+      }
+    });
     const onLog = vi.fn(async () => undefined);
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const db = leaseDb(current, {}, {}, updates), ordinarySelect = db.select.bind(db);
@@ -31550,7 +31558,7 @@ describe("runnerd provider runtime wiring", () => {
         leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured: false,
         effectiveCapabilities: { runnerWebSocketIngress: true },
         sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
-        runner: { execute: remoteExecute, syncIn },
+        runner: { execute: remoteExecute, syncIn, syncOut },
       } as never,
     });
     state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
@@ -31627,9 +31635,12 @@ describe("runnerd provider runtime wiring", () => {
       expect(existsSync(join(remoteSession, "runtime-context.json"))).toBe(false);
       await expect(options.archiveExternalRunnerState({ archiveKey: "a".repeat(24) })).resolves.toEqual(runnerState);
       expect(existsSync(join(remoteSession, "runner/runner-state.json"))).toBe(false);
-      expect(updates.filter(update => update.table === environmentLeases)).toEqual([expect.objectContaining({
-        values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
-          sourceProviderLeaseId: "sandbox-previous", authorizedProviderLeaseId: "sandbox-own" }) } }) })]);
+      // The lease's note is merged into what stands there, so the write is SQL with the note as its value.
+      const notes = updates.filter(update => update.table === environmentLeases).map(update =>
+        new PgDialect().sqlToQuery(update.values.metadata as never).params.flatMap(value => typeof value === "string" && value.startsWith("{") ? [JSON.parse(value)] : [value]));
+      expect(notes).toHaveLength(1);
+      expect(JSON.stringify(notes[0])).toContain('"sourceProviderLeaseId":"sandbox-previous"');
+      expect(JSON.stringify(notes[0])).toContain('"authorizedProviderLeaseId":"sandbox-own"');
     } else if (left === "the session of this run") {
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(syncIn).not.toHaveBeenCalled();
@@ -32370,10 +32381,18 @@ describe("runnerd provider runtime wiring", () => {
       syncIn.mockClear();
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(syncIn).not.toHaveBeenCalled();
+      // Fork: the receipt is written before the launch command goes out.
+      const receipt = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent").mockImplementation(async (_db, event) => {
+        expect(event.eventType).toBe("native.runner_launch_sent");
+        expect(remoteExecute.mock.calls.some(([command]) => command.args?.[2] === "paperclip-runner-launch")).toBe(false);
+        return { row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never;
+      });
+      onTestFinished(() => receipt.mockRestore());
       const launched = options.runnerProcessLauncher({
         command: "/controller/paperclip-runnerd", args: [], cwd: "/controller", environment: {},
       });
       await expect(launched.completion).rejects.toThrow("fixture_stop_after_launch_staging");
+      expect(receipt).toHaveBeenCalledTimes(1);
       if (homeMode === "isolated") {
         expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({
           files: [expect.objectContaining({ sourcePath: join(home, "skills"), kind: "directory", mode: 0o700 })],

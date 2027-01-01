@@ -362,7 +362,7 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       expect(inputOf(recovery!)).not.toContain(asked);
     });
 
-    it("leaves an agent without the setting as before after a temporary rate-limit wait", async () => {
+    it("gives B a separate turn after a temporary rate-limit wait even without the setting", async () => {
       const f = await seed(false);
       await comment(f, f.userA, "A asks");
       const [first] = await live(f);
@@ -372,8 +372,16 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       const other = await comment(f, f.userB, "B asks");
       const [recovery, ...rest] = await live(f);
       expect(rest).toEqual([]);
-      // As on the base: the blank recovery takes B's comment alone, never A's with it.
-      expect(inputOf(recovery!)).toEqual([other]);
+      // The blank retry still works for A. B's words wait for B's access.
+      expect(inputOf(recovery!)).toEqual([]);
+      await finishAndRelease(f, recovery!);
+      const [own, ...extra] = await live(f);
+      expect(extra).toEqual([]);
+      expect(own!.responsibleUserId).toBe(f.userB);
+      expect(inputOf(own!)).toEqual([other]);
+      expect(await authors(f, own!)).toEqual([f.userB]);
+      await finishAndRelease(f, own!);
+      expect(await live(f)).toEqual([]);
     });
 
     it("keeps the one-person rule on a carried recovery after the setting is cleared", async () => {

@@ -28,6 +28,7 @@ import {
 } from "@paperclipai/db";
 
 import {
+  allowedAttachmentTypes,
   isAllowedContentType,
   MAX_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
@@ -36,6 +37,7 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { readLimitFromEnv } from "../env-limits.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { issueService } from "../issues.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
@@ -373,7 +375,12 @@ export async function readVerifiedWorkspaceFile(
     isAllowedContentType,
   });
   if (!isAllowedContentType(contentType)) {
-    throw new Error("paperclip_runner_file_handoff_content_type_denied");
+    const advice = [
+      ...(isAllowedContentType("text/plain") ? ["Send a text file as text/plain."] : []),
+      ...(isAllowedContentType("application/zip") ? ["Put other files in a .zip and send it as application/zip."] : []),
+      `Allowed types: ${allowedAttachmentTypes().join(", ")}.`,
+    ];
+    throw new Error(`paperclip_runner_file_handoff_content_type_denied: ${advice.join(" ")}`);
   }
 
   if (binding.executionTargetKind === "remote") {
@@ -917,7 +924,13 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
 }) {
   const [run] = await input.db
     .select({
-      contextSnapshot: heartbeatRuns.contextSnapshot,
+      // Every key read below; a long task's context is megabytes, and this runs twice for each file.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["nativeReviewInteractionId", "nativeReviewDecisionId", "wakeCommentId", "paperclipWake", "executionContinuation"],
+        { paperclipWake: ["comments", "externalChatProvider", "externalChatExecutionBound"],
+          executionContinuation: ["companyId", "issueId", "resumeDelta"] },
+      ),
       sessionId: heartbeatRuns.nativeSessionId,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,

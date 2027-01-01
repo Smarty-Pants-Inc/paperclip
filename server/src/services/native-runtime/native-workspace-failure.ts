@@ -4,7 +4,7 @@ import {
   remoteWorkspaceFailureCause,
   sandboxProviderFailureLabel,
 } from "../remote-workspace-transport.js";
-import { REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitRepositoryRefusal, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { HttpError } from "../../errors.js";
 import { isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
@@ -18,6 +18,7 @@ export type WorkspaceSaveRestCause =
   | "sandbox_disk_full"
   | "git_operation_in_progress"
   | "git_object_missing"
+  | "git_repository_unreadable"
   | "unsupported_git_setting";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
@@ -69,6 +70,8 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   if (text.startsWith(`${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}:`)) return "sandbox_disk_full";
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
   if (isWorkspaceGitObjectMissing(text)) return "git_object_missing";
+  // Only a refusal that names the repository is final: the save has asked Git twice by then.
+  if (remoteWorkspaceGitRepositoryRefusal(text)) return "git_repository_unreadable";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
   return null;
 }
@@ -97,12 +100,13 @@ const WORKSPACE_FAILURE_CAUSE_RE = /^(?:remote_workspace|native_post_result|nati
  * A workspace copy-back cause is server-built text in a fixed grammar (see
  * remoteWorkspaceFailureCause, workspaceFinalizationFailureCause, and the
  * native post-result diagnostic). Re-check the shape before it reaches the run:
- * no line breaks, bounded length. Only a refused Git setting can name a
- * repository path, in its own closed grammar.
+ * no line breaks, bounded length. Only a refused Git setting or Git repository
+ * can name a repository path, in its own closed grammar.
  */
 export function readWorkspaceFailureCause(value: unknown): string | null {
   return typeof value === "string" && value.length <= 1024
-    && (WORKSPACE_FAILURE_CAUSE_RE.test(value) || workspaceGitSettingRefusal(value) === value)
+    && (WORKSPACE_FAILURE_CAUSE_RE.test(value) || workspaceGitSettingRefusal(value) === value
+      || remoteWorkspaceGitRepositoryRefusal(value) === value)
     ? value
     : null;
 }

@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "@/lib/router";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { modelWait } from "@/fixtures/modelWait";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatLiveRunPill } from "./TaskChatLiveRunPill";
 import { TaskChatBubble } from "./TaskChatBubble";
@@ -100,6 +101,17 @@ describe("one current-run status surface", () => {
       expect(container.querySelector('[data-testid="agent-queue-wait"]')).toBeNull();
     },
   );
+
+  it.each([
+    { surface: "runner header", words: "This task waits for a free place on GPT." },
+    { surface: "live pill", words: "Waiting for a free place on GPT" },
+  ])("explains a model wait in the standalone $surface", ({ surface, words }) => {
+    const props = { runId: "run-1", status: "queued", execution: modelWait("GPT"), startedAtMs: null };
+    act(() => root.render(<MemoryRouter>{surface === "runner header"
+      ? <TaskChatRunnerHeader {...props} />
+      : <TaskChatLiveRunPill {...props} toolSummary={null} />}</MemoryRouter>));
+    expect(container.textContent).toBe(words);
+  });
 
   it.each(["optimistic startup", "pending request"])("keeps the runless %s header empty until content while the pinned line owns status", phase => {
     const paint = (hasContent: boolean) => act(() => root.render(<MemoryRouter><TaskChatSessionLogContext.Provider value="run-1">

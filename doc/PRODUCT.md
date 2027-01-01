@@ -192,8 +192,10 @@ Task lists, board columns, filters, search, recent navigation and task propertie
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
 While a task-linked run is queued or running, hide its monitor banner and
-composer notice. Restore them after the run ends if a monitor is still scheduled.
-The saved schedule remains in place while work runs.
+composer notice. For a check the agent scheduled itself, keep both hidden until
+an hour after the last message from a person, even if the run ends sooner.
+Overdue checks, review requests, paused checks and system waits still appear
+as usual. The schedule and **Check now** in task properties are unchanged.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.
@@ -604,7 +606,15 @@ recipient, with the affected tasks, agents and run logs inside. When the account
 reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
-retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
+retry state and distinguishes a scheduled recheck from a reported reset.
+For ordinary usage waits, the first three retries follow the provider clock,
+then retries wait at least 15 minutes and, after six missed resets, an hour.
+Daily checks before a reported reset and work held before dispatch do not
+count. A successful turn, an account change, a person's reply or Retry resets
+the task's pace. A reply or Retry lifts the extra wait until the next turn
+starts. If the provider moves the reset before then, the task still waits for
+that reset. A refusal on that turn starts a new count. These waits do not
+exhaust a retry budget. Exhausted retries
 return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
