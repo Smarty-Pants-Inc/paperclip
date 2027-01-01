@@ -485,6 +485,7 @@ import {
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
 import { forgetDeletedText } from "../services/deleted-text-in-activity.fork.js";
+import { isPersonsOwnClick } from "../services/persons-own-click.fork.js";
 import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
   authorizationDeniedDetails,
@@ -20187,20 +20188,21 @@ export function issueRoutes(
     if (!existing) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
+    const byPerson = await isPersonsOwnClick(db, req.actor, existing.companyId);
     // A person's delete also stops the agent at work on the task. Without its task it would go on until its own end.
-    if (req.actor.type === "board") {
+    if (byPerson) {
       const atWork = await resolveActiveIssueRun(existing);
       if (atWork) {
         await heartbeat.cancelRun(atWork.id, "Its task was deleted", operatorInterruptCancelOptions({ issueId: existing.id, actor: getActorInfo(req) }));
       }
     }
 
-    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
+    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, { byPerson });
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;
     }
-    if (req.actor.type === "board") await forgetDeletedText(db, { companyId: existing.companyId, issueId: existing.id });
+    if (byPerson) await forgetDeletedText(db, { companyId: existing.companyId, issueId: existing.id });
 
     for (const attachment of attachments) {
       try {
@@ -22735,6 +22737,7 @@ export function issueRoutes(
     }
 
     const actor = getActorInfo(req);
+    const byPerson = await isPersonsOwnClick(db, req.actor, issue.companyId);
     const actorOwnsComment =
       actor.actorType === "agent"
         ? comment.authorAgentId === actor.agentId
@@ -22829,7 +22832,7 @@ export function issueRoutes(
         entityId: issue.id,
         details: {
           commentId: removed.id,
-          ...(req.actor.type === "board" ? {} : { bodySnippet: removed.body.slice(0, 120) }),
+          ...(byPerson ? {} : { bodySnippet: removed.body.slice(0, 120) }),
           identifier: issue.identifier,
           issueTitle: issue.title,
           source: "queue_cancel",
@@ -22839,7 +22842,7 @@ export function issueRoutes(
         },
       });
 
-      if (req.actor.type === "board") await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
+      if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
       res.json(removed);
       return;
     }
@@ -22913,7 +22916,7 @@ export function issueRoutes(
       return;
     }
 
-    if (req.actor.type === "board") await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
+    if (byPerson) await forgetDeletedText(db, { companyId: issue.companyId, issueId: issue.id, commentId });
     await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,

@@ -182,10 +182,12 @@ export async function startServer(extraEnv: Record<string, string> = {}) {
       if (!res.ok) throw new Error(`${label} -> ${res.status} ${text.slice(0, 200)}`);
       return (text ? JSON.parse(text) : null) as T;
     };
-    await api("enable the native runner", "PATCH", "/instance/settings/experimental", { enableNativeRunner: true });
+    // A server with sign-in takes this only from an admin, whom its test signs up first.
+    if (extraEnv.PAPERCLIP_DEPLOYMENT_MODE !== "authenticated")
+      await api("enable the native runner", "PATCH", "/instance/settings/experimental", { enableNativeRunner: true });
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
     const signal = (name: NodeJS.Signals) => { process.kill(-child.pid!, name); };
-    return { api, db: db!, base, work, agentDir, providerDir, providerLog, signal, exitedWithin, stop };
+    return { api, db: db!, base, config, work, agentDir, providerDir, providerLog, signal, exitedWithin, stop };
   } catch (error) {
     await stop();
     throw error;
