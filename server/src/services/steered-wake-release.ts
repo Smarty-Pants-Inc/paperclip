@@ -392,9 +392,6 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   return [];
 }
 
-const askedItselfSql = sql`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId}
-  and card.source_run_id = ${heartbeatRuns.id} and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation'))`;
-
 /**
  * Whether a chat turn with joined messages has ended well while its own server is still saving the answer: no decision about the answer is recorded
  * yet, and that server lives. "Not saved yet" is not "not answered": until then nobody else judges the joined messages. A server that is gone saves
@@ -413,11 +410,8 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       // refused (a report whose task was opened again) never gets a saved answer, and must not hold the chat.
       sql`exists (select 1 from (select jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements') = 'object'
           then ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' else '{}'::jsonb end) as id
-          union all select jsonb_array_elements_text(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') = 'array'
-          then ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' else '[]'::jsonb end)
-          -- What opened the turn together comes back only through the turn's own question.
-          union all select jsonb_array_elements_text(case when ${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null and ${askedItselfSql}
-          then ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' else '[]'::jsonb end)) taken
+          union all select jsonb_array_elements_text(coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb)
+            || coalesce(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds', '[]'::jsonb)) where ${beganWithMoreSql}) taken
         where not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? taken.id, false))`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));
 }
@@ -534,7 +528,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       noted: sql<boolean>`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`,
       status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "conversationSessionGeneration", "firstTurnQueuedInput", "sourceRunId"]),
-      more: sql<boolean>`coalesce(${beganWithMoreSql(heartbeatRuns.contextSnapshot)}, false)` })
+      more: sql<boolean>`coalesce(${beganWithMoreSql}, false)` })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
