@@ -1,4 +1,4 @@
-import { and, eq, isNull, like, or } from "drizzle-orm";
+import { and, eq, exists, isNull, like, or } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -83,5 +83,24 @@ export async function giveBackClaimOfStoppedStart(db: Db, run: { id: string; com
   }).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "observed"),
     eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner), eq(nativeRunFinalizations.attempt, claim.attempt), isNull(nativeRunFinalizations.resultId),
   )).returning({ runId: nativeRunFinalizations.runId }), scope);
+  return given.length > 0;
+}
+
+/**
+ * Fork: a retry of the same run holds the run for 20 minutes. When it is stopped while it still prepares, nobody else gives that
+ * claim back: the teardown takes it for another worker's, and the task's next message waits it out. Only the executor that holds
+ * the claim calls this, once its run is closed as stopped and before it hands the folder on. If an earlier try of the run had a
+ * Runner, just the claim goes, and the teardown keeps the files as after any other Stop.
+ */
+export async function giveBackClaimOfStoppedRetry(db: Db, run: { id: string; companyId: string },
+  claim: { leaseOwner: string; attempt: number }): Promise<boolean> {
+  if (await giveBackClaimOfStoppedStart(db, run, claim)) return true;
+  const given = await writeExecutionControl(db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
+    leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date(),
+  }).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "observed"),
+    eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner), eq(nativeRunFinalizations.attempt, claim.attempt), isNull(nativeRunFinalizations.resultId),
+    exists(tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "cancelled")))),
+  )).returning({ runId: nativeRunFinalizations.runId }), { companyId: run.companyId, runId: run.id });
   return given.length > 0;
 }
