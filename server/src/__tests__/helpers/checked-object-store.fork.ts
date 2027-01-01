@@ -27,6 +27,8 @@ export class CheckedObjectStore {
   readonly log: { request: string; key: string }[] = [];
   /** Bytes of objects handed out: what a store outside of its own network bills. */
   bytesRead = 0;
+  /** How fast the store takes a body: it has `taken` bytes of it, and reads on once this is done. */
+  taking: ((taken: number, part: number | null) => Promise<void>) | null = null;
   /** What the network does to a body before the store checks it. */
   damage: ((body: Buffer, part: number | null) => Buffer) | null = null;
   /** What a faulty store does to the bytes after it checked them. */
@@ -47,11 +49,12 @@ export class CheckedObjectStore {
 
   private async answer(request: IncomingMessage, response: ServerResponse) {
     const url = new URL(request.url!, "http://store.invalid"), key = decodeURIComponent(url.pathname.slice(CHECKED_BUCKET.length + 2));
+    const uploadId = url.searchParams.get("uploadId"), part = url.searchParams.has("partNumber") ? Number(url.searchParams.get("partNumber")) : null;
     const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(chunk as Buffer);
+    let taken = 0;
+    for await (const chunk of request) { chunks.push(chunk as Buffer); taken += (chunk as Buffer).length; await this.taking?.(taken, part); }
     const sent = request.headers["content-encoding"] === "aws-chunked" ? decodeMaintenanceAwsChunks(Buffer.concat(chunks)) : Buffer.concat(chunks);
     const sum = request.headers["x-amz-checksum-sha256"] as string | undefined, askedVersion = url.searchParams.get("versionId");
-    const uploadId = url.searchParams.get("uploadId"), part = url.searchParams.has("partNumber") ? Number(url.searchParams.get("partNumber")) : null;
     const stored = this.objects.get(key);
     const xml = (status: number, body: string, headers: Headers = {}) => {
       response.writeHead(status, { "Content-Type": "application/xml", ...headers }).end(request.method === "HEAD" ? undefined : body);

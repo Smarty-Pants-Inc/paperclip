@@ -13,7 +13,8 @@ export type OtherServerInput = { connectionString: string; companyId: string; is
   & ({ takeOverAndSave: string } | { beforeRemoval: NativeHarnessBackupStamp });
 
 /** Gives back the stamp that this server's save leaves on the sandbox's lease. */
-export async function takeOverAndSave(db: ReturnType<typeof createDb>, input: Omit<OtherServerInput, "connectionString">, session: string) {
+export async function takeOverAndSave(db: ReturnType<typeof createDb>, input: Omit<OtherServerInput, "connectionString">, session: string,
+  transferIdleTimeoutMs?: number) {
   const { companyId, issueId, runId, sessionScopeId, providerLeaseId } = input, bootId = randomUUID();
   await db.update(nativeRunFinalizations).set({ controllerBootId: bootId, controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
     leaseOwner: `server-${bootId}`, leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, runId));
@@ -23,7 +24,7 @@ export async function takeOverAndSave(db: ReturnType<typeof createDb>, input: Om
   await mkdir(join(root, "runner"), { recursive: true });
   await writeFile(join(root, "runner", "session.jsonl"), session);
   await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", ...identity, sourceProviderLeaseId: providerLeaseId, revision: randomUUID() }));
-  const save = () => persistNativeHarnessBackup({ db, owner, storage: durableNativeHarnessStorage()!, root, scopeDigest });
+  const save = () => persistNativeHarnessBackup({ db, owner, storage: durableNativeHarnessStorage()!, root, scopeDigest, transferIdleTimeoutMs });
   await save();
   return { save, stamp: createNativeHarnessBackupStamp({ manifestPath: join(root, "manifest.json"), sessionScopeId, authorizedProviderLeaseId: providerLeaseId, ...identity }) };
 }
