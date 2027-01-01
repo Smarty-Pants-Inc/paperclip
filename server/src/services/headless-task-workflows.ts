@@ -47,6 +47,7 @@ import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { handOverWaitingStarts } from "../modules/wake-queue/index.js"; // Fork
 import { answerCustody } from "./question-response-delivery.js"; // Fork
+import { holdStoppedAnswersAtHandOver } from "./fallen-card-answer.fork.js"; // Fork
 
 function hasActiveWork(issue: {
   claimTokenHash: string | null;
@@ -249,6 +250,7 @@ export async function assignTask(
     // Fork: this route writes the task itself, so it also passes on what a person wrote before the former agent's turn began.
     // An answer that a Stop holds goes along as held, first, as on the page's route (issues.ts). It starts nothing by itself.
     if (resolvedAgentId !== issue.assigneeAgentId) {
+      await holdStoppedAnswersAtHandOver(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId });
       await answerCustody.reproject(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }, resolvedAgentId);
       await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
         fromAgentId: issue.assigneeAgentId, toAgentId: nextStatus === "done" || nextStatus === "cancelled" ? null : resolvedAgentId });
@@ -560,6 +562,7 @@ export async function handoffTask(
       await assertAssigneesNotRetired(tx, issue.companyId, [nextAssigneeAgentId]);
     }
     if (nextAssigneeAgentId !== issue.assigneeAgentId) { // Fork: as assignTask; a task handed off is always open
+      await holdStoppedAnswersAtHandOver(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId });
       await answerCustody.reproject(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }, nextAssigneeAgentId);
       await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
         fromAgentId: issue.assigneeAgentId, toAgentId: nextAssigneeAgentId });

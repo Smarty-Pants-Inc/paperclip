@@ -710,10 +710,11 @@ export async function admitExplicitNativeContinuation(input: {
     const cancelledStartup = await isCancelledNativeStartup(db, run, coordinator);
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
     // Fork: somebody else stopped this start before it gave the message to anybody, and the message came back. That Stop is not its author's.
-    // So it is for what somebody else wrote behind a stopped turn that never ended (native-runtime/native-session-executor.ts, confirmedStop).
+    // So it is for what somebody else wrote behind a stopped turn that never ended (native-runtime/native-session-executor.ts, confirmedStop),
+    // and for a message that this run's end had let start behind somebody else's Stop, before a hold for the run's files refused it.
     const cameBack = queuedRequest && (savedQueue!.payload?.crashStartReturned === run.id
       ? await (await import("./native-runtime/crash-start-returned.fork.js")).returnedMessageMayStart(db, run, issueId, savedQueue!)
-      : typeof run.resultJson?.turnStoppedAt === "string" && commentId !== null
+      : (typeof run.resultJson?.turnStoppedAt === "string" || savedQueue!.payload?.promotedAfterPersonStopRunId === run.id) && commentId !== null
         && await ownStopOnMessage(db, run, issueId, actorId, commentId, queuedCommentIdsFromWakePayload(savedQueue!.payload)) === "free");
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
         !(queuedRequest && run.runtimeMode === "native" &&

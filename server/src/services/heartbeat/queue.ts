@@ -4674,10 +4674,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const direct = new Map<string, (typeof own)[number]>(), until = Date.now() + RUN_SLOT_ANSWER_MS;
       for (const run of own) if (run.reserved || await readRunForSlot(db, run.id) === "free") direct.set(run.id, run);
       for (;;) {
+        // Her place is one of those between two for the longest wait. On a full server it's a guaranteed one, which the line doesn't give.
+        const full = own.some(run => !run.reserved) && await serverRunAtCapacity(db);
         const claimed = await requestQueuedDispatch(agentId, { attachSetupRequest, retryRefused, continuesChain: false, triedRunIds: new Set(), reservedOnly: false, inLine: false,
           onlyRunIds: new Set(direct.keys()) });
-        // Her place is one of those between two for the longest wait.
-        for (const { id } of claimed) if (direct.get(id)?.reserved === false) memory.given.add(id);
+        if (!full) for (const { id } of claimed) if (direct.get(id)?.reserved === false) memory.given.add(id);
         if (claimed !== NOT_ASKED || direct.size === 0) return;
         // Another server looks at this agent, perhaps for another run.
         if (Date.now() >= until) return comeBackToRunSlots();
@@ -4791,6 +4792,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       full = true;
       for (const runs of [line, spare]) for (let at = runs.length - 1; at >= 0; at--) if (!runs[at]!.placeFree) runs.splice(at, 1);
     };
+    // A look can begin on a full server: then a guaranteed start is none of the line's places either.
+    if ([...line, ...spare].some(run => run.placeFree) && await serverRunAtCapacity(db)) onlyGuaranteed();
     while ((line.length || spare.length) && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
       if (!line.length) line.push(...lineUpForSlots(spare.splice(0), asks.agentIds));
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more

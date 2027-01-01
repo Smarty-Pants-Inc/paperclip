@@ -26,6 +26,7 @@ permissions:
 
 concurrency:
   # In a call github.workflow is the caller's name, so a call never waits for a push run of this workflow.
+  # One at a time, as in fix-line-ci.yml: with one whole run of the line at a time, its journeys have nobody to wait for.
   group: e2e-native-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
@@ -39,6 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
@@ -243,6 +245,21 @@ jobs:
         env:
           NODE_ENV: production
         run: node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir --minify false
+
+      # Playwright discovery of the native journeys requires the built UI.
+      # Judge the full inventories before the PR's proximity filter. Use
+      # the checker from the tested merge's first parent once it has landed.
+      - name: Report browser tests lost from the line
+        if: github.event_name == 'pull_request' && inputs.journeys
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD^1)
+          checker=scripts/ci/test-gate-losses.mjs
+          if git cat-file -e "$base:$checker" 2>/dev/null; then
+            git show "$base:$checker" > "$RUNNER_TEMP/test-gate-losses.mjs"
+            checker="$RUNNER_TEMP/test-gate-losses.mjs"
+          fi
+          node "$checker" "$base" --browser | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Build runnerd and the deterministic Codex fixture
         working-directory: packages/paperclip-runner/runner

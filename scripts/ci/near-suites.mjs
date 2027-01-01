@@ -33,7 +33,7 @@ const WHOLE = [
   /(?:^|\/)vite(?:st)?\.(?:config|setup|workspace)\.[cm]?[jt]s$/, /^(?!tests\/).*tsconfig[^/]*\.json$/, /^turbo\.json$/,
   /^scripts\/run-vitest-stable[^/]*\.mjs$/, /^scripts\/(?:general-server|chat)-shard[^/]*\.mjs$/,
   /^scripts\/ci\/(?:near-suites|nightly-only-suites|vitest-[^/]*)\.mjs$/, /^scripts\/ci\/near-suites\.json$/,
-  /^\.github\/workflows\/fix-line-ci\.yml$/, /^\.github\/actions\//,
+  /^\.github\/workflows\/(?:count-start|fix-line-ci|e2e-native)\.yml$/, /^\.github\/actions\//,
   /^packages\/paperclip-runner\/(?:runner|scripts)\//,
   // Nearly every test uses the tables, and reaches them through three index files.
   /^packages\/db\/src\/(?:schema|migrations)\//,
@@ -191,6 +191,13 @@ function main() {
       [...changed].some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file)));
     for (const [name, include] of Object.entries(lanes)) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${JSON.stringify({ include })}\n`);
     console.log(`Machines: ${lanes.near_general.length} for the server and the workspaces, ${lanes.near_runner.length} for the Runner.`);
+    // The count can read job logs but not the step summary. Emit the complement of the held list in short lines.
+    console.log('::group::Server files expected in the results');
+    for (let i = 0; i < Math.max(result.run.length, 1); i += 32) {
+      const row = { chosen: result.run.length, held: result.held.length, files: result.run.slice(i, i + 32) };
+      console.log('ci-count: server plan ' + JSON.stringify(row));
+    }
+    console.log('::endgroup::');
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${say}\n\n<details><summary>These run</summary>\n\n${result.run.map(file => `- ${file}`).join('\n')}\n\n</details>\n`);
     return;
   }

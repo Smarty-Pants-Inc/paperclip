@@ -1,6 +1,6 @@
 // The apps that a company's agents may use.
 import { expect } from 'e2e';
-import { ACTIONS, PRESS, button, connectApp, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { ACTIONS, PRESS, button, connectApp, dialog, didFor, readsWhy, visible, type Api, type Make, type PaperclipFlow, type Steps, type World, type X } from '../product.ts';
 
 const NAME = {
   app: /Leaflet press$/, agents: 'Which agents can use this connection', some: /^Just agents I pick/, all: /^Any agent/, choose: 'Choose agents', allow: (agent: string) => `Allow ${agent}`, done: 'Done', notYours: /^You cannot edit agent /, anyAgent: 'Any agent can use this connection.',
@@ -47,6 +47,8 @@ const onlyReads: Steps = async (x) => {
   await permissions(x);
   await x.step('who may use it, and no choice', async () => { await x.see(NAME.anyAgent); await x.see(ACTIONS.print); await expect(choice(x, NAME.some)).toHaveCount(0); await expect(choice(x, NAME.set(ACTIONS.print, 'Off'))).toHaveCount(0); });
   await x.step('no new name, and says why', async () => { await rename(x, 'My press'); await expect(x.screen.getByText(NAME.readOnly, visible).first()).toBeVisible(); expect((await x.stored(`/api/tool-connections/${x.extra.id}`)).name).toBe('Leaflet press'); });
+  // past the page, the server refuses it, too
+  expect(await x.tries('POST', `/api/companies/${x.company.id}/tools/apps/${x.extra.id}/finish`, { enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: { agentIds: [] } })).toBe(403); expect(await may(x, x.agent.id)).toEqual(every);
 };
 
 // ---- what it may do
@@ -78,16 +80,40 @@ const newName: Steps = async (x) => {
 
 // ---- what waits for a yes
 const toReview = async (x: X) => { await permissions(x); await x.step('one waits', async () => { await x.main.getByRole('link', { name: NAME.review }).click(); await x.see(NAME.waiting); await x.see(ACTIONS.print); }); };
+// the same action asked for once more: what was said to the one before doesn't count for it
+const waitsAgain = async (x: X) => { expect((await askToPrint(x.admin, x, x.extra.id)).actionRequestId).toBeTruthy(); expect((await asks(x)).length).toBe(1); };
 const allowOnce: Steps = async (x) => {
   expect((await asks(x)).length).toBe(1);
   await toReview(x);
   await x.step('allowed', async () => { await button(x.main, NAME.once).click(); await expect(button(x.main, NAME.once)).toHaveCount(0); await expect.poll(async () => (await asks(x)).length).toBe(0); });
   await expect.poll(async () => { const did = await x.stored(`/api/tool-connections/${x.extra.id}/test-calls/${x.extra.asked}`); return [did.phase, did.error ?? '']; }).toEqual(['done', '']);
+  expect(await didFor(x)).toEqual(['print_leaflet']);
+  await waitsAgain(x);
+  expect(await didFor(x)).toEqual(['print_leaflet']);
 };
 const decline: Steps = async (x) => {
   await toReview(x);
   await x.step('declined', async () => { await button(x.main, NAME.decline).click(); await expect(button(x.main, NAME.decline)).toHaveCount(0); await expect.poll(async () => (await asks(x)).length).toBe(0); });
   expect((await x.stored(`/api/tool-connections/${x.extra.id}/test-calls/${x.extra.asked}`)).phase).toBe('denied');
+  await waitsAgain(x);
+  expect(await didFor(x)).toEqual([]);
+};
+const mayNotDecide: Steps = async (x) => {
+  await toReview(x);
+  for (const [name, does] of [[NAME.once, 'approve'], [NAME.decline, 'decline']]) {
+    const path = `/api/tool-gateway/action-requests/${x.extra.asked}/${does}`;
+    await x.step(`${name}: refused, and says why`, async () => {
+      // Both refusals have the same note. Don't count the last one for this press.
+      await x.browser.reload();
+      await x.see(NAME.waiting); await x.see(ACTIONS.print);
+      const [answer] = await Promise.all([x.browser.waitForResponse({ method: 'POST', url: `**${path}` }), button(x.main, name).click()]);
+      expect(answer.status).toBe(403); await readsWhy(x);
+      // On this very card, before a reload can mend it: it's not stuck, and either button can be pressed again.
+      for (const b of [NAME.once, NAME.decline]) { await expect(button(x.main, b)).toBeVisible(); await expect(button(x.main, b)).toBeEnabled(); }
+    });
+    expect(await x.tries('POST', path, { companyId: x.company.id })).toBe(403);
+  }
+  expect((await asks(x)).length).toBe(1); expect(await didFor(x)).toEqual([]);
 };
 
 // ---- it isn't connected any more
@@ -96,7 +122,7 @@ const state = async (x: X) => (await x.stored(`/api/companies/${x.company.id}/to
 const toConnect: Steps = async (x) => {
   await lost(x);
   await x.step('not connected', async () => { await x.see(NAME.notConnected); await expect(button(x.main, NAME.reconnect)).toBeVisible(); });
-  await x.step('the page for this app', async () => { await button(x.main, NAME.reconnect).click(); await expect(x.main.getByRole('heading', { name: NAME.connect })).toBeVisible(); await x.see(`${PRESS}/`); await expect(x.main.getByRole('textbox', { name: NAME.display })).toHaveValue('Leaflet press'); });
+  await x.step('the page for this app', async () => { await button(x.main, NAME.reconnect).click(); await expect(x.main.getByRole('heading', { name: NAME.connect })).toBeVisible(); await x.see(`${PRESS}/${x.company.id}`); await expect(x.main.getByRole('textbox', { name: NAME.display })).toHaveValue('Leaflet press'); });
 };
 const reconnect: Steps = async (x) => {
   await toConnect(x);
@@ -106,6 +132,9 @@ const reconnect: Steps = async (x) => {
 const mayNotReconnect: Steps = async (x) => {
   await lost(x);
   await x.step('no button, and says why', async () => { await x.see(NAME.notConnected); await x.see(NAME.mayNot); await expect(button(x.main, NAME.reconnect)).toHaveCount(0); });
+  const before = await state(x);
+  expect(before).toEqual([[x.extra.id, 'archived']]);
+  expect(await x.tries('POST', `/api/companies/${x.company.id}/tools/apps/connect`, { link: `${PRESS}/${x.company.id}`, name: 'Leaflet press', reconnectConnectionId: x.extra.id })).toBe(403); expect(await state(x)).toEqual(before);
 };
 const gone: Steps = async (x) => {
   await x.go(`/apps/app/${x.company.id}`);
@@ -118,9 +147,10 @@ const twoAgents = (chosen: boolean) => async ({ maker, world }: Make) => {
   const beta = await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false } } });
   return { ...await connectApp(maker, world.company.id, chosen ? { agents: [beta.id] } : {}), beta };
 };
+const askToPrint = (by: Api, w: World, app: string) => by.post(`/api/tool-connections/${app}/test-calls`, { agentId: w.agent.id, toolName: 'print_leaflet', parameters: {} });
 const asked = async ({ maker, world }: Make) => {
   const app = await connectApp(maker, world.company.id, { askFirst: [ACTIONS.print] });
-  return { ...app, asked: (await maker.post(`/api/tool-connections/${app.id}/test-calls`, { agentId: world.agent.id, toolName: 'print_leaflet', parameters: {} })).actionRequestId };
+  return { ...app, asked: (await askToPrint(maker, world, app.id)).actionRequestId };
 };
 const disconnected = async (m: Make) => { const app = await connected(m); await m.maker.json('DELETE', `/api/tool-connections/${app.id}`); await m.maker.patch(`/api/tool-applications/${app.applicationId}`, { status: 'active' }); return app; };
 
@@ -135,6 +165,7 @@ export default [
   { name: 'app: rename it', covers: [...DETAIL, 'pages/apps/Browse.tsx'], roles: { owner: newName, operator: newName }, prepare: connected },
   { name: 'app: allow once what waits', covers: [...DETAIL, 'pages/apps/app-detail/ReviewPanel.tsx', 'pages/apps/ReviewQueueCard.tsx'], roles: { owner: allowOnce, operator: allowOnce }, prepare: asked },
   { name: 'app: decline what waits', covers: [...DETAIL, 'pages/apps/app-detail/ReviewPanel.tsx', 'pages/apps/ReviewQueueCard.tsx'], roles: { owner: decline, operator: decline }, prepare: asked },
+  { name: 'app: what waits, only to read', covers: [...DETAIL, 'pages/apps/app-detail/ReviewPanel.tsx'], sizes: ['computer'], roles: { viewer: mayNotDecide }, prepare: asked },
   { name: 'app: connect it again', covers: [...LOST, 'pages/apps/AppsConnect.tsx'], roles: { owner: reconnect, operator: toConnect, viewer: mayNotReconnect }, prepare: disconnected },
   { name: "app: it doesn't exist", covers: LOST, roles: { owner: gone } },
 ] satisfies PaperclipFlow[];

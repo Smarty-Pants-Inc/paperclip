@@ -1406,7 +1406,10 @@ export function createPostgresRunDispatchAdapter(
       comments.find(comment => comment.id === originalCommentId)?.authorUserId !== wake.requestedByActorId) return null;
     const latest = comments.find(comment => comment.id === commentId);
     const stoppedAt = userStopBoundaryAt(source);
-    if (!copybackReplay && (!stoppedAt || !latest || latest.createdAt <= stoppedAt)) return null;
+    // Fork: somebody else's message from before the Stop starts when the stopped run ends (otherAuthorsAtStop, wake-queue). The hold for that
+    // run's files can come right after. The Stop took nothing of it back, so it is saved whenever it was written.
+    const ofAnotherPerson = payload.promotedAfterPersonStopRunId === source.id;
+    if (!copybackReplay && !ofAnotherPerson && (!stoppedAt || !latest || latest.createdAt <= stoppedAt)) return null;
     const sourceIds = runContext.queuedCommentSourceWakeIds;
     if (sourceIds !== undefined && (!Array.isArray(sourceIds) || sourceIds.some(id => typeof id !== "string" || !isUuidLike(id)))) return null;
     const sourceWakeIds = Array.isArray(sourceIds) ? [...new Set(sourceIds as string[])] : [];
