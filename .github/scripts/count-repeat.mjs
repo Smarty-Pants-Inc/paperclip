@@ -28,16 +28,20 @@ function signature(row, counter) {
   if (keys.every(Boolean)) return JSON.stringify([...new Set(keys)].sort());
 }
 
-// Never automatically clear a Stop, lost delivery or duplicate execution.
-// Use the file and assertion too: parameterized titles can omit the subject.
+// These suites guard against duplicate runs and lost input. A failure can
+// describe a row count or a queue state without naming the affected action.
+const manualSuites = new Set([
+  'server/src/__tests__/resolved-no-provider-hold.fork.integration.test.ts',
+  'server/src/__tests__/native-tool-call-limit-continuation.fork.integration.test.ts',
+  'server/src/__tests__/wake-behind-another-servers-run.fork.integration.test.ts',
+]);
+
 function manual(row, known) {
-  // The two-server continuation guard can report two runs without using
-  // the word "twice". Keep its no-replay suite with a person.
-  if (row.file === 'server/src/__tests__/resolved-no-provider-hold.fork.integration.test.ts') return true;
+  if (manualSuites.has(row.file)) return true;
   const text = [row.file, row.title, ...row.errors.flatMap(e => [e.at, e.error])].join(' ');
   return row.reviewOnly || [...known.standing, ...(known.intermittent ?? []), ...(known.open ?? [])]
     .some(item => item.reviewOnly && item.title === row.title) ||
-    /expect\(runs\)\.toHaveLength\(1\)|stop|cancel|abort|interrupt|steer|messag|deliver|undelivered|lost (?:input|turn)|not (?:sent|received)|dropped (?:input|turn)|twice|double|duplicat|more than once|(?:exactly|only|at most) once|(?:another|second|two) (?:start|launch|run|execution|turn)|re-?execut/i.test(text);
+    /expect\(runs\)\.toHaveLength\(1\)|stop|cancel|abort|interrupt|steer|messag|deliver|comment|deferred_issue_execution|continuation|retryOfRunId|lost (?:input|turn)|not (?:sent|received)|dropped (?:input|turn)|twice|double|duplicat|more than once|(?:exactly|only|at most) once|(?:another|second|two) (?:start|launch|run|execution|turn)|re-?execut/i.test(text);
 }
 
 // The selected worker prefixes child output with "| ". The other lines here
@@ -114,6 +118,37 @@ function collect(jobs, files, commits, source) {
   return runs;
 }
 
+// Repeating a file can break a different case. Only the original OWN cases
+// go through the decision below. For their neighbours, require the same
+// whole failure in the original run, not just a match in the line's list.
+function checkNeighbours(verdict, results, { counter, known, dirs, suite = [] }) {
+  const id = row => JSON.stringify([row.file, caseName(row.title)]);
+  const candidates = new Set(verdict.own.filter(isTest).map(id));
+  const others = [];
+  for (const runs of results.values()) {
+    for (const run of runs) {
+      for (const row of run?.errors ?? []) {
+        if (!candidates.has(id(row))) others.push(row);
+      }
+    }
+  }
+  if (!others.length) return;
+
+  const seen = new Set();
+  for (const job of suite) {
+    if (job.conclusion !== 'failure' || job.logError || known.summaryJobs.includes(job.name)) continue;
+    for (const row of counter.readFailures(job.log, dirs)) {
+      if (isTest(row) && results.has(row.file)) seen.add(signature(row, counter));
+    }
+  }
+  const unread = new Set();
+  for (const row of others) {
+    const key = signature(row, counter);
+    if (!key || !seen.has(key) || manual(row, known)) unread.add(row.file + ' > ' + caseName(row.title));
+  }
+  for (const title of unread) verdict.unread.push('Check failure in repeated file: ' + title);
+}
+
 export function resolveRepeats(verdict, jobs, commits, source) {
   const { counter, known } = source;
   const files = planFiles(verdict.own);
@@ -132,6 +167,7 @@ export function resolveRepeats(verdict, jobs, commits, source) {
       verdict.unread.push('Check repeats: ' + error.message);
     }
   }
+  checkNeighbours(verdict, results, source);
   const original = verdict.own;
   verdict.own = [];
   for (const row of original) {

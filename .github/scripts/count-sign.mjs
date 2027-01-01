@@ -106,7 +106,7 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   } else if (!pr) {
     verdict.unread.push('Could not confirm the tested pull request.');
   } else if (repeats) {
-    notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits, { counter, known, dirs, ownTests }));
+    notes.push(...resolveRepeats(verdict, repeats.jobs, repeats.commits, { counter, known, dirs, ownTests, suite }));
   }
   // An API record proves that a job was skipped, not that skipping it was
   // allowed. Only the trusted reader can confirm that from this run's plan.
