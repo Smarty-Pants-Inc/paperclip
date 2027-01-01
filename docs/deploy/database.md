@@ -71,16 +71,17 @@ driver default for tagged SQL. Explicit per-query options still apply.
 Each database client and its private pools admit up to 1,000 distinct SQL
 texts for preparation, of up to 8,192 characters each, at their first use.
 `DATABASE_PREPARE_AFTER_USES` can keep the slots for texts that are used
-often. Some SELECTs that the application marks have slots of their own. If a
-prepared statement fails because the pooler's copy is stale after a schema change or
-was lost, Paperclip stops preparing that statement. It runs the statement once
-more, unprepared, if it was sent on its own through the pool, or if it was the
-first one of its transaction and no other statement of that transaction was
-waiting. It does not run a later statement in a transaction again, nor one in a
-savepoint or on a reserved connection, nor one whose rows go to a cursor or a
-callback. Such a statement fails once, and its transaction or savepoint with it.
-The slot of the statement is not given to another one, so an ordinary text that
-comes later may run unprepared until the server restarts.
+often. Some SELECTs that the application marks have slots of their own.
+
+A prepared statement can be lost, or its copy in the pooler can be stale after a
+schema change. The database driver may then prepare it again by itself. If the
+driver still reports the error, Paperclip stops preparing that statement. In
+some cases, such as a statement sent on its own through the pool, it also
+attempts to run the statement once more, unprepared. That attempt can fail too.
+In other cases, such as a later statement in a transaction, the caller gets the
+error at once. `doc/DATABASE.md` in the repository lists the cases. Paperclip
+does not give the slot of such a statement to another one, so an ordinary text
+that comes later may run unprepared until the server restarts.
 
 Related optional client tuning: `DATABASE_POOL_MAX`, `DATABASE_IDLE_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS`, `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, `DATABASE_MAX_LIFETIME_SECONDS`, `DATABASE_APPLICATION_NAME`. Driver defaults apply when unset, except that idle pooled connections close after 60 seconds (`DATABASE_IDLE_TIMEOUT_SECONDS=0` keeps them open), each address of the database host gets 2 seconds to answer a connection attempt, and the server's main pool reports `application_name=paperclip:<boot id>` (other pools use names that start with `paperclip`). See [Connection pool settings](#connection-pool-settings).
 
