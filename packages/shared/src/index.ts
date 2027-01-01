@@ -1329,6 +1329,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentSignIn,
   IssueCommentChatDeliveryIntent,
   IssueRecentComments,
   IssueChatBootstrap,

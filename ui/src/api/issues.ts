@@ -26,6 +26,7 @@ import type {
   IssueAttachment,
   IssueCostSummary,
   IssueComment,
+  IssueCommentSignIn,
   IssueRecentComments,
   IssueQueuedCommentQueue,
   IssueDocument,
@@ -597,6 +598,7 @@ export const issuesApi = {
       expectedStatuses: ["todo", "backlog", "blocked", "in_review"],
     }),
   release: (id: string) => api.post<Issue>(`/issues/${id}/release`, {}),
+  listCommentSignIns: (id: string, from: string) => api.get<IssueCommentSignIn[]>(`/issues/${id}/comment-sign-ins?from=${encodeURIComponent(from)}`),
   listComments: (
     id: string,
     filters?: {

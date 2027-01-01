@@ -465,6 +465,7 @@ import {
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
 import { claimFirstTurnQueuedInputInTransaction } from "./first-turn-queued-input.js";
+import { turnSignInNote } from "./turn-sign-in-note.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "./native-turn-start-refusal.js";
@@ -20147,7 +20148,13 @@ async function executePaperclipNativeSessionAttempt(
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               for (const publication of capPublications) publishActivity(publication);
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
-              return admitted.text;
+              // After the seal, so the note also covers the messages that joined this turn.
+              const signIns = await turnSignInNote(input.db, input.execution.binding).catch((error: { code?: string; cause?: { code?: string } }) => {
+                // Never the error itself: it repeats the values of the failed statement.
+                logger.warn({ sqlState: error?.cause?.code ?? error?.code, runId: input.execution.binding.runId }, "the sign-ins of this turn's messages were not read");
+                return null;
+              });
+              return [admitted.text, signIns].filter(Boolean).join("\n\n") || null;
             },
             describeTurnLoss: () => {
               const lost = runnerLoss.evidence();

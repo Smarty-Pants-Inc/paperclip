@@ -12,6 +12,9 @@ import type { NextFunction, Request, Response } from "express";
  */
 export type RequestAttribution = { personUserId: string | null; instanceAdmin: boolean; nameAuthorizedFor?: string; importRename?: boolean };
 
+/** The sign-in a request came through, in words that name no address, token or session. */
+export type RequestSignIn = { kind: "browser" | "api_key" | "connected_app"; device: string | null; signedInAt: Date };
+
 const store = new AsyncLocalStorage<RequestAttribution>();
 const SIGNED_IN_SOURCES = new Set(["session", "cloud_tenant", "local_implicit"]);
 

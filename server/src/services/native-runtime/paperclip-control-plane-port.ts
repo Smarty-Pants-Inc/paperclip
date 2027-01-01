@@ -53,6 +53,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
+import { withoutSignInNote } from "./turn-sign-in-note.js";
 import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
@@ -667,7 +668,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // Every event the run stores carries the streams' held output as it stands after it (none: nothing is held), so a
     // new port restores exactly the state of the last stored event, a tool call or a status event included.
     if (!(event.eventType === "item.delta" || terminalItem || terminalTurn)) held = this.#encryptHeldOutput();
-    event = redactRunnerApiEvent(event);
+    event = withoutSignInNote(redactRunnerApiEvent(event));
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,

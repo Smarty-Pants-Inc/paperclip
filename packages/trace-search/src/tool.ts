@@ -23,7 +23,8 @@ export const SEARCH_TRACES_DEFINITION = {
     + "paraphrase) and exact words; 'bm25' matches only whole words and identifiers (error strings, box ids, file "
     + "names, full commit hashes); a prefix of an identifier does not match. Each result is a passage with its run_id "
     + "and a link to the run. Passages that carry a credential, or a secret value of 8 or more characters registered "
-    + "in this company, are not shown; a shorter registered value is masked only in its own run's passages. A query "
+    + "in this company, are not shown; a shorter registered value is masked only in its own run's passages. What was "
+    + "said to an agent that is or was a person's primary agent is not searched; its answers and tool calls are. A query "
     + "over 1,024 characters is refused in either mode; in hybrid mode a query over 512 tokens is refused too "
     + "(bm25 has no token limit), and a query with a word over 255 bytes is refused. A query is never shortened. An "
     + "empty or short result is not proof that nothing matching exists.",

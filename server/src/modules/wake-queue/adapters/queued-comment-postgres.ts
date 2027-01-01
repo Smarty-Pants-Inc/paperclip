@@ -1,5 +1,6 @@
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
+import { laterRevision, recordCommentSignIn, removeCommentSignIn } from "../../../services/comment-sign-ins.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { nativeSteeringReserved } from "../../../services/native-runtime/native-steering-delivery.js";
@@ -74,8 +75,8 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
   // before then still leaves them queued. Queue edits keep them.
   let heldByFirstTurn: string[] = [];
   return {
-    async updateCommentBody({ issueId, commentId, body, updatedAt }) {
-      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent }).from(issueComments).where(and(
+    async updateCommentBody({ issueId, commentId, body, signIn, updatedAt }) {
+      const [existing] = await tx.select({ body: issueComments.body, updatedAt: issueComments.updatedAt, chatDeliveryIntent: issueComments.chatDeliveryIntent }).from(issueComments).where(and(
         eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)));
       if (!existing) return false;
       await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
@@ -99,10 +100,14 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       const textChanged = body !== existing.body;
       const updated = await tx
         .update(issueComments)
-        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt } : {}) })
+        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt: laterRevision(existing.updatedAt, updatedAt) } : {}) })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);
+      // The words are now those of the sign-in that edited them.
+      if (updated && textChanged && actor.actorType === "user") {
+        await (signIn ? recordCommentSignIn(tx, { id: commentId, issueId, companyId }, actor.actorId, signIn) : removeCommentSignIn(tx, { id: commentId, companyId }));
+      }
       return updated !== null;
     },
 
@@ -140,6 +145,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning()
         .then((rows) => rows[0] ?? null);
+      if (row?.authorUserId) await removeCommentSignIn(tx, row);
       return row ? (row as IssueComment) : null;
     },
 

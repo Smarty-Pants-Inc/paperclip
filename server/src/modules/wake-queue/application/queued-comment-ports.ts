@@ -6,6 +6,7 @@
 // bound to that same transaction for every further read and write.
 
 import type { IssueComment, IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type { RequestSignIn } from "../../../lib/request-attribution.js";
 
 export type QueuedCommentActor = {
   actorType: "agent" | "user";
@@ -94,6 +95,7 @@ export interface QueuedCommentQueueTransaction {
     issueId: string;
     commentId: string;
     body: string;
+    signIn?: RequestSignIn;
     updatedAt: Date;
   }): Promise<boolean>;
   touchIssueUpdatedAt(input: { issueId: string; updatedAt: Date }): Promise<void>;

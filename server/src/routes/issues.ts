@@ -474,6 +474,7 @@ import {
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
+import { keepCommentSignIn, laterRevision, ownCommentSignIns } from "../services/comment-sign-ins.js";
 import {
   loadParentChainWith,
   placeTaskParent,
@@ -18867,6 +18868,7 @@ export function issueRoutes(
                     ? { schemaBlocks: commentSchemaBlocksForCommit }
                     : {}),
                   clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
+                  signIn: req.actor.signIn,
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
@@ -19534,6 +19536,7 @@ export function issueRoutes(
               ? { schemaBlocks: commentSchemaBlocksForCommit }
               : {}),
             clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
+            signIn: req.actor.signIn,
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
           },
@@ -20634,6 +20637,19 @@ export function issueRoutes(
     res.json(result);
   });
 
+  // Only the person who wrote the messages, in their own browser: no agent, key, connected app or other person.
+  router.get("/issues/:id/comment-sign-ins", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (req.actor.type !== "board" || req.actor.source !== "session" || !req.actor.userId) {
+      throw forbidden("A person sees only the sign-ins of their own messages, in their own browser");
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    const from = z.uuid().optional().safeParse(req.query.from);
+    if (!from.success) throw badRequest("from must be the id of a comment on this task");
+    res.json(await ownCommentSignIns(db, { companyId: issue.companyId, issueId: issue.id, userId: req.actor.userId, fromCommentId: from.data }));
+  });
+
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */
   function throwForQueuedCommentMutationError(error: unknown): never {
     if (error instanceof QueuedCommentMutationError) {
@@ -20826,7 +20842,9 @@ export function issueRoutes(
         revision: rebindStaleInterrupt ? randomUUID() : priorIntent?.revision ?? randomUUID(), state: "pending",
       };
       if (intent !== pendingInterrupt) {
-        await tx.update(issueComments).set({ chatDeliveryIntent: intent, updatedAt: new Date() }).where(scope);
+        const updatedAt = laterRevision(comment.updatedAt, new Date());
+        await keepCommentSignIn(tx as unknown as Db, comment, updatedAt);
+        await tx.update(issueComments).set({ chatDeliveryIntent: intent, updatedAt }).where(scope);
       } else if (!input.fromSavedIntent && pendingInterrupt.submission?.status === "unresolved") {
         // A matching explicit handoff can win the race with the saved attempt.
         savedIntent = pendingInterrupt;
@@ -20985,6 +21003,7 @@ export function issueRoutes(
           queueId: req.body.queueId,
           revision: req.body.revision,
           body: req.body.body,
+          signIn: req.actor.signIn,
           now: new Date(),
         }),
       );
@@ -23360,7 +23379,7 @@ export function issueRoutes(
           } : undefined;
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
-            clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds, signIn: req.actor.signIn,
             ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
@@ -23939,6 +23958,7 @@ export function issueRoutes(
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          signIn: req.actor.signIn,
           mirrorToSlack: actor.actorType === "user",
           sourceTrust,
         };
@@ -24067,6 +24087,7 @@ export function issueRoutes(
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          signIn: req.actor.signIn,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),

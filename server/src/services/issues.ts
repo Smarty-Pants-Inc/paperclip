@@ -34,6 +34,8 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
+import { recordCommentSignIn, removeCommentSignIn } from "./comment-sign-ins.js";
+import type { RequestSignIn } from "../lib/request-attribution.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
 import { PERSON_BLOCKED_ACTION, personBlockMark } from "./native-runtime/person-block.fork.js";
@@ -16457,6 +16459,7 @@ export function issueService(db: Db) {
           .returning();
 
         if (!comment) return null;
+        if (comment.authorUserId) await removeCommentSignIn(tx, comment);
 
         await tx
           .update(issues)
@@ -16522,6 +16525,7 @@ export function issueService(db: Db) {
           .returning();
 
         if (!comment) return null;
+        await removeCommentSignIn(tx, comment);
 
         await tx
           .update(issues)
@@ -16566,6 +16570,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Server-only: the person's sign-in this message came through (comment-sign-ins.ts). Ignored for agent comments. */
+        signIn?: RequestSignIn;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
@@ -16997,6 +17003,9 @@ export function issueService(db: Db) {
         }));
       }
       if (!comment) throw new Error("Failed to create issue comment");
+      if (insertedNewComment && options?.signIn && authorType === "user" && actor.userId && !actor.agentId) {
+        await recordCommentSignIn(dbOrTx, comment, actor.userId, options.signIn);
+      }
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
       } else if (insertedNewComment && !issue.conversationAgentId && authorType === "user"

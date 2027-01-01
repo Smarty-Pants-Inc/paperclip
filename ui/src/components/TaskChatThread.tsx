@@ -54,6 +54,7 @@ import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } fro
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
 import { TaskChatExpansionState, ToolDisplayContext } from "@/components/task-chat/expansion-state";
 import { ReasoningDisplayAgentContext } from "@/components/task-chat/reasoning-display";
+import { CommentSignInsProvider } from "@/components/task-chat/comment-sign-ins";
 import { useRetryDrawn } from "@/hooks/useVerifiedTaskRetry";
 import { TaskChatInitialOverflow, TaskChatScrollReady, taskChatHashAnchor, useTaskChatScrollNavigation } from "@/components/task-chat/scroll-navigation";
 import {
@@ -7439,6 +7440,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
+    <CommentSignInsProvider companyId={companyId} issueId={issueId} userId={currentUserId} comments={comments}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
       <TaskChatInitialOverflow.Provider value={Boolean(issueId) && historyRevealed && initialOverflowRef.current?.key === historyKey && initialOverflowRef.current?.overflow === true}>
       <TaskChatScrollReady.Provider value={scrollLayoutReady && !scrollTargetPending}>
@@ -7865,6 +7867,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </TaskChatScrollReady.Provider>
       </TaskChatInitialOverflow.Provider>
     </TaskChatExpansionState.Provider>
+    </CommentSignInsProvider>
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>
     </McpAppIssueProvider>

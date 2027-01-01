@@ -14,7 +14,7 @@ export type BetterAuthSessionUser = {
 };
 
 export type BetterAuthSessionResult = {
-  session: { id: string; userId: string } | null;
+  session: { id: string; userId: string; userAgent?: string | null; createdAt?: Date } | null;
   user: BetterAuthSessionUser | null;
 };
 
@@ -219,7 +219,7 @@ function buildSessionCacheKey(isLoopback: boolean, sessionCookiePairs: readonly 
 function cloneSessionResult(result: BetterAuthSessionResult): BetterAuthSessionResult {
   return {
     session: result.session
-      ? { id: result.session.id, userId: result.session.userId }
+      ? { id: result.session.id, userId: result.session.userId, userAgent: result.session.userAgent, createdAt: result.session.createdAt }
       : null,
     user: result.user
       ? {
@@ -263,11 +263,11 @@ function normalizeBetterAuthSessionValue(sessionValue: unknown): {
   if (!sessionValue || typeof sessionValue !== "object") return null;
 
   const value = sessionValue as {
-    session?: { id?: string; userId?: string; expiresAt?: unknown } | null;
+    session?: { id?: string; userId?: string; userAgent?: string | null; createdAt?: Date; expiresAt?: unknown } | null;
     user?: { id?: string; email?: string | null; name?: string | null } | null;
   };
   const session = value.session?.id && value.session.userId
-    ? { id: value.session.id, userId: value.session.userId }
+    ? { id: value.session.id, userId: value.session.userId, userAgent: value.session.userAgent, createdAt: value.session.createdAt }
     : null;
   const user = value.user?.id
     ? {

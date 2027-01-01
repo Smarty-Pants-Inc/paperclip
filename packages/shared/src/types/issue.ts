@@ -1175,6 +1175,17 @@ export type IssueCommentChatDeliveryIntent = {
   submission?: { status: "unresolved" | "handled" } | { status: "stale_run"; revision: string };
 };
 
+/** One of the reader's own messages, and the sign-in of theirs it came through. */
+export interface IssueCommentSignIn {
+  commentId: string;
+  /** The message's `updatedAt` this holds for. A message edited since has another sign-in, or none that is known. */
+  updatedAt: string;
+  /** The kind of device or key, such as "Chrome on macOS". */
+  label: string;
+  /** When that sign-in was made. */
+  signedInAt: string;
+}
+
 export interface IssueComment {
   clientRequestId?: string | null;
   chatDeliveryIntent?: IssueCommentChatDeliveryIntent | null;

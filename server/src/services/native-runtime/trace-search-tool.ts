@@ -1,3 +1,5 @@
+import { agentsToldSignIns } from "../comment-sign-ins.js";
+import { withoutSignInNote } from "./turn-sign-in-note.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import type * as TraceSearchPackage from "@paperclipai/trace-search";
@@ -261,11 +263,16 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const listedRuns = await traceSearchDenyRuns(binding.companyId, search.traceSearchQueryIdentity());
     const deps = search.defaultSearchTracesDeps();
     const budget = search.LIMITS.maxCandidates;
+    // What was said to an agent that is or was a person's primary agent stays out of the query itself: it can end with the note
+    // that only the two are shown (turn-sign-in-note.ts). Withholding such a hit afterwards is too late: the reader cuts long
+    // entries anywhere, and a ranked hit moves the others. The index still counts how rare a word is over all entries, these
+    // included; only a reader that leaves the note out of the index changes that.
+    const excludeInputOfAgentIds = await agentsToldSignIns(db, binding.companyId);
     const runs = new Map<string, { link: string | null; agent: string }>();
     const denied = new Set<string>(listedRuns);
     const isDenied = (id: string) => denied.has(id) || denied.has(id.toLowerCase());
     const seen = new Set<string>();
-    let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
+    let withheld = 0, packageWithheld = 0, notes = 0, returned = 0, pages = 0;
     const packageWithheldKeys: string[] = [], examined: string[] = [];
     let registered: ScreenValues | null = null;
     let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
@@ -275,7 +282,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       try {
         page = await search.searchTracesPage({
           companyId: binding.companyId, query: args.query, mode: args.mode, topK: budget,
-          since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role,
+          since: args.since, until: args.until, runId: args.run_id, agentId: args.agent_id, role: args.role, excludeInputOfAgentIds,
         }, deps, next ?? undefined);
       } catch (error) {
         if (pages === 0 && (error as { name?: string } | null)?.name === "NotFoundException") {
@@ -316,6 +323,10 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         const result = { text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
           role: hit.role, ts: hit.ts, entry_id: hit.key };
         if (Object.values(result).some(field => unsafeField(field, registered))) { withheld++; return; }
+        // The sign-in note's own entry is not searched (agentsToldSignIns). A copy in what an agent wrote or read is withheld too, but
+        // counted apart and not named below: that list is short, and tells which entries to take out of the index for a credential.
+        // Asked last, so a hit that carries both is named.
+        if (withoutSignInNote(hit.text) !== hit.text) { examined.pop(); notes++; return; }
         results.push(result);
       });
     } while (next && results.length < args.limit && pages < MAX_PAGES);
@@ -331,6 +342,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       logger.warn({ companyId: binding.companyId, runId: binding.runId, withheld, packageWithheld, entries },
         "search_traces withheld hits whose resolved fields carry a credential");
     }
+    if (notes) logger.info({ companyId: binding.companyId, runId: binding.runId, notes }, "search_traces withheld hits that hold a copy of a sign-in note");
     return { mode: args.mode, results, ...(incomplete ? { note: INCOMPLETE_NOTE } : {}) };
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;

@@ -1,4 +1,5 @@
 import type { IssueComment } from "@paperclipai/shared";
+import type { RequestSignIn } from "../../../lib/request-attribution.js";
 import {
   decideQueuedCommentActorOwnsEntry,
   decideQueuedCommentReorder,
@@ -157,6 +158,8 @@ export type EditQueuedCommentInput = {
   queueId: string;
   revision: string;
   body: string;
+  /** The person's sign-in the edit came through (services/comment-sign-ins.ts). */
+  signIn?: RequestSignIn;
   now: Date;
 };
 
@@ -190,6 +193,7 @@ export function createEditQueuedComment(deps: { issueLock: QueuedCommentIssueLoc
           issueId: input.issue.id,
           commentId: input.commentId,
           body: input.body,
+          signIn: input.signIn,
           updatedAt: input.now,
         });
         if (!updated) {
