@@ -1,13 +1,14 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
-import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
-  reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
+import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail,
+  decodeNativeHarnessArchive, receiveObject, reference, unwrapNativeHarnessObjectKey,
+  type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
@@ -263,7 +264,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     // stored bytes, on a worker thread. The tag stays in the wrapped key record.
     const iv = randomBytes(12);
     const sealed = await encryptFileOffThread({ source: archive, target: encrypted, detachTag: true, prefix: new Uint8Array(),
-      key, iv, aad: aad(binding) }, input.signal);
+      key, iv, aad: aad({ schema: SCHEMA, ...binding }) }, input.signal);
     if (sealed.authTag?.length !== 16) fail("seal_invalid");
     const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
     const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...("kind" in input.owner && input.owner.kind === "broken_off_turn" ? { brokenOff: input.owner.whose } : {}), ...(providerArtifacts ? { providerArtifacts } : {}),
@@ -643,7 +644,8 @@ async function withTransferProgressDeadline<T>(
 }
 
 export interface NativeHarnessRestoreTimings {
-  byteSize: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
+  /** The bytes that were downloaded, and the size of the archive in them. They differ for a compressed backup. */
+  byteSize: number; archiveBytes: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
 }
 
 type ReopenSave = { failedRunId: string; savedRunId: string; manifestSha256: string };
@@ -731,7 +733,13 @@ async function restoreCurrentNativeHarnessBackup(input: {
     const downloadMs = lap();
     progress.phase = "decrypt";
     const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
-    await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
+    // A compressed archive is decompressed only after its tag was checked.
+    const opened = ref.encoding ? join(scratch, "opened") : archive;
+    await pipeline(createReadStream(encrypted), decipher, createWriteStream(opened, { flags: "wx", mode: 0o600 }), { signal: input.signal });
+    if (ref.encoding) {
+      await decodeNativeHarnessArchive(ref, opened, createWriteStream(archive, { flags: "wx", mode: 0o600 }), input.signal);
+      await rm(opened);
+    }
     const actual = await digest(archive, input.signal);
     assertNativeHarnessPlaintext(actual, wrapped);
     const checkMs = lap();
@@ -756,7 +764,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
       await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
         backupRoot: input.backupRoot, pendingRoot: pending });
     } finally { await removeNativeHarnessBackup(pending); }
-    input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
+    input.onRestored?.({ byteSize: ref.byteSize, archiveBytes: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }

@@ -15,7 +15,7 @@ import { logger } from "../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { MAX_NATIVE_HARNESS_BYTES, MAX_NATIVE_HARNESS_ENTRIES, restoreNativeHarnessArchive } from "./native-harness-backup-archive.js";
-import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, receiveObject, reference, unwrapNativeHarnessObjectKey } from "./native-harness-object.js";
+import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, decodeNativeHarnessArchive, digest, receiveObject, reference, unwrapNativeHarnessObjectKey } from "./native-harness-object.js";
 import { LAST_SAVED_TURN_KEY } from "./last-saved-turn-pin.fork.js";
 import { nativeSessionScopeDigest, syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -188,7 +188,9 @@ export async function readBrokenOffTurn(db: Db, input: { companyId: string; runI
   try {
     const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
     await receiveObject(await storage.getObject(ref.companyId, ref.objectKey), ref, encrypted);
-    await pipeline(createReadStream(encrypted), createNativeHarnessObjectDecipher(ref, wrapped, key), createWriteStream(archive, { flags: "wx", mode: 0o600 }));
+    const opened = ref.encoding ? join(scratch, "opened") : archive;
+    await pipeline(createReadStream(encrypted), createNativeHarnessObjectDecipher(ref, wrapped, key), createWriteStream(opened, { flags: "wx", mode: 0o600 }));
+    if (ref.encoding) await decodeNativeHarnessArchive(ref, opened, createWriteStream(archive, { flags: "wx", mode: 0o600 }));
     assertNativeHarnessPlaintext(await digest(archive), wrapped);
     await restoreNativeHarnessArchive(archive, input.target);
     const manifest = await readFile(join(input.target, "manifest.json"));
