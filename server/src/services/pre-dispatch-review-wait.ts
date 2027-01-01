@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
@@ -31,8 +31,15 @@ const staleDispatchReconciliationExemptions = {
 const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExemptions)
   .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
 // Fork: the scheduled-retry gate refuses a planned disposition repair whose task has moved on. That run never started either,
-// but it continues a chain: it counts as never started only when the run before it is there and settled.
+// but it continues a chain: it counts as never started only when the run before it is there and settled, and when nothing but
+// its own planning and refusal is recorded for it.
 const refusedPlannedRepairErrorCode: ScheduledRetryGateErrorCode = "issue_disposition_repair_superseded";
+function refusedPlannedRepairPredicate() {
+  return and(eq(heartbeatRuns.errorCode, refusedPlannedRepairErrorCode), settledRetryPredecessorPredicate(),
+    sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is distinct from 'true'::jsonb`,
+    sql`not exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId}
+      and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id} and ${heartbeatRunEvents.eventType} <> 'lifecycle')`);
+}
 
 /** A dispatch cancellation is not an interrupted provider attempt. Historical
  * rows need no new receipt, but every retained execution reference must agree. */
@@ -40,7 +47,7 @@ export function neverStartedDispatchCancellationPredicate() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
     or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate(),
-      and(eq(heartbeatRuns.errorCode, refusedPlannedRepairErrorCode), settledRetryPredecessorPredicate())),
+      refusedPlannedRepairPredicate()),
     isNotNull(heartbeatRuns.finishedAt),
     noRetainedExecutionPredicate(),
   );
