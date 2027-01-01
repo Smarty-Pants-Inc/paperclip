@@ -111,3 +111,50 @@ it("exports the live outline in a fresh process without rewriting untouched Mark
   });
   expect(transfer({ pages: updates })).toEqual(expected);
 }, 45_000);
+
+it("changes only the checkbox even when it starts on the next line", () => {
+  const markdown = "*\r\n  [ ] __tick__\r\n";
+  const page = open(transfer({ markdown, title: "Checklist" }).page);
+  const item = [...page.getMap<Block>("blocks").values()].find(block => block.get("prop:type") === "todo")!;
+  item.set("prop:checked", true);
+  const update = Buffer.from(Y.encodeStateAsUpdate(page)).toString("base64");
+  expect(transfer({ pages: [update] })).toEqual([markdown.replace("[ ]", "[x]")]);
+}, 45_000);
+
+// A pasted item stands beside the items around it, also once an agent reads
+// the text again, and no other line moves for it.
+it("keeps the depth of the items around a pasted one", () => {
+  const cases = [
+    { lines: ["4. one", "  - two", "  - three", "    - four", "  - five", "5. six"], at: 2, order: 4, pasted: ["", "  4. new"] },
+    { lines: ["1. one", "  * two", "  * three", "    1. four"], at: 1, order: 2, pasted: ["", "  2. new"] },
+    { lines: ["2. one", "3. two", "  - three", "  - four", "", "end"], at: 2, order: null, pasted: ["  - new"], line: 2 },
+    { lines: ["1. one", "\t- two", "\t- three", "\t\t- four"], at: 1, order: null, pasted: ["\t- new"], line: 2, under: true },
+  ];
+  const updates: string[] = [];
+  const depths = (doc: Y.Doc) => {
+    const all = doc.getMap<Block>("blocks");
+    const walk = (block: Block, depth: number): string[] => (block.get("sys:children") as Y.Array<string>).toArray()
+      .flatMap(id => [depth + " " + String(text(all.get(id)!)), ...walk(all.get(id)!, depth + 1)]);
+    return walk([...all.values()].find(b => b.get("sys:flavour") === "affine:note")!, 0);
+  };
+  const wanted: string[][] = [];
+  const expected = cases.map(({ lines, at, order, pasted, line = at, under }) => {
+    const doc = open(transfer({ markdown: lines.join("\n") + "\n", title: "List" }).page);
+    const all = doc.getMap<Block>("blocks");
+    const note = [...all.values()].find(b => b.get("sys:flavour") === "affine:note")!;
+    const ids = (parent: Block) => parent.get("sys:children") as Y.Array<string>;
+    const list = ids(under ? all.get(ids(note).get(0))! : note);
+    const item = new Y.Map<unknown>(Object.entries({
+      "sys:id": "paste", "sys:flavour": "affine:list", "sys:version": 1, "sys:children": new Y.Array<string>(),
+      "prop:type": order ? "numbered" : "bulleted", "prop:order": order, "prop:text": new Y.Text("new"),
+    }));
+    all.set("paste", item);
+    list.insert(at, ["paste"]);
+    wanted.push(depths(doc));
+    updates.push(Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64"));
+    return lines.toSpliced(line, 0, ...pasted).join("\n") + "\n";
+  });
+  const written: string[] = transfer({ pages: updates });
+  expect(written).toEqual(expected);
+  expect(written.map(markdown => depths(open(transfer({ markdown, title: "List" }).page)))).toEqual(wanted);
+}, 45_000);

@@ -1,5 +1,5 @@
 import type * as Y from "yjs";
-import { flavour, idOf, isBlank, outline } from "./blocks.ts";
+import { flavour, idOf, isBlank, outline, type Block } from "./blocks.ts";
 import { type Options, snapshot, sources, tail, type Snapshot, type Source } from "./source.ts";
 import { patched, reads } from "./patch.ts";
 import { writeTable } from "./table.ts";
@@ -58,12 +58,41 @@ function render(now: Snapshot, indent: string, source: Source | undefined, optio
 }
 
 /** The marker of an item to do, and its box. */
-const BOX = /^([-+*]|\d+[.)])([ \t]+)\[[ xX]\]/;
+const BOX = /^([-+*]|\d+[.)])([ \t\r\n]+)\[[ xX]\]/;
 
 /** Only change indentation when a block actually moves into/out of a list. */
 function reindent(raw: string, from: number, to: string) {
   return raw.replace(/(\r\n?|\n)([ \t]*)(?=\S)/g,
     (_, newline, spaces) => newline + to + spaces.slice(from));
+}
+
+/** Where an item was written and where its words begin, in columns. `own`: both as in its source. */
+interface Place { indent: string; to: number; own: boolean }
+
+/** The column after this much of a line. A tab ends at every fourth. */
+function width(text: string) {
+  let at = 0;
+  for (const ch of text) at += ch === "\t" ? 4 - at % 4 : 1;
+  return at;
+}
+
+/** The white space before a block, if it begins its line: not in "- - words". */
+const leading = (source?: Source) =>
+  source?.before.match(source.previous === null ? /(?:^|[\r\n])([ \t]*)$/ : /[\r\n]([ \t]*)$/)?.[1];
+
+/** The indentation of the item that comes next under the same parent, for one that is new in front of it. */
+function indentsAhead(page: Y.Doc) {
+  const ahead = new Map<string, string>();
+  const next = new Map<string, Block>();
+  for (const { block, parent } of [...outline(page)].reverse()) {
+    if (isBlank(block)) continue;
+    const follower = next.get(idOf(parent));
+    const source = follower && sources(page).get(idOf(follower));
+    const indent = source?.seen.kind === "affine:list" && source.parent === idOf(parent) ? leading(source) : undefined;
+    if (indent !== undefined) ahead.set(idOf(block), indent);
+    next.set(idOf(parent), block);
+  }
+  return ahead;
 }
 
 /** A line of the same kind that only says something else, or was ticked: the rest of its source stays as it was. */
@@ -80,7 +109,9 @@ export type Written = { id: string; parent: string; now: Snapshot; gap: string; 
 
 export function* written(page: Y.Doc, options: Options = {}): Generator<Written> {
   const saved = sources(page);
-  const columns = new Map<string, number>();
+  const ahead = indentsAhead(page);
+  const places = new Map<string, Place>();
+  const lastItem = new Map<string, Place>();
   let previous: string | null = null;
   let wasList = false;
   for (const { block, parent } of outline(page)) {
@@ -90,31 +121,48 @@ export function* written(page: Y.Doc, options: Options = {}): Generator<Written>
     const source = saved.get(id);
     const now = snapshot(block, options);
     const list = now.kind === "affine:list";
-    const depth = columns.get(parentId) ?? 0;
-    const sameLevel = source && (source.parent === parentId || source.column === depth);
+    const within = places.get(parentId);
+    const depth = within?.to ?? 0;
+    const lead = leading(source) ?? " ".repeat(source?.parent === parentId ? depth : source?.column ?? 0);
+    const sameLevel = source && (source.parent === parentId || width(lead) === depth);
     const adjacent = sameLevel && source.previous === previous;
-    // A top-level bullet indented two spaces can become the previous
-    // bullet's child after a paste. Ordered lists starting at 2 or later
-    // cannot interrupt a paragraph without a blank line.
-    const indent = " ".repeat(sameLevel && (!list || adjacent || (previous && saved.has(previous))) ? source.column : depth);
+    // An item indented two spaces becomes the previous one's child if that
+    // one's words begin no later: after a paste, a move or a deletion. It
+    // then stands where that one does. A new item stands where the next one
+    // does, so that nobody's lines have to move for it.
+    const beside = list ? lastItem.get(parentId) : undefined;
+    const fits = (at: number) => (at <= depth + 3 || within?.own !== false) && (!beside || at < beside.to);
+    const next = list && !sameLevel ? ahead.get(id) : undefined;
+    let indent = beside?.indent ?? " ".repeat(depth);
+    if (sameLevel && ((adjacent && (beside ?? within)?.own !== false) || fits(width(lead)))) indent = lead;
+    else if (next !== undefined && width(next) >= depth && fits(width(next))) indent = next;
+    // Ordered lists starting at 2 or later cannot interrupt a paragraph
+    // without a blank line.
     const tight = list && wasList && now.type !== "numbered";
 
     // Whitespace belongs to an edge, not a block. A new edge needs enough
     // separation to stop its neighbours from becoming a single paragraph.
     let gap = previous ? (tight ? "\n" : "\n\n") + indent : indent;
     if (adjacent || (previous && !list && sameLevel && source.previous && /(?:\r?\n)[ \t]*\r?\n/.test(source.before))) {
-      gap = source.before;
+      gap = indent === lead ? source.before : source.before.slice(0, source.before.length - lead.length) + indent;
     }
     let text: string;
     const raw = source ? same(now, source.seen) ? source.raw : changed(now, source) : null;
     if (raw !== null) {
-      text = sameLevel ? raw : reindent(raw, source!.column, indent);
+      text = sameLevel && (list || indent === lead) ? raw : reindent(raw, source!.column, indent);
     } else {
       text = render(now, indent, source, options, sameLevel ? source.raw.match(/(?:\r\n?|\n)([ \t]*)(?=\S)/)?.[1] : undefined);
     }
     yield { id, parent: parentId, now, gap, text };
     const marker = list ? text.match(/^([-+*]|\d+[.)])[ \t]*/)?.[0].length ?? 2 : 0;
-    columns.set(id, indent.length + (list && source?.indent || marker));
+    if (list) {
+      const kept = source?.indent && text.startsWith(source.raw.slice(0, source.indent));
+      const length = kept ? source.indent : marker;
+      const to = width(indent + text.slice(0, length).padEnd(length));
+      const place = { indent, to, own: !!kept && indent === lead };
+      places.set(id, place);
+      lastItem.set(parentId, place);
+    } else lastItem.delete(parentId);
     previous = id;
     wasList = flavour(block) === "affine:list";
   }
