@@ -82,6 +82,12 @@ describeEmbeddedPostgres("a start that can't open the task's saved folder, and t
     expect(await outcome(before.workspaceId)).toMatchObject({ status: "succeeded", ownFolder: true, draft: "never committed\n" });
   }, 280_000);
 
+  boxIt("goes on there for a new message too, which doesn't wait behind the failed start", async () => {
+    const before = await unopened(); await before.back();
+    await t.say("Check July."); await t.drain();
+    expect(await outcome(before.workspaceId)).toMatchObject({ status: "succeeded", ownFolder: true, draft: "never committed\n" });
+  }, 280_000);
+
   boxIt("never lets the agent begin in an empty folder while the save is still missing", async () => {
     const before = await unopened();
     await press();

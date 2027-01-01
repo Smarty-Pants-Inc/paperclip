@@ -7,7 +7,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, resolveRem
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
-import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE } from "./remote-workspace-transport.js";
+import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { wakeWorkspaceBusyWaitersInTx, WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../modules/run-dispatch/index.js";
@@ -121,6 +121,7 @@ export async function readRemoteWorkspaceWriterHold(tx: Db, input: {
     issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
     runtimeMode: heartbeatRuns.runtimeMode, nativeSessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
     errorCode: heartbeatRuns.errorCode, executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+    restoreStep: sql<string | null>`${heartbeatRuns.resultJson}#>>'{remoteWorkspaceRestore,step}'`,
     contextIssueId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
     lastOutputAt: heartbeatRuns.lastOutputAt, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
     finishedAt: heartbeatRuns.finishedAt, ownerFenceHeld: runOwnerFenceHeldSql(),
@@ -137,9 +138,11 @@ export async function readRemoteWorkspaceWriterHold(tx: Db, input: {
     eq(environmentLeases.heartbeatRunId, authority.writerRunId)));
   const leases = await Promise.all(rawLeases.map(lease => resolveRemoteTerminationLease(tx, lease)));
   const bootstrap = object(prior?.executionRecovery);
-  const pristinePreparation = !authority.location && !authority.snapshotId && prior?.status === "failed"
+  // Fork: a start that couldn't fetch the save sent nothing into its sandbox, so that needn't be proven stopped either.
+  const pristinePreparation = prior?.status === "failed"
     && prior.runtimeMode === "legacy" && prior.nativeSessionId === null && prior.runnerInstanceId === null
-    && prior.errorCode === REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE
+    && (!authority.location && !authority.snapshotId && prior.errorCode === REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE
+      || prior.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE && ["snapshot_lookup", "snapshot_download"].includes(prior.restoreStep ?? ""))
     && bootstrap.kind === "bootstrap" && bootstrap.providerWorkStarted === false;
   const unusedReservation = !authority.dirty && prior && ["failed", "cancelled", "interrupted", "timed_out", "succeeded"].includes(prior.status)
     && leases.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease) || (pristinePreparation
