@@ -1,3 +1,4 @@
+import { personStoppedStart } from "./native-runtime/stopped-start.fork.js";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -83,6 +84,15 @@ export async function settleUnchangedNativeWorkspace(db: Db, runId: string, comp
         or coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'sandboxStopAndRetainReceipt'))`))
     .returning({ id: heartbeatRuns.id });
   return settled.length > 0;
+}
+
+/** Fork: this run left nothing of a conversation in its sandbox: it launched no Runner, or a person's Stop ended its start before there was
+ * a session and its Runner put its state in order. Then the runs before it decide whether the sandbox still holds an unsaved turn. */
+export async function runLeftNoTurnInSandbox(db: Db, runId: string, companyId: string): Promise<boolean> {
+  if (await nativeRunNeverLaunchedRunner(db, runId, companyId)) return true;
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, nativeIssueId: heartbeatRuns.nativeIssueId,
+    resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  return run !== undefined && personStoppedStart(run) && run.resultJson?.providerStartEndedByStop === true;
 }
 
 export async function nativeRunNeverLaunchedRunner(db: Db, runId: string, companyId: string): Promise<boolean> {

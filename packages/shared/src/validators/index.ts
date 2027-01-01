@@ -50,6 +50,7 @@ export {
   instanceSettingsSchema,
   instanceGeneralSettingsSchema,
   patchInstanceGeneralSettingsSchema,
+  readSavedModelAfterRefusal,
   type InstanceGeneralSettings,
   type PatchInstanceGeneralSettings,
   instanceExperimentalSettingsSchema,
@@ -68,19 +69,6 @@ export {
   type UpsertBudgetPolicy,
   type ResolveBudgetIncident,
 } from "./budget.js";
-
-export {
-  createSmokeRunSchema,
-  updateSmokeRunSchema,
-  recordSmokeRunStepSchema,
-  smokeRunStatusSchema,
-  smokeRunStepPathSchema,
-  smokeRunStepStatusSchema,
-  smokeRunTriggerSchema,
-  type CreateSmokeRun,
-  type UpdateSmokeRun,
-  type RecordSmokeRunStep,
-} from "./smoke-lab.js";
 
 export {
   createCompanySchema,
@@ -374,6 +362,7 @@ export {
   agentRuntimeSettingsPatchSchema,
   type AgentRuntimeSettingsPatch,
   agentRuntimeConfigSchema,
+  isReservedRunsValue,
   agentInstructionsBundleModeSchema,
   updateAgentInstructionsBundleSchema,
   upsertAgentInstructionsFileSchema,

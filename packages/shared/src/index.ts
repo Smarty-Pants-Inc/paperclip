@@ -13,7 +13,6 @@ export {
 } from "./validators/computer-file-upload.js";
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export * from "./slack-app-manifest.js";
-export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
@@ -90,6 +89,7 @@ export { decisionEffectTargetIssueIds } from "./types/decision.js";
 
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
@@ -464,6 +464,7 @@ export {
   AGENT_ROLES,
   AGENT_ROLE_LABELS,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
+  AGENT_MAX_RESERVED_RUNS,
   WORKSPACE_BRANCH_ROUTINE_VARIABLE,
   ADAPTER_AGNOSTIC_KEYS,
   AGENT_ICON_NAMES,
@@ -670,6 +671,7 @@ export {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
   PLUGIN_CAPABILITIES,
+  WEBHOOK_BROKER_CHANNELS,
   PLUGIN_UI_SLOT_TYPES,
   PLUGIN_UI_SLOT_ENTITY_TYPES,
   PLUGIN_RESERVED_COMPANY_SETTINGS_ROUTE_SEGMENTS,
@@ -852,6 +854,7 @@ export {
   type PluginStatus,
   type PluginCategory,
   type PluginCapability,
+  type WebhookBrokerChannel,
   type PluginUiSlotType,
   type PluginUiSlotEntityType,
   type PluginReservedCompanySettingsRouteSegment,
@@ -1060,6 +1063,9 @@ export type {
   InstanceExecutionMode,
   InstanceExperimentalSettings,
   ModelAnswerName,
+  ModelAfterRefusalEntry,
+  ModelAfterRefusalList,
+  ModelAfterRefusalReviewers,
   InstanceExperimentalSettingsWithManaged,
   InstanceGeneralSettings,
   InstanceSettings,
@@ -1643,6 +1649,7 @@ export type {
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolActionRequest,
   ToolAccessDecision,
@@ -1824,6 +1831,7 @@ export type {
   RoutineRevisionSnapshotV1,
   RoutineRevisionSnapshot,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineTrigger,
   RoutineWebhookDelivery,
   RoutineRun,
@@ -2043,20 +2051,10 @@ export {
 } from "./types/instance.js";
 
 export type {
-  SmokeLabServiceStatus,
-  SmokeRun,
   SmokeRunStatus,
-  SmokeRunStep,
   SmokeRunStepPath,
   SmokeRunStepStatus,
   SmokeRunTrigger,
-} from "./types/smoke-lab.js";
-
-export {
-  SMOKE_RUN_STATUSES,
-  SMOKE_RUN_STEP_PATHS,
-  SMOKE_RUN_STEP_STATUSES,
-  SMOKE_RUN_TRIGGERS,
 } from "./types/smoke-lab.js";
 
 export type { ServerGitInfo, ServerGitLocalChanges, ServerInfoSnapshot } from "./types/server-info.js";
@@ -2076,19 +2074,13 @@ export {
   instanceSettingsSchema,
   instanceGeneralSettingsSchema,
   patchInstanceGeneralSettingsSchema,
+  readSavedModelAfterRefusal,
   type PatchInstanceGeneralSettings,
   instanceExperimentalSettingsSchema,
   instanceExperimentalSettingsWithManagedSchema,
   managedSettingMetadataSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceSettingsSchema,
-  createSmokeRunSchema,
-  updateSmokeRunSchema,
-  recordSmokeRunStepSchema,
-  smokeRunStatusSchema,
-  smokeRunStepPathSchema,
-  smokeRunStepStatusSchema,
-  smokeRunTriggerSchema,
   trustPresetSchema,
   lowTrustBoundarySchema,
   lowTrustReviewPresetPolicySchema,
@@ -2097,9 +2089,6 @@ export {
   trustAuthorizationPolicySchema,
   type PatchInstanceExperimentalSettings,
   type PatchInstanceSettings,
-  type CreateSmokeRun,
-  type UpdateSmokeRun,
-  type RecordSmokeRunStep,
   type TrustPresetInput,
   type LowTrustBoundaryInput,
   type TrustAuthorizationPolicyInput,
@@ -2156,6 +2145,7 @@ export {
   type AgentSkillSync,
   createAgentSchema,
   agentRuntimeConfigSchema,
+  isReservedRunsValue,
   builtInAgentEmptyMutationSchema,
   builtInAgentProvisionSchema,
   builtInAgentResetSchema,
@@ -3202,6 +3192,7 @@ export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
 export * from "./validators/agent-commentary.js";
 export * from "./github-skill-repository.js";
+export * from "./repository-identity.js";
 export * from "./public-mcp.js";
 export * from "./mcp-setup.js";
 
@@ -3332,3 +3323,4 @@ export * from "./types/primary-agent-link.js";
 export * from "./validators/primary-agent-link.js";
 export * from "./types/primary-agent-link-message.js";
 export * from "./validators/primary-agent-link-message.js";
+export * from "./microsoft-foundry.js";

@@ -20,22 +20,23 @@ import {
   chmodSync,
   closeSync,
   constants,
-  fchmodSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { dirname, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { withStagedPrivateWrite } from "./staged-private-write.js";
+import {
+  atomicPrivateWrite,
+  atomicPrivateWriteAsync,
+  syncParentDirectoryAsync,
+  withStagedPrivateWrite,
+} from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -350,9 +351,11 @@ interface PendingChallenge {
   serverNonce: string;
   selectedVersion: number;
   warmTransitionVersion?: 1;
+  startStopVersion?: 1; // Fork: the Runner's hello names it, see endRunningStart.
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
+  producedSourceSeq?: number;
 }
 
 interface SecureChannel {
@@ -404,6 +407,15 @@ export interface DurablePrpControlPlaneOptions {
   }) => Promise<{ readonly result: unknown; readonly isError?: boolean }>;
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
+  /**
+   * Fork: asked before the new event `sourceSeq` is committed; `evictedSourceSeq` names the one that the full event window gives
+   * up for it, or is null while there is room. When the consumer cannot take the event yet, or the one given up is still needed, return a
+   * promise that settles when it is worth asking again: the new event is neither committed nor acknowledged until then, so the
+   * Runner keeps it. The results of commands pass a held event. Null commits the event.
+   */
+  holdEvent?: (sourceSeq: number, evictedSourceSeq: number | null) => Promise<void> | null;
+  /** Fork: called right before the journal of one run is replaced by the next run's: the last look at its events. */
+  beforeRunRotation?: () => void;
   /**
    * Resolve a saved input that has no durable result. Return null to keep it
    * pending. `admission` says whether this controller instance dispatched the
@@ -1369,8 +1381,7 @@ export function inspectUnclaimedBootstrapCheckpoint(
   } catch { return null; }
 }
 
-function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>,
-  opening: "prepare" | "attach"): boolean {
+function isUnauthenticatedControlPlaneBase(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
   const history = state.bootstrapHistory;
   const matches = (candidate: DurableRecoveryIdentity | undefined) => candidate !== undefined
     && (Object.keys(expected) as Array<keyof DurableRecoveryIdentity>).every(key => candidate[key] === expected[key]);
@@ -1385,13 +1396,29 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
       || state.replayDeliveries !== 0 || state.duplicateCommandResults !== 0
-      || state.commands.some(command => command.status !== "pending" || command.result !== null)
-      // Fork: the retired follower must have only an undelivered attach and optional shutdown commands.
-      // The original bootstrap check never admits an attach.
-      || (opening === "attach"
-        ? state.commands[0]?.type !== "run.attach" || Object.keys(state.commandDeliveryCounts).length !== 0 ||
-          state.commands.slice(1).some(command => !["runner.drain", "runner.suspend", "runner.shutdown"].includes(command.type))
-        : state.commands.length < 2 || state.commands[0]?.type !== "run.prepare" || state.commands[1]?.type !== "session.open"));
+      || Object.keys(state.commandDeliveryCounts).length !== 0
+      || state.commands.some(command => command.status !== "pending" || command.result !== null));
+}
+
+function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach"): boolean {
+  if (!isUnauthenticatedControlPlaneBase(state, expected)) return false;
+  // A retired follower may have only an undelivered attach and optional shutdown commands.
+  if (opening === "attach") {
+    return state.commands[0]?.type === "run.attach"
+      && state.commands.slice(1).every(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(command.type));
+  }
+  return state.commands.length >= 2 && state.commands[0]?.type === "run.prepare"
+    && state.commands[1]?.type === "session.open";
+}
+
+function isUnauthenticatedContinuationState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+  return isUnauthenticatedControlPlaneBase(state, expected)
+    && (state.commands.length === 0
+      || (state.commands.length === 1 && state.commands[0]?.type === "run.attach")
+      || (state.commands.length === 2
+        && state.commands[0]?.type === "run.prepare"
+        && state.commands[1]?.type === "session.open"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(
@@ -1401,6 +1428,15 @@ export function inspectUnauthenticatedBootstrapCheckpoint(
   try {
     if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
     return isUnauthenticatedBootstrapState(checkpointState(records).state, expected, opening);
+  } catch { return false; }
+}
+
+export function inspectUnauthenticatedContinuationCheckpoint(
+  records: ReadonlyMap<string, string>, expected: Partial<DurableRecoveryIdentity>,
+): boolean {
+  try {
+    if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
+    return isUnauthenticatedContinuationState(checkpointState(records).state, expected);
   } catch { return false; }
 }
 
@@ -2813,58 +2849,7 @@ export function readPrivateFile(path: string): string | null {
   }
 }
 
-function syncParentDirectory(path: string): void {
-  if (process.platform === "win32") return;
-  const descriptor = openSync(
-    dirname(path),
-    constants.O_RDONLY |
-      (constants.O_DIRECTORY ?? 0) |
-      (constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-export function atomicPrivateWrite(path: string, contents: string): void {
-  const temporary = resolve(
-    dirname(path),
-    `.${path.split(/[\\/]/).at(-1)}.${randomUUID()}.tmp`,
-  );
-  let descriptor: number | null = null;
-  let created = false;
-  try {
-    descriptor = openSync(
-      temporary,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    created = true;
-    if (process.platform !== "win32") fchmodSync(descriptor, 0o600);
-    verifyPrivateRegularFile(fstatSync(descriptor), temporary);
-    writeFileSync(descriptor, contents, "utf8");
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = null;
-    renameSync(temporary, path);
-    created = false;
-    syncParentDirectory(path);
-  } finally {
-    if (descriptor !== null) closeSync(descriptor);
-    if (created) {
-      try {
-        unlinkSync(temporary);
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) throw error;
-      }
-    }
-  }
-}
+export { atomicPrivateWrite };
 
 class DurableCoreStore {
   readonly path: string;
@@ -2872,6 +2857,9 @@ class DurableCoreStore {
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
+  #externalMarkerWritten = false;
+  #externalMarkerWrite: Promise<void> | null = null;
+  #activeRenamedSync: Promise<void> | null = null;
   #headerDirty = true;
   #commandsDirty = true;
   #deliveryRevision = 0;
@@ -2888,6 +2876,7 @@ class DurableCoreStore {
     buildCandidate: (state: StoredCoreState) => { state: StoredCoreState; delta: StoreEventDelta } | null;
     isCurrentOwner: () => boolean;
     committed: boolean;
+    renamed: boolean;
   } | null = null;
 
   constructor(directory: string, identity: DurableRecoveryIdentity) {
@@ -3047,19 +3036,19 @@ class DurableCoreStore {
     return result;
   }
 
-  useExternalPersistence(): void {
-    this.assertWritable();
-    this.#pendingEvent = null;
-    ++this.#writeRevision;
-    try {
-      atomicPrivateWrite(this.path, JSON.stringify({
-        schema: externalCoreStateSchema,
-        identity: this.#state.identity,
-      }));
-    } catch (error) {
-      this.#writeIndeterminate = true;
-      throw error;
+  #absorbRenamedPendingIntoState(): void {
+    const pending = this.#pendingEvent;
+    if (!pending || pending.committed || !pending.renamed) return;
+    const built = pending.buildCandidate(this.#state);
+    if (built !== null) {
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      this.#recordEventDelta(built.delta);
+      pending.committed = true;
     }
+  }
+
+  #activateExternalPersistenceState(): void {
     this.#state.checkpointEventPolicy = "control-v1";
     this.#externallyPersisted = true;
     this.#headerDirty = true;
@@ -3070,6 +3059,62 @@ class DurableCoreStore {
     this.onChange?.();
   }
 
+  enableExternalPersistenceDeferredMarker(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    this.#activateExternalPersistenceState();
+  }
+
+  async ensureExternalMarkerWrittenAsync(): Promise<void> {
+    this.assertWritable();
+    if (this.#externalMarkerWritten) return;
+    if (this.#externalMarkerWrite === null) {
+      const payload = JSON.stringify({
+        schema: externalCoreStateSchema,
+        identity: this.#state.identity,
+      });
+      const write = atomicPrivateWriteAsync(this.path, payload)
+        .then(
+          () => {
+            this.#externalMarkerWritten = true;
+          },
+          (error) => {
+            this.#writeIndeterminate = true;
+            throw error;
+          },
+        )
+        .finally(() => {
+          if (this.#externalMarkerWrite === write) {
+            this.#externalMarkerWrite = null;
+          }
+        });
+      this.#externalMarkerWrite = write;
+    }
+    await this.#externalMarkerWrite;
+  }
+
+  useExternalPersistence(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    if (!this.#externalMarkerWritten) {
+      try {
+        atomicPrivateWrite(this.path, JSON.stringify({
+          schema: externalCoreStateSchema,
+          identity: this.#state.identity,
+        }));
+        this.#externalMarkerWritten = true;
+      } catch (error) {
+        this.#writeIndeterminate = true;
+        throw error;
+      }
+    }
+    this.#activateExternalPersistenceState();
+  }
+
   save(options?: { eventsUnchanged?: boolean; commandsUnchanged?: boolean; headerUnchanged?: boolean }): void {
     this.assertWritable();
     ++this.#writeRevision;
@@ -3078,7 +3123,7 @@ class DurableCoreStore {
         this.#invalidateCommittedEventIndex();
       }
       const pending = this.#pendingEvent;
-      const withEvent = pending && !pending.committed && pending.isCurrentOwner()
+      const withEvent = pending && !pending.committed && (pending.renamed || pending.isCurrentOwner())
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
       if (!this.#externallyPersisted) {
@@ -3108,9 +3153,13 @@ class DurableCoreStore {
     isCurrentOwner: () => boolean,
     checkpointRequired: boolean,
   ): Promise<boolean> {
+    while (this.#activeRenamedSync !== null) {
+      await this.#activeRenamedSync.catch(() => undefined);
+    }
     if (!isCurrentOwner()) return false;
-    const pending = { buildCandidate, isCurrentOwner, committed: false };
+    const pending = { buildCandidate, isCurrentOwner, committed: false, renamed: false };
     this.#pendingEvent = pending;
+    let releaseRenamedSync: (() => void) | null = null;
     try {
       this.assertWritable();
       const revision = this.#writeRevision;
@@ -3127,23 +3176,34 @@ class DurableCoreStore {
       }
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
-        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return;
+        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision || this.#externallyPersisted) return;
         renameSync(temporary, this.path);
-        syncParentDirectory(this.path);
-        this.#state = built.state;
-        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
-        ++this.#writeRevision;
-        pending.committed = true;
-        this.#recordEventDelta(built.delta);
-        if (checkpointRequired) this.revision += 1;
-        this.onChange?.();
+        pending.renamed = true;
+        this.#activeRenamedSync = new Promise<void>((resolveSync) => {
+          releaseRenamedSync = resolveSync;
+        });
       });
+      if (!pending.renamed) return pending.committed;
+      await syncParentDirectoryAsync(this.path);
+      this.assertWritable();
+      if (pending.committed || this.#writeRevision !== revision || this.#externallyPersisted) return pending.committed;
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      ++this.#writeRevision;
+      pending.committed = true;
+      this.#recordEventDelta(built.delta);
+      if (checkpointRequired) this.revision += 1;
+      this.onChange?.();
       return pending.committed;
     } catch (error) {
       this.#writeIndeterminate = true;
       throw error;
     } finally {
       if (this.#pendingEvent === pending) this.#pendingEvent = null;
+      if (releaseRenamedSync !== null) {
+        this.#activeRenamedSync = null;
+        (releaseRenamedSync as () => void)();
+      }
     }
   }
 
@@ -3156,32 +3216,42 @@ class DurableCoreStore {
 
   commit(candidate: StoredCoreState, checkpointRequired = true, eventDelta?: StoreEventDelta): void {
     this.assertWritable();
+    const pending = this.#pendingEvent;
+    const absorbed = pending && !pending.committed && pending.renamed
+      && canonicalJson(candidate.identity) === canonicalJson(this.#state.identity)
+      ? pending.buildCandidate(candidate)
+      : null;
+    const nextCandidate = absorbed?.state ?? candidate;
+    if (absorbed) pending!.committed = true;
     this.#pendingEvent = null;
     ++this.#writeRevision;
     const previous = this.#state;
-    candidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
+    nextCandidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
     try {
       if (!this.#externallyPersisted) {
-        atomicPrivateWrite(this.path, `${JSON.stringify(candidate)}\n`);
+        atomicPrivateWrite(this.path, `${JSON.stringify(nextCandidate)}\n`);
       }
-      this.#state = candidate;
-      this.#syncCommittedEventIndex(candidate.committedEvents, eventDelta);
+      this.#state = nextCandidate;
+      this.#syncCommittedEventIndex(nextCandidate.committedEvents, absorbed ? undefined : eventDelta);
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
       } else {
-        if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
-        if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
-        if (candidate === previous) {
+        if (nextCandidate === previous || !sameHeaderMetadata(previous, nextCandidate)) this.#headerDirty = true;
+        if (nextCandidate === previous || nextCandidate.commands !== previous.commands) this.#commandsDirty = true;
+        if (nextCandidate === previous) {
           this.#eventsFullRebuild = true;
           this.#eventDeltas = [];
-        } else if (candidate.committedEvents !== previous.committedEvents) {
-          const detected = detectEventArrayDelta(previous.committedEvents, candidate.committedEvents);
+        } else if (nextCandidate.committedEvents !== previous.committedEvents) {
+          const detected = detectEventArrayDelta(previous.committedEvents, nextCandidate.committedEvents);
           if (detected) this.#recordEventDelta(detected);
           else {
             this.#eventsFullRebuild = true;
             this.#eventDeltas = [];
           }
         }
+      }
+      if (absorbed) {
+        this.#recordEventDelta(absorbed.delta);
       }
       if (checkpointRequired) this.revision += 1;
       this.onChange?.();
@@ -3412,15 +3482,25 @@ class AuthorityConnection {
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
   warmTransitionVersion: 1 | null = null;
+  startStopVersion: 1 | null = null; // Fork: this Runner takes a start_stop.
   identity: DurableRecoveryIdentity | null = null;
   replayOnly = false;
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
+  /** Fork: it closed while an event was held (holdEvent). That event and every later one stay with the Runner. */
+  eventsLeftWithRunner = false;
+  /** Fork: an event is held, and every frame that arrived behind it waits as well. */
+  eventHeld = false;
+  /** Fork: events and command results that have arrived and wait for their turn, in order. */
+  readonly arrivedEvents = new Set<Record<string, unknown>>();
+  readonly arrivedResults = new Set<Record<string, unknown>>();
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
+  readonly whenClosed: Promise<void>;
   #resolveAuthenticated!: () => void;
+  #resolveClosed!: () => void;
   #closed = false;
   #onClose: () => void;
   #onJson: (value: unknown) => void;
@@ -3434,12 +3514,19 @@ class AuthorityConnection {
     this.whenAuthenticated = new Promise<void>(resolve => {
       this.#resolveAuthenticated = resolve;
     });
+    this.whenClosed = new Promise<void>(resolve => {
+      this.#resolveClosed = resolve;
+    });
     this.#onClose = input.onClose;
     this.#onJson = input.onJson;
   }
 
   markAuthenticated(): void {
     this.#resolveAuthenticated();
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
   }
 
   start(): void {
@@ -3461,6 +3548,7 @@ class AuthorityConnection {
   close(code?: number): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resolveClosed();
     this.wire.close(code);
     this.#onClose();
   }
@@ -3468,6 +3556,7 @@ class AuthorityConnection {
   #markClosed(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resolveClosed();
     this.#onClose();
   }
 }
@@ -3509,6 +3598,8 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
+  readonly #holdEvent?: DurablePrpControlPlaneOptions["holdEvent"];
+  readonly #beforeRunRotation?: DurablePrpControlPlaneOptions["beforeRunRotation"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
@@ -3540,6 +3631,7 @@ export class DurablePrpControlPlane {
   #waitingCheckpoint: { snapshot: IncrementalCheckpointSnapshot; published: StoredCoreState; revision: number } | null = null;
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
+  #replayedThrough: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
   /** Tool inputs already journaled by an earlier controller when this one started. */
   readonly #restoredToolInputEventIds: ReadonlySet<string>;
@@ -3589,6 +3681,8 @@ export class DurablePrpControlPlane {
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
+    this.#holdEvent = options.holdEvent;
+    this.#beforeRunRotation = options.beforeRunRotation;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
     this.#onCommandJournalFull = options.onCommandJournalFull;
@@ -4032,12 +4126,20 @@ export class DurablePrpControlPlane {
     return this.#recoveredCursor?.runId === this.#identity.runId ? this.#recoveredCursor.sourceSeq : 0;
   }
 
+  /**
+   * Fork: the last event the Runner had produced when it last authenticated. Everything after the cursor through it is a
+   * backlog the Runner sends in one pass; later events are its live output.
+   */
+  get replayedThroughSourceSeq(): number {
+    return this.#replayedThrough?.runId === this.#identity.runId ? this.#replayedThrough.sourceSeq : 0;
+  }
+
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
     options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
-    this.#store.useExternalPersistence();
+    this.#store.enableExternalPersistenceDeferredMarker();
     this.#persistCheckpoint = persist;
     this.#loadPersistedRecord = options?.loadRecord ?? null;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
@@ -4139,6 +4241,7 @@ export class DurablePrpControlPlane {
         const timed = timing !== null && timing.resultAt === undefined && timing.flushes.length < 16;
         await persist(checkpoint);
         if (timed) timing.flushes.push({ startedAt, endedAt: Date.now() });
+        await this.#store.ensureExternalMarkerWrittenAsync();
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -4353,8 +4456,10 @@ export class DurablePrpControlPlane {
       this.queueCommand("semantic_tool.result", { ...metadata, isError: true, result: { error: {
         code: "semantic_tool_result_too_large",
         retryable: false,
+        // Fork: name the size too, so the agent can tell how much less to ask for.
         message: `${String(metadata.operationId)} completed, but its result is larger than one tool result can carry `
-          + `(${maxCommandBytes} bytes with its envelope). Do not repeat it; ask for less, such as a filter or a smaller limit.`,
+          + `(${Buffer.byteLength(JSON.stringify(result) ?? "")} bytes; the limit is ${maxCommandBytes} bytes with its envelope). `
+          + "Do not repeat it; ask for less, such as a filter or a smaller limit.",
       } } }, commandId, true);
     }
   }
@@ -4400,9 +4505,11 @@ export class DurablePrpControlPlane {
     this.#server = null;
     this.#port = null;
     if (server !== null) {
-      await new Promise<void>((resolveClose) =>
-        server.close(() => resolveClose()),
-      );
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        // Fork: a socket that was accepted and has not signed in yet is in no list of connections; it would keep the listener open for ever.
+        server.closeAllConnections();
+      });
     }
   }
 
@@ -4448,6 +4555,12 @@ export class DurablePrpControlPlane {
     return [...this.#connections].filter(
       (connection) => connection.secureChannel !== null,
     ).length;
+  }
+
+  /** Fork: whether the Runner that is connected now hears a Stop while it starts a provider; null while none is connected. */
+  runnerHearsStopDuringStart(): boolean | null {
+    const connected = [...this.#connections].filter(connection => connection.secureChannel !== null);
+    return connected.length === 0 ? null : connected.every(connection => connection.startStopVersion === 1);
   }
 
   /**
@@ -4590,6 +4703,7 @@ export class DurablePrpControlPlane {
       this.#semanticInputSourceRunId ??= this.#identity.runId;
     }
     this.disconnectActiveRunner();
+    this.#beforeRunRotation?.();
     const leases = Object.fromEntries(
       Object.entries(this.#store.state.leases).map(([key, lease]) => [
         key,
@@ -4620,6 +4734,32 @@ export class DurablePrpControlPlane {
   queuedCommandResultProgressAt(commandId: string): number | null {
     const queued = this.#queuedCommandResults.get(commandId);
     return queued === undefined ? null : Math.max(queued.queuedAt, this.#inboundFrameSettledAt);
+  }
+
+  /** Fork: whether an event of the connected Runner is held (holdEvent), and with it everything behind it. */
+  get holdsEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.eventHeld;
+  }
+
+  /** Fork: whether events of the connected Runner have arrived that are not committed yet, held or not. */
+  get hasUncommittedEvents(): boolean {
+    return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.arrivedEvents.size > 0;
+  }
+
+  /** Fork: the events of these types that have arrived and are not committed yet, in order: only the Runner keeps them so far. */
+  arrivedEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
+    const connection = this.#eventOwner;
+    if (connection === null || connection.isClosed) return [];
+    const arrived: ReturnType<DurablePrpControlPlane["arrivedEvents"]> = [];
+    for (const envelope of connection.arrivedEvents) {
+      const payload = envelope.payload;
+      if (!isRecord(payload) || !eventTypes.has(String(payload.eventType)) || envelope.runId !== this.#identity.runId) continue;
+      const validated = validatePrpEvent(payload);
+      if (!validated.ok || validated.event.sourceSeq <= this.#store.state.ackedSourceSeq) continue;
+      const { sourceSeq, sourceEventId, eventType, priority } = validated.event;
+      arrived.push({ sourceSeq, sourceEventId, eventType, priority, envelope });
+    }
+    return arrived;
   }
 
   committedEventProgressAt(): number | null {
@@ -4663,6 +4803,95 @@ export class DurablePrpControlPlane {
     this.#store.save();
   }
 
+  #assertCommandWithinJournalLimit(command: DurableRecoveryCoreCommand): string {
+    const commandJson = JSON.stringify(command);
+    const commandBytes = Buffer.byteLength(commandJson);
+    if (commandBytes <= maxCommandBytes) return commandJson;
+    const error = new CommandJournalLimitError("command_payload_too_large");
+    const catalog = command.payload.authorizedTools;
+    if (
+      command.controllerSeq === 1 &&
+      command.type === "run.prepare" &&
+      isRecord(catalog) &&
+      typeof catalog.catalogDigest === "string"
+    ) {
+      const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
+      initialCatalogRejections.set(error, {
+        runId,
+        runnerInstanceId,
+        normalizedSessionId,
+        commandId: command.commandId,
+        catalogDigest: catalog.catalogDigest,
+        requiredReduction: commandBytes - maxCommandBytes,
+      });
+    }
+    throw error;
+  }
+
+  replaceUnclaimedBootstrapAttachTemplate(
+    runAttachTemplate: Record<string, unknown>,
+    preparedLaunchConfiguration?: { identity: DurableRecoveryIdentity; configurationId: string },
+  ): void {
+    this.#store.assertWritable();
+    if (!isRecord(runAttachTemplate.provider)) {
+      throw new Error("Durable PRP run attachment template is invalid.");
+    }
+    if (preparedLaunchConfiguration !== undefined) {
+      const { identity, configurationId } = preparedLaunchConfiguration;
+      if (
+        !exactIdentity(identity) ||
+        typeof configurationId !== "string" ||
+        !configurationId.trim() ||
+        configurationId.length > 1024
+      ) {
+        throw new Error("runner_prepared_launch_configuration_invalid");
+      }
+      if (canonicalJson(identity) !== canonicalJson(this.#identity)) {
+        throw new Error("runner_prepared_launch_configuration_changed");
+      }
+    }
+    if (
+      this.activeRunnerConnectionCount() !== 0 ||
+      !isUnclaimedBootstrapState(this.#store.state, this.#identity)
+    ) {
+      throw new Error("Durable PRP run attachment template conflicts.");
+    }
+    const prepareCommand = this.#store.state.commands[0];
+    if (prepareCommand?.type !== "run.prepare") {
+      throw new Error("Durable PRP run attachment template conflicts.");
+    }
+    const existing = this.#store.state.runAttachTemplate;
+    const configurationUnchanged =
+      preparedLaunchConfiguration === undefined ||
+      this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId;
+    if (
+      existing !== undefined &&
+      existing !== null &&
+      controllerJson(existing) === controllerJson(runAttachTemplate) &&
+      controllerJson(prepareCommand.payload) === controllerJson(runAttachTemplate) &&
+      configurationUnchanged
+    ) {
+      return;
+    }
+    const nextTemplate = structuredClone(runAttachTemplate);
+    const nextCommand: DurableRecoveryCoreCommand = {
+      ...prepareCommand,
+      payload: structuredClone(nextTemplate),
+    };
+    this.#assertCommandWithinJournalLimit(nextCommand);
+    this.#store.state.runAttachTemplate = nextTemplate;
+    this.#store.state.commands[0] = nextCommand;
+    if (preparedLaunchConfiguration !== undefined) {
+      this.#store.state.preparedLaunchConfigurations = [
+        {
+          identity: structuredClone(preparedLaunchConfiguration.identity),
+          configurationId: preparedLaunchConfiguration.configurationId,
+        },
+      ];
+    }
+    this.#store.save({ eventsUnchanged: true });
+  }
+
   preparedLaunchConfigurationId(identity: DurableRecoveryIdentity): string | undefined {
     return this.#store.state.preparedLaunchConfigurations?.find(binding =>
       canonicalJson(binding.identity) === canonicalJson(identity))?.configurationId;
@@ -4676,8 +4905,8 @@ export class DurablePrpControlPlane {
     }
     const existing = this.preparedLaunchConfigurationId(identity);
     if (existing !== undefined) {
-      if (existing !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
-      return;
+      if (existing === configurationId) return;
+      throw new Error("runner_prepared_launch_configuration_changed");
     }
     const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
       canonicalJson(binding.identity) === canonicalJson(this.#identity)) ?? [];
@@ -5023,18 +5252,7 @@ export class DurablePrpControlPlane {
       status: "pending",
       result: null,
     };
-    const commandJson = JSON.stringify(command);
-    const commandBytes = Buffer.byteLength(commandJson);
-    if (commandBytes > maxCommandBytes) {
-      const error = new CommandJournalLimitError("command_payload_too_large");
-      const catalog = command.payload.authorizedTools;
-      if (controllerSeq === 1 && type === "run.prepare" && isRecord(catalog) && typeof catalog.catalogDigest === "string") {
-        const { runId, runnerInstanceId, normalizedSessionId } = this.#identity;
-        initialCatalogRejections.set(error, { runId, runnerInstanceId, normalizedSessionId,
-          commandId: command.commandId, catalogDigest: catalog.catalogDigest, requiredReduction: commandBytes - maxCommandBytes });
-      }
-      throw error;
-    }
+    const commandJson = this.#assertCommandWithinJournalLimit(command);
     // Only a checkpointing plane keeps the accepted command's serialized record.
     if (this.#persistCheckpoint !== null) this.#checkpointRecords.seed("command:", controllerSeq, command, commandJson);
     const journalLength = this.#store.state.commands.length;
@@ -5209,6 +5427,11 @@ export class DurablePrpControlPlane {
           }
           this.#noteCommandFrame(decrypted);
           if (decrypted.kind === "command_result" && this.#answerOnArrival(connection, decrypted)) return;
+          // Fork: what waits behind a held event stays in sight.
+          if (decrypted.kind === "command_result") {
+            if (this.#answerPastHeldEvent(connection, decrypted)) return;
+            connection.arrivedResults.add(decrypted);
+          } else if (decrypted.kind === "event") connection.arrivedEvents.add(decrypted);
           frame = { decrypted };
         } else {
           undecryptedFrames += 1;
@@ -5225,7 +5448,8 @@ export class DurablePrpControlPlane {
         processing = processing
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
-            : this.#handleDecryptedFrame(connection, frame.decrypted))
+            // Fork: unless it was answered past a held event.
+            : this.#handleArrivedFrame(connection, frame.decrypted))
           .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
           .catch(() => connection.close())
           .finally(() => {
@@ -5316,6 +5540,30 @@ export class DurablePrpControlPlane {
     if (envelope.kind === "lease_renew") this.#renewLease(connection, envelope);
   }
 
+  /** Fork: a frame that was decrypted on arrival has its turn, unless it was a result answered past a held event. */
+  async #handleArrivedFrame(connection: AuthorityConnection, envelope: Record<string, unknown>): Promise<void> {
+    if (envelope.kind === "command_result" && !connection.arrivedResults.delete(envelope)) return;
+    try {
+      await this.#handleDecryptedFrame(connection, envelope);
+    } finally {
+      connection.arrivedEvents.delete(envelope);
+    }
+  }
+
+  /**
+   * Fork: while an event is held, a command's result does not wait with it: the one who sent the command may be the one the
+   * event waits for. The events ahead of the result stay unacknowledged. Only the result that moves the Runner to its next run
+   * keeps its place: it says that the Runner's outbox is acknowledged.
+   */
+  #answerPastHeldEvent(connection: AuthorityConnection, envelope: Record<string, unknown>): boolean {
+    if (!connection.eventHeld || connection.replayOnly || this.#store.state.warmTransition !== undefined) return false;
+    const commandId = isRecord(envelope.payload) ? envelope.payload.commandId : undefined;
+    const command = this.#store.state.commands.find(candidate => candidate.commandId === commandId);
+    if (command === undefined || (command.type === "run.attach" && command.payload.paperclipNextAuthority !== undefined)) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
   #answerOnArrival(
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
@@ -5328,17 +5576,24 @@ export class DurablePrpControlPlane {
       this.#store.state.warmTransition !== undefined ||
       !answersAheadOfEvents(this.#store.state.commands.find(command => command.commandId === commandId), result)
     ) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
+  // Fork: the end of #answerOnArrival, shared with #answerPastHeldEvent.
+  #answerNow(connection: AuthorityConnection, envelope: Record<string, unknown>): void {
+    let deferredCheckpoint = false;
     try {
       this.#store.assertWritable();
       if (!this.#admitEnvelopeVersion(connection, envelope) || !this.#admitAuthenticatedFrame(connection)
-        || connection.lease === null) return true;
-      this.#commandResult(connection, envelope);
+        || connection.lease === null) return;
+      ({ deferredCheckpoint } = this.#commandResult(connection, envelope));
     } catch {
       connection.close();
-      return true;
+      return;
     }
-    void this.flushCheckpoint().catch(() => connection.close());
-    return true;
+    if (deferredCheckpoint) this.#readableStateChanged();
+    else void this.flushCheckpoint().catch(() => connection.close());
   }
 
   #admitEnvelopeVersion(
@@ -5866,11 +6121,13 @@ export class DurablePrpControlPlane {
       ...(payload.warmTransitionVersion === 1
         ? { warmTransitionVersion: 1 as const }
         : {}),
+      ...(payload.startStopVersion === 1 ? { startStopVersion: 1 as const } : {}),
       ...(typeof payload.warmTransitionId === "string"
         ? { warmTransitionId: payload.warmTransitionId }
         : {}),
       requestedIdentity: structuredClone(authorization.identity),
       acknowledgedSourceSeq,
+      ...(acknowledgedSourceSeq === undefined ? {} : { producedSourceSeq: ((resume as Record<string, unknown>).nextSourceEventSeq as number) - 1 }),
     };
     this.#sendJson(connection, {
       protocol,
@@ -6026,6 +6283,7 @@ export class DurablePrpControlPlane {
         return;
       }
       if (transition.phase === "prepared") {
+        this.#beforeRunRotation?.();
         const candidate = initialCoreState(transition.receipt.newIdentity);
         candidate.bootstrapHistory = this.#store.state.bootstrapHistory
           ? { ...structuredClone(this.#store.state.bootstrapHistory), adopted: true } : undefined;
@@ -6055,10 +6313,14 @@ export class DurablePrpControlPlane {
       this.#recoveredCursor = { runId: this.#identity.runId, sourceSeq: cursor };
       this.#readableStateChanged();
     }
+    if (pending.producedSourceSeq !== undefined) {
+      this.#replayedThrough = { runId: requestedIdentity.runId, sourceSeq: pending.producedSourceSeq };
+    }
     connection.pendingChallenge = null;
     connection.lease = lease;
     connection.identity = structuredClone(requestedIdentity);
     connection.warmTransitionVersion = pending.warmTransitionVersion ?? null;
+    connection.startStopVersion = pending.startStopVersion ?? null;
     connection.activationReceipt =
       this.#store.state.warmTransition?.phase === "activated"
         ? structuredClone(this.#store.state.warmTransition.receipt)
@@ -6170,6 +6432,41 @@ export class DurablePrpControlPlane {
             : {}),
       },
     }, false, () => { connection.authStage = "welcome_sent"; });
+    this.#sendStartStop(connection); // Fork: a start that was to end before this Runner signed in, or signed in again.
+  }
+
+  /** Fork: the command whose provider start is to end. Kept for a Runner that signs in later. */
+  #startStopCommandId: string | null = null;
+
+  /**
+   * Fork: ends the provider start of the cold `run.attach` or `session.open`, or of the `runner.drain` with which a relaunched
+   * Runner opens the conversation again, that is not answered yet. The Runner gets one
+   * command at a time, so nothing queued behind that command can reach it before the start is over. This message names
+   * the command and asks for nothing else: the Runner stops the provider and answers the command as failed, or the start
+   * was faster and the answer is on its way. What is queued behind it follows as always. False when no such command is
+   * open. A Runner that does not name `startStopVersion` in its hello is not told, and its start ends by its own limit.
+   */
+  endRunningStart(): boolean {
+    const commandId = this.runningStartCommandId();
+    if (commandId === null) return false;
+    this.#startStopCommandId = commandId;
+    for (const connection of this.#connections) this.#sendStartStop(connection);
+    return true;
+  }
+
+  /** Fork: the command that starts the provider and has no answer yet; null when there is none. */
+  runningStartCommandId(): string | null {
+    const [command] = this.#nextPendingCommand();
+    const starts = command?.type === "run.attach" || command?.type === "session.open"
+      || command?.type === "runner.drain" && command.payload.providerStartWaitMs !== undefined;
+    return command && starts && command.payload.paperclipNextAuthority === undefined ? command.commandId : null;
+  }
+
+  #sendStartStop(connection: AuthorityConnection): void {
+    const commandId = this.#startStopCommandId;
+    if (commandId === null || connection.secureChannel === null || connection.replayOnly || connection.startStopVersion !== 1
+      || this.#nextPendingCommand()[0]?.commandId !== commandId) return;
+    this.#sendJson(connection, this.#controlEnvelope(connection, `start_stop_${commandId}`, "start_stop", { commandId }), true);
   }
 
   #wireCommand(
@@ -6563,7 +6860,7 @@ export class DurablePrpControlPlane {
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
   ): Promise<void> {
-    if (this.#eventOwner !== connection) return;
+    if (this.#eventOwner !== connection || connection.eventsLeftWithRunner) return;
     const identity = this.#identity;
     if (this.#protocolIntegrityError !== null) {
       connection.close();
@@ -6675,14 +6972,40 @@ export class DurablePrpControlPlane {
     // Keep every unpaired semantic input as a durable close/restart fence.
     // Decide capacity before the business callback: exhaustion cannot commit
     // a new external effect whose local evidence would then be discarded.
-    const eventToEvict =
-      existing === undefined &&
-      this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? this.#store.evictionCandidate()
-        : null;
-    if (eventToEvict === -1) {
-      connection.close();
-      return;
+    // Fork: a loop, because the event waits for as long as the consumer has no room or still needs the oldest one (holdEvent).
+    for (;;) {
+      const eventToEvict =
+        existing === undefined &&
+        this.#store.state.committedEvents.length >= maxCommittedEventWindow
+          ? this.#store.evictionCandidate()
+          : null;
+      if (eventToEvict === -1) {
+        connection.close();
+        return;
+      }
+      const held = existing !== undefined ? null
+        : this.#holdEvent?.(sourceSeq, eventToEvict === null ? null : this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
+      if (held === null) {
+        connection.eventHeld = false;
+        break;
+      }
+      // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them before their
+      // checkpoint is written. What is held begins where those end, so first them.
+      await this.#acknowledgeDeferredEvents(connection);
+      connection.eventHeld = true;
+      for (const result of connection.arrivedResults) {
+        if (this.#answerPastHeldEvent(connection, result)) connection.arrivedResults.delete(result);
+      }
+      await Promise.race([held, connection.whenClosed]);
+      if (connection.isClosed) {
+        connection.eventsLeftWithRunner = true;
+        return;
+      }
+      if (this.#eventOwner !== connection || this.#identity !== identity) return;
+      if (this.#protocolIntegrityError !== null) {
+        connection.close();
+        return;
+      }
     }
     // The caller's durable commit is the acknowledgement authority. A crash
     // after that idempotent commit but before the local cursor save is safe:
@@ -6959,6 +7282,14 @@ const runnerExplicitProviderEnvironmentKeys = [
   "PAPERCLIP_PI_RUNTIME_DIR",
   "PAPERCLIP_PI_RESOURCES_DIR",
   "PAPERCLIP_PI_THINKING_LEVEL",
+  "AZURE_FOUNDRY_BEARER_TOKEN",
+  "AZURE_FOUNDRY_AUTH_MODE",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+  "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+  "PAPERCLIP_FOUNDRY_MCP_URL",
+  "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+  "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
   "PAPERCLIP_OPENCODE_PERMISSION_MODE",
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
   "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",

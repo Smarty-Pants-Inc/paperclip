@@ -1,4 +1,5 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { wakeWithHomeNotice } from "../home-left-out.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
@@ -36,6 +37,7 @@ import {
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -59,6 +61,7 @@ import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
+import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
@@ -80,6 +83,7 @@ import {
   type resolveHeartbeatNativeRuntimeMode,
 } from "../native-runtime/index.js";
 import {
+  PaperclipRunnerProviderProfileError,
   assertAgentCoreProfileRecoveryBinding,
   assertManagedProfileRecoveryBinding,
   projectPaperclipRunnerTaskConfig,
@@ -95,6 +99,7 @@ import {
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -107,12 +112,14 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessage
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
+import { refusedTurnGoesOn } from "../native-runtime/refused-conversation.fork.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
+import { taskNotice } from "./task-notice.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -267,6 +274,8 @@ export interface HeartbeatRuntimeSelectionInput {
     }) | null;
     isDotRun: boolean;
     projectRepositoryPaths: string[];
+    /** Fork: the provider's own look at the sandbox of an earlier lease. */
+    inspectLease?: Parameters<typeof import("../native-runtime/last-saved-turn.fork.js")["goBackToLastSavedTurn"]>[1]["inspect"];
     onCheckpoint?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onCheckpoint"];
     onPhase?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onPhase"];
   };
@@ -284,6 +293,7 @@ export interface HeartbeatRuntimeSelectionInput {
     // Selection receives an acquired runtime. Only configuration can accept a prefetch.
     managedAiRuntime: Omit<Awaited<ReturnType<typeof prepareManagedAiRuntime>>, "isCurrentForHandoff"> | undefined;
     codeModeEnabled?: boolean;
+    interactiveDecisionViewsEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
@@ -291,6 +301,9 @@ export interface HeartbeatRuntimeSelectionInput {
   issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
   runtimeEnv: Record<string, string | undefined>;
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /** Optional barrier (e.g. overlapped run_output + workspace validation) awaited
+   * before runtime_selection emits adapter events or writes to heartbeat_runs. */
+  beforeRuntimeSelectionCommit?: () => Promise<void>;
   onAdapterEvent: (event: AdapterRuntimeEvent) => Promise<void>;
   // Teardown must observe these updates even when a later preparation step throws.
   onNativeLifecycleSelected: (telemetry: NativeLifecycleTelemetry) => void;
@@ -303,6 +316,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   selected: true;
   nativeExecution: NativeExecutionInput | null;
   nativeRunnerInstanceId: string | null;
+  brandNewNativeSession?: boolean;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
   piLegacyMcpDigest?: string;
@@ -516,8 +530,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
 }
 
 async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
-  const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
+  const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, beforeRuntimeSelectionCommit, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
+  let runtimeSelectionCommitBarrier: Promise<void> | null = null;
+  const awaitRuntimeSelectionCommitBarrier = () =>
+    (runtimeSelectionCommitBarrier ??= beforeRuntimeSelectionCommit
+      ? beforeRuntimeSelectionCommit()
+      : Promise.resolve());
   const { issueContext, context, acceptedPlanContinuationWake } = input.task;
   // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
   // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
@@ -581,7 +600,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   });
   let nativeExecution: NativeExecutionInput | null = null;
   // Delivered continuation messages per built task prompt, reported by the builder.
-  const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string> }>();
+  const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
@@ -593,6 +612,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let allowPiSettingsRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
+  let brandNewNativeSession = false;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
   let nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>> = null;
   let providerResourceDispositionForRun: ProviderResourceDisposition | undefined;
@@ -604,7 +624,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       && executionTarget?.kind !== "remote"
       && nativeRuntimeResolution.profile.backend !== "cursor_cloud_api"
       && nativeRuntimeResolution.profile.backend !== "claude_managed_agents_api"
-      && nativeRuntimeResolution.profile.backend !== "aws_agentcore_harness_api") {
+      && nativeRuntimeResolution.profile.backend !== "aws_agentcore_harness_api"
+      && nativeRuntimeResolution.profile.backend !== "azure_foundry_agent_api") {
       assertPaperclipRunnerBinaryConfiguration();
     }
     const nativeExecutionWorkspaceId =
@@ -749,6 +770,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         executionTarget.leaseId === portableLease?.id ? executionTarget.runnerTask : undefined;
       const needProviderEvidenceKnown = Boolean(run.nativeSessionId || persistedNativeExecutionInput);
       const speculativeSessionId = isDotRun ? null : (run.nativeSessionId ?? taskResumeSessionId ?? null);
+      // Fork: this start keeps the conversation of the last good turn. A start that fell in between is not its source.
+      const passFallenStarts = context.preTurnRetrySession != null || typeof context.crashStartKept === "string";
       const canSpeculateResumeRun = Boolean(speculativeSessionId && isUnusedNativeSessionBootstrap(run, false));
       const readProviderEvidence = () => measureRunPhase("runtime_selection.resume", () => db
         .select({ id: heartbeatRunEvents.id })
@@ -808,6 +831,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               normalizedSessionId: speculativeSessionId!,
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
+              passFallenStarts,
             }))
           : Promise.resolve(null),
       ]);
@@ -853,6 +877,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               normalizedSessionId: requestedNativeSessionId!,
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
+              passFallenStarts,
             }));
       // Fork: the stock selector must independently find the pinned writer.
       // A late turn on the failed follower cannot promote its staged copy.
@@ -942,7 +967,28 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
           )
         : Promise.resolve(undefined),
+      nativeRuntimeResolution.profile.backend === "azure_foundry_agent_api"
+        ? measureRunPhase("runtime_selection.profile", () =>
+            authorizeCompanyMicrosoftFoundryConnection(db, {
+              companyId: agent.companyId,
+              connectionId: readNonEmptyString(runnerAdapterConfig.connectionId) ?? "",
+              userId: run.responsibleUserId ?? null,
+              agentId: agent.id,
+              allowSystemSharedWithoutUser: !run.responsibleUserId,
+            }).then((authorized) => ({
+              id: authorized.connectionId,
+              projectEndpoint: authorized.parsedEndpoint.projectEndpoint,
+            })),
+          )
+        : Promise.resolve(null),
     ]);
+    // Fork: before anything is chosen from the newest turn, be sure that it can still be opened.
+    const savedSessionId = run.nativeSessionId ?? taskResumeSessionId;
+    if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
+      const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
+      await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
+        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
+    }
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
     resumeStatePromise.catch(() => {});
@@ -952,6 +998,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       preparedInstructions = input.config.preparedInstructionsPromise
         ? await input.config.preparedInstructionsPromise
         : { runtimeConfig, instructionCopy };
+      // Await the run-start barrier (run_output, run started event, workspace
+      // validation) before any runtime-selection DB write (completion contract,
+      // Antigravity swarm state, skill staging, or heartbeat_runs update).
+      await awaitRuntimeSelectionCommitBarrier();
     } catch (error) {
       await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
       throw error;
@@ -970,25 +1020,34 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             },
             contextSnapshot: context,
           }))
-        : measureRunPhase("runtime_selection.interactions", () => materializeNativeInteractionResponses({
+        : measureRunPhase("runtime_selection.interactions", async () => {
+          // Ours: what a start that failed, or that the person's own parking held off, didn't bring (answers-not-brought.fork.ts). An outside chat's
+          // answer has a delivery of its own.
+          const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
+            { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
+          if (owed?.messageIds.length) {
+            const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
+            context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];
+            await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+              carriedQuestionCommentIds: context.carriedQuestionCommentIds })}::jsonb` }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, run.id)));
+          }
+          return materializeNativeInteractionResponses({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
             runId: run.id,
             agentId: agent.id,
-            interactionIds: Array.isArray(context.interactionIds)
-              ? [
-                  ...new Set([
-                    ...(interactionId ? [interactionId] : []),
-                    ...context.interactionIds.filter(
-                      (id): id is string => typeof id === "string",
-                    ),
-                  ]),
-                ]
-              : interactionId
-                ? [interactionId]
-                : [],
-          })),
+            interactionIds: [
+              ...new Set([
+                ...(interactionId ? [interactionId] : []),
+                ...(Array.isArray(context.interactionIds) ? context.interactionIds.filter(
+                  (id): id is string => typeof id === "string",
+                ) : []),
+                ...(owed?.cardIds ?? []),
+              ]),
+            ],
+          });
+        }),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
         appTools: nativeReview || issueRef.workMode === "skill_test" ||
           ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
@@ -1039,6 +1098,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       typeof rebindNativeSessionCheckpoint
     > = null;
     const persistedProfile = persistedRunnerProfile;
+    // Also for a run started again on its saved input: it can open a new conversation too. The Runner asks for the handoff
+    // only then, never for a conversation it recovered.
+    // The handoff masks its own text with the same strict union (native-session-handoff.ts).
+    getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
     if (persistedNativeExecutionInput) {
       nativeExecution = persistedNativeExecutionInput;
       toolRefreshOnResume = persistedProfile.nativeToolRefreshOnResume === true;
@@ -1093,6 +1156,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           currentExecution: nativeExecution,
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
           requireSameSession: keepPreTurnSession || crash !== undefined, keptPiCrash: crash,
         });
@@ -1125,6 +1189,25 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           stored: recoveryProfile,
         });
       }
+      if (nativeExecution.provider.kind === "azure_foundry") {
+        const recoveryConnectionId = nativeExecution.provider.azureFoundryProfile.connectionId;
+        const recoveryEndpoint = nativeExecution.provider.azureFoundryProfile.projectEndpoint;
+        const recoveryConnection = await measureRunPhase("runtime_selection.profile", () =>
+          authorizeCompanyMicrosoftFoundryConnection(db, {
+            companyId: agent.companyId,
+            connectionId: recoveryConnectionId,
+            userId: run.responsibleUserId ?? null,
+            agentId: agent.id,
+            allowSystemSharedWithoutUser: !run.responsibleUserId,
+          }),
+        );
+        if (recoveryConnection.parsedEndpoint.projectEndpoint !== recoveryEndpoint) {
+          throw new PaperclipRunnerProviderProfileError(
+            "paperclip_runner_azure_foundry_recovery_endpoint_mismatch",
+            "The persisted Microsoft Foundry project endpoint no longer matches the company connection.",
+          );
+        }
+      }
     } else {
       const [
         managedProfileResult,
@@ -1135,6 +1218,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         codexCliVersionResult,
         museBindingResult,
         dotBindingResult,
+        azureFoundryConnectionResult,
       ] = readOnlyInputsResult.value!;
       const [
         interactionResponsesResult,
@@ -1155,6 +1239,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const pinnedReviewContext = unwrapSettled(pinnedReviewContextResult);
       const museBinding = unwrapSettled(museBindingResult);
       const dotBinding = unwrapSettled(dotBindingResult);
+      const azureFoundryConnection = unwrapSettled(azureFoundryConnectionResult);
       const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
       const workspaceMigration = unwrapSettled(workspaceMigrationResult);
       const antigravitySwarm = unwrapSettled(antigravitySwarmResult);
@@ -1189,8 +1274,6 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // planningContext.sha256 below stays the stored plan's receipt.
       const storedPlanMarkdown = pinnedPlan?.body ?? "";
       const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
-      // The handoff masks its own text with the same strict union (native-session-handoff.ts).
-      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
@@ -1214,7 +1297,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const requestedNativeProvider = resolvePaperclipRunnerNativeProviderInput({
         companyId: agent.companyId,
         backend: nativeRuntimeResolution.profile.backend,
-        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding,
+        adapterConfig: nativeProviderConfig, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
       });
       const codexCliVersion = agent.adapterType === "paperclip_runner" && requestedNativeProvider.provider === "codex"
         ? precomputedCodexModel && requestedNativeProvider.model === precomputedCodexModel.model
@@ -1230,15 +1313,19 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         ? resolvePaperclipRunnerNativeProviderInput({
             companyId: agent.companyId,
             backend: nativeRuntimeResolution.profile.backend,
-            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding,
+            adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding, azureFoundryConnection,
           }) : requestedNativeProvider;
       if (nativeProvider.model !== requestedNativeProvider.model) {
+        await awaitRuntimeSelectionCommitBarrier();
         await postNativeModelFallbackWarning({
           issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
           requestedModel: requestedNativeProvider.model, effectiveModel: nativeProvider.model,
           codexCliVersion: codexCliVersion!,
         });
       }
+      // Ours: as it stands now, not when this run was made: it can have waited long for its machine.
+      const onTheWay = await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id });
+      if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
       // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt
       // is built, so its conversation never continues for another person (managed-ai-session-personal-use.ts).
@@ -1255,6 +1342,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           configuredSecretNames: input.config.configuredSecretNames ?? [],
         } });
       const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
+      // Fork: the names of the calls that refused turns had finished stay with that conversation (refused-conversation.fork.ts).
+      const finishedCallsIn = parseObject(context.paperclipWake).finishedCalls
+        ? await refusedTurnGoesOn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id }, run) : null;
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
             const taskMarkdownText =
                 nativeReviewRequest ?? readNonEmptyString(maskForProvider(
@@ -1274,22 +1364,40 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
+                // A review's request stands in place of the task's brief, which carries the notice.
+                nativeReviewRequest ? taskNotice(issueContext) : null,
               ].filter(Boolean).join("\n\n");
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
             // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
             // Fork: masked once for this prompt. It holds the task's whole history.
-            const maskedWake = maskForProvider(context.paperclipWake);
+            const wakeNow = wakeWithHomeNotice(context, normalizedSessionId);
+            const maskedWake = maskForProvider(finishedCallsIn?.(normalizedSessionId) === false ? { ...parseObject(wakeNow), finishedCalls: null } : wakeNow);
             const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
-            const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
+            const assignmentInput = { brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
-              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
+              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes };
+            const assignmentDigest = nativeAssignmentDigest(assignmentInput);
+            // Recovery left a question for its own turn. The short turn carries that verified answer itself
+            // (buildNativeContinuationPrompt). Compare the rest of the brief with what the session actually got,
+            // or the full opening will ask again for the message it just answered. Record the whole new brief below.
+            let previousBrief = assignmentDigest;
+            if (previousNativeRun?.contextSnapshot?.leavesWaitingMessages === true && currentHumanResponseId &&
+                previousNativeRun.runnerProfileJson.nativeDeliveredAssignmentDigest !== assignmentDigest &&
+                parseObject(maskedWake).interactionId === currentHumanResponseId &&
+                interactionResponses.some(answer => answer.interactionId === currentHumanResponseId &&
+                  answer.kind === "ask_user_questions" && answer.response.status === "answered")) {
+              const otherCards = (entries: unknown) => Array.isArray(entries)
+                ? entries.filter(entry => parseObject(entry).id !== currentHumanResponseId) : entries;
+              previousBrief = nativeAssignmentDigest({ ...assignmentInput,
+                wakeDecisions: otherCards(assignmentInput.wakeDecisions), wakeOutcomes: otherCards(assignmentInput.wakeOutcomes) });
+            }
             const built = buildNativeExecutionInput({
-              onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
+              onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
-              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
+              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId, notice: taskNotice(issueContext) },
               taskPrompt: assignment,
               // Fork: a failed provider terminal can only be rebound with the accepted-transport pin.
               resumeAcceptedTurn: resumedSession && previousNativeRun?.errorCode === "native_provider_terminal_failed",
@@ -1300,7 +1408,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               resumedSession,
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
-                assignmentDigest, previousSubmitted: previousTurnSubmitted,
+                assignmentDigest: previousBrief, previousSubmitted: previousTurnSubmitted,
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,
@@ -1419,6 +1527,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         refreshTools: context.refreshTools === true,
         requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
         codeModeEnabled: input.config.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
         buildExecution,
       };
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
@@ -1428,6 +1537,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
+      brandNewNativeSession =
+        !persistedNativeExecutionInput &&
+        !runOptions.nativeRestartRecovery &&
+        !nativeReviewRequest &&
+        run.nativeSessionId == null &&
+        resumableTaskSessionId == null &&
+        previousNativeRun == null;
       // Only a nomination: the saved session's own checkpoint was selected. Completion
       // records it once the run really ended on this provider session.
       if (allowPiSkillVersionChange && nativeResumeCheckpoint
@@ -1519,6 +1635,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             ? "destroy"
             : undefined;
     onProviderResourceDisposition(providerResourceDispositionForRun);
+    await awaitRuntimeSelectionCommitBarrier();
     const stagedRuntimeSkills = await measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
       companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
     }));
@@ -1669,6 +1786,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               nativeBootstrapDeliveredContinuationMessages: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeBootstrapDeliveredContinuationMessages ?? null
                 : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.bootstrap ?? {},
+              // Fork: what each form did with the messages it did not carry whole (opening-history-receipt.ts).
+              [OPENING_HISTORY_KEY]: lockedProfile.nativeExecutionInput
+                ? lockedProfile[OPENING_HISTORY_KEY] ?? null
+                : deliveredContinuationByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? ""))?.history ?? null,
               nativeDeliveredAssignmentDigest: lockedProfile.nativeExecutionInput
                 ? lockedProfile.nativeDeliveredAssignmentDigest ?? null
                 : deliveredAssignmentDigestByPrompt.get(String(parseObject(parseObject(nativeExecution).task).prompt ?? "")) ?? null,
@@ -1692,7 +1813,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                   : nativeToolContractFingerprintForTarget(
                       executionTarget?.kind ?? "local",
                       nativeExecution!.provider.kind,
-                      { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
+                      {
+                        codeModeEnabled: input.config.codeModeEnabled === true,
+                        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+                        liveApps: usesLiveApps(nativeExecution!),
+                      },
                     ),
               ...(lockedProfile.sessionCheckpoint != null
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
@@ -1782,8 +1907,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
-      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
-        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
+      // Grok's task attachment grants use Paperclip storage independently of the Runner sandbox.
+      controllerOnly: !persistedExecutionWorkspace && (
+        nativeExecution?.provider.kind === "grok_bot"
+        || (nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+          && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true)
+      ),
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,
@@ -1802,6 +1931,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       providerResourceDispositionForRun = "keep_running";
       onProviderResourceDisposition(providerResourceDispositionForRun);
     }
+    await awaitRuntimeSelectionCommitBarrier();
     await measureRunPhase("runtime_selection.run_write", () => db
       .update(heartbeatRuns)
       .set({
@@ -1825,7 +1955,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, brandNewNativeSession, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
     allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync,
     allowPiSettingsChange: allowPiSettingsRecovery, registeredTaskValues: maskForProvider.values };
 }

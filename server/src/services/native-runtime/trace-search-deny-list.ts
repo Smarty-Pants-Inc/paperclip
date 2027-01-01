@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 /**
@@ -6,6 +7,14 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
  * The conversation of a run in `runs` met client data, so none of its passages may be returned. For a run in `unknown` the job
  * cannot tell yet; it is withheld the same way until the job settles it. The older `trace-search-deny/v1` had no `unknown` map. It is
  * refused: a job set back to it would leave those runs off the list, and they would be found again.
+ *
+ * Two user metadata entries come with the object, in the same put and the same get:
+ * - `checked-at`: the time up to which the job's last whole pass had read this server's runs, as 2026-12-24T10:20:00Z. The job puts
+ *   the object again after every whole pass, changed or not. A list that grew during a pass is put at once with the time it had.
+ * - `sha256`: the lowercase hex SHA-256 of the object's bytes.
+ * A conversation can meet client data after its earlier runs were indexed, and only a pass finds that and lists them. So once the
+ * passes stop, search closes by itself: a list checked more than three hours ago is refused, and so is one without a time or whose
+ * bytes are not the ones summed.
  *
  * The location is deployment configuration, not an agent argument:
  * PAPERCLIP_TRACE_SEARCH_DENY_URIS is a comma-separated list of "<company uuid>=s3://<bucket>/<key>" entries.
@@ -20,6 +29,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DENY_LIST_BYTES = 4 * 1024 * 1024;
 /** The whole read: the role, the request and the body. The object is small and in the same region. */
 const DENY_LIST_DEADLINE_MS = 10_000;
+/** The job passes every hour. */
+const MAX_CHECK_AGE_MS = 3 * 60 * 60 * 1000;
+/** How far the job's clock may run ahead of this server's. */
+const MAX_CLOCK_AHEAD_MS = 5 * 60 * 1000;
+const CHECKED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 
 export type TraceSearchDenyLocation = { bucket: string; key: string };
 export type TraceSearchQueryIdentity = {
@@ -91,7 +105,7 @@ export function parseTraceSearchDenyList(value: unknown, companyId: string): Set
   return runs;
 }
 
-async function readObjectText(body: unknown, signal: AbortSignal): Promise<string> {
+async function readObjectBytes(body: unknown, signal: AbortSignal): Promise<Buffer> {
   if (!body || typeof (body as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function") {
     throw new Error("trace_search_deny_list_unreadable");
   }
@@ -109,12 +123,25 @@ async function readObjectText(body: unknown, signal: AbortSignal): Promise<strin
     }
     chunks.push(bytes);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
+}
+
+/** Refuse a list that is not the one the job summed, or that no whole pass has checked in the last three hours. */
+function assertCheckedLately(bytes: Buffer, metadata: Record<string, string> | undefined): void {
+  if (metadata?.sha256 !== createHash("sha256").update(bytes).digest("hex")) throw new Error("trace_search_deny_list_sum_mismatch");
+  const written = metadata["checked-at"] ?? "";
+  const checkedAt = CHECKED_AT.test(written) ? Date.parse(written) : Number.NaN;
+  // Date.parse moves a day the calendar does not have, such as February 30, into the next month.
+  if (Number.isNaN(checkedAt) || new Date(checkedAt).toISOString() !== written.replace("Z", ".000Z")) {
+    throw new Error("trace_search_deny_list_unchecked");
+  }
+  const age = Date.now() - checkedAt;
+  if (age > MAX_CHECK_AGE_MS || age < -MAX_CLOCK_AHEAD_MS) throw new Error("trace_search_deny_list_stale");
 }
 
 /**
  * Read and validate this company's deny list once for one search call. Any unreadable object,
- * malformed document, or document for another company throws a fixed code; the tool maps that
+ * malformed document, document for another company, or list not checked lately throws a fixed code; the tool maps that
  * to its unavailable refusal (fail closed, never unfiltered results). A read that is not done
  * within the deadline is refused the same way, and its connection is closed.
  */
@@ -130,11 +157,11 @@ export async function traceSearchDenyRuns(companyId: string, identity: TraceSear
   });
   const read = async () => {
     const output = await client.send(new GetObjectCommand({ Bucket: location.bucket, Key: location.key }), { abortSignal: abort.signal });
-    return readObjectText(output.Body, abort.signal);
+    return { bytes: await readObjectBytes(output.Body, abort.signal), metadata: output.Metadata };
   };
-  let text: string;
+  let object: Awaited<ReturnType<typeof read>>;
   try {
-    text = await Promise.race([read(), deadline]);
+    object = await Promise.race([read(), deadline]);
   } catch (error) {
     if (error instanceof Error && ["trace_search_deny_list_invalid", "trace_search_deny_list_timeout"].includes(error.message)) throw error;
     throw new Error("trace_search_deny_list_unreadable");
@@ -143,9 +170,10 @@ export async function traceSearchDenyRuns(companyId: string, identity: TraceSear
     abort.abort();
     client.destroy();
   }
+  assertCheckedLately(object.bytes, object.metadata);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(object.bytes.toString("utf8"));
   } catch {
     throw new Error("trace_search_deny_list_invalid");
   }

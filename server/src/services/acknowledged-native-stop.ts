@@ -54,6 +54,18 @@ export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unk
     (Boolean(startup) && typeof startup === "object" && !Array.isArray(startup));
 }
 
+/** What the caller of a Stop asked for, saved on the run by the Stop's first write. */
+export type RecordedStopRequest = {
+  reason: string; errorCode?: string; resultJson?: Record<string, unknown>; suppressImmediateRecovery?: boolean;
+  eventMessage?: string; eventPayload?: Record<string, unknown>;
+};
+
+/** Null for a Stop recorded without its request, as releases before this field did. */
+export function recordedStopRequest(run: { resultJson: Record<string, unknown> | null }): RecordedStopRequest | null {
+  const request = parseObject(parseObject(run.resultJson?.executionCancellation).request);
+  return typeof request.reason === "string" ? request as RecordedStopRequest : null;
+}
+
 export function recordedUserStopRequestSql() {
   const result = heartbeatRuns.resultJson;
   return sql`(coalesce(${result}->>'cancelledByActorType', '') = 'user'
@@ -175,7 +187,13 @@ export async function acknowledgedNativeApiStopExecutionHasStopped(db: Db, run: 
 /** A Stop acknowledgement alone does not prove provider cleanup completed. */
 export async function acknowledgedNativeStopExecutionHasStopped(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "status" | "resultJson" | "processPid" | "processGroupId">) {
-  if (!isAcknowledgedNativeStop(run)) return false;
+  return isAcknowledgedNativeStop(run) && nativeExecutionHasStopped(db, run);
+}
+
+/** Fork: the proof alone, without the Stop: every sandbox or process of this run was stopped. Also for a Stop that the system made
+ * (superseded-review-stop.ts). */
+export async function nativeExecutionHasStopped(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "processPid" | "processGroupId">) {
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
   ));

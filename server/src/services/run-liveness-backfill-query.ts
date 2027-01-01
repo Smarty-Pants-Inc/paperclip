@@ -1,7 +1,6 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
 
 /**
  * Finished runs of one issue that have no liveness classification yet.
@@ -15,13 +14,7 @@ export function missingRunLivenessCandidatesQuery(db: Db, companyId: string, iss
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
-      agentId: heartbeatRuns.agentId,
       status: heartbeatRuns.status,
-      logStore: heartbeatRuns.logStore,
-      logRef: heartbeatRuns.logRef,
-      logBytes: heartbeatRuns.logBytes,
-      logSha256: heartbeatRuns.logSha256,
-      logExcerptRef: heartbeatRuns.logExcerptRef,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
       stdoutExcerpt: heartbeatRuns.stdoutExcerpt,
@@ -29,8 +22,6 @@ export function missingRunLivenessCandidatesQuery(db: Db, companyId: string, iss
       error: heartbeatRuns.error,
       errorCode: heartbeatRuns.errorCode,
       continuationAttempt: heartbeatRuns.continuationAttempt,
-      spanCount: runSpanCountSql,
-      latestSpanAt: latestRunSpanAtSql,
     })
     .from(heartbeatRuns)
     .where(

@@ -18,7 +18,7 @@ async function json(response: APIResponse) {
 async function kites() {
   const keys = { old: randomUUID(), new: randomUUID() };
   const calls: string[] = [];
-  let asked = 0, slow: Promise<void> | null = null;
+  let asked = 0, slow: Promise<void> | null = null, listed: (() => Promise<void>) | null = null;
   const server = createServer(async (req, res) => {
     const name = (Object.keys(keys) as Array<keyof typeof keys>).find(key => req.headers.authorization === `Bearer ${keys[key]}`);
     if (!name) return void res.writeHead(403).end();
@@ -30,6 +30,7 @@ async function kites() {
     const { id, method, params } = JSON.parse(body || "{}");
     if (id == null) return void res.writeHead(202).end();
     if (method === "tools/call") calls.push(name);
+    if (method === "tools/list" && name === "new") await listed?.();
     const result = method === "initialize" ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "Kites", version: "1" } }
       : method === "tools/call" ? { content: [{ type: "text", text: "two kites" }] }
       : { tools: [{ name: TOOL, title: "List kites", description: "Read-only list of kites.", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] };
@@ -37,7 +38,9 @@ async function kites() {
   });
   const port = await listenOnFetchAllowedPort(server);
   return {
-    keys, calls, link: `http://127.0.0.1:${port}/mcp`, asked: () => asked,
+    keys, calls, link: `http://127.0.0.1:${port}/mcp`, asked: () => asked, removed: false,
+    /** Runs before the app answers the new key with its list of actions. */
+    whenListed: (run: () => Promise<void>) => { listed = run; },
     hold: () => { let answer!: () => void; slow = new Promise<void>(resolve => { answer = resolve; }); return () => { slow = null; answer(); }; },
     close: () => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }),
   };
@@ -78,7 +81,8 @@ async function enterKey(page: Page, prefix: string, connectionId: string, key: s
 
 const record = (step: string, seen: unknown) => console.log("connection-key-change", JSON.stringify({ step, seen }));
 
-test("a wrong key leaves a connected app as it was, and an agent goes on using it", async ({ page, request }) => {
+for (const [device, viewport] of Object.entries({ desktop: { width: 1280, height: 900 }, phone: { width: 390, height: 844 } })) test(`a wrong key leaves a connected app as it was, and an agent goes on using it (${device})`, async ({ page, request }) => {
+  await page.setViewportSize(viewport);
   const app = await kites();
   try {
     const f = await connected(request, app);
@@ -88,7 +92,7 @@ test("a wrong key leaves a connected app as it was, and an agent goes on using i
     const { status, enabled } = await f.connection();
     const seen = { status, enabled, versions: await f.stored(), agent: await f.agentCalls() };
     record("wrong key", seen);
-    await page.screenshot({ path: test.info().outputPath("wrong-key.png") });
+    await page.screenshot({ path: test.info().outputPath(`wrong-key-${device}.png`) });
     expect.soft(seen).toEqual({ status: "active", enabled: true, versions: [1], agent: { answered: true, key: "old" } });
     await expect(page.getByText("The app didn't accept this key")).toBeVisible();
     await expect(page.getByText("the old key stays in use", { exact: false })).toBeVisible();
@@ -130,13 +134,39 @@ test("what a person turned off in another tab stays off when the setup ends afte
       lastStep = route.request().postDataJSON();
       await route.continue();
     });
+    const answered = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/tools/apps/${f.connectionId}/finish`), { timeout: 60_000 });
     await enterKey(page, f.company.issuePrefix, f.connectionId, app.keys.new);
-    await expect.poll(() => lastStep, { message: "the setup's last step was sent", timeout: 30_000 }).toBeTruthy();
+    await (await answered).finished();
+    expect(lastStep, "the setup's last step was sent").toBeTruthy();
     await expect(page.getByRole("button", { name: /Check link|Checking/ })).toHaveCount(0, { timeout: 30_000 });
-    await page.waitForTimeout(1_000);
     const { status, enabled } = await f.connection();
     const seen = { status, enabled, versions: await f.stored(), actionsOn: await f.actionsOn() };
     record("turned off meanwhile", seen);
     expect(seen).toEqual({ status: "active", enabled: true, versions: [2], actionsOn: 0 });
+  } finally { await app.close(); }
+});
+
+for (const [device, viewport] of Object.entries({ desktop: { width: 1280, height: 900 }, phone: { width: 390, height: 844 } })) test(`access that somebody removes while the app lists its actions stays removed (${device})`, async ({ page, request }) => {
+  await page.setViewportSize(viewport);
+  const app = await kites();
+  try {
+    const f = await connected(request, app);
+    const { profiles } = await json(await request.get(`/api/tool-connections/${f.connectionId}/profile-configuration`)) as { profiles: Array<{ id: string }> };
+    expect(profiles).toHaveLength(1);
+    // The key is stored already, and the app is asked for its actions once more: that is when the other tab removes the access.
+    app.whenListed(async () => {
+      if ((await f.stored())[0] !== 2 || app.removed) return;
+      app.removed = true;
+      await json(await request.delete(`/api/tool-profiles/${profiles[0]!.id}`, { data: { force: true } }));
+    });
+    const answered = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/tools/apps/${f.connectionId}/finish`), { timeout: 60_000 });
+    await enterKey(page, f.company.issuePrefix, f.connectionId, app.keys.new);
+    const lastStep = (await answered).status();
+    await expect(page.getByText("The new key is in use.", { exact: false }).first()).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath(`access-removed-${device}.png`), animations: "disabled" });
+    const { status, enabled } = await f.connection();
+    const seen = { removed: app.removed, lastStep, status, enabled, versions: await f.stored(), actionsOn: await f.actionsOn() };
+    record("access removed meanwhile", seen);
+    expect(seen).toEqual({ removed: true, lastStep: 409, status: "active", enabled: true, versions: [2], actionsOn: 0 });
   } finally { await app.close(); }
 });

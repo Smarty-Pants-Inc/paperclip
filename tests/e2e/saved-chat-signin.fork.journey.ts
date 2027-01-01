@@ -1,7 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
+import { removeTestHome } from "../helpers/remove-test-home.js";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -35,7 +36,7 @@ async function authenticatedServer() {
   return { origin, config, server, async stop() {
     server.kill("SIGTERM");
     await exited;
-    await rm(home, { recursive: true, force: true });
+    removeTestHome(home);
   } };
 }
 

@@ -1,4 +1,5 @@
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -701,8 +702,8 @@ export function issueTreeControlService(db: Db) {
     };
   }
 
-  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[]): Promise<Set<string>> {
-    if (issueIds.length === 0 || !await hasActivePauseHold(db, companyId)) return new Set();
+  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[], options?: { anyActivePauseHold?: boolean }): Promise<Set<string>> {
+    if (issueIds.length === 0 || !(options?.anyActivePauseHold ?? await hasActivePauseHold(db, companyId))) return new Set();
     const result = await db.execute<{ issueId: string }>(sql`
       with recursive chain(start_id, id, depth, path) as (
         select requested.id, requested.id, 1, array[requested.id]
@@ -1404,6 +1405,7 @@ export function issueTreeControlService(db: Db) {
       const unclaimed = and(
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+        notStopHeldAnswer,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.

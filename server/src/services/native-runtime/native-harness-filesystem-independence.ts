@@ -13,13 +13,14 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
 import { skillPackageStore, skillVersionFileMap } from "../skill-package-store.js";
-import { skillPackageManifest } from "../skill-package-files.js";
+import { mappedSkillPackageFiles, skillPackageManifest } from "../skill-package-files.js";
 import { assertSkillSnapshotPath, skillSnapshotHash } from "../skill-snapshot.js";
 import { repositoryRuntimeFiles } from "../skill-package-runtime.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper } from "../skill-repository-package.js";
 import { captureLegacyDurablePrpCheckpoint, inspectDurablePrpCheckpointHeader, parseNativeExecutionInput,
   type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import { readRuntimeSkillPreservation } from "./runtime-skill-preservation-reference.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { nativeControllerMigrationDescriptor, resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
@@ -155,7 +156,8 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
 // Conversion deadlines are mutable, even at first preservation. Older v1
 // proofs omit the wrapper. The runtime digest still checks projected bytes.
 function versionDigest(version: typeof companySkillVersions.$inferSelect, previous?: string) {
-  const { repositoryWrapper, ...row } = version;
+  // A receipt backfill must preserve pre-migration recovery proofs.
+  const { repositoryWrapper, runtimeReceipt: _receipt, ...row } = version;
   const stable = { ...row, migrationAt: null };
   const original = digest(stable);
   return repositoryWrapper == null || previous === original ? original : digest({ ...stable, repositoryWrapper });
@@ -282,7 +284,8 @@ async function historyEpochBinding(db: Db, facts: Awaited<ReturnType<typeof data
   epoch: Omit<HistoryEpoch, "headerDigest"> & { headerDigest?: string | null }, lock: boolean, contents?: string): Promise<HistoryEpoch> {
   if (!/^epoch-[a-f0-9]{24}$/.test(epoch.name) || !/^[a-f0-9]{64}$/.test(epoch.identityDigest)) fail();
   const run = facts.runs.find(run => run.id === epoch.runId);
-  if (!run || run.id === facts.source.id || run.createdAt >= facts.source.createdAt
+  if (!run || run.id === facts.source.id
+    || !await workedAfter(db, { companyId: facts.anchor.companyId, runId: run.id, otherRunId: facts.source.id, archive: true })
     || basename(scopedRunnerdStateRoot(parseNativeExecutionInput(run.runnerProfileJson?.nativeExecutionInput)))
       !== basename(scopedRunnerdStateRoot(facts.execution))) fail();
   const execution = parseNativeExecutionInput(run.runnerProfileJson?.nativeExecutionInput), identity = epoch.identity;
@@ -759,9 +762,10 @@ async function localFacts(facts: Awaited<ReturnType<typeof databaseFacts>>, asse
             } finally { await handle.close(); }
           }
           projectedFiles = repositoryRuntimeFiles(manifest, version.repositorySkillPath, wrapper);
-        } else if (version.packageFileMap) projectedFiles = version.packageFileMap.map(mapping => {
-          const file = manifest.files.find(file => file.path === mapping.sourcePath); if (!file) fail(); return { ...file, path: mapping.path };
-        });
+        } else if (version.packageFileMap) {
+          try { projectedFiles = mappedSkillPackageFiles(manifest, version.packageFileMap); }
+          catch { fail(); }
+        }
         files = projectedFiles.map(file => ({ path: file.path, size: file.size, sha256: file.sha256, executable: file.executable, mode: file.executable ? 0o555 : 0o444 }));
         const runtimeManifest = files.map(({ path, size, sha256, mode }) => ({ path, sha256, mode, size })).sort((a, b) => a.path.localeCompare(b.path));
         if (sha(JSON.stringify(runtimeManifest)) !== skill.bundle.digest || files.length !== skill.bundle.fileCount

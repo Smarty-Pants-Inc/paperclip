@@ -19,6 +19,8 @@ import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vites
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
 import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
+import { offByList, unitTestFiles, unitTestsOff as unitGateOn } from "./ci/unit-gate.mjs";
+import unitTestsOff from "./ci/unit-tests-off.json" with { type: "json" };
 
 const repoRoot = process.cwd();
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -159,7 +161,13 @@ const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR
   || process.env.GITHUB_WORKFLOW === "Merge queue checks"
   || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
 // Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
-if (process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1") nativeRunnerSuites.push(...JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")));
+// The PR and merge queue native lane declares it itself (packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs), but
+// their server shards do not, so those shards leave the list to that lane: they have no Runner binaries to run it with.
+const nativeRunnerLaneDeclared = process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
+const forkNativeRunnerSuites = nativeRunnerSuiteRunsInRustCachedLane
+  ? JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")) : [];
+if (nativeRunnerLaneDeclared) nativeRunnerSuites.push(...forkNativeRunnerSuites);
+const suitesLeftToDeclaredNativeLane = new Set(nativeRunnerLaneDeclared ? [] : forkNativeRunnerSuites);
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 
@@ -272,6 +280,13 @@ const serializedServerVitestArgs = [
 ];
 const sourceOnlyVitestArgs = ["--exclude", "**/dist/**"];
 
+// The server shard planner walks the tree independently of Vitest. Keep its
+// ownership inventory identical to discovery, including for selected PR runs.
+const excludedServerFiles = new Set([
+  ...offByList(unitTestsOff.server).map((file) => path.join(serverRoot, file)),
+  ...(unitGateOn() ? unitTestFiles().map((file) => path.join(repoRoot, file)) : []),
+]);
+
 function walk(dir) {
   const entries = readdirSync(dir);
   const files = [];
@@ -280,7 +295,7 @@ function walk(dir) {
     const stats = statSync(absolute);
     if (stats.isDirectory()) {
       files.push(...walk(absolute));
-    } else if (stats.isFile()) {
+    } else if (stats.isFile() && !excludedServerFiles.has(absolute)) {
       files.push(absolute);
     }
   }
@@ -652,7 +667,8 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     return;
   }
   if (generalServerGroups.includes(groupName)) {
-    const excludedSuites = [...excludedServerSuites(groupName), ...additionalExcludedSuites];
+    // Without shards, Vitest finds the files itself, so it must get the suites left to the native lane as exclusions.
+    const excludedSuites = [...excludedServerSuites(groupName), ...suitesLeftToDeclaredNativeLane, ...additionalExcludedSuites];
     const files = generalServerTestFiles.filter((file) => !excludedSuites.includes(file));
     if (shardCount !== null && shardCount > 1) {
       const shardFiles = selectGeneralServerShard(
@@ -834,7 +850,7 @@ const generalServerTestFiles = [
   .map((file) => toRepoPath(file))
   // Only exclude suites actually assigned to the serialized lane. A name
   // such as services/openrouter-models.test.ts is not a serialized route.
-  .filter((repoPath) => !serializedRepoPaths.has(repoPath))
+  .filter((repoPath) => !serializedRepoPaths.has(repoPath) && !suitesLeftToDeclaredNativeLane.has(repoPath))
   .sort((a, b) => a.localeCompare(b));
 
 const options = parseCliOptions(process.argv.slice(2));

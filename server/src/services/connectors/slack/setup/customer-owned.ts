@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { chatSlackRegistrations } from "@paperclipai/db";
-import { resolveAgentAppearance, buildSlackAppManifest, slackAppConfigurationSchema, type SlackRegistrationInput, type SlackAvatarState } from "@paperclipai/shared";
+import { resolveAgentAppearance, shownCharacterVersion, buildSlackAppManifest, slackAppConfigurationSchema, type SlackRegistrationInput, type SlackAvatarState } from "@paperclipai/shared";
 import { conflict } from "../../../../errors.js";
 import { logger } from "../../../../middleware/logger.js";
 import type { CredentialMutationLeaseGuard } from "../../../chat-credential-mutation-lease.js";
@@ -95,7 +95,8 @@ export function createCustomerOwnedSetup(store: SlackRegistrationStore) {
       // Cloud ingress requires a tenant session. Send the preset PNG bytes so
       // Slack does not need to fetch an authenticated Paperclip URL.
       const render = renderAvatar;
-      const appearance = { ...resolveAgentAppearance(current.agentAppearance, current.endpoint.assignedAgentId) };
+      const stored = resolveAgentAppearance(current.agentAppearance, current.endpoint.assignedAgentId);
+      const appearance = { ...stored, characterVersion: shownCharacterVersion(stored.characterVersion) }; // Drawn only, so a pack shows its default set.
       delete appearance.customAvatarAssetId; // The preset renderer cannot read private uploaded assets.
       const png = await render({ appearance,
         size: 512, scale: 1, pose: "rest", muted: false, background: "paperclip-dark" });

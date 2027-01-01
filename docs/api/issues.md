@@ -304,6 +304,16 @@ POST /api/issues/{issueId}/release
 
 Releases your ownership of the task.
 
+## Delete Task
+
+```
+DELETE /api/issues/{issueId}
+```
+
+Deletes the task for good, with its messages, question cards, files, documents and work products. To close a task and keep all of that, set its status to `cancelled` instead.
+
+An agent that may change the task can delete it only while none of these is on it and it has no run. Otherwise the server answers `403` with `details.code` `task_record_kept`, names what it found in `details.kept`, and changes nothing. The usual checks for changing a task come first, so an agent can get their answer instead, for example `401` for a task in progress without a run id. A person's delete has no check of the record.
+
 ## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
 
 ```
@@ -319,6 +329,8 @@ Saves a Retry request for the task's latest stopped run. The same `idempotencyKe
 - `202` with `accepted: true`: admission took the request, or admission is still running after five seconds and continues after the answer.
 - `200` with `accepted: false` and `refused: { reason, message }`: admission refused the request for a reason that another click cannot change. `message` is the text that the task view shows. The request stays saved. If its reason clears later, it starts by itself.
 - `200` with `accepted: false` and `stale: true`: `observedRunId` is no longer the task's latest run. Read the task again.
+
+When the file storage doesn't have the task's saved files and a person has to decide, `presentation.savedFilesMissing` says so in plain words. A Retry then looks for the files again and gives nothing up. Add `"withoutSavedFiles": true` to go on without them. Only a person's own signed-in session can choose that. With an API key, or from an agent, the server only looks again.
 
 Every answer includes `presentation`, the task's current interruption state.
 
@@ -663,6 +675,8 @@ Optional query parameters:
 ```
 DELETE /api/attachments/{attachmentId}
 ```
+
+Deletes the file for good. An agent can delete only a file that an agent made. For a file that a person uploaded, or that came in by mail or chat, the server answers an agent with `403` and `details.code` `person_file_kept`, and changes nothing; a person can remove it.
 
 ## Tool Call Progress
 

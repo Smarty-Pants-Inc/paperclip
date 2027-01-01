@@ -7,6 +7,7 @@ import { continueFreshInTransaction, PROVIDER_CRASH_BOARD_REASONS, recordFreshCo
 import { logActivityAfterCommit } from "./activity-log.js";
 import { logRecoveryAssignment } from "./issue-recovery-actions.js";
 import { issueService } from "./issues.js";
+import { returnOthersInputOfStoppedFall } from "./native-runtime/crash-start-returned.fork.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
@@ -106,6 +107,13 @@ export async function continueNativeInterruption(tx: Db, input: {
     || coordinator?.phase !== "terminal_failure" || coordinator.nextAttemptAt || coordinator.leaseOwner || coordinator.resultId)
     return false;
   const fresh = await continueFreshInTransaction(tx, { companyId: action.companyId, runId: run.id, trigger: "recovery_refused", now });
+  // Fork: a person stopped it while it fell. Nothing is left for the system or the board to do.
+  if (isSystemHeldProviderCrash(action) && fresh.kind === "person_owned" && fresh.reason === "stopped_on_request") {
+    await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "cancelled", resolvedAt: now, updatedAt: now,
+      resolutionNote: "Stopped by a person." }).where(eq(issueRecoveryActions.id, action.id));
+    await returnOthersInputOfStoppedFall(tx, { id: run.id, companyId: action.companyId, issueId: action.sourceIssueId }, action.id, null, now);
+    return true;
+  }
   // A provider crash the system cannot continue in its own session is the board's now, never a fresh session.
   if (isSystemHeldProviderCrash(action) && fresh.kind === "person_owned"
     && (PROVIDER_CRASH_BOARD_REASONS as readonly string[]).includes(fresh.reason)) {
@@ -116,7 +124,7 @@ export async function continueNativeInterruption(tx: Db, input: {
   // A changed task can itself cause a refusal. Only hand off a hold the
   // stopped run still owns, under the disposition pass's task and run locks.
   if (input.current && action.ownerType === "system" && (systemSignInWait(action) || isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode)) &&
-      (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
+      (fresh.kind === "person_owned" || fresh.kind === "not_applicable")) {
     const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
       ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) })
       .where(and(eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.id, action.id),

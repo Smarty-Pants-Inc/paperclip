@@ -20,6 +20,7 @@ import { publishLiveEvent } from "./live-events.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
+import { storableJson } from "./storable-json.fork.js";
 import { logger } from "../middleware/logger.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -102,7 +103,7 @@ export async function createActivityDetailsRedactor(db: ActivityDb): Promise<Act
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
   return (details: Record<string, unknown> | null) => (
-    details ? redactCurrentUserValue(sanitizeRecord(details), currentUserRedactionOptions) : null
+    details ? redactCurrentUserValue(sanitizeRecord(storableJson(details)), currentUserRedactionOptions) : null
   );
 }
 
@@ -213,7 +214,10 @@ export function publishActivity(publication: ActivityPublication) {
       });
       return;
     }
-    publishLiveEvent({
+    // Fork: a refused call is recorded with the id its caller used, which can be a task's number. No page can open that
+    // task, and the check of who may see it fails for every open page, which makes each of them load everything again.
+    const { entityType, entityId } = publication.payload;
+    if (entityType !== "issue" || isReadableEventHint(`task:${entityId}`)) publishLiveEvent({
       companyId: publication.companyId,
       type: "activity.logged",
       payload: publication.payload,
@@ -415,6 +419,10 @@ export async function logActivity(
   }
   return activity;
 }
+
+/** Fork: a person began a fresh session, for one task (`taskKey`) or for all of the agent's (null). It also lifts a refusal
+ * (native-runtime/refused-conversation.fork.ts). */
+export const SESSION_RESET_ACTION = "agent.runtime_session_reset";
 
 /** Save in the caller's transaction, but tell viewers and plugins only after its outermost commit. */
 export async function logActivityAfterCommit(tx: ActivityDb, input: LogActivityInput) {

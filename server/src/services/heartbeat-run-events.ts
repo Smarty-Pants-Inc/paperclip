@@ -1,4 +1,5 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
+import { logger } from "../middleware/logger.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -9,7 +10,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { and, eq, getTableColumns, is, sql, type SQL } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId, recordDatabaseStatement, runEventsDb } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -98,7 +99,8 @@ type NativeSourceEventInput = AppendHeartbeatRunEventInput & Required<Pick<Appen
 type RunEventWakes = { recovery: boolean; reassessment: boolean; progress: boolean; response: boolean; retention: boolean };
 
 export type HeartbeatRunEventRunUpdate = Partial<Pick<typeof heartbeatRuns.$inferInsert,
-  "legacyProcessSettlement" | "processPid" | "processGroupId" | "processHostHash" | "processStartedAt" | "contextSnapshot">>;
+  "legacyProcessSettlement" | "processPid" | "processGroupId" | "processHostHash" | "processStartedAt" | "contextSnapshot" |
+  "logBytes" | "logSha256" | "logExcerptRef" | "stdoutExcerpt" | "stderrExcerpt">>;
 
 export interface AppendHeartbeatRunEventResult {
   row: typeof heartbeatRunEvents.$inferSelect;
@@ -165,13 +167,68 @@ function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatR
   return owner ? { ...input, owner } : input;
 }
 
+function carriesAnswerEvidence(input: AppendHeartbeatRunEventInput) {
+  if (!input.nativeSource) return false;
+  const event = input.payload?.prpEvent as { payload?: { kind?: string } } | undefined;
+  return ["turn.started", "turn.accepted", "turn.completed", "runtime_request.resolved"].includes(input.eventType) ||
+    (input.eventType === "item.started" && event?.payload?.kind === "userMessage") ||
+    (input.eventType === "item.completed" && event?.payload?.kind === "steering_acknowledgement");
+}
+
+// Commit the run-bound seal's consumption with the authenticated event. A
+// process crash cannot leave an accepted prompt looking safe to retry. The settlement runs in its own
+// savepoint: if it fails, the provider's event is still stored (it is the trace) and the answer stays
+// reserved, so the run's end hands it back as held instead of the event being lost.
+async function withAnswerEvidence(db: Db, inputs: readonly AppendHeartbeatRunEventInput[],
+  append: (target: Db) => Promise<AppendHeartbeatRunEventResult[]>) {
+  if (!inputs.some(carriesAnswerEvidence)) return append(db);
+  return db.transaction(async tx => {
+    const receipts = await append(tx as unknown as Db);
+    for (const [index, receipt] of receipts.entries()) {
+      // Loaded on use: the custody owner's module graph imports this module back (through the native runtime),
+      // and a load-time import here leaves its constants uninitialized for whichever side loads first.
+      if (!carriesAnswerEvidence(inputs[index]!)) continue;
+      const { answerCustody } = await import("./question-response-delivery.js");
+      try {
+        await tx.transaction(settlement => answerCustody.accept(settlement as unknown as Db, receipt.row));
+      } catch (error) {
+        // A deadlock, a serialization failure or a lost connection is for the append's own retry (or the
+        // caller's), which redoes the event and its settlement together. Only a local failure is kept apart.
+        if (mustReachAppendRetry(error)) throw error;
+        logger.warn({ err: error, runId: receipt.row.runId, eventType: receipt.row.eventType },
+          "an answer's settlement failed; the provider event is kept and the answer stays reserved");
+      }
+    }
+    return receipts;
+  });
+}
+
 export async function appendHeartbeatRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
   input = withAttemptOwner(input);
   return trackRunIntake(input.runId, "write", input.eventType,
-    () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
+    () => retryRunEventAppend(db, async () => (await withAnswerEvidence(db, [input], async target => [await appendRunEvent(target, input)]))[0]!));
+}
+
+const LOST_CONNECTION_CODES = new Set(["CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+  "ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT"]);
+
+/** A retryable lock or serialization failure, a lock that could not be taken or a cancelled query (55P03, 57014),
+ * a lost connection, or a transaction the server ended (class 08, 57P). */
+function mustReachAppendRetry(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && (code === "40P01" || code === "40001" || code === "55P03" || code === "57014" ||
+        code.startsWith("08") || code.startsWith("57P") ||
+        LOST_CONNECTION_CODES.has(code))) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function isRetryableRunEventError(error: unknown): boolean {
@@ -196,46 +253,89 @@ async function retryRunEventAppend<T>(db: Db, append: () => Promise<T>): Promise
   });
 }
 
+const APPEND_ORDINARY_RUN_EVENT_BATCH_SQL = `
+  with allocated_run_events as (
+    update heartbeat_runs
+    set next_event_seq = next_event_seq + $4::integer,
+        updated_at = ${runActivityTouchSql("$5::timestamptz")}
+    where id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
+    returning company_id, id as run_id, agent_id, next_event_seq - $4::integer as first_seq
+  )
+  insert into heartbeat_run_events
+    (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
+  select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.first_seq + event.ordinal - 1,
+    event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
+    event.value ->> 'message', (event.value ->> 'payload')::jsonb
+  from allocated_run_events allocated cross join jsonb_array_elements($6::jsonb) with ordinality as event(value, ordinal)
+  order by event.ordinal
+  returning *`;
+
+async function appendOrdinaryRunEvents(
+  targetDb: Db,
+  inputs: readonly AppendHeartbeatRunEventInput[],
+): Promise<AppendHeartbeatRunEventResult[]> {
+  const first = inputs[0]!;
+  const updatedAt = new Date();
+  const rows = JSON.stringify(inputs.map(input => ({
+    eventType: input.eventType,
+    stream: input.stream ?? null,
+    level: input.level ?? null,
+    color: input.color ?? null,
+    message: input.message ?? null,
+    payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
+  })));
+  // Owned appends must lock the coordinator and verify the boot and generation before allocating.
+  const inserted = !first.owner && !is(targetDb, PgTransaction) && typeof targetDb.$client?.unsafe === "function"
+    ? await (recordDatabaseStatement(), targetDb.$client.unsafe<Record<string, unknown>[]>(
+        APPEND_ORDINARY_RUN_EVENT_BATCH_SQL,
+        [first.runId, first.companyId, first.agentId, String(inputs.length), updatedAt.toISOString(), rows],
+      ))
+    : await targetDb.execute<Record<string, unknown>>(sql`
+        with allocated_run_events as (
+          update heartbeat_runs
+          set next_event_seq = next_event_seq + ${inputs.length}::integer,
+              updated_at = ${runActivityTouch(updatedAt)}
+          where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}${ownerHeldSql(first)}
+          returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
+        )
+        insert into heartbeat_run_events
+          (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
+        select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.first_seq + event.ordinal - 1,
+          event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
+          event.value ->> 'message', (event.value ->> 'payload')::jsonb
+        from allocated_run_events allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
+        order by event.ordinal
+        returning *
+      `);
+  if (inserted.length === 0 && first.owner) await ownerLost(targetDb, first);
+  if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_binding_mismatch");
+  return inserted.map(decodeRunEventRow).sort((a, b) => a.seq - b.seq)
+    .map(row => ({ row, disposition: "committed" as const, highestContiguousSourceSeq: 0 }));
+}
+
 async function appendRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
   // Deduplicated receipts return without allocating, so they cannot carry run changes.
   if (input.runUpdate && (input.nativeSource || input.retryExhaustion)) throw new Error("heartbeat_run_event_run_update_unsupported");
+  const targetDb = is(db, PgTransaction) ? db : runEventsDb(db);
   const wakes = runEventWakes(input);
   if (!input.runUpdate && !input.nativeSource && !input.retryExhaustion && !input.assertWritable && !Object.values(wakes).some(Boolean)) {
-    const [appended] = await db.execute<Record<string, unknown>>(sql`
-      with allocated_run_event as (
-        update heartbeat_runs
-        set next_event_seq = next_event_seq + 1,
-            updated_at = ${runActivityTouch(new Date())}
-        where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}${ownerHeldSql(input)}
-        returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
-      )
-      insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
-      select company_id, run_id, agent_id, seq,
-        ${input.eventType}, ${input.stream ?? null}, ${input.level ?? null},
-        ${input.color ?? null}, ${input.message ?? null},
-        ${sql.param(input.payload ?? null, heartbeatRunEvents.payload)}
-      from allocated_run_event
-      returning *
-    `);
-    if (!appended && input.owner) await ownerLost(db, input);
-    if (!appended) throw new Error("heartbeat_run_event_binding_mismatch");
-    return { row: decodeRunEventRow(appended), disposition: "committed", highestContiguousSourceSeq: 0 };
+    const [receipt] = await appendOrdinaryRunEvents(targetDb, [input]);
+    return receipt!;
   }
   const progressOnly = wakes.progress && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
   if (input.nativeSource && !input.runUpdate && !input.retryExhaustion && (progressOnly || !Object.values(wakes).some(Boolean))
     && !is(db, PgTransaction)) {
     input.assertWritable?.();
-    const receipts = await appendNewNativeSourceEvents(db, [input as NativeSourceEventInput], progressOnly);
+    const receipts = await appendNewNativeSourceEvents(targetDb, [input as NativeSourceEventInput], progressOnly);
     if (receipts) {
       input.assertWritable?.();
       return receipts[0]!;
     }
   }
-  return db.transaction(async (tx) => {
+  return targetDb.transaction(async (tx) => {
     input.assertWritable?.();
     const receipt = input.nativeSource
       ? await appendNativeSourceEvent(tx as unknown as Db, input as NativeSourceEventInput, wakes)
@@ -264,7 +364,7 @@ export async function appendHeartbeatRunEventBatch(
   const first = inputs[0];
   if (!first) return [];
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
-    () => retryRunEventAppend(db, () => appendRunEventBatch(db, inputs, assertWritable)));
+    () => retryRunEventAppend(db, () => withAnswerEvidence(db, inputs, target => appendRunEventBatch(target, inputs, assertWritable))));
 }
 
 async function appendRunEventBatch(
@@ -273,6 +373,7 @@ async function appendRunEventBatch(
   assertWritable?: () => void,
 ): Promise<AppendHeartbeatRunEventResult[]> {
   const first = inputs[0]!;
+  const targetDb = is(db, PgTransaction) ? db : runEventsDb(db);
   const source = first.nativeSource;
   if (!source) {
     if (inputs.some(input => input.nativeSource || input.runUpdate || input.retryExhaustion || input.assertWritable
@@ -280,32 +381,9 @@ async function appendRunEventBatch(
       || input.owner !== first.owner
       || Object.values(runEventWakes(input)).some(Boolean))) throw new Error("heartbeat_run_event_batch_unsupported");
     assertWritable?.();
-    const rows = JSON.stringify(inputs.map(input => ({
-      eventType: input.eventType, stream: input.stream ?? null, level: input.level ?? null, color: input.color ?? null,
-      message: input.message ?? null, payload: input.payload ? heartbeatRunEvents.payload.mapToDriverValue(input.payload) : null,
-    })));
-    const inserted = await db.execute<Record<string, unknown>>(sql`
-      with allocated_run_events as (
-        update heartbeat_runs
-        set next_event_seq = next_event_seq + ${inputs.length}::integer,
-            updated_at = ${runActivityTouch(new Date())}
-        where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}${ownerHeldSql(first)}
-        returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
-      )
-      insert into heartbeat_run_events
-        (company_id, run_id, agent_id, seq, event_type, stream, level, color, message, payload)
-      select allocated.company_id, allocated.run_id, allocated.agent_id, allocated.first_seq + event.ordinal - 1,
-        event.value ->> 'eventType', event.value ->> 'stream', event.value ->> 'level', event.value ->> 'color',
-        event.value ->> 'message', (event.value ->> 'payload')::jsonb
-      from allocated_run_events allocated cross join jsonb_array_elements(${rows}::jsonb) with ordinality as event(value, ordinal)
-      order by event.ordinal
-      returning *
-    `);
-    if (inserted.length === 0 && first.owner) await ownerLost(db, first);
-    if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_binding_mismatch");
+    const receipts = await appendOrdinaryRunEvents(targetDb, inputs);
     assertWritable?.();
-    return inserted.map(decodeRunEventRow).sort((a, b) => a.seq - b.seq)
-      .map(row => ({ row, disposition: "committed" as const, highestContiguousSourceSeq: 0 }));
+    return receipts;
   }
   if (inputs.some(input => !input.nativeSource || input.runUpdate || input.retryExhaustion
     || input.companyId !== first.companyId || input.runId !== first.runId || input.agentId !== first.agentId
@@ -317,10 +395,10 @@ async function appendRunEventBatch(
   const wakes = inputs.map(runEventWakes);
   if (!wakes.some(wake => Object.values(wake).some(Boolean)) && !is(db, PgTransaction)) {
     assertWritable?.();
-    const receipts = await appendNewNativeSourceEvents(db, inputs as NativeSourceEventInput[]);
+    const receipts = await appendNewNativeSourceEvents(targetDb, inputs as NativeSourceEventInput[]);
     if (receipts) return finish(receipts);
   }
-  return db.transaction(async (transaction) => {
+  return targetDb.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     assertWritable?.();
     const appendOneByOne = async () => {
@@ -502,6 +580,7 @@ async function appendNewNativeSourceEvents(
   const owner = first.owner ? [first.owner.authorityRunId, first.owner.bootId, String(first.owner.generation)] : [];
   let inserted: Record<string, unknown>[];
   try {
+    recordDatabaseStatement();
     inserted = progressWake
       ? await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL
         : APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters, chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL,

@@ -48,6 +48,7 @@ export function createCatalogDefaultAccess(db: Db) {
     newCatalogEntryIds: string[];
     activeCatalogEntryIds: string[];
     restoreDraftDefaults?: boolean;
+    extendSavedAccessOnly?: boolean;
     actor?: ActorInfo;
   }, dbClient: ToolAccessMutationDb = db) {
     // Catalog discovery also runs while the setup wizard is still a draft.
@@ -71,6 +72,7 @@ export function createCatalogDefaultAccess(db: Db) {
         ),
       )
       .limit(1);
+    if (input.extendSavedAccessOnly && profile?.status !== "active") return;
     await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";

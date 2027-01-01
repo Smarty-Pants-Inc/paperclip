@@ -15,6 +15,11 @@ export interface PutObjectInput {
    * parallel and be resent after a transient failure.
    */
   sourceFile?: string;
+  /**
+   * Hex SHA-256 of `sourceFile`, to be sent along: a store that can refuses
+   * other bytes and keeps the sum with the version it makes. Others ignore it.
+   */
+  storeSha256?: string;
 }
 
 /**
@@ -24,6 +29,8 @@ export interface PutObjectInput {
  */
 export interface PutObjectReceipt {
   integrity: "server_verified_md5";
+  /** The version this upload made, and the SHA-256 the store must now report for it: only if the sum went along and the store keeps versions. */
+  stored?: { versionId: string; sha256: string };
 }
 
 export interface GetObjectInput {
@@ -40,6 +47,11 @@ export interface GetObjectInput {
    * provider without object versions refuses the read.
    */
   versionId?: string;
+}
+
+export interface HeadObjectInput extends GetObjectInput {
+  /** Also report the version, and the SHA-256 that the store holds for it. */
+  storeSum?: true;
 }
 
 export interface DeleteObjectInput {
@@ -65,6 +77,9 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
+  /** Only on request, and only if the store reports them. The sum is as S3 writes it: base64, and `-<parts>` behind the sum of the parts' sums. */
+  versionId?: string;
+  storeSha256?: string;
 }
 
 export interface PresignObjectInput {
@@ -86,7 +101,7 @@ export interface StorageProvider {
   readonly immutableObjectNamespace?: string;
   putObject(input: PutObjectInput): Promise<void | PutObjectReceipt>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
-  headObject(input: GetObjectInput): Promise<HeadObjectResult>;
+  headObject(input: HeadObjectInput): Promise<HeadObjectResult>;
   deleteObject(input: DeleteObjectInput): Promise<void>;
 
   presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
@@ -113,7 +128,9 @@ export type PutFileInput = {
   namespace: string;
   originalFilename: string | null;
   contentType: string;
-} & ({ body: Buffer } | { body: Readable; byteSize: number; sha256: string; sourceFile?: string });
+} & ({ body: Buffer } | { body: Readable; byteSize: number; sha256: string; sourceFile?: string;
+  /** Send `sha256` along, for the store to check and to keep. Needs `sourceFile`. */
+  storeSum?: boolean });
 
 export interface PutFileResult {
   provider: StorageProviderId;
@@ -124,6 +141,7 @@ export interface PutFileResult {
   originalFilename: string | null;
   /** Present only when the backend verified every byte on receipt. */
   integrity?: PutObjectReceipt["integrity"];
+  stored?: PutObjectReceipt["stored"];
 }
 
 export interface StorageService {
@@ -131,7 +149,7 @@ export interface StorageService {
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

@@ -90,6 +90,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       /** Keep first managed OAuth discovery quarantined without changing generic draft refresh semantics. */
       quarantineManagedOAuthDraft?: boolean;
       skipDefaultProfileSync?: boolean;
+      extendSavedAccessOnly?: boolean;
       credentialHeaders?: Record<string, string>;
     } = {},
   ): Promise<ToolCatalogRefreshResult> {
@@ -424,6 +425,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           .map((entry) => entry.id),
         activeCatalogEntryIds: activeEntries.map((entry) => entry.id),
         restoreDraftDefaults: refreshOptions.restoreDraftDefaults || preserveMcpAccess,
+        extendSavedAccessOnly: refreshOptions.extendSavedAccessOnly,
         actor,
       }, tx));
     }

@@ -48,9 +48,10 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
-import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
+import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { withholdHeldAnswers } from "../services/held-answer-reads.js";
 import {
   addChannelMember,
   dispatchManagedChannelPoolBestEffort,
@@ -1201,6 +1202,7 @@ export function headlessChannelsSchemasRoutes(
           updates.resultSchemaRef = nextResultSchemaRef;
         }
         if (nextProjectId !== undefined) {
+          await assertMoveAllowed(tx, locked, { projectId: nextProjectId });
           updates.projectId = nextProjectId;
           if (nextProjectId) {
             const [projRow] = await tx
@@ -1717,13 +1719,15 @@ export function headlessChannelsSchemasRoutes(
         ]);
 
       const identifier = issueView.identifier;
+      const cards = actor.principalType === "agent"
+        ? await withholdHeldAnswers(db, targetIssue.companyId, interactionRows) : interactionRows;
       const detail: ThreadDetailView = {
         kind: "thread",
         issue: issueView,
         comments: commentRows.map((c) =>
           serializeCommentView(c, identifier, issueView.cursor),
         ),
-        interactions: interactionRows.map((i) =>
+        interactions: cards.map((i) =>
           mapInteractionRowToView(i, identifier, issueView.cursor),
         ),
         cursor: latestCursor,

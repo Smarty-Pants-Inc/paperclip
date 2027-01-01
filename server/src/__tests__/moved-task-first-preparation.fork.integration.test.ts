@@ -206,12 +206,13 @@ describe("a moved task's run that was never prepared takes the task's project wh
       return { s, c, t, first: o.runs.find(r => r.id === first.id)!, waiting, next, selfMove, projectBeforeDue, ...o };
     }
 
-    /** The case is only a case when the first run passed its first turn in A and its retry waited with A's copy. */
+    /** The case is only a case when the first run passed its first turn in A and its retry waited with A's copy.
+     * The retry holds no first-turn receipt: the receipt also names the answers its own run took, so it stays with that run. */
     function expectNativeRetryFromA(r: Awaited<ReturnType<typeof nativeRetry>>, project: string) {
       expect({ status: r.first.status, mode: r.first.runtimeMode, stored: r.c.name(r.first.stored), firstTurnIsItsOwn: r.first.firstTurnRun === r.first.id })
         .toEqual({ status: "failed", mode: "native", stored: "A", firstTurnIsItsOwn: true });
-      expect({ stored: r.c.name(r.waiting.stored), receiptNamesPredecessor: r.waiting.firstTurnRun === r.first.id, project: r.projectBeforeDue })
-        .toEqual({ stored: "A", receiptNamesPredecessor: true, project });
+      expect({ stored: r.c.name(r.waiting.stored), firstTurnRun: r.waiting.firstTurnRun, project: r.projectBeforeDue })
+        .toEqual({ stored: "A", firstTurnRun: null, project });
     }
 
     it("U, native control (passes on base): the task does not move; the native run's retry is prepared under A", async () => {

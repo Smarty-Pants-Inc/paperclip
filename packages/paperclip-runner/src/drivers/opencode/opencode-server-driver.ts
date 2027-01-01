@@ -25,6 +25,13 @@ import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reason
 import { type UpstreamServed } from "./upstream-served.js";
 import { openCodeProviderFailure } from "./provider-failure.js";
 import {
+  createOpenCodeTurnLivenessController,
+  parseOpenCodeSessionStatus,
+  type OpenCodeTurnLivenessController,
+  type OpenCodeTurnLivenessPolicy,
+  type OpenCodeTurnStallDecision,
+} from "./turn-liveness.js";
+import {
   startOpenCodeMemoryKillProbe,
   type OpenCodeMemoryKillEvidence,
   type OpenCodeMemoryKillProbe,
@@ -258,6 +265,7 @@ export interface OpenCodeServerDriverOptions {
    */
   memoryKillProbe?: OpenCodeMemoryKillProbePaths | false;
   onDiagnostic?: (message: string) => void;
+  livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
   fetch?: typeof globalThis.fetch;
   now?: () => Date;
 }
@@ -571,6 +579,7 @@ export class OpenCodeServerDriver implements HarnessDriver {
           observabilityEnvironment: this.#options.environment,
           managedToolNames: this.#options.dynamicTools?.map(tool => text(tool.name)).filter(Boolean),
           onDiagnostic: this.#options.onDiagnostic,
+          livenessPolicy: this.#options.livenessPolicy,
           startupSpans: [...startupSpans],
         });
         session.startEventPump();
@@ -648,6 +657,11 @@ class OpenCodeHarnessSession implements HarnessSession {
     text: string;
     item: Record<string, unknown>;
     observedSourceSeq: number;
+    /**
+     * The text ended where the model opened textual call markup, so an
+     * output limit in its message cut only that markup, not this text.
+     */
+    endsBeforeMarkup?: true;
   }> = [];
   readonly #messageUsageFingerprints = new Map<string, string>();
   /** Assistant messages OpenCode stopped at the model output limit. */
@@ -717,6 +731,11 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #uncorrelatedActiveTaskPartIds = new Set<string>();
   /** Last emitted normalized `delegation.updated` payload fingerprint per `${turnId}:${delegationId}`. */
   readonly #lastDelegationUpdatedFingerprints = new Map<string, string>();
+  readonly #liveness: OpenCodeTurnLivenessController;
+  readonly #recoveredFromSnapshot: boolean;
+  #seededRecoveredMessageBoundary = false;
+  readonly #priorTurnMessageIds = new Set<string>();
+  #promptInFlight = false;
   #abort = new AbortController();
 
   constructor(input: {
@@ -740,9 +759,32 @@ class OpenCodeHarnessSession implements HarnessSession {
     observabilityEnvironment?: NodeJS.ProcessEnv;
     managedToolNames?: readonly string[];
     onDiagnostic?: (message: string) => void;
+    livenessPolicy?: Partial<OpenCodeTurnLivenessPolicy>;
     startupSpans?: readonly ProviderPerformanceSpan[];
   }) {
     this.#runtime = input.runtime;
+    this.#liveness = createOpenCodeTurnLivenessController({
+      nowMs: () => this.#now().getTime(),
+      isClosed: () => this.#closed,
+      activeTurnId: () => this.#activeTurnId,
+      isTurnTerminal: (turnId) => this.#terminalTurns.has(turnId),
+      isTurnInterrupted: (turnId) => this.#interruptedTurnId === turnId,
+      isEmptyResponseRecoveryArmed: () => this.#emptyResponseAckTimer !== undefined,
+      hasPendingWork: () => this.#promptInFlight || this.#pendingToolCalls > 0 || this.#pendingRuntimeRequests.size > 0,
+      hasActiveNativeTools: () => this.#runningNativeToolParts.size > 0,
+      clearStaleNativeTools: () => { this.#runningNativeToolParts.clear(); },
+      providerInflightResponses: () => this.#runtime.providerTraffic?.evidence().providerInflightResponses,
+      awaitCompletionSettlement: async () => { await this.#completionSettlement; },
+      readSessionStatus: async () => record(await api(this.#fetch, this.#runtime, "/session/status", {}, 5_000))[this.#providerSessionId] ?? null,
+      readRecentMessages: () => api(this.#fetch, this.#runtime, `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=5`, {}, 5_000),
+      priorTurnMessageIds: () => this.#priorTurnMessageIds,
+      emitRetryDiagnostic: (turnId, attempt, message) => this.#emit("harness.diagnostic", {
+        code: "opencode_session_retrying", attempt, message: redact(message, this.#runtime.sensitiveValues).slice(0, 500),
+      }, { turnId }),
+      replayReconciledEvent: (event) => this.#mapProviderEvent(event),
+      failStalledTurn: (turnId, stall) => this.#failStalledTurn(turnId, stall),
+      providerSessionId: input.providerSessionId,
+    }, input.livenessPolicy);
     this.#companyObservability = createOpenCodeCompanyObservability({
       environment: input.observabilityEnvironment, model: input.model, sensitiveValues: input.runtime.sensitiveValues,
       managedToolNames: input.managedToolNames,
@@ -765,6 +807,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
     this.#now = input.now;
+    this.#recoveredFromSnapshot = input.snapshot !== null;
     this.#sendFullContext = input.snapshot === null && this.#conversationMode !== "prepared";
     this.#sourceSequence = input.snapshot?.lastSourceSequence ?? 0;
     this.#activeTurnId = input.snapshot?.activeTurnId ?? null;
@@ -778,6 +821,9 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     if (this.#activeTurnId && this.#terminalTurns.has(this.#activeTurnId)) {
       this.#activeTurnId = null;
+    }
+    if (this.#activeTurnId) {
+      this.#liveness.onTurnStarted(this.#activeTurnId, { resumed: true });
     }
     this.#emit(input.snapshot ? "session.resumed" : "session.started", {
       driverSessionId: input.providerSessionId,
@@ -883,6 +929,9 @@ class OpenCodeHarnessSession implements HarnessSession {
   }
 
   startEventPump(): void {
+    if (this.#activeTurnId && !this.#closed) {
+      this.#liveness.arm(this.#liveness.policy.resumeReconcileDelayMs);
+    }
     void this.#recoverPendingRuntimeRequests()
       .catch((error) =>
         this.#emit("harness.diagnostic", {
@@ -915,6 +964,8 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#emptyResponseRecovery = null;
     this.#interruptedTurnId = null;
     this.#runningNativeToolParts.clear();
+    for (const id of this.#messageRoles.keys()) this.#priorTurnMessageIds.add(id);
+    this.#liveness.onTurnStarted(turnId);
     this.#emit("turn.submitted", {
       envelopeSchema: this.#taskEnvelope.schema,
       text: input.message.text,
@@ -930,7 +981,52 @@ class OpenCodeHarnessSession implements HarnessSession {
           message: input.message.text,
         })
       : input.message.text;
-    await this.#submitPrompt(prompt);
+    this.#promptInFlight = true;
+    try {
+      if (this.#recoveredFromSnapshot && !this.#seededRecoveredMessageBoundary) {
+        this.#seededRecoveredMessageBoundary = true;
+        const tail = await api(
+          this.#fetch,
+          this.#runtime,
+          `/session/${encodeURIComponent(this.#providerSessionId)}/message?limit=1`,
+          { signal: this.#abort.signal },
+          3_000,
+        ).catch(() => null);
+        if (Array.isArray(tail)) {
+          for (const entry of tail) {
+            const info = record(record(entry).info);
+            const id = text(info.id, text(info.messageID, text(info.messageId)));
+            if (id) this.#priorTurnMessageIds.add(id);
+          }
+        }
+        if (this.#closed) {
+          throw new Error("OpenCode session closed before prompt submission");
+        }
+        if (this.#activeTurnId !== turnId || this.#interruptedTurnId === turnId) {
+          if (
+            this.#activeTurnId === turnId &&
+            this.#interruptedTurnId === turnId &&
+            !this.#terminalTurns.has(turnId)
+          ) {
+            this.#liveness.clear(turnId);
+            this.#terminalTurns.set(
+              turnId,
+              canonicalJson({ status: "cancelled", semanticResult: this.#resultFingerprint }),
+            );
+            this.#settlePendingRuntimeRequestsForTurn(turnId);
+            this.#emit("turn.cancelled", { status: "cancelled" }, { turnId });
+            this.#activeTurnId = null;
+          }
+          return { turnId };
+        }
+      }
+      await this.#submitPrompt(prompt);
+    } finally {
+      this.#promptInFlight = false;
+    }
+    if (this.#activeTurnId === turnId && !this.#closed) {
+      this.#liveness.arm();
+    }
     this.#sendFullContext = false;
     return { turnId };
   }
@@ -985,10 +1081,33 @@ class OpenCodeHarnessSession implements HarnessSession {
 
   #failEmptyResponse(turnId: string, message: string): void {
     if (this.#closed || this.#activeTurnId !== turnId || this.#interruptedTurnId === turnId || this.#result !== null || this.#pendingToolCalls > 0 || this.#runningNativeToolParts.size > 0) return;
+    this.#liveness.clear(turnId);
     const code = this.#turnHitOutputLimit(turnId) ? "opencode_output_limit_reached" : "opencode_empty_response";
     this.#emit("turn.failed", { status: "failed", error: { code, message, retryable: false } }, { turnId });
     this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
     this.#activeTurnId = null;
+  }
+
+  #failStalledTurn(turnId: string, stall: OpenCodeTurnStallDecision): void {
+    this.#clearEmptyResponseAckTimer();
+    const message = redact(stall.message, this.#runtime.sensitiveValues).slice(0, 1_000);
+    const lastRetryMessage = stall.lastRetryMessage
+      ? redact(stall.lastRetryMessage, this.#runtime.sensitiveValues).slice(0, 500)
+      : undefined;
+    this.#emit("harness.diagnostic", {
+      code: stall.code,
+      message,
+      silentMs: stall.silentMs,
+      ...(stall.retryAttempts !== undefined ? { retryAttempts: stall.retryAttempts } : {}),
+      ...(stall.retryDurationMs !== undefined ? { retryDurationMs: stall.retryDurationMs } : {}),
+      ...(lastRetryMessage ? { lastRetryMessage } : {}),
+      ...(stall.providerInflightResponses !== undefined ? { providerInflightResponses: stall.providerInflightResponses } : {}),
+    }, { turnId });
+    this.#settlePendingRuntimeRequestsForTurn(turnId);
+    this.#emit("turn.failed", { status: "failed", providerTerminalObserved: false, error: { code: stall.code, message } }, { turnId });
+    this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
+    this.#activeTurnId = null;
+    void api(this.#fetch, this.#runtime, `/session/${encodeURIComponent(this.#providerSessionId)}/abort`, { method: "POST" }, 3_000).catch(() => undefined);
   }
 
   /**
@@ -1007,9 +1126,13 @@ class OpenCodeHarnessSession implements HarnessSession {
     return this.#reasoningEchoPartIds.has(part.partId) || this.#echoesReasoning(part.text, true);
   }
 
-  /** A response cut off at the output limit is incomplete, so it is never a final answer. */
-  #isOutputLimited(part: { messageId: string | null }): boolean {
-    return part.messageId !== null && this.#outputLimitedMessageIds.has(part.messageId);
+  /**
+   * A response cut off at the output limit is incomplete, so it is never a
+   * final answer. A text-first answer that ended before its textual
+   * completion call is complete even when that call ran to the limit.
+   */
+  #isOutputLimited(part: { messageId: string | null; endsBeforeMarkup?: true }): boolean {
+    return part.endsBeforeMarkup !== true && part.messageId !== null && this.#outputLimitedMessageIds.has(part.messageId);
   }
 
   #turnHitOutputLimit(turnId: string): boolean {
@@ -1394,6 +1517,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     await this.#completionSettlement;
     if (this.#closed) return;
     this.#closed = true;
+    this.#liveness.clear();
     this.#clearEmptyResponseAckTimer();
     this.#abort.abort();
     // Settle whatever is still pending, including a request whose turn
@@ -1463,7 +1587,10 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#pendingToolCalls += 1;
     this.#clearEmptyResponseAckTimer();
     try { return await this.#dispatchToolCall(call); }
-    finally { this.#pendingToolCalls -= 1; }
+    finally {
+      this.#pendingToolCalls -= 1;
+      if (this.#activeTurnId) this.#liveness.onProgressEvent(this.#activeTurnId);
+    }
   }
 
   async #dispatchToolCall(call: { tool: string; callId: string; arguments: unknown; signal?: AbortSignal }): Promise<unknown> {
@@ -1848,6 +1975,9 @@ class OpenCodeHarnessSession implements HarnessSession {
             reason: "Opened the OpenCode server-sent event stream",
           });
         }
+        if (attempts > 0 && this.#activeTurnId && !this.#closed) {
+          this.#liveness.onStreamReconnected(this.#activeTurnId);
+        }
         for await (const frame of parseOpenCodeSseFrames(response.body)) {
           if (this.#closed) return;
           const compaction = frame.compaction;
@@ -1963,6 +2093,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #failActiveTurnOnStreamLoss(failure: OpenCodeEventStreamFailure): void {
     const turnId = this.#activeTurnId;
     if (!turnId || this.#terminalTurns.has(turnId)) return;
+    this.#liveness.clear(turnId);
     this.#settlePendingRuntimeRequestsForTurn(turnId);
     this.#emit(
       "turn.failed",
@@ -2105,6 +2236,24 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (sessionId && sessionId !== this.#providerSessionId && !isChildSession)
       return;
     const turnId = this.#activeTurnId;
+    if (
+      turnId &&
+      (type === "message.part.updated" ||
+        type === "message.part.delta" ||
+        type === "message.updated" ||
+        type === "question.asked" ||
+        type === "permission.updated" ||
+        type === "permission.asked" ||
+        type === "permission.v2.asked")
+    ) {
+      this.#liveness.onProgressEvent(turnId);
+    }
+    if (!isChildSession && turnId && type === "session.status") {
+      const parsedStatus = parseOpenCodeSessionStatus(properties.status);
+      if (parsedStatus?.type === "retry" && this.#liveness.onRetryStatus(turnId, parsedStatus)) {
+        return;
+      }
+    }
     if (
       !isChildSession &&
       this.#emptyResponseRecovery?.responseStarted &&
@@ -2311,6 +2460,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       turnId
     ) {
       if (this.#recoverEmptyResponse(turnId)) return;
+      this.#liveness.clear(turnId);
       const interrupted = this.#interruptedTurnId === turnId;
       const status = interrupted ? "cancelled" : "completed";
       const fingerprint = canonicalJson({
@@ -2338,6 +2488,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       return;
     }
     if (type === "session.error" && turnId) {
+      this.#liveness.clear(turnId);
       const providerError = record(properties.error);
       const providerErrorData = record(providerError.data);
       if (
@@ -2901,6 +3052,7 @@ class OpenCodeHarnessSession implements HarnessSession {
           text: textFirstAnswer,
           item: bounded({ ...part, type: "agentMessage", phase: "final_answer", text: textFirstAnswer }),
           observedSourceSeq: this.#sourceSequence,
+          endsBeforeMarkup: true,
         });
         return;
       }
@@ -3147,6 +3299,12 @@ async function startRuntime(input: {
   let bridge: OpenCodeMcpBridge | undefined;
   let providerProxy: Awaited<ReturnType<typeof startOpenCodeProviderProxy>> | null = null;
   let performanceDiagnostics: Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null = null;
+  const cleanup: {
+    isolatedHome?: string;
+    bridge?: OpenCodeMcpBridge;
+    providerProxy?: Awaited<ReturnType<typeof startOpenCodeProviderProxy>> | null;
+    performanceDiagnostics?: Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null;
+  } = {};
   let child: ChildProcess | undefined;
   let launchPrepared = false;
   let prepareRuntimeRecorded = false;
@@ -3163,98 +3321,93 @@ async function startRuntime(input: {
     }
   };
   try {
-    const wave1 = await Promise.allSettled([
+    const prep = await Promise.allSettled([
       reservePort(),
-      mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 }),
+      mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o700 })
+        .then(() => markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode"))),
       mkdir(dataHome, { recursive: true, mode: 0o700 }),
       mkdir(cacheHome, { recursive: true, mode: 0o700 }),
-      mkdir(homesRoot, { recursive: true, mode: 0o700 }),
       realpath(input.cwd),
       startOpenCodeMcpBridge({
         tools: input.options.dynamicTools,
+        advertiseAssignedToolAliases: true,
         addCompletionTools: input.options.addCompletionTools,
         handler: input.dispatch,
         onRejectedCall: input.onRejectedCall,
         onDiagnostic: input.options.onDiagnostic,
         ...(input.options.durableToolRequests ? { timeoutMs: null } : {}),
+      }).then((startedBridge) => {
+        cleanup.bridge = startedBridge;
+        return startedBridge;
       }),
       input.options.environment?.[PROVIDER_PERFORMANCE_ENV] === "1"
-        ? startOpenCodePerformanceDiagnostics().catch(() => null)
+        ? startOpenCodePerformanceDiagnostics().catch(() => null).then((startedDiag) => {
+          cleanup.performanceDiagnostics = startedDiag;
+          return startedDiag;
+        })
         : Promise.resolve(null),
+      (async () => {
+        await mkdir(homesRoot, { recursive: true, mode: 0o700 });
+        const home = await mkdtemp(join(homesRoot, "home-"));
+        cleanup.isolatedHome = home;
+        await chmod(home, 0o700);
+        const [skillsResult, custodyAndProxyResult] = await Promise.allSettled([
+          materializeNativeRuntimeSkills(
+            input.options.runtimeContext ?? null,
+            join(home, ".claude", "skills"),
+          ),
+          (async () => {
+            const custody = await prepareOpenCodeOutputCustody({
+              directory: join(home, ".paperclip-output-custody"),
+              binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
+              environment: sanitizedEnvironment(input.options.environment, {}),
+              secrets: configuredSecretEnvironment(input.options.environment),
+            });
+            const proxy = providerRoute
+              ? await startOpenCodeProviderProxy(
+                providerRoute,
+                providerModelId,
+                providerEnvironment,
+                input.onUpstreamServed,
+                custody?.values ?? [],
+              )
+              : null;
+            cleanup.providerProxy = proxy;
+            return { custody, proxy };
+          })(),
+        ]);
+        if (skillsResult.status === "rejected") throw skillsResult.reason;
+        if (custodyAndProxyResult.status === "rejected") throw custodyAndProxyResult.reason;
+        return {
+          home,
+          custody: custodyAndProxyResult.value.custody,
+          proxy: custodyAndProxyResult.value.proxy,
+        };
+      })(),
     ]);
-    const [
-      portResult,
-      configDirResult,
-      dataDirResult,
-      cacheDirResult,
-      homesDirResult,
-      realCwdResult,
-      bridgeResult,
-      perfDiagResult,
-    ] = wave1;
-    if (bridgeResult.status === "fulfilled") bridge = bridgeResult.value;
-    if (perfDiagResult.status === "fulfilled") performanceDiagnostics = perfDiagResult.value;
-    for (const result of [
-      portResult,
-      configDirResult,
-      dataDirResult,
-      cacheDirResult,
-      homesDirResult,
-      realCwdResult,
-      bridgeResult,
-      perfDiagResult,
-    ]) {
+    for (const result of prep) {
       if (result.status === "rejected") throw result.reason;
     }
-    const port = (portResult as PromiseFulfilledResult<number>).value;
-    const realCwd = (realCwdResult as PromiseFulfilledResult<string>).value;
-    const activeBridge = bridge!;
-
-    const wave2 = await Promise.allSettled([
-      markOpenCodeConfigDependenciesInstalled(join(configHome, "opencode")),
-      (async () => {
-        const home = await mkdtemp(join(homesRoot, "home-"));
-        await chmod(home, 0o700);
-        return home;
-      })(),
-    ]);
-    const [configDepsResult, homeResult] = wave2;
-    if (homeResult.status === "fulfilled") isolatedHome = homeResult.value;
-    if (configDepsResult.status === "rejected") throw configDepsResult.reason;
-    if (homeResult.status === "rejected") throw homeResult.reason;
-    const activeHome = isolatedHome!;
-
-    const wave3 = await Promise.allSettled([
-      materializeNativeRuntimeSkills(
-        input.options.runtimeContext ?? null,
-        join(activeHome, ".claude", "skills"),
-      ),
-      (async () => {
-        const custody = await prepareOpenCodeOutputCustody({
-          directory: join(activeHome, ".paperclip-output-custody"),
-          binDirectory: join(resolve(input.options.runtimeDirectory), "output-custody"),
-          environment: sanitizedEnvironment(input.options.environment, {}),
-          secrets: configuredSecretEnvironment(input.options.environment),
-        });
-        const proxy = providerRoute
-          ? await startOpenCodeProviderProxy(
-            providerRoute,
-            providerModelId,
-            providerEnvironment,
-            input.onUpstreamServed,
-            custody?.values ?? [],
-          )
-          : null;
-        return { custody, proxy };
-      })(),
-    ]);
-    const [skillsResult, custodyAndProxyResult] = wave3;
-    if (custodyAndProxyResult.status === "fulfilled") {
-      providerProxy = custodyAndProxyResult.value.proxy;
-    }
-    if (skillsResult.status === "rejected") throw skillsResult.reason;
-    if (custodyAndProxyResult.status === "rejected") throw custodyAndProxyResult.reason;
-    const outputCustody = custodyAndProxyResult.value.custody;
+    const port = (prep[0] as PromiseFulfilledResult<number>).value;
+    const realCwd = (prep[4] as PromiseFulfilledResult<string>).value;
+    bridge = (prep[5] as PromiseFulfilledResult<OpenCodeMcpBridge>).value;
+    performanceDiagnostics = (
+      prep[6] as PromiseFulfilledResult<Awaited<ReturnType<typeof startOpenCodePerformanceDiagnostics>> | null>
+    ).value;
+    const {
+      home: activeHome,
+      custody: outputCustody,
+      proxy: startedProxy,
+    } = (
+      prep[7] as PromiseFulfilledResult<{
+        home: string;
+        custody: Awaited<ReturnType<typeof prepareOpenCodeOutputCustody>>;
+        proxy: Awaited<ReturnType<typeof startOpenCodeProviderProxy>> | null;
+      }>
+    ).value;
+    isolatedHome = activeHome;
+    providerProxy = startedProxy;
+    const activeBridge = bridge;
 
     sensitiveValues.push(
       ...[
@@ -3295,6 +3448,7 @@ async function startRuntime(input: {
       share: "disabled",
       autoupdate: false,
       snapshot: false,
+      lsp: false,
       ...(performanceDiagnostics ? { experimental: { openTelemetry: true } } : {}),
       instructions: [],
       plugin: outputCustody?.config.plugin ?? [],
@@ -3362,6 +3516,15 @@ async function startRuntime(input: {
         OPENCODE_DISABLE_PROJECT_CONFIG: "true",
         OPENCODE_DISABLE_MODELS_FETCH: "true",
         OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+        OPENCODE_DISABLE_EMBEDDED_WEB_UI: "true",
+        OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
+        OPENCODE_DISABLE_AUTOUPDATE: "true",
+        OPENCODE_DISABLE_PRUNE: "true",
+        OPENCODE_DISABLE_SHARE: "true",
+        OPENCODE_DISABLE_TERMINAL_TITLE: "true",
+        OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "true",
+        OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "true",
+        ...(outputCustody ? {} : { OPENCODE_PURE: "1" }),
         ...outputCustody?.environment,
         OPENCODE_SERVER_USERNAME: username,
         OPENCODE_SERVER_PASSWORD: password,
@@ -3379,7 +3542,7 @@ async function startRuntime(input: {
     prepareRuntimeRecorded = true;
     spawnStartedAt = prepareRuntimeEndedAt;
     const isolateProcessGroup = input.options.isolateProcessGroup ?? true;
-    const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "ignore", "pipe"];
+    const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "pipe", "pipe"];
     if (input.options.commandFd !== undefined) {
       while (stdio.length <= input.options.commandFd) stdio.push("ignore");
       stdio[input.options.commandFd] = input.options.commandFd;
@@ -3405,6 +3568,7 @@ async function startRuntime(input: {
         throw error;
       }
     }
+    const waitForNextProbe = createOpenCodeListeningWake(child);
     let diagnostics = "";
     child.stderr?.on("data", (chunk) => {
       const raw = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -3459,6 +3623,7 @@ async function startRuntime(input: {
       child,
       () => diagnostics,
       input.trace,
+      waitForNextProbe,
     );
     const version = text(record(health).version);
     if (!/^\d+\.\d+\.\d+$/.test(version))
@@ -3541,16 +3706,17 @@ async function startRuntime(input: {
         outcome: "failed",
       });
     }
-    await performanceDiagnostics?.close().catch(() => {});
-    await providerProxy?.close().catch(() => {});
-    await bridge?.close().catch(() => {});
+    await (performanceDiagnostics ?? cleanup.performanceDiagnostics)?.close().catch(() => {});
+    await (providerProxy ?? cleanup.providerProxy)?.close().catch(() => {});
+    await (bridge ?? cleanup.bridge)?.close().catch(() => {});
     child?.kill("SIGKILL");
     if (child?.pid) await waitForExit(child, 2_000);
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) releaseExecutable();
     await rm(join(configHome, "opencode", "opencode.json"), {
       force: true,
     }).catch(() => undefined);
-    if (isolatedHome) await removeIsolatedHome(isolatedHome).catch(() => undefined);
+    const homeToRemove = isolatedHome ?? cleanup.isolatedHome;
+    if (homeToRemove) await removeIsolatedHome(homeToRemove).catch(() => undefined);
     throw error;
   }
 }
@@ -3830,9 +3996,10 @@ async function waitForHealth(
   baseUrl: string,
   authHeader: string,
   fetcher: typeof globalThis.fetch,
-  process: ChildProcess,
+  process: Pick<ChildProcess, "exitCode" | "signalCode">,
   diagnostics: () => string,
   trace: ProviderTraceFileSink | null,
+  waitForNextProbe?: OpenCodeListeningWake,
 ): Promise<unknown> {
   const startedAt = Date.now();
   const deadline = startedAt + 10_000;
@@ -3843,6 +4010,14 @@ async function waitForHealth(
         `provider_process_exited: provider=opencode stage=health exitCode=${process.exitCode ?? "null"} signal=${process.signalCode ?? "null"}${detail ? ` stderrTail=${detail}` : ""}`,
       );
     }
+    const sawBannerBeforeProbe = waitForNextProbe?.hasListeningBanner() ?? true;
+    const probeSignal =
+      !sawBannerBeforeProbe && waitForNextProbe
+        ? AbortSignal.any([
+            AbortSignal.timeout(1_000),
+            waitForNextProbe.preBannerSignal,
+          ])
+        : AbortSignal.timeout(1_000);
     try {
       const requestFrameId = trace?.frame({
         direction: "client_to_provider",
@@ -3861,7 +4036,7 @@ async function waitForHealth(
       }
       const response = await fetcher(`${baseUrl}/global/health`, {
         headers: { Authorization: authHeader },
-        signal: AbortSignal.timeout(1_000),
+        signal: probeSignal,
       });
       const raw = await response.text();
       const responseFrameId = trace?.frame({
@@ -3884,11 +4059,30 @@ async function waitForHealth(
         return parsed;
       }
     } catch {
-      /* server is still starting */
+      if (
+        process.exitCode !== null ||
+        process.signalCode !== null ||
+        (!sawBannerBeforeProbe && waitForNextProbe?.hasListeningBanner())
+      ) {
+        continue;
+      }
     }
     const elapsed = Date.now() - startedAt;
-    const delayMs = elapsed < 500 ? 10 : elapsed < 2_000 ? 25 : 50;
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const delayMs =
+      waitForNextProbe && !waitForNextProbe.hasListeningBanner()
+        ? elapsed < 50
+          ? 15
+          : 50
+        : elapsed < 500
+          ? 10
+          : elapsed < 2_000
+            ? 25
+            : 50;
+    if (waitForNextProbe) {
+      await waitForNextProbe(delayMs);
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
   }
   const detail = redact(diagnostics());
   throw new Error(
@@ -4177,7 +4371,87 @@ async function openCodeEventStreamFailure(
   return { kind: "stream_error" };
 }
 
-export const openCodeServerDriverInternals = { parseSse, openCodeEventStreamFailure, startOpenCodeProviderProxy };
+type OpenCodeListeningWake = ((delayMs: number) => Promise<void>) & {
+  hasListeningBanner(): boolean;
+  preBannerSignal: AbortSignal;
+};
+
+function createOpenCodeListeningWake(child: {
+  stdout: NodeJS.ReadableStream | null;
+  once(event: "exit", listener: () => void): unknown;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+}): OpenCodeListeningWake {
+  let listeningSignaled = false;
+  let listeningWakePending = false;
+  let wakeHealthWaiter: (() => void) | null = null;
+  const preBannerAbort = new AbortController();
+  const abortPreBanner = () => {
+    if (!preBannerAbort.signal.aborted) {
+      preBannerAbort.abort();
+    }
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    abortPreBanner();
+  }
+  const signalHealthWaiter = () => {
+    const wake = wakeHealthWaiter;
+    wakeHealthWaiter = null;
+    if (wake) {
+      wake();
+    } else {
+      listeningWakePending = true;
+    }
+  };
+  let stdoutTail = "";
+  child.stdout?.on("data", (chunk) => {
+    if (listeningSignaled) return;
+    stdoutTail = `${stdoutTail}${Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk)}`.slice(-512);
+    if (stdoutTail.includes("opencode server listening on")) {
+      listeningSignaled = true;
+      stdoutTail = "";
+      abortPreBanner();
+      signalHealthWaiter();
+    }
+  });
+  child.once("exit", () => {
+    abortPreBanner();
+    signalHealthWaiter();
+  });
+  const wait = (delayMs: number) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return Promise.resolve();
+    }
+    if (listeningWakePending) {
+      listeningWakePending = false;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolveDelay) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (wakeHealthWaiter === finish) wakeHealthWaiter = null;
+        resolveDelay();
+      };
+      const timer = setTimeout(finish, delayMs);
+      wakeHealthWaiter = finish;
+    });
+  };
+  return Object.assign(wait, {
+    hasListeningBanner: () => listeningSignaled,
+    preBannerSignal: preBannerAbort.signal,
+  });
+}
+
+export const openCodeServerDriverInternals = {
+  parseSse,
+  openCodeEventStreamFailure,
+  startOpenCodeProviderProxy,
+  createOpenCodeListeningWake,
+  waitForHealth,
+};
 
 class AsyncQueue<T> implements AsyncIterable<T> {
   #items: T[] = [];

@@ -93,7 +93,10 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
           name: "warm_prepare_cache", attributes: expect.objectContaining({ outcome: "hit" }) }));
         const runtimeEnv = configured.runtimeConfig.env as Record<string, unknown>;
         for (const key of [...additions, "OPENAI_API_KEY"]) expect(runtimeEnv[key] === "").toBe(true);
+        expect(runtimeEnv.YDC_API_KEY === "").toBe(true);
         const env = { ...runtimeEnv };
+        // The historical writers predate the You.com placeholder. Keep it in today's runtime.
+        if (writer !== "current") delete env.YDC_API_KEY;
         if (writer === "before") {
           for (const key of additions) delete env[key];
           Object.assign(env, storedEnv);

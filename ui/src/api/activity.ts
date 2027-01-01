@@ -8,6 +8,8 @@ export type RunWorkMark = { at: string } & (
   | { kind: "reasoning"; name: null }
   /** A context compaction that divides the run's work (body-free: its token sizes only). */
   | { kind: "compaction"; name: null; eventSeq?: number; preTokens?: number | null; postTokens?: number | null }
+  /** An earlier answer of a turn that wrote a later one: not work; the run is read in full on open. */
+  | { kind: "answer"; name: string | null; eventSeq?: number }
 );
 
 export interface RunForIssue {

@@ -503,7 +503,7 @@ export const issuesApi = {
   retryWorkspaceExport: (id: string, data: { actionId: string; runId: string; repairNote: string }) =>
     api.post<{ runId: string; resultId: string; leaseId: string; status: "queued" }>(`/issues/${id}/recovery-actions/retry-workspace-export`, data),
   retryTask: (issueId: string, body: { idempotencyKey: string; observedRunId: string | null; retryAction?: "move_forward";
-    modelCorrection?: import("@paperclipai/shared").TaskRetryModelCorrection }) =>
+    modelCorrection?: import("@paperclipai/shared").TaskRetryModelCorrection; withoutSavedFiles?: true }) =>
     api.post<{ requestId: string | null; accepted: boolean; stale: boolean; alreadyMovedOn?: boolean;
       refused?: { reason: string; message: string };
       scheduledRetry?: { outcome: "promoted" | "already_promoted" | "gate_suppressed" | "waiting" | "no_scheduled_retry"; message: string };
@@ -617,7 +617,9 @@ export const issuesApi = {
     ).then(comments => comments.map(markIssueReadComment));
   },
   getQueuedComments: async (id: string) => {
-    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`);
+    // The terminal run can be visible before its reply consumes a card answer. When the
+    // reply invalidates that read, don't give the new query the old request's receipt.
+    const queue = await api.get<IssueQueuedCommentQueue>(`/issues/${id}/queued-comments`, { fresh: true });
     if (Array.isArray(queue?.entries)) for (const entry of queue.entries) {
       if (entry?.comment) markIssueReadComment(entry.comment);
     }

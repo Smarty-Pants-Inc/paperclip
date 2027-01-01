@@ -4,10 +4,10 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  companies, companyMemberships, companySecretBindings, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections, toolProfiles,
+  companies, companyMemberships, companySecretBindings, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
   userSecretDeclarations,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
@@ -41,6 +41,8 @@ describe("Change sign-in method on a connected custom app", () => {
   let slow: { key: string; asked: () => void; answer: Promise<void> } | null = null;
   /** A wrong key that the app takes its time to turn down. */
   let refuseSlowly: { key: string; asked: () => void; answer: Promise<void> } | null = null;
+  /** Runs as the app gets any request with the replacement key, before it answers. */
+  let onReplacement: (() => Promise<void>) | null = null;
   /** How the app turns a wrong key down: plainly, or by asking for a sign-in it offers. */
   let refusal: "plain" | "sign-in" = "plain";
   // A private, one-tool MCP endpoint. Only the synthetic keys work.
@@ -59,6 +61,7 @@ describe("Change sign-in method on a connected custom app", () => {
     if (refuseSlowly && req.headers.authorization === `Bearer ${refuseSlowly.key}`) { const { asked, answer } = refuseSlowly; asked(); await answer; }
     if (!key && refusal === "plain") return res.writeHead(403).end();
     if (!key) return res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` }).end();
+    if (key === replacement) await onReplacement?.();
     if (slow?.key === key) { slow.asked(); await slow.answer; }
     if (req.method !== "POST") return res.writeHead(405).end();
     let body = "";
@@ -71,7 +74,8 @@ describe("Change sign-in method on a connected custom app", () => {
     }
     const result = method === "initialize"
       ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "Kites", version: "1" } }
-      : { tools: [{ name: "list_kites", description: "List kites", inputSchema: { type: "object" } }] };
+      : { tools: ["list_kites", ...(names[key] === "second" ? ["count_kites"] : [])] // This key may do more.
+          .map((name) => ({ name, description: "Read-only", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } })) };
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
   });
@@ -100,6 +104,16 @@ describe("Change sign-in method on a connected custom app", () => {
     const wasAsked = new Promise<void>((resolve) => { asked = resolve; });
     slow = { key, asked, answer: new Promise<void>((resolve) => { answer = resolve; }) };
     return { asked: wasAsked, answer: () => { slow = null; answer(); } };
+  }
+
+  /** Until this request waits for a row another transaction holds, or is over. */
+  async function waitsOrEnds(running: Promise<unknown>) {
+    let over = false;
+    void running.finally(() => { over = true; });
+    await vi.waitFor(async () => {
+      const waiting = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+      expect(over || waiting.length > 0).toBe(true);
+    }, { timeout: 20_000, interval: 50 });
   }
 
   async function connect(grantKind: "organization" | "user" = "organization", options: { path?: string; companyId?: string; address?: string } = {}) {
@@ -335,6 +349,15 @@ describe("Change sign-in method on a connected custom app", () => {
     expect((await row()).config).not.toHaveProperty("mcpPreserveAccess");
   });
 
+  it("allows an action that only the new key offers, and leaves one off that was turned off", async () => {
+    const { change, finish } = await connect();
+    await finish([]);
+    const { body } = await change(second).expect(201);
+    const finished = await finish(undefined, lastStep);
+    const added = body.catalog.find((entry: { toolName: string }) => entry.toolName === "count_kites");
+    expect(finished.body.profileEntries.map((entry: { catalogEntryId: string }) => entry.catalogEntryId)).toEqual([added.id]);
+  });
+
   it("does what the Permissions page says next when the setup was left before its last step", async () => {
     const { change, finish, row, check } = await connect();
     await change(replacement).expect(201);
@@ -381,7 +404,7 @@ describe("Change sign-in method on a connected custom app", () => {
     });
     await isWritten;
     const changing = change(replacement).then((response) => response);
-    await new Promise((resolve) => setTimeout(resolve, 1_500)); // The change has asked the app by now, and waits for the project.
+    await waitsOrEnds(changing);
     commit();
     await binding;
     expect((await changing).status).toBe(201);
@@ -401,7 +424,7 @@ describe("Change sign-in method on a connected custom app", () => {
     });
     await isWritten;
     const changing = change(replacement).then((response) => response);
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await waitsOrEnds(changing);
     commit();
     await declaring;
     expect((await changing).status).toBe(201);
@@ -445,6 +468,44 @@ describe("Change sign-in method on a connected custom app", () => {
     expect((await finish(undefined, lastStep, 409)).body.details?.code).toBe("connection_access_removed");
     expect(await db.select({ id: toolProfiles.id }).from(toolProfiles).where(and(eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${id}`)))).toEqual([]);
     await check("replacement");
+  });
+
+  it.each(["deleted", "archived"] as const)("leaves saved access %s, whichever of the change's questions the app is answering just then", async (how) => {
+    // Count the questions first; then take the access away during each of them in turn, as the Profiles page does.
+    let questions = 0;
+    const counted = await connect();
+    onReplacement = async () => { questions += 1; };
+    try { await counted.change(replacement).expect(201); } finally { onReplacement = null; }
+    expect(questions).toBeGreaterThan(1);
+    const broughtBack: unknown[] = [];
+    for (let moment = 1; moment <= questions; moment += 1) {
+      const { id, companyId, change, finish, check } = await connect();
+      const saved = async () => {
+        const [profile] = await db.select({ id: toolProfiles.id, status: toolProfiles.status }).from(toolProfiles)
+          .where(and(eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${id}`)));
+        if (!profile) return { status: "deleted", actions: 0, bindings: 0 };
+        const of = async (table: typeof toolProfileEntries | typeof toolProfileBindings) => (await db.select().from(table).where(eq(table.profileId, profile.id))).length;
+        return { status: profile.status, actions: await of(toolProfileEntries), bindings: await of(toolProfileBindings) };
+      };
+      const [{ id: profileId }] = await db.select({ id: toolProfiles.id }).from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${id}`));
+      let asked = 0, takenAway: Awaited<ReturnType<typeof saved>> | undefined;
+      onReplacement = async () => {
+        if (++asked !== moment) return;
+        if (how === "deleted") await request(board).delete(`/api/tool-profiles/${profileId}`).send({ force: true }).expect(200);
+        else await request(board).patch(`/api/tool-profiles/${profileId}`).send({ status: "archived" }).expect(200);
+        takenAway = await saved();
+      };
+      try { await change(replacement).expect(201); } finally { onReplacement = null; }
+      expect(takenAway).toMatchObject({ status: how });
+      const afterChange = await saved();
+      await finish(undefined, lastStep, how === "deleted" ? 409 : 200);
+      const afterLastStep = await saved();
+      for (const [step, now] of Object.entries({ afterChange, afterLastStep })) {
+        if (JSON.stringify(now) !== JSON.stringify(takenAway)) broughtBack.push({ question: `${moment} of ${questions}`, step, takenAway, now });
+      }
+      await check("replacement");
+    }
+    expect(broughtBack, "access that came back").toEqual([]);
   });
 
   it("keeps an accepted key when an older setup of the same app fails afterwards", async () => {
