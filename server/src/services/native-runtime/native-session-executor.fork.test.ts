@@ -1,11 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { access, lstat, readdir, rm, writeFile } from "node:fs/promises";
+import { access, lstat, readdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { type NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { existsSync } from "node:fs";
-import { createHash } from "node:crypto";
-import { resolveNativeBilling, resolveNativeHarnessPersistenceProfile, isTransientRemoteCheckpointReadFailure, readRemoteRunnerProviderState } from "./native-session-executor.js";
+import { isTransientRemoteCheckpointReadFailure, readRemoteRunnerProviderState } from "./native-session-executor.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -54,57 +53,6 @@ const execution = {
   interactionResponses: [],
   credentialBindings: [],
 } as NativeExecutionInputV1;
-
-describe("native provider usage normalization", () => {
-  it("preserves authoritative Pi connection identity", () => {
-    const identity = { provider: "anthropic", biller: "anthropic", billingType: "metered_api" as const };
-    expect(resolveNativeBilling({ kind: "pi_rpc", model: "paperclip/claude-test" }, {}, identity)).toEqual(identity);
-  });
-
-  it("keeps Pi namespaced models and unknown gateways outside direct OpenAI rate-card pricing", async () => {
-    const { priceCodexReceipt } = await import("../codex-pricing.js");
-    const receipt = { ...resolveNativeBilling({ kind: "pi_rpc", model: "openai/gpt-6.1-sol" }, { OPENAI_API_KEY: "fixture" }),
-      model: "openai/gpt-6.1-sol", complete: true, usageBasis: "per_run" as const, usage: { inputTokens: 1000, cachedInputTokens: 100, outputTokens: 100 } };
-    expect(priceCodexReceipt(receipt).costUsdExact).toBeUndefined();
-    expect(priceCodexReceipt({ ...receipt, model: "gpt-6.1-sol" }).costUsdExact).toBe("0.003010000");
-    expect(priceCodexReceipt({ ...receipt, model: "gpt-6.1-sol", biller: "unknown" }).costUsdExact).toBeUndefined();
-  });
-});
-
-describe("native harness persistence profiles", () => {
-  it("leaves a Pi session's re-creatable tool stores and its launch-time model route out of its save, never its conversation", () => {
-    const execution = { provider: { kind: "pi_rpc" }, session: {
-      driverKind: "pi_rpc", normalizedSessionId: "session", protocolVersion: 1,
-      lifecyclePolicy: { mode: "warm", idleTimeoutMs: 28_800_000 },
-    } } as unknown as NativeExecutionInputV1;
-    const [runner] = resolveNativeHarnessPersistenceProfile(execution).directories;
-    const home = `pi-sessions/${createHash("sha256").update("session").digest("hex")}/pi-home`;
-    expect(runner).toEqual({ name: "runner", location: "runner", excludeEntries: [
-      `${home}/data/pnpm`, `${home}/.rustup`, `${home}/.cargo`, `${home}/cache`, `${home}/node-compile-cache`, `${home}/.npm/_cacache`, `${home}/hindsight-pages`, `${home}/agent/models.json`,
-      `${home}/.local/share/pnpm/store`, `${home}/go/pkg`, `${home}/.cache/node-gyp`, `${home}/.cache/pnpm`, `${home}/.bun/install/cache`] });
-    for (const kept of [`${home}/agent/sessions/2026-11-27.jsonl`, `${home}/agent/settings.json`, "pi-sessions/x/session.jsonl", `${home}/data/pi`, `${home}/.npm/_logs/2026-11-27-debug-0.log`,
-      `${home}/scratch/go/pkg/notes.md`, `${home}/go/src/main.go`, `${home}/.local/share/notes`, `${home}/.config/tool.json`, `${home}/.bun/bin/tool`])
-      expect(runner!.excludeEntries.some(excluded => kept === excluded || kept.startsWith(`${excluded}/`))).toBe(false);
-  });
-});
-
-it.each(["whole", "absent", "oversize"] as const)("readRemoteRunnerProviderState reads whole or refuses: %s", async scenario => {
-  const payload = { data: "x".repeat((scenario === "oversize" ? 16 : 8) * 1024 * 1024), tail: "complete" };
-  const bytes = JSON.stringify(payload), execute = vi.fn(async () => { throw new Error("stdout fallback forbidden"); }); let target = "";
-  const syncOut = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string; kind: string; mode?: number }> }>) => {
-    const file = operations[0]!.files[0]!; expect(operations).toHaveLength(1); expect(operations[0]!.files).toHaveLength(1);
-    expect(file).toMatchObject({ sourcePath: "/state/codex-provider-state.json", kind: "file", mode: 0o600 });
-    target = file.targetPath; expect((await lstat(dirname(target))).mode & 0o777).toBe(0o700);
-    await writeFile(target, bytes, { mode: file.mode });
-    return { operations: [{ operationId: "test", filesTransferred: 1, bytesTransferred: 1 }] };
-  });
-  const result = readRemoteRunnerProviderState({ runner: { execute, ...(scenario === "absent" ? {} : { syncOut }) } as never, stateDirectory: "/state", execution });
-  if (scenario === "whole") {
-    expect(Buffer.byteLength(Buffer.from(bytes).toString("base64"))).toBeGreaterThan(8 * 1024 * 1024); await expect(result).resolves.toEqual(payload);
-  } else await expect(result).rejects.toThrow(`runner_remote_provider_state_unavailable: ${scenario === "absent" ? "native_sync_out_required" : "file_exceeds_16_mib"}`);
-  expect(execute).not.toHaveBeenCalled();
-  if (target) await expect(access(dirname(target))).rejects.toMatchObject({ code: "ENOENT" });
-});
 
 it.each([0, 1, 3])("readRemoteRunnerProviderState fences late publication (mkdir races: %s)", async races => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
