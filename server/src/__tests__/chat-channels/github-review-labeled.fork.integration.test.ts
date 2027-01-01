@@ -107,6 +107,10 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
         status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id,
           issueId: receipt.issueId, provider: "github", providerMessageId: `pr-event:${delivery}` }) }).returning();
+      // The harness queues the request. Bind it to the run we just started, as dispatch does,
+      // so it is not mistaken for a request that dispatch handed back.
+      const wake = (await actions("inbound_wakeup")).find(row => row.deliveryId === receipt.deliveryId)!;
+      await db.update(agentWakeupRequests).set({ status: "claimed", runId: run.id }).where(eq(agentWakeupRequests.id, wake.id));
       const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId: receipt.issueId, runId: run.id };
       const tools = githubChatReviewService(db, f.providerFetch);
       await tools.execute(session, "begin_review", { reviewedCommit: head });
@@ -117,6 +121,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
         summary: "Ready", rationale: "Reviewed the file",
         coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] });
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, run.id));
       return result;
     };
     const assess = async (head: string, delivery: string) => submit(head, await begin(head, delivery));
@@ -463,12 +468,13 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
 
   it("keeps an assessment that finishes while the replacement delivery waits", async () => {
     const first = randomUUID(), next = randomUUID();
-    const { pull, webhook, handled, begin, submit, holdDeliveries, checkOf, settleChecks, writes } =
+    let replacementStatus: number | undefined;
+    const { pull, webhook, handled, begin, submit, holdDeliveries, checkOf, settleChecks, writes, reviews } =
       await labeledPull(async stage => {
         // The run ends with submit_review in flight, before the assessment has been saved.
-        if (stage !== "files") return;
+        if (stage !== "files" || replacementStatus !== undefined) return;
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, review.run.id));
-        expect((await webhook("reopened", next)).status).toBe(202);
+        replacementStatus = (await webhook("reopened", next)).status;
       });
     pull.labels = [{ name: "native-sample" }];
     expect((await webhook("labeled", first, "native-sample")).status).toBe(202);
@@ -476,41 +482,40 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const review = await begin(headA, first);
     const release = await holdDeliveries();
     try {
+      const [original] = await reviews();
       const result = await submit(headA, review);
-      expect(result).toMatchObject({ status: "processed" });
+      expect(replacementStatus).toBe(202);
+      expect(result).toMatchObject({ status: "processed", reviewId: original!.id });
       expect(await checkOf(first)).toMatchObject({ result: { code: "review_replaced" } });
       await settleChecks();
       expect(await checkOf(next)).toMatchObject({ status: "processed", result: {
-        code: "assessment_owns_check", reviewId: (await checkOf(next))!.payload.replacesReviewId } });
+        code: "assessment_owns_check", reviewId: original!.id } });
       expect(writes).toHaveLength(1);
     } finally { await release(); }
     await handled(next);
   });
 
   it("replaces a retryable check on a later label only when the local wake's run has ended", async () => {
-    const { f, pull, webhook, outcome, checks, reviews } = await labeledPull();
+    const { pull, webhook, outcome, checks, runOf } = await labeledPull();
     pull.labels = [{ name: "native-sample" }];
     const label = (id: string) => webhook("labeled", id, "native-sample");
     const first = randomUUID(), second = randomUUID(), third = randomUUID();
     expect(await outcome((await label(first)).status, first))
       .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
     const [check] = await checks();
-    const [review] = await reviews();
     await db.update(chatActions).set({ status: "failed", result: { code: "check_publication_failed", attempts: 1,
       retryable: true, retryAt: new Date(Date.now() + 60_000).toISOString() } }).where(eq(chatActions.id, check.id));
     expect(await outcome((await label(second)).status, second))
       .toEqual({ status: 200, admitted: 0, reviews: 1, wakes: 1, checks: 1, filtered: ["review_in_progress"] });
     // The run ended before begin_review, so only the delivery's comment identifies it.
-    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "failed",
-      contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: review.issueId,
-        provider: "github", providerMessageId: `pr-event:${first}` }) });
+    await runOf(first, { status: "failed" });
     expect(await outcome((await label(third)).status, third))
       .toEqual({ status: 202, admitted: 1, reviews: 2, wakes: 2, checks: 2, filtered: ["review_in_progress"] });
     expect((await checks()).find(row => row.id === check.id)).toMatchObject({ status: "cancelled" });
   });
 
   it.each(["succeeded", "running"])("ignores another company's %s run when deciding whether to resume a cancelled check", async status => {
-    const { f, pull, webhook, reviews, checks, serveChecks, outcome } = await labeledPull();
+    const { pull, webhook, reviews, checks, serveChecks, outcome, runOf } = await labeledPull();
     pull.labels = [{ name: "native-sample" }];
     const labeled = randomUUID(), reopened = randomUUID();
     expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
@@ -526,11 +531,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const [foreign] = await db.insert(heartbeatRuns).values({ companyId: other.companyId, agentId: other.assignedAgentId,
       status }).returning();
     await db.update(chatGitHubReviews).set({ runId: foreign.id }).where(eq(chatGitHubReviews.id, review.id));
-    if (status === "running") {
-      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "succeeded",
-        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: review.issueId,
-          provider: "github", providerMessageId: `pr-event:${labeled}` }) });
-    }
+    if (status === "running") await runOf(labeled, { status: "succeeded" });
     pull.state = "open";
     expect(await outcome((await webhook("reopened", reopened)).status, reopened)).toEqual(status === "running"
       ? { status: 202, admitted: 1, reviews: 2, wakes: 2, checks: 2, filtered: [] }
@@ -825,7 +826,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
 
     it.each(["synchronize", "sweep"])("reviews a returning head through %s when its assessment never reached GitHub", async path => {
       let pushed = false;
-      const { f, pull, webhook, startSweeping, sweep, attempt, handled, reviews, assess, actions, writes, filtered } =
+      const { pull, webhook, startSweeping, sweep, attempt, handled, reviews, assess, actions, writes, filtered } =
         await labeledPull(async stage => {
           // The publisher reads the pull again after the assessment has committed, before its first write.
           if (stage === "beforePull" && !pushed && (await reviews())[0]?.assessment) {
@@ -842,8 +843,6 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       expect(pull.head.sha).toBe(headB);
       expect(await reviews()).toMatchObject([{ state: "superseded", assessment: { reviewedCommit: headA } }]);
       expect(writes).toHaveLength(0);
-      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
-        .where(eq(agentWakeupRequests.companyId, f.companyId));
 
       pull.head.sha = headA;
       const next = path === "sweep" ? attempt(1) : randomUUID();
