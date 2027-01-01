@@ -216,8 +216,11 @@ describe("a saved remote workspace waiting only for its stop", () => {
   }, 40_000);
 
   // None of these says that the files may be lost. The change itself stands.
-  it.each(["moves the task back to To do", "saves a plan", "asks the agent in a comment to go on"])("goes on with the rescue when a person %s before its second copy", async what => {
-    const f = await scene(false), blocked = what.startsWith("moves");
+  it.each(["moves the task back to To do", "saves a plan", "asks the agent in a comment to go on", "hands it to another agent"])("does not lose the way out of the rescue when a person %s before its second copy", async what => {
+    const f = await scene(false), blocked = what.startsWith("moves"), other = randomUUID();
+    // Nobody begins a turn here: the sandbox is a stand-in.
+    await db.insert(agents).values({ id: other, companyId: f.companyId, name: "Other", role: "engineer", status: "paused", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, f.companyId));
     await db.update(issues).set({ status: blocked ? "blocked" : "in_progress" }).where(eq(issues.id, f.issueId));
     await f.start();
     expect(await f.state()).toMatchObject({ state: "awaiting_evidence", savedStop: { proof: "needs_recapture" } });
@@ -227,8 +230,15 @@ describe("a saved remote workspace waiting only for its stop", () => {
     }).use("/api", issueRoutes(db, getStorageService())).use(errorHandler);
     const answer = blocked ? await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "todo" })
       : what.startsWith("saves") ? await request(app).put(`/api/issues/${f.issueId}/documents/plan`).send({ title: "Plan", format: "markdown", body: "First the rest." })
+      : what.startsWith("hands") ? await request(app).patch(`/api/issues/${f.issueId}`).send({ assigneeAgentId: other })
       : await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Please go on.", resume: true });
     expect([200, 201], JSON.stringify(answer.body)).toContain(answer.status);
+    // The other agent's start must not wait for a hold that nobody closes for it.
+    if (what.startsWith("hands")) {
+      expect(await action(f.actionId)).toMatchObject({ status: "cancelled" });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      return;
+    }
     expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "system" });
     if (blocked) expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "todo" });
     await rescued(f);

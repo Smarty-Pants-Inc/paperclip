@@ -461,12 +461,17 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)), "never, not even for a while").toEqual([]);
   }, 400_000);
 
-  boxIt("a start that falls and ends in order puts its whole copy in the place of a save with a damaged file, and the conversation goes on", async () => {
-    const { first } = await twoTurnsAsleep(), copy = await ownCopy(), whole = await readFile(copy, "utf8");
+  boxIt.each(["gives the save out", "says at every look that it is gone"])("a start that falls and ends in order puts its whole copy in the place of a save with a damaged file, and the conversation goes on: the store %s", async says => {
+    const { first, second } = await twoTurnsAsleep(), copy = await ownCopy(), whole = await readFile(copy, "utf8");
+    const [row] = await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.runId, second.id), eq(nativeHarnessBackups.status, "current")));
+    const key = (row!.reference as { objectKey: string }).objectKey;
     await chmod(copy, 0o600);
     await writeFile(copy, whole.replaceAll("Checked", "Chexked"));
     expect(await readFile(copy, "utf8")).not.toBe(whole);
+    // Only that one save. No other conversation of the company shows that the store is sound.
+    if (says !== "gives the save out") store.refuse = (method, path) => method === "GET" && decodeURIComponent(path).includes(key) && 404;
     await fall(() => t.say(WORDS), false, () => undefined);
+    delete store.refuse;
     expect(await readFile(await ownCopy(), "utf8")).toBe(whole);
     await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
