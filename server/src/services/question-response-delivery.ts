@@ -1048,12 +1048,15 @@ async function accept(tx: Store, event: Evidence) {
         ? (typeof run?.preparedContinuation !== "string" || opening.prompt.startsWith(run.preparedContinuation))
         : false;
     // Not by a turn that was told to leave an answer to the next one (answersOnTheWay): then that next one has to come.
-    if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches && !opening.prompt.includes(ANSWER_COMES_NEXT)) {
+    // The answer that this run was started for isn't the one to leave, whatever the note says of another: it's brought here.
+    const ownAnswer = opening.prompt.includes(ANSWER_COMES_NEXT) ? sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${event.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text and ${agentWakeupRequests.runId} = ${event.runId})` : undefined;
+    if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches) {
       const carried = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
         .innerJoin(issueThreadInteractions, cardScope).where(and(
           eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),
           isNull(delivery.heldAt), inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
-          inArray(delivery.interactionId, witnessIds),
+          inArray(delivery.interactionId, witnessIds), ownAnswer,
           eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")))
         .orderBy(delivery.id).for("update", { of: delivery });
       for (const { row, card } of carried) {

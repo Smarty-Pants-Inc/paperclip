@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
@@ -45,6 +45,17 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
 
 /** Ours: in a turn's text, this leaves the answer to the turn after it. Such a turn has read the answer, but doesn't act on it. */
 export const ANSWER_COMES_NEXT = "The answer comes to you by itself in the next turn.";
+
+/**
+ * Ours: whether the text that this run's model was given told it to leave an answer given at that time to the turn after it (answersOnTheWay). Then its
+ * look at the card, and its next words, don't take the answer up. An answer given after that text wasn't meant: what the run has read of it and replied
+ * to counts as before.
+ */
+export function toldToLeaveAnswer(companyId: string, runId: SQL, resolvedAt: SQL) {
+  return sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_run_events told_turn WHERE told_turn.company_id = ${companyId} AND told_turn.run_id = ${runId}
+    AND told_turn.event_type = 'turn.submitted' AND told_turn.created_at >= ${resolvedAt}
+    AND strpos(told_turn.payload #>> '{prpEvent,payload,text}', ${ANSWER_COMES_NEXT}) > 0)`;
+}
 
 /**
  * Ours: said to a turn that starts while a person's answer to a card waits behind it for a turn of its own. Without it the agent only knows that it has
