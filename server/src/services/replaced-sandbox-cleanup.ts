@@ -142,13 +142,18 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   // The start that gave the sandbox up asked more than this: what it kept is never destroyed later.
   if (await turnsInSandbox(db, lease) === "only here") return true;
   if (!runs.length || !Number.isFinite(savedAt)) return false;
-  // The last turn that each of them recorded, whatever its saved end says.
-  const [later] = await db.execute(sql`select 1 from unnest(${sql.param(runs.map(run => run.id))}::uuid[]) held(run_id)
+  return await turnAfterSave(db, lease, savedAt, runs) || await earlierConversationUnsaved(db, lease);
+}
+
+/** Whether a run that held this sandbox recorded its last turn after this save, whatever its saved end says. */
+export async function turnAfterSave(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1], savedAt: number, runs?: { id: string }[]): Promise<boolean> {
+  const held = runs ?? await runsThatHeldSandbox(db, lease);
+  const [later] = await db.execute(sql`select 1 from unnest(${sql.param(held.map(run => run.id))}::uuid[]) held(run_id)
     cross join lateral (select turn.created_at from ${heartbeatRunEvents} turn where turn.company_id = ${lease.companyId}::uuid
       and turn.run_id = held.run_id and turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])
       order by turn.seq desc limit 1) last_turn
     where date_trunc('milliseconds', last_turn.created_at) > ${new Date(savedAt).toISOString()}::timestamptz limit 1`);
-  return Boolean(later) || await earlierConversationUnsaved(db, lease);
+  return Boolean(later);
 }
 
 /**

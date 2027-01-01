@@ -346,7 +346,7 @@ export {
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
-import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnAfterSave, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -5229,6 +5229,8 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
   if (!(Number.isFinite(completedAt) && completedAt >= startedAt.getTime())) return true;
+  // Fork: the save of the run before can end after this run's start and before its first turn. It doesn't hold that turn.
+  if (options.earlierRuns && await turnAfterSave(db, lease, completedAt)) return true;
   return earlierOwed(); // that save holds the newest conversation
 }
 
