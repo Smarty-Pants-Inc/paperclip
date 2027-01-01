@@ -256,7 +256,10 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
  */
 export async function newestAnswerIsOnlyInSandbox(db: Db, lease: Pick<EnvironmentLease, "companyId" | "issueId" | "providerLeaseId">): Promise<boolean> {
   if (!lease.issueId || !lease.providerLeaseId) return false;
-  const [newest] = await db.select({ id: heartbeatRuns.id, profile: heartbeatRuns.runnerProfileJson, save: nativeHarnessBackups.status,
+  const [newest] = await db.select({ id: heartbeatRuns.id,
+    profile: sql<Record<string, unknown>>`case when ${nativeHarnessBackups.status} is null then
+      jsonb_build_object('nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput') else '{}'::jsonb end`,
+    save: nativeHarnessBackups.status,
     agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))

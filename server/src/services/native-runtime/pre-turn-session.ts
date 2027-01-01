@@ -27,7 +27,8 @@ type Reader = Pick<Db, "select">;
 type AttemptReader = Pick<Db, "select" | "selectDistinct">;
 type Source = { companyId: string; runId: string; issueId?: string; agentId?: string };
 type Purpose = "resume" | "legacy" | "publish";
-type Opening = Required<Source> & { retry?: "task" | "detail" };
+/** `preview`: only asked for the page. It locks nothing. */
+type Opening = Required<Source> & { retry?: "task" | "detail"; preview?: boolean };
 
 function providerWork(input: Source) {
   return sql<boolean>`exists (select 1 from ${heartbeatRunEvents} where company_id = ${input.companyId} and run_id = ${input.runId}
@@ -39,7 +40,7 @@ function providerWork(input: Source) {
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
-export async function preTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, purpose: Purpose = "resume"): Promise<Proved | null> {
+export async function preTurnFailure(db: Reader, input: Source & { personRetry?: boolean; preview?: boolean }, purpose: Purpose = "resume"): Promise<Proved | null> {
   const source = await inspectPreTurnFailure(db, input, purpose);
   return source && "stopPending" in source ? null : source;
 }
@@ -47,7 +48,7 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
 /** Named, so that a proof with its retired leases stays a type of its own. */
 type Proved = Exclude<NonNullable<Awaited<ReturnType<typeof inspectPreTurnFailure>>>, { stopPending: true }>;
 
-async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, purpose: Purpose | "settle") {
+async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?: boolean; preview?: boolean }, purpose: Purpose | "settle") {
   const [row] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: boundRunIssueIdSql(), sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -129,7 +130,7 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
     const pin = record(row.contextSnapshot?.preTurnRetrySession);
     if (!input.personRetry || pin.receivingRunId !== row.id || !pin.failedStartId || pin.sessionId !== row.sessionId || row.journal
       || row.detail?.beforeFirstTurn !== true || row.detail.providerEventsExist !== false
-      || row.detail.originalFailureCode !== row.errorCode || !await laterPublication(db, { ...row, issueId: row.issueId }, pin)) return null;
+      || row.detail.originalFailureCode !== row.errorCode || !await laterPublication(db, { ...row, issueId: row.issueId }, pin, !input.preview)) return null;
   }
   if (readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })) return row;
   // Fork: the server wrote, as this start fell, that no Runner had been asked for. The computer's stop doesn't count: it comes
@@ -287,8 +288,8 @@ async function savedTaskSession(db: Reader, input: Task, lockForDispatch = false
   return pointer.nativeSessionId === pointer.sessionId && pointer.threadId && pointer.providerSessionId && pointer.driverKind ? pointer : null;
 }
 
-async function laterPublication(db: Reader, task: Task, pin: Record<string, unknown>) {
-  const saved = await savedTaskSession(db, task, true);
+async function laterPublication(db: Reader, task: Task, pin: Record<string, unknown>, lock: boolean) {
+  const saved = await savedTaskSession(db, task, lock);
   if (!saved?.lastRunId || saved.id !== pin.id || saved.nativeSessionId !== pin.sessionId || saved.lastRunId === pin.lastRunId ||
       typeof pin.lastRunId !== "string" || !isUuidLike(pin.lastRunId)) return false;
   const [next] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
@@ -303,7 +304,9 @@ async function laterPublication(db: Reader, task: Task, pin: Record<string, unkn
   return !!next;
 }
 
-type PreTurnWriter = { id: string; lastRunId: string | null; sessionId: string; driverKind: string | null };
+type PreTurnWriter = { id: string; lastRunId: string | null; sessionId: string; driverKind: string | null;
+  /** Fork: the earliest start that failed since. Only for a preview; a wake never carries it. */
+  firstFailedStartId?: string };
 
 /** Narrow the next run, never authorize it. Pin the writer, not provider identifiers in wake context. */
 export async function preTurnRetrySession(db: AttemptReader, input: Opening, lockWriter = false, fromScheduler = false): Promise<PreTurnWriter | null> {
@@ -353,7 +356,9 @@ async function openingDecision(db: AttemptReader, input: Opening, purpose: "resu
   // Fork: a keep that its receiver could only refuse is no keep. That includes a pointer that names the fallen start itself.
   const keptOnce = "keptOnce" in source;
   const writer = { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind, ...(keptOnce ? { keptOnce } : {}) };
-  return (input.retry || keptOnce) && !await failedStartChain(db, input, { ...writer, failedStartId: source.id }) ? null : writer;
+  const chain = input.retry || keptOnce ? await failedStartChain(db, input, { ...writer, failedStartId: source.id }, undefined, input.preview) : null;
+  if ((input.retry || keptOnce) && !chain) return null;
+  return input.preview && chain ? { ...writer, firstFailedStartId: chain.first } : writer;
 }
 
 /** Before writer pins, a controller interruption or a refused stage upload could record this keep.
@@ -397,7 +402,7 @@ async function cancelledBeforeLaunch(db: AttemptReader, binding: Task, runId: st
 
 // Fork: a person's Retry or a recorded recovery can skip several failed
 // starts. Check the whole interval, not just the failure nearest the press.
-async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
+async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string, preview = false) {
   if (typeof pin.failedStartId !== "string" || !isUuidLike(pin.failedStartId)) return null;
   const newest = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, openedLater: openedAfterMade(pin.failedStartId),
   }).from(heartbeatRuns).where(and(
@@ -415,7 +420,7 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   // start, not a writer. Do not change the pointer the receiver must match.
   let writer = pin.lastRunId;
   if (typeof writer === "string" && rows.some(row => row.id === writer && row.status === "failed")) {
-    const follower = await preTurnFailure(db, { ...binding, runId: writer });
+    const follower = await preTurnFailure(db, { ...binding, runId: writer, preview });
     if (follower?.errorCode === "native_continuation_requires_reconciliation" && follower.journal &&
         "retiredLeases" in follower && follower.inherited && follower.sessionId === pin.sessionId) writer = follower.inherited;
   }
@@ -433,7 +438,7 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
   let earlierSignInMiss = false;
   for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
-    const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });
+    const failed = await preTurnFailure(db, { ...binding, runId: id, preview, personRetry: pin.personRetry === true && id === pin.failedStartId });
     if (!failed || (failed.sessionId && failed.sessionId !== pin.sessionId)) return null;
     // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal.
     if (id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&

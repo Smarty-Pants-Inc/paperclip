@@ -197,6 +197,8 @@ export interface TaskInterruptionPresentation {
    * after an earlier one of the task had, in vain as well. Plain-language copy only.
    */
   savedFilesMissing?: { title: string; message: string; lost: string; lookedAgainAt?: string };
+  /** Fork: a press on Retry may begin a new conversation, and why. Only for one task that is read by itself. Plain-language copy only. */
+  retryConversation?: { message: string };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
   /** This saved Agent Chat turn can be retried with a different model, not unchanged. */

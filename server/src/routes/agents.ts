@@ -7570,6 +7570,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   //    { status: "skipped" } shape for backward compat.
   type HeartbeatSource = "timer" | "assignment" | "on_demand" | "automation";
   type WakeupRouteOpts = {
+    checkRetryOnly?: true;
     source: HeartbeatSource | undefined;
     skippedResponse: (
       agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
@@ -7597,6 +7598,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
+    if (opts.checkRetryOnly && !req.body.failedRunId) throw badRequest("A failed run is required.");
     let wakePayload = req.body.payload ?? null;
     let retryConversationContext: Record<string, unknown> = {};
     let retryNativeReviewContext: NativeReviewAssignmentContext | null = null;
@@ -7718,6 +7720,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
             code: "chat_failed_run_retry_requires_authorized_context",
           });
         }
+        if (opts.checkRetryOnly) {
+          // A task press still has to pass the task route's own chat authorization.
+          res.json({ throughTask: !retryNativeReviewContext && issueId === req.body.payload?.issueId });
+          return;
+        }
         const retry = await db.transaction((tx) =>
           options.chatRunRetries!.prepareFailedChatRunRetry(tx, {
             companyId: agent.companyId,
@@ -7752,6 +7759,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
           "The failed chat request no longer has an authorized conversation.",
           { code: "chat_failed_run_retry_requires_authorized_context" },
         );
+      }
+      if (opts.checkRetryOnly) {
+        res.json({ throughTask: Boolean(issueId && !retryNativeReviewContext && issueId === req.body.payload?.issueId) });
+        return;
       }
       // Non-chat runs retain the existing retry path, but the selected server
       // record—not caller-supplied task/comment markers—selects its task.
@@ -7945,6 +7956,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? options.agentPrewarmCoordinator.getStandbyLeaseStats(companyId, { includeProcessActiveCount })
       : defaultPrewarmStandbyLeaseRegistry.getStatsForCompany(companyId, { includeProcessActiveCount });
     res.json(stats);
+  });
+
+  // A run page must pass every exact-run gate before offering the task path.
+  // This endpoint never wakes an agent and its answer is not a grant.
+  router.post("/agents/:id/check-run-retry", validate(wakeAgentSchema), async (req, res) => {
+    await handleWakeupRoute(req, res, { source: req.body.source, checkRetryOnly: true, skippedResponse: () => null });
   });
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {

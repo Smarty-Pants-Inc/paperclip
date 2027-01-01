@@ -866,7 +866,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
   /** The page's own task Retry for the failed run it names. The thread may draw it beside that run's saved notice. */
-  taskRetryControl?: { runId: string; enabled: boolean; pending: boolean; onRetry: () => void; onDrawn?: (runId: string) => void } | null;
+  taskRetryControl?: { runId: string; warning?: string; enabled: boolean; pending: boolean; onRetry: () => void; onDrawn?: (runId: string) => void } | null;
   modelRetryControl?: ChatModelRetryControl | null;
   /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
   onRetryPlacementChange?: (runId: string | null) => void;
@@ -1197,8 +1197,11 @@ function TaskRetryInlineControl({ control, onPlacement }: {
     onPlacement?.(control.runId);
     return () => onPlacement?.(null);
   }, [revealed, control.runId, onPlacement]);
-  return <Button type="button" variant="outline" size="xs" disabled={!control.enabled} onClick={control.onRetry}>
-    {control.pending ? "Retrying…" : "Retry"}</Button>;
+  return <>
+    {control.warning && !control.pending && <span className="block text-sm" data-testid="retry-conversation">{control.warning}</span>}
+    <Button type="button" variant="outline" size="xs" disabled={!control.enabled} onClick={control.onRetry}>
+      {control.pending ? "Retrying…" : "Retry"}</Button>
+  </>;
 }
 
 export function TaskChatThread(props: TaskChatThreadProps) {

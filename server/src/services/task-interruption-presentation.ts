@@ -1,4 +1,5 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
+import { refusedRetryWarning, retryConversationBeforePress, retryWarning } from "./native-runtime/retry-conversation.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
@@ -1591,8 +1592,26 @@ export async function taskInterruptionPresentations(
   return result;
 }
 
-export async function taskInterruptionPresentation(db: Db, issue: ProjectionIssue) {
-  return (await taskInterruptionPresentations(db, issue.companyId, [issue])).get(issue.id) ?? null;
+export async function taskInterruptionPresentation(db: Db, issue: ProjectionIssue, person?: string | null) {
+  const presentation = (await taskInterruptionPresentations(db, issue.companyId, [issue])).get(issue.id) ?? null;
+  const { observedRunId: runId } = presentation ?? {}, agentId = issue.assigneeAgentId;
+  // A policy refusal hides the task control, not the run's independent Retry.
+  // Give its reader the same words without making a task offer.
+  if (presentation?.state === "failed" && !presentation.canRetry && isPiPolicyRefusal(presentation.providerFailure)) {
+    return { ...presentation, retryConversation: refusedRetryWarning() };
+  }
+  if (!presentation || (!presentation.canRetry && !presentation.canRetryWithModel) || presentation.retryAction) return presentation;
+  // The replacement model isn't chosen until the press.
+  if (presentation.canRetryWithModel) return { ...presentation, retryConversation: retryWarning() };
+  // Never turn a failed prediction into a broken task page or a silent Retry.
+  if (!runId || !agentId) return { ...presentation, retryConversation: retryWarning() };
+  try {
+    const retryConversation = await retryConversationBeforePress(db, { companyId: issue.companyId, issueId: issue.id, agentId, runId, person });
+    return retryConversation ? { ...presentation, retryConversation } : presentation;
+  } catch (err) {
+    logger.warn({ err, companyId: issue.companyId, issueId: issue.id, runId }, "Could not preview Retry conversation");
+    return { ...presentation, retryConversation: retryWarning() };
+  }
 }
 
 /**

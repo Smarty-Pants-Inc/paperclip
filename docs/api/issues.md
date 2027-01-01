@@ -318,6 +318,11 @@ An agent that may change the task can delete it only while none of these is on i
 
 ## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
 
+Before offering the press, read the individual task. If present, show
+`interruption.retryConversation.message` alongside Retry for its
+`observedRunId`. This is a reader-specific warning, not a session guarantee
+or a field to send back. Task lists do not include the preview.
+
 ```
 POST /api/issues/{issueId}/retry
 {

@@ -10,6 +10,7 @@ import { stableHash } from "../tool-catalog-hash.js";
 import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON } from "./run-state.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { sameModelRoute } from "./model-route.fork.js";
+import type { EffectiveRunSessionConfigCategory } from "./workspaces.js";
 
 /**
  * Fork: a change of settings starts the PROCESS anew, never the CONVERSATION (Pi).
@@ -59,6 +60,8 @@ const CATEGORIES_THAT_KEEP = ["instructions", "secrets", "envBindings", "runtime
 /** The rule before this one: an edit of the agent's instructions alone keeps the conversation. */
 const CATEGORIES_THAT_KEPT_BEFORE = ["instructions"] as const;
 export type KeptSettingsCategory = (typeof CATEGORIES_THAT_KEEP)[number] | "environment";
+/** A change of one of these ends the conversation. Only the environment has an exception (no. 4). */
+export type StrictSettingsCategory = Exclude<EffectiveRunSessionConfigCategory, (typeof CATEGORIES_THAT_KEEP)[number]>;
 
 /** Read once, when the server starts. `off` gives back the rule before this one, with its exact-match replays. */
 export const CONVERSATION_KEEP_RULE_ENV = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE";
@@ -70,11 +73,12 @@ export const TRUST_RESET_REASON = "the agent's trust level changed";
 export const PROVIDER_RESET_REASON = "the agent now uses another AI provider";
 /** The server began it, after a saved conversation that could not go on. session-continuity.ts names the cause where it knows one. */
 export const SERVER_RESET_REASON = "the saved conversation could not be continued";
+export const PROGRAM_RESET_REASON = "the agent runs on another program";
 export const FOLDER_RESET_REASON = "the task now works in another folder";
 
 /** Why a new conversation had to begin, in one plain line for the person who reads it in the chat or task. */
 export function resetReasonForPerson(input: {
-  wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean }; contentDeleted: boolean; reset: boolean;
+  wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean; /** Why a person's Retry began anew. */ retry?: string | null }; contentDeleted: boolean; reset: boolean;
   decision: Omit<ConversationKeepDecision, "lastRun">; modelChanged: boolean; assignedToAnother: boolean;
   credentialCompatible: boolean; changedCategories: readonly string[];
 }): string | null {
@@ -85,14 +89,14 @@ export function resetReasonForPerson(input: {
   if (decision.trustReset) return TRUST_RESET_REASON;
   if (wake.reason === "execution_approval_requested" || wake.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) return "a review of this task began anew";
   // The server asks for one too: after a saved conversation that the provider or its program refused.
-  if (wake.forceFresh) return wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
+  if (wake.forceFresh) return wake.retry ? wake.retry : wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
   if (input.assignedToAnother) return PERSON_RESET_REASON;
   // Another person or managed account has a reason of its own (nameCredentialIdentityReset).
   if (!input.credentialCompatible) return null;
   if (!decision.samePerson) return PERSON_RESET_REASON;
   if (changedCategories.includes("environment")) return "the agent now works in another environment";
   if (changedCategories.includes("issueOverrides")) return "the task's own agent settings changed";
-  if (changedCategories.includes("adapter")) return "the agent runs on another program";
+  if (changedCategories.includes("adapter")) return PROGRAM_RESET_REASON;
   if (!decision.sameProvider || decision.providerReset) return PROVIDER_RESET_REASON;
   if (input.modelChanged) return "the agent's model changed";
   if (decision.lowTrust) return "the settings of an agent that reads unreviewed input changed";
@@ -122,7 +126,7 @@ export function trustOfRunContext(context: unknown): Trust {
 /** The route a run gets from its environment's variables: one gateway login for several providers. */
 const ROUTE_KEY = "PAPERCLIP_AI_PROVIDER_KEY", ROUTE_URL = "PAPERCLIP_AI_PROVIDER_URL";
 
-function isAccountKey(key: string) {
+export function isAccountKey(key: string) {
   if (key === ROUTE_KEY || key === ROUTE_URL) return true;
   // A GitHub token in the environment is the agent's tool, not its model account.
   return !GENERATED_RUNTIME_ENVIRONMENT_KEYS.has(key) && ((AI_AUTH_ENV_KEYS as readonly string[]).includes(key)

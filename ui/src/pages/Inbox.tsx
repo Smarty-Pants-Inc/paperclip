@@ -41,6 +41,8 @@ import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { queryKeys } from "../lib/queryKeys";
+import { createUuid } from "../lib/uuid";
+import { retryConversationWarning } from "../lib/retry-conversation.fork";
 import {
   buildMineRevealSources,
   mineRevealSourcesQueryKey,
@@ -2045,9 +2047,12 @@ function StreamlinedInbox({
     mutationFn: async (run: HeartbeatRun) => {
       const issueId = readIssueIdFromRun(run);
       if (issueId) {
+        // Fork: a row has no room to say that Retry begins a new conversation. The task says it beside its own Retry.
+        const warning = await retryConversationWarning(issueId, run.id);
+        if (warning) return { newRun: { runId: null, issueId }, originalRun: run, warning };
         let idempotencyKey = retryRequestKeys.current.get(run.id);
         if (!idempotencyKey) {
-          idempotencyKey = crypto.randomUUID();
+          idempotencyKey = createUuid();
           retryRequestKeys.current.set(run.id, idempotencyKey);
         }
         const result = await issuesApi.retryTask(issueId, { idempotencyKey, observedRunId: run.id }).catch(error => {
@@ -2076,8 +2081,9 @@ function StreamlinedInbox({
     onMutate: (run) => {
       setRetryingRunIds((prev) => new Set(prev).add(run.id));
     },
-    onSuccess: ({ newRun, originalRun }) => {
+    onSuccess: ({ newRun, originalRun, warning }) => {
       retryRequestKeys.current.delete(originalRun.id);
+      if (warning) pushToast({ title: "Not retried yet", body: `${warning} Press Retry in the task to go on.`, tone: "info" });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId, originalRun.agentId) });

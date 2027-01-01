@@ -7,6 +7,7 @@ import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-ans
 import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { pendingSteeredWakeReleases, steeredReleaseHoldsChat } from "../pending-steered-wake-release.js";
+import { exactRetryReason, noteRetryFreshReason } from "../native-runtime/retry-conversation.fork.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
@@ -5549,6 +5550,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
     let startRefused = false;
+    let retryFreshWhy: Parameters<typeof noteRetryFreshReason>[1] = null;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -8781,11 +8783,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
           if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
-              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
-              && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
-                companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                sourceRunId: personRetryQuestionSource.sourceRunId, pressed: true }))
-            delete enrichedContextSnapshot.forceFreshSession;
+              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true) {
+            const decision = await (await import("../native-runtime/retry-keeps-session.js")).retryDecision(tx as unknown as Db, {
+              companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
+              sourceRunId: personRetryQuestionSource.sourceRunId, pressed: true });
+            if (decision.keep === true) delete enrichedContextSnapshot.forceFreshSession;
+            else if (decision.keep === false) retryFreshWhy = decision.why;
+          }
 
           // Fork: nor does a message begin anew that came back after a start that left the conversation as it was. Asked again under the lock,
           // and only for the person that start acted for. Else it begins anew (crash-start-returned.fork.ts).
@@ -8818,13 +8822,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A comment or Retry can adopt the recovery before its scheduled delivery.
             // It must not re-pin the very backup the recovery could not open.
             const [source] = await tx.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-              resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["nativeExactResumeRefusal"]) })
+              resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["nativeExactResumeRefusal", "providerFailure"]) })
               .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, failedSource),
                 eq(heartbeatRuns.agentId, agentId), eq(boundRunIssueIdSql(), issue.id)));
+            // The earlier control-only getRun intentionally omits providerFailure.
+            if (source && retry === "detail" && failedSource === opts.failedRunId) retryFreshWhy = exactRetryReason(source.resultJson);
             const refused = source && runRefusedBackup(source);
             const saved = !refused && await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource, retry }, true);
             if (refused) {
               enrichedContextSnapshot.forceFreshSession = true;
+              if (opts.taskRetryRequestId) retryFreshWhy = "unusable";
               enrichedContextSnapshot.refusedBackupSourceRunId = failedSource;
             } else if (saved && !retry && !deliveryId && differentCommenter) {
               enrichedContextSnapshot.forceFreshSession = true;
@@ -8837,6 +8844,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               enrichedContextSnapshot.refusedBackupSourceRunId = failedSource;
             }
           }
+          noteRetryFreshReason(enrichedContextSnapshot, retryFreshWhy);
 
           if (opts.queuedCommentInterruptId && issue.status === "done") {
             const reopened = await issuesSvc.updateForCompany(issue.id, issue.companyId,
