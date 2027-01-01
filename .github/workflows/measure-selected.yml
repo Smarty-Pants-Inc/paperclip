@@ -1,0 +1,20 @@
+name: Measure selected batches
+on:
+  push:
+    branches: [ci/measure-selected-batches]
+
+permissions: {}
+
+jobs:
+  measure:
+    if: github.event.created && github.run_attempt == '1'
+    permissions:
+      contents: read
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        pair: ['16960901', 'df673a18', 'f5ed691d']
+    uses: ./.github/workflows/measure-selected-group.yml
+    with:
+      pair: ${{ matrix.pair }}
