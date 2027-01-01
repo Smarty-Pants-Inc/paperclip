@@ -35,6 +35,7 @@ import { createStorageService } from "../storage/service.js";
 import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 
 // A run that cannot be set up puts its task on hold, and the assigned-work sweep continues the task later. An earlier
 // finished run of the same task is then assessed again because the task's status changed. That assessment keeps the
@@ -177,9 +178,14 @@ describe("a task on hold after a failed setup", () => {
         await expect.poll(async () => (await runs()).at(-1)?.status).toBe("queued");
         await reassess();
       } else if (message) {
+        // A busy agent doesn't keep a person's message waiting: it starts beyond the limit.
+        const start = await holdAgentStarts(db, agentId);
         const response = await request(app()).post(`/api/issues/${issueId}/comments`).send({ body: message });
         expect(response.status, JSON.stringify(response.body)).toBe(201);
         await expect.poll(async () => (await runs()).at(-1)?.status).toBe("queued");
+        // A server looks once and leaves a held start to the next look. This one waits for the look of the request's own server.
+        await heartbeat.resumeQueuedRuns();
+        await start();
       } else {
         await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
           payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
