@@ -8,7 +8,7 @@ import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lo
 import { backupSavedThrough } from "./native-runtime/native-backup-saved-through.fork.js";
 import { readNativeHarnessBackupStamp, runOfSaveOnThisServer, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
-import { LAST_SAVED_TURN_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
+import { LAST_SAVED_TURN_KEY, SESSION_PUT_ASIDE_KEY } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 import { SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 import { logger } from "../middleware/logger.js";
@@ -218,18 +218,31 @@ async function saveHasTurn(db: Db, companyId: string, stamp: NativeHarnessBackup
 }
 
 /**
+ * A run that went on from a save after a crash put the files of the turn that was cut aside in the same sandbox (putCrashedSessionAside), or those
+ * of its own earlier try (putBegunSessionAside). They are in no save, and no later save of the conversation has them either.
+ */
+const putCutTurnAside = sql<boolean>`(coalesce(${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}->>'sandbox', '') in ('restarted', 'reaped', 'unconfirmed')
+  or coalesce(${environmentLeases.metadata} ? ${SESSION_PUT_ASIDE_KEY}, false))`;
+
+/** Whether one of the runs that held this sandbox did so. Also while the sandbox is still the one in use: its conversation can be saved, and the cut turn isn't. */
+export async function cutTurnInSandbox(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<boolean> {
+  const [row] = await db.select({ id: heartbeatRuns.id }).from(environmentLeases)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider!),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId!), putCutTurnAside)).limit(1);
+  return Boolean(row);
+}
+
+/**
  * What this sandbox has of its conversations, for a start that would otherwise destroy it at once: "none" when no turn was ever sent
  * there, "only here" when the last turn of one of them is in no save out of this sandbox, else the last save of each. Every run that
  * takes a sandbox over has its own row, and the last save can stand on the row of the run before: all of them count, each for its own
- * conversation. A runner that never got a turn left nothing of a conversation.
- *
- * A run that went on from a save after a crash put the files of the turn that was cut aside in the same sandbox (putCrashedSessionAside).
- * They are in no save, and no later save of the conversation has them either.
+ * conversation. A runner that never got a turn left nothing of a conversation. A turn that was cut and put aside is only here.
  */
 export async function turnsInSandbox(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">): Promise<"none" | "only here" | { stamp: NativeHarnessBackupStamp; lastTurn: Date }[]> {
   if (!lease.provider || !lease.providerLeaseId) return "none";
   const rows = await db.select({ runId: heartbeatRuns.id, runCreatedAt: heartbeatRuns.createdAt, mode: heartbeatRuns.runtimeMode, session: heartbeatRuns.nativeSessionId, metadata: environmentLeases.metadata,
-    cutTurnAside: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}->>'sandbox', '') in ('restarted', 'reaped', 'unconfirmed')`,
+    cutTurnAside: putCutTurnAside,
     lastTurn: sql<string | null>`(select date_trunc('milliseconds', max(turn.created_at)) from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId} and turn.run_id = ${heartbeatRuns.id}
       and (turn.event_type like 'turn.%' or turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])))` })
     .from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))

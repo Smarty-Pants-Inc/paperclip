@@ -66,7 +66,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   currentLaunchRequestSeq?: number;
   /** The allocation the backup restores into. Its own missing state never proves a retired source. */
   targetProviderLeaseId?: string | null;
-}): Promise<boolean> {
+  /** "begun": yes, but this run may have begun in the target before. What it left there can be newer than this backup, and is never written over. */
+}): Promise<boolean | "begun"> {
   if (!input.manifest.sourceProviderLeaseId || input.manifest.normalizedSessionId !== input.normalizedSessionId
     || input.manifest.sourceProviderLeaseId === input.targetProviderLeaseId) return false;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -149,12 +150,11 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
     if ((await later).length) return false;
-    // Fork: for a given-up sandbox that the provider has only stopped, nothing else asks whether this run has already begun in the new one. What
-    // that start wrote there is newer than this backup.
-    if (obsoleteStopped && reusableSandboxRetired(lease)) {
+    // Fork: for a sandbox that is destroyed, or given up and only stopped, nothing else asks whether this run has already begun in the new one.
+    if (destroyed || obsoleteStopped && reusableSandboxRetired(lease)) {
       const [target] = await db.execute<{ free: boolean }>(sql`select ${unstartedReplacementTarget(db, lease.companyId, input,
         readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId ?? null, true)} as free`);
-      if (target?.free !== true) return false;
+      if (target?.free !== true) return "begun";
     }
     if (!idleSource || claimedByAnother) return true;
     // A late event or a new target holder need not change the source lease. Check both in the replacement claim itself.

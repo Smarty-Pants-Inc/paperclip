@@ -61,7 +61,7 @@ import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { SESSION_PUT_ASIDE_KEY, conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { recordRunnerLaunch, startsSince } from "./undelivered-attachment.fork.js";
@@ -28933,6 +28933,29 @@ async function createRunnerdBackendWithinSessionClaim(
     return aside.stdout.trim() === "moved";
   };
 
+  /**
+   * Fork: an earlier try of this run has begun in this sandbox, and the state of its Runner can't be read. What it left, for example a part of an
+   * answer, can be newer than the save. So the save goes beside it, as in putCrashedSessionAside. Not while that Runner can still be at work.
+   */
+  const putBegunSessionAside = async (): Promise<void> => {
+    if (!remoteCommandRunner || !remoteSessionRoot || !remoteStateDirectory || !remoteTarget?.leaseId) throw new Error("runner_harness_backup_unavailable");
+    const left = await inspectSandboxSessionRunner({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory, runnerInstanceId: input.runnerInstanceId });
+    if (!left?.procfs || left.unreadableProcesses || left.processes.some(process => process.carriesRunnerId && process.state !== "Z"))
+      throw new Error("runner_harness_state_mismatch: resumed_unavailable");
+    const sh = (script: string, ...paths: string[]) => remoteCommandRunner.execute({ command: "sh",
+      args: ["-c", script, "paperclip-runner-begun-session", ...paths], bypassSession: true, timeoutMs: 10_000 });
+    const found = await sh('if test ! -e "$1" && test ! -L "$1"; then echo none; exit 0; fi; test -d "$1" && test ! -L "$1" && echo session', remoteSessionRoot);
+    if (found.exitCode !== 0 || found.timedOut) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
+    if (found.stdout.trim() === "none") return;
+    // First the word that this sandbox holds the only copy, then the move.
+    await input.db.update(environmentLeases).set({ updatedAt: new Date(),
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [SESSION_PUT_ASIDE_KEY]: input.execution.binding.runId })}::jsonb` })
+      .where(eq(environmentLeases.id, remoteTarget.leaseId));
+    const moved = await sh('mv -- "$1" "$2"', remoteSessionRoot, `${remoteSessionRoot}.begun-before-${Date.now()}-${randomUUID()}`);
+    if (moved.exitCode !== 0 || moved.timedOut) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
+    await input.onLog?.("stdout", "[paperclip-runner] An earlier try of this run had begun in this sandbox. What it left is kept beside the saved session.\n");
+  };
+
   type InspectedHarness = Awaited<ReturnType<typeof inspectRemoteHarnessState>>;
   let idleCaptureRefusal = "idle_checkpoint_capture_failed";
   let savedIdleProof: {
@@ -29285,7 +29308,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // Fork: where an earlier start put the retired control plane, while this start brings the save into a new sandbox. The
   // root has none then, and the save must not be older than that one.
   let committedRotationRoot: string | undefined;
-  const retiredSourceBackupAuthorized = async (): Promise<boolean> => {
+  const retiredSourceBackupAuthorized = async (): Promise<boolean | "begun"> => {
     const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId, start: input });
     const sessionId = nativeSessionKey(input.execution);
     if (!backup || !sessionId) return false;
@@ -29558,6 +29581,8 @@ async function createRunnerdBackendWithinSessionClaim(
                       ...input.execution.binding, workspaceId: input.execution.binding.executionWorkspaceId,
                       sessionId: nativeSessionKey(input.execution), logicalCwd: input.execution.workspace.cwd, remoteCwd: remoteTarget.remoteCwd,
                     });
+                  const createdFromRetiredSource = !migratedSessionContinuation && sandboxLeaseAcquisition?.outcome === "created"
+                    && backupAvailable && remoteTarget.reusableLeaseConfigured === true && await retiredSourceBackupAuthorized();
                   const restoreIntoCreatedSandbox =
                     shouldRestoreNativeHarnessBackupIntoSandbox({
                       acquisitionOutcome:
@@ -29567,8 +29592,8 @@ async function createRunnerdBackendWithinSessionClaim(
                       backupAvailable,
                       migratedSessionContinuation,
                       // Migration already authorizes the restore; skip the second proof.
-                      retiredSourceContinuation: !migratedSessionContinuation && sandboxLeaseAcquisition?.outcome === "created"
-                        && backupAvailable && remoteTarget.reusableLeaseConfigured === true && await retiredSourceBackupAuthorized(),
+                      // Fork: when this run has begun before, perhaps in this very sandbox, what is there is looked at first (below).
+                      retiredSourceContinuation: createdFromRetiredSource === true,
                     });
                   await input.trace?.record({
                     name: "sandbox.lease.acquisition",
@@ -29701,6 +29726,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         && backupAvailable && remoteTarget.reusableLeaseConfigured === true
                         && await retiredSourceBackupAuthorized();
                       if (restoresRetiredSource) {
+                        if (restoresRetiredSource === "begun") await putBegunSessionAside();
                         await restoreBackupIntoResumedSandbox(null);
                       } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
@@ -29763,6 +29789,9 @@ async function createRunnerdBackendWithinSessionClaim(
                         state.providerSessionIdentity,
                         reuseStartedAtMs,
                       );
+                    } else if (createdFromRetiredSource === "begun") {
+                      await putBegunSessionAside();
+                      await restoreVerifiedHarnessBackup();
                     } else if (backupAvailable) {
                       // A continuation that has a durable backup but no recorded reusable
                       // lease was not provider-confirmed lost. Never silently create a new

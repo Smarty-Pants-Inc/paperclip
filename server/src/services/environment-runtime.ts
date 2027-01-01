@@ -353,7 +353,7 @@ import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEme
   stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { conversationsGoBack } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
-import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { cutTurnInSandbox, earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -5254,10 +5254,10 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   // The provider confirmed the sandbox is gone: there is nothing left to keep.
   const termination = lease.metadata?.remoteExecutionTermination;
   if (isRecord(termination) && termination.state === "destroyed") return false;
-  // Fork: a destroy also takes what the conversations before the newest one left in the sandbox, whatever this lease's own
+  // Fork: a destroy also takes what the conversations before the newest one left in the sandbox, and a turn that was cut there, whatever this lease's own
   // run is: the agent can have kept its Runner before and not now. A replaced sandbox is asked the same by replacedSandboxUnsaved.
   const earlierOwed = async () => options.earlierRuns === true && !reusableSandboxRetired({ metadata: lease.metadata ?? {} })
-    && await earlierConversationUnsaved(db, lease);
+    && (await earlierConversationUnsaved(db, lease) || await cutTurnInSandbox(db, lease));
   if (typeof window !== "number" || window <= 0) return earlierOwed();
   const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
