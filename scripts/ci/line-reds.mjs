@@ -54,10 +54,20 @@ const git = (...args) => execFileSync('git', ['-C', values.root, ...args], { enc
 const short = (sha) => sha.slice(0, 10);
 const runLink = (id) => `https://github.com/${values.repo}/actions/runs/${id}`;
 
+/** GitHub sometimes doesn't answer, and a red that is lost here is old news for the next run. What isn't there stays so. */
+async function ask(path, options) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await ghApi(path, options); } catch (error) {
+      if (attempt >= 4 || /HTTP 4(?!29|03)\d\d/.test(error.message)) throw error;
+      await new Promise((done) => setTimeout(done, attempt * 5_000));
+    }
+  }
+}
+
 async function pages(path, field) {
   const rows = [];
   for (let page = 1; ; page += 1) {
-    const found = (await ghApi(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`))[field];
+    const found = (await ask(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`))[field];
     rows.push(...found);
     if (found.length < 100) return rows;
   }
@@ -106,7 +116,7 @@ async function readRun(id, known, dirs) {
   await eachOf(jobs.filter((job) => job.conclusion !== 'skipped'), async (job) => {
     if (!['success', 'failure'].includes(job.conclusion)) run.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`);
     let log;
-    try { log = await ghApi(`${api}/actions/jobs/${job.id}/logs`, { json: false }); } catch (error) { run.unread.push(`${job.name}: no log (${error.message.slice(0, 120)})`); return; }
+    try { log = await ask(`${api}/actions/jobs/${job.id}/logs`, { json: false }); } catch (error) { run.unread.push(`${job.name}: no log (${error.message.slice(0, 120)})`); return; }
     for (const file of filesRun(log, dirs)) run.ran.add(file);
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
     for (const failure of readFailures(log, dirs)) {
@@ -131,7 +141,7 @@ const landings = (from, to) => git('log', '--first-parent', '--reverse', '--form
 
 /** The last full run that finished before `limit`. A run that a newer landing cut off is none. */
 async function finishedRuns() {
-  const { workflow_runs: runs } = await ghApi(`${api}/actions/workflows/${WORKFLOW}/runs?branch=${values.line}&event=push&status=completed&per_page=100`);
+  const { workflow_runs: runs } = await ask(`${api}/actions/workflows/${WORKFLOW}/runs?branch=${values.line}&event=push&status=completed&per_page=100`);
   return runs.filter((run) => ['success', 'failure'].includes(run.conclusion))
     .map(({ id, head_sha: sha, created_at: started, updated_at: ended }) => ({ id, sha, started, ended })).sort((one, two) => (one.started < two.started ? 1 : -1));
 }
@@ -165,13 +175,13 @@ function output(state, name, list) {
 async function compare() {
   const finished = await finishedRuns();
   const state = { age: ageOf(finished[0]), reds: [], again: [], alone: [] };
-  const run = values['age-only'] ? null : await ghApi(`${api}/actions/runs/${values.run}`);
+  const run = values['age-only'] ? null : await ask(`${api}/actions/runs/${values.run}`);
   if (!run || !['success', 'failure'].includes(run.conclusion)) {
     output(state, 'again', []);
     console.log(`${run ? `Run ${values.run} was ${run.conclusion ?? 'not finished'}: nothing to compare. ` : ''}${state.age.text}`);
     return;
   }
-  const before = values.before ? await ghApi(`${api}/actions/runs/${values.before}`).then(({ id, head_sha: sha }) => ({ id, sha })) : finished.find((old) => old.id !== run.id && old.started < run.created_at);
+  const before = values.before ? await ask(`${api}/actions/runs/${values.before}`).then(({ id, head_sha: sha }) => ({ id, sha })) : finished.find((old) => old.id !== run.id && old.started < run.created_at);
   if (!before) throw new Error('No earlier full run to compare with');
   const known = JSON.parse(readFileSync(values.known, 'utf8'));
   const dirs = packageDirs();
@@ -202,18 +212,20 @@ async function compare() {
  * What a run of single files says (.github/scripts/selected-vitest.py prints every line with "| " before it): each red with its
  * errors, and each case that is printed as passed. Only those two are evidence.
  */
-function readAlone(log, dirs) {
+function readAlone(log, dirs, machine) {
   const text = log.replace(/^(\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z )\| ?/gm, '$1').replace(/(\/home\/runner\/work\/[^/\s]+\/[^/\s]+)\/source\b/g, '$1');
   const passes = [];
   for (const chunk of text.split(/^(?=\S+ Running node \S+run-selected-vitest)/m)) {
     const file = /run-selected-vitest\.mjs .* \/home\/runner\/work\/[^/\s]+\/[^/\s]+\/(\S+)/.exec(chunk)?.[1];
     if (!file) continue;
-    const pass = { file: whole(file), red: new Map(), green: new Set() };
+    const pass = { machine, file: whole(file), red: new Map(), green: new Set(), skipped: new Set() };
     for (const failure of readFailures(chunk, dirs)) for (const shown of failure.errors) {
       const name = nameOf({ ...failure, file });
       pass.red.set(name, [...(pass.red.get(name) ?? []), keysOf(name, shown)]);
     }
-    for (const [, title] of chunk.matchAll(/^\S+ +✓ (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) pass.green.add(`${pass.file} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\))+$/, ''))}`);
+    for (const [, sign, title] of chunk.matchAll(/^\S+ +([✓↓]) (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) {
+      pass[sign === '✓' ? 'green' : 'skipped'].add(`${pass.file} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\)| \[[^\]]*\])+$/, ''))}`);
+    }
     // A file that didn't load, or a machine that was lost, ran none of its cases: then a missing case says nothing.
     pass.whole = /^\S+ +Tests +.*\d+ (?:passed|failed)/m.test(chunk) && !pass.red.has(pass.file);
     passes.push(pass);
@@ -221,18 +233,25 @@ function readAlone(log, dirs) {
   return passes;
 }
 
-/** How one case ended on one commit, over all runs of its file there. */
+/**
+ * How one case ended on one commit, over all runs of its file there, and on how many machines. Red is only the very failure
+ * that the full run showed: a case that fails alone with another error, for want of something a lane has, proves nothing.
+ */
 function outcome(red, sha, passes, before = []) {
   const mine = passes.filter((pass) => pass.file === whole(red.file));
   const ended = [...before, ...mine.flatMap((pass) => {
     const shown = pass.red.get(red.name);
-    if (shown) return [!red.alone || shown.some((keys) => red.alone.includes(keys[red.by])) ? 'red' : 'another error'];
-    return pass.green.has(red.name) ? ['green'] : [];
+    if (shown) return [{ kind: red.key && shown.some((keys) => keys[red.by] === red.key) ? 'red' : 'another error', machine: pass.machine }];
+    return pass.green.has(red.name) ? [{ kind: 'green', machine: pass.machine }] : [];
   })];
-  const kinds = only(ended);
-  if (kinds.length > 1) return { kind: kinds.includes('green') ? 'red and green' : 'changing errors', times: ended.length };
-  if (kinds.length) return { kind: kinds[0], times: ended.length };
-  return { kind: mine.some((pass) => pass.whole) || !partsAt(sha, red.file).length ? 'not there yet' : 'no result', times: 2 };
+  const kinds = only(ended.map(({ kind }) => kind));
+  const times = new Set(ended.map(({ machine }) => machine)).size;
+  if (kinds.length > 1) return { kind: kinds.includes('green') ? 'red and green' : 'changing errors', times };
+  if (kinds.length) return { kind: kinds[0], times };
+  if (mine.some((pass) => pass.skipped.has(red.name))) return { kind: 'skipped', times };
+  if (!partsAt(sha, red.file).length) return { kind: 'not there yet', times: 2 };
+  const ran = new Set(mine.filter((pass) => pass.whole).map(({ machine }) => machine)).size;
+  return { kind: ran ? 'not there yet' : 'no result', times: ran };
 }
 
 /** Results by commit, from the jobs of this workflow or from jobs named by hand. */
@@ -247,8 +266,8 @@ async function results(state, kind) {
   await eachOf(jobs, async ({ id, sha }) => {
     if (!found.has(sha)) found.set(sha, []);
     // A machine that was lost leaves no log. Its cases stay without a result, and the report says so.
-    const log = await ghApi(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
-    found.get(sha).push(...readAlone(log, dirs));
+    const log = await ask(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
+    found.get(sha).push(...readAlone(log, dirs, id));
   });
   return found;
 }
@@ -258,9 +277,7 @@ async function narrow() {
   const again = (await results(state, 'again')).get(state.run?.sha) ?? [];
   for (const red of state.reds.filter((entry) => entry.repeat)) {
     const { kind } = outcome(red, state.run.sha, again);
-    red.again = { red: 'red', green: 'green', 'red and green': 'green' }[kind] ?? 'no result';
-    // Alone a case can fail with another error than in the full run; the landings are searched for the one it shows alone.
-    if (red.again === 'red') red.alone = only(again.flatMap((pass) => pass.red.get(red.name) ?? []).map((keys) => keys[red.by]));
+    red.again = kind === 'red and green' ? 'green' : kind;
   }
   const files = [...new Set(state.reds.filter((red) => red.again === 'red').map((red) => red.file))];
   const between = (state.landings ?? []).slice(0, -1);
@@ -272,30 +289,27 @@ async function narrow() {
   console.log(`${files.length} files are red again; to run twice on each of ${state.commits.length} commits.`);
 }
 
-/** From which landing on is the case red? Only an unbroken stretch of red after something else counts, each commit agreeing with itself. */
+/** From which landing on is the case red? Only an unbroken stretch of red after something else counts, with two runs that agree on every commit. */
 function findLanding(red, commits, seen, landed) {
-  const at = commits.map((sha, index) => outcome(red, sha, seen.get(sha) ?? [], index === commits.length - 1 ? ['red'] : []));
-  const row = commits.map((sha, index) => `${short(sha)} ${at[index].kind}${['not there yet', 'no result'].includes(at[index].kind) ? '' : ` (${at[index].times}x)`}`);
+  const at = commits.map((sha, index) => outcome(red, sha, seen.get(sha) ?? [], index === commits.length - 1 ? [{ kind: 'red', machine: 'again' }] : []));
+  const row = commits.map((sha, index) => `${short(sha)} ${at[index].kind}${['not there yet', 'no result', 'skipped'].includes(at[index].kind) ? '' : ` (${at[index].times}x)`}`);
   const kinds = at.map(({ kind }) => kind);
+  if (kinds.includes('red and green')) return { row, chance: true };
   let first = kinds.length;
   while (first > 0 && kinds[first - 1] === 'red') first -= 1;
-  if (kinds.includes('red and green')) return { row, chance: true };
   if (first === 0) return { row, why: 'alone it is red on the commit of the older run, too' };
-  const last = kinds[first - 1];
-  // For a case that was red before, "another error" is the whole evidence. An error that reads differently each time is none.
-  if (kinds.includes('changing errors') || (red.wasRed && last !== 'green' && !red.alone.includes(red.key))) return { row, why: 'its error reads differently from run to run' };
-  if (last === 'no result') return { row, why: 'no result on the commit before' };
-  // Another error before is a clear "before" only for a case that was red in the older full run, too.
-  if (last === 'another error' && !red.wasRed) return { row, why: 'red with another error on the commit before' };
+  if (kinds.includes('changing errors')) return { row, why: 'its error reads differently from run to run' };
+  if (at.some(({ kind, times }) => times < 2 || ['no result', 'skipped'].includes(kind))) return { row, why: 'a commit has fewer than two results, and that is not enough to name a landing' };
   if (kinds.slice(0, first).includes('red')) return { row, chance: true };
-  if (at[first - 1].times < 2 || at[first].times < 2) return { row, why: 'a machine was lost, and one run on a commit is not enough to name a landing' };
+  // Another error before is a clear "before" only for a case that was red in the older full run, too.
+  if (kinds[first - 1] === 'another error' && !red.wasRed) return { row, why: 'red with another error on the commit before' };
   const from = first === 1 ? 0 : landed.findIndex((landing) => landing.sha === commits[first - 1]) + 1;
   const to = landed.findIndex((landing) => landing.sha === commits[first]);
   return from === to ? { row, landing: landed[to] } : { row, why: `one of ${to - from + 1} landings, ${short(landed[from].sha)} to ${short(landed[to].sha)}` };
 }
 
 async function pullOf(landing) {
-  const pulls = await ghApi(`${api}/commits/${landing.sha}/pulls`);
+  const pulls = await ask(`${api}/commits/${landing.sha}/pulls`);
   return (pulls.find((pull) => pull.merge_commit_sha === landing.sha) ?? pulls.find((pull) => pull.merged_at))?.number
     ?? Number(/^Merge pull request #(\d+) |\(#(\d+)\)$/.exec(landing.subject)?.slice(1).find(Boolean)) ?? null;
 }
@@ -306,19 +320,21 @@ const shownCase = (red) => `${red.name}\n  - ${quote(red.error)}${red.at ? ` at 
 function comment(state, landing, reds) {
   return [`<!-- line-reds:${state.run.id} -->`,
     `**${reds.length === 1 ? 'A test is' : `${reds.length} tests are`} red on \`${values.line}\` since this change landed.** Please mend ${reds.length === 1 ? 'it' : 'them'} in a new pull request, or take the change out.`, '',
-    ...reds.map((red) => `- ${shownCase(red)}\n  - ${red.row.join(', ')}`), '',
+    // GitHub takes 65,536 characters, and a landing can break hundreds of cases.
+    reds.map((red, index) => (index < 20 ? `- ${shownCase(red)}\n  - ${red.row.join(', ')}` : `- ${red.name}`)).join('\n').slice(0, 60_000), '',
     `Found in the [full run](${runLink(state.run.id)}) on ${short(state.run.sha)}, red each time it ran again on the same commit. The [full run before](${runLink(state.before.id)}) was on ${short(state.before.sha)}${reds.some((red) => red.wasRed) ? '; where a case was red there already, it had another error' : ''}. The rows say how each case ended when its file ran alone, from the older commit to this one.`].join('\n');
 }
 
 /** Chance reds of earlier reports, so that the count goes on from run to run. */
 async function chanceSoFar() {
   if (!values.watch) return [];
-  const { artifacts } = await ghApi(`${api}/actions/artifacts?name=${ARTIFACT}&per_page=50`);
+  const { artifacts } = await ask(`${api}/actions/artifacts?name=${ARTIFACT}&per_page=50`);
   const rows = [];
   const dir = mkdtempSync(join(tmpdir(), 'line-reds-'));
   await eachOf(artifacts.filter((artifact) => !artifact.expired), async ({ workflow_run: run }) => {
     const into = join(dir, String(run.id));
-    await exec('gh', ['run', 'download', String(run.id), '-R', values.repo, '-n', ARTIFACT, '-D', into]);
+    // Only the count is missing then, and nobody waits for it.
+    await exec('gh', ['run', 'download', String(run.id), '-R', values.repo, '-n', ARTIFACT, '-D', into]).catch((error) => console.log(`No report of run ${run.id}: ${error.message.slice(0, 200)}`));
     const file = join(into, 'report.json');
     if (existsSync(file)) rows.push(...(JSON.parse(readFileSync(file, 'utf8')).chance ?? []));
   });
@@ -336,7 +352,7 @@ async function tell() {
     for (const red of state.reds) {
       if (!red.repeat) open(red, 'not repeated: it can\'t run alone here');
       else if (red.again === 'green') report.chance.push(red);
-      else if (red.again !== 'red') open(red, 'the repeat gave no result');
+      else if (red.again !== 'red') open(red, { 'another error': 'alone it fails with another error than in the full run', 'changing errors': 'its error reads differently from run to run', skipped: 'it is skipped when its file runs alone' }[red.again] ?? 'the repeat gave no result');
       else {
         const found = findLanding(red, state.commits, seen, state.landings);
         red.row = found.row;
@@ -354,22 +370,34 @@ async function tell() {
     });
     for (const { landing, reds } of owners.values()) {
       const pull = await pullOf(landing);
-      const body = comment(state, landing, reds);
-      const entry = { pull, landing, reds, body };
       if (!pull) { reds.forEach((red) => open(red, `since ${short(landing.sha)}, which has no pull request`)); continue; }
+      const entry = { pull, landing, reds, body: comment(state, landing, reds) };
       report.told.push(entry);
       if (values['dry-run']) continue;
-      const old = [];
-      for (let page = 1, found; page === 1 || found.length === 100; page += 1) old.push(...(found = await ghApi(`${api}/issues/${pull}/comments?per_page=100&page=${page}`)));
-      const mark = `<!-- line-reds:${state.run.id} -->`;
-      entry.link = old.find((text) => text.body?.startsWith(mark))?.html_url
-        ?? JSON.parse((await exec('gh', ['api', '-X', 'POST', `${api}/issues/${pull}/comments`, '-f', `body=${body}`])).stdout).html_url;
+      const ours = [];
+      for (let page = 1, found; page === 1 || found.length === 100; page += 1) {
+        found = await ask(`${api}/issues/${pull}/comments?per_page=100&page=${page}`);
+        ours.push(...found.filter((text) => text.user?.login === 'github-actions[bot]' && text.body?.startsWith('<!-- line-reds:')));
+      }
+      // Each landing has a full run of its own, so several runs find the same fault. Its author hears of a case once.
+      const named = (red) => ours.find((text) => text.body.includes(`\n- ${red.name}\n`));
+      const fresh = reds.filter((red) => !named(red));
+      const sameRun = ours.find((text) => text.body.startsWith(`<!-- line-reds:${state.run.id} -->`));
+      if (!fresh.length) Object.assign(entry, { toldBefore: true, link: named(reds[0]).html_url });
+      else if (sameRun) {
+        // This run has written there already, and a second comment of the same run wakes nobody. So somebody has to look.
+        fresh.forEach((red) => open(red, `since ${short(landing.sha)}, but found only after this run's comment on #${pull}, which doesn't name it`));
+        Object.assign(entry, { toldBefore: true, link: sameRun.html_url, reds: reds.filter(named) });
+      } else {
+        entry.body = comment(state, landing, fresh);
+        entry.link = JSON.parse((await exec('gh', ['api', '-X', 'POST', `${api}/issues/${pull}/comments`, '-f', `body=${entry.body}`])).stdout).html_url;
+      }
     }
   }
   const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows, ''] : []);
   const text = [`## Reds on \`${values.line}\``, '', `${state.age.stale ? '**Too old.** ' : ''}${state.age.text}`, '',
     ...(state.run ? [`[Run ${state.run.id}](${runLink(state.run.id)}) on ${short(state.run.sha)}: ${state.run.reds} red cases, ${state.run.files} test files seen. Before it, [run ${state.before.id}](${runLink(state.before.id)}) on ${short(state.before.sha)}: ${state.before.reds} red cases, ${state.before.files} files. ${state.reds.length} reds are new, ${state.gone} are gone, ${state.landings.length} landings lie between.`, ''] : []),
-    ...list('Since a landing', report.told.flatMap(({ pull, landing, link, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? ', told there' : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
+    ...list('Since a landing', report.told.filter((entry) => entry.reds.length).flatMap(({ pull, landing, link, toldBefore, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? `, told there${toldBefore ? ' before' : ''}` : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
     ...list('New, and no landing found', report.open.map((red) => `- ${shownCase(red)}\n  - ${red.why}${red.row ? `: ${red.row.join(', ')}` : ''}${red.ranBefore ? '' : '; the file didn\'t run in the older run'}`)),
     ...list('Red by chance: green at least once when run again', report.chance.map((red) => `- ${shownCase(red)}${red.row ? `\n  - ${red.row.join(', ')}` : ''}\n  - red by chance in ${red.count} full run${red.count === 1 ? '' : 's'}: ${red.runs.join(', ')}`)),
     ...list('The same failure as before, with other values under it', report.varies.map((red) => `- ${red.name}\n  - ${red.why}`)),
@@ -377,11 +405,11 @@ async function tell() {
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   if (values.report) writeFileSync(values.report, JSON.stringify(report, null, 1));
-  // Red while somebody still has to look: nobody was told of these, or no full run gets to its end.
+  // Red while somebody still has to look: nobody was told of these, a part of either run can't be read, or no full run gets to its end.
   // Two fixed lines, numbers only, for whoever reads this job's annotations: these reds belong to no pull request.
   if (report.open.length) console.log(`::error title=line-reds open::run=${state.run.id} new reds without a landing=${report.open.length}`);
   if (state.age.stale) console.log(`::error title=line-reds stale::last=${state.age.id ?? 'none'} hours=${state.age.hours ?? 'none'} landings since=${state.age.since ?? 'none'}`);
-  if (report.open.length || state.age.stale) process.exitCode = 1;
+  if (report.open.length || state.run?.unread.length || state.before?.unread.length || state.age.stale) process.exitCode = 1;
 }
 
 await { compare, narrow, tell }[positionals[0]]();

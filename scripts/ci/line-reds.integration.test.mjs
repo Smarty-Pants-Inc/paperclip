@@ -39,7 +39,7 @@ const stamp = (text) => text.split('\n').map((row) => `2027-01-01T00:00:00.00000
 const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source, more]) => failure(`@example/pkg src/${name}.test.ts > works`, error, source, more)).join('')}\n##[error]Process completed with exit code 1.`);
 /** The same file alone, as selected-vitest.py prints it. */
 const alone = (files) => files.map(([name, error, source, more]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
-  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source, more) : ` \u2713 src/${name}.test.ts > ${more?.only ?? 'works'} 12ms`, '      Tests  1 passed (1)'].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
+  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source, more) : ` ${more?.skipped ? '\u2193' : '\u2713'} src/${name}.test.ts > ${more?.only ?? 'works'} 12ms`, '      Tests  1 passed (1)'].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
 
 /** Only GitHub stands in: `gh` answers from a table, and keeps what is posted. */
 function github(answers) {
@@ -54,11 +54,12 @@ if (args.includes('POST')) {
   console.log(JSON.stringify({ html_url: 'https://example.test/' + path }));
 } else {
   const answer = JSON.parse(fs.readFileSync(${JSON.stringify(join(bin, 'answers.json'))}))[path.replace(/[?&]per_page=.*/, '')];
-  if (answer === undefined) { console.error('not found: ' + path); process.exit(1); }
+  if (answer === undefined) { console.error('gh: Not Found (HTTP 404) ' + path); process.exit(1); }
   process.stdout.write(typeof answer === 'string' ? answer : JSON.stringify(answer));
 }
 `, { mode: 0o755 });
-  return { bin, posted: () => { try { return readFileSync(join(bin, 'posted'), 'utf8').trim().split('\n').map((row) => JSON.parse(row)); } catch { return []; } } };
+  const answer = (path, value) => writeFileSync(join(bin, 'answers.json'), JSON.stringify(Object.assign(answers, { [path]: value })));
+  return { bin, answer, posted: () => { try { return readFileSync(join(bin, 'posted'), 'utf8').trim().split('\n').map((row) => JSON.parse(row)); } catch { return []; } } };
 }
 
 const runs = 'actions/workflows/fix-line-ci.yml/runs?branch=future-line&event=push&status=completed';
@@ -123,6 +124,31 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
   const report = told.read('report.json');
   assert.deepEqual(report.chance.map(({ file, runs: seen, count }) => [file, seen, count]), [['pkg/src/chance.test.ts', [2], 1]]);
   assert.match(told.stdout, /Last full run that finished: \[2\]/);
+
+  // Another full run has told two of the three already. A stranger's comment of the same form counts for nothing.
+  const said = (login, body) => ({ user: { login }, body, html_url: 'https://example.test/before' });
+  hub.answer('issues/11/comments', [said('stranger', posted['issues/11/comments'])]);
+  hub.answer('issues/12/comments', [said('github-actions[bot]', posted['issues/12/comments'].replace(/:2 -->/, ':7 -->').replace(/- pkg\/src\/late[\s\S]*?(?=\n\n)/, ''))]);
+  assert.equal(step(root, hub, 'tell', '--watch', '9').status, 0);
+  const more = hub.posted().slice(2);
+  assert.deepEqual(more.map(({ path }) => path).sort(), ['issues/11/comments', 'issues/12/comments']);
+  const second = more.find(({ path }) => path.includes('/12/')).body;
+  assert.match(second, /late\.test\.ts > works/);
+  assert.doesNotMatch(second, /broken\.test/);
+  hub.answer('issues/11/comments', [said('github-actions[bot]', posted['issues/11/comments'].replace(/:2 -->/, ':7 -->'))]);
+  hub.answer('issues/12/comments', [said('github-actions[bot]', posted['issues/12/comments'].replace(/:2 -->/, ':7 -->'))]);
+  const third = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(third.status, 0, third.stderr);
+  assert.equal(hub.posted().length, 4, 'nothing is said twice');
+  assert.match(third.stdout, /told there before/);
+
+  // A second look at the same full run finds a case that its comment doesn't name. That is no "told before".
+  hub.answer('issues/12/comments', [said('github-actions[bot]', posted['issues/12/comments'].replace(/- pkg\/src\/late[\s\S]*?(?=\n\n)/, ''))]);
+  const late = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(late.status, 1);
+  assert.equal(hub.posted().length, 4);
+  assert.deepEqual(late.read('report.json').open.map((red) => red.file), ['pkg/src/late.test.ts']);
+  assert.deepEqual(late.read('report.json').told.flatMap((entry) => entry.reds.map((red) => red.file)).sort(), ['pkg/src/broken.test.ts', 'pkg/src/known.test.ts']);
   assert.doesNotMatch(told.stdout, /::error/);
 });
 
@@ -146,7 +172,7 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
   assert.match(told.stdout, /^::error title=line-reds open::run=2 new reds without a landing=2$/m);
   assert.deepEqual(told.read('report.json').open.map((red) => [red.file, red.why]).sort(), [
     ['pkg/src/broken.test.ts', 'alone it is red on the commit of the older run, too'],
-    ['pkg/src/known.test.ts', 'its error reads differently from run to run'],
+    ['pkg/src/known.test.ts', 'alone it fails with another error than in the full run'],
   ]);
 });
 
@@ -172,7 +198,54 @@ test('a test that fails every other time accuses nobody, and neither does a sing
   assert.deepEqual(hub.posted(), []);
   const report = told.read('report.json');
   assert.deepEqual(report.chance.map((red) => red.file), ['pkg/src/chance.test.ts']);
-  assert.deepEqual(report.open.map((red) => [red.file, red.why]), [['pkg/src/broken.test.ts', 'a machine was lost, and one run on a commit is not enough to name a landing']]);
+  assert.deepEqual(report.open.map((red) => [red.file, red.why]), [['pkg/src/broken.test.ts', 'a commit has fewer than two results, and that is not enough to name a landing']]);
+});
+
+test('two runs are needed on every commit, and a case that is skipped alone names nobody', () => {
+  const { root, shas } = line();
+  const red = [BROKEN, ['chance', '', '', { skipped: true }]];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([BROKEN, CHANCE]),
+    'actions/jobs/10/logs': lane([OLD]),
+    // Green before the first landing and red since; but on the second landing one of the two machines was lost.
+    ...watched(red, [['broken']], [BROKEN], [[BROKEN], []], [BROKEN]),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+  });
+  assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
+  assert.equal(step(root, hub, 'narrow', '--watch', '9').status, 0);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 1);
+  assert.deepEqual(hub.posted(), []);
+  assert.deepEqual(told.read('report.json').open.map((entry) => [entry.file, entry.why]).sort(), [
+    ['pkg/src/broken.test.ts', 'a commit has fewer than two results, and that is not enough to name a landing'],
+    ['pkg/src/chance.test.ts', 'it is skipped when its file runs alone'],
+  ]);
+});
+
+test('a lane that was lost in either full run makes the step red', () => {
+  for (const lost of ['1', '2']) {
+    const { root, shas } = line();
+    const lanes = (id) => ({ jobs: [job(Number(`${id}0`), 'server (1/2)'), ...(id === lost ? [job(99, 'server (2/2)', 'cancelled')] : [])] });
+    const hub = github({
+      [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+      'actions/runs/2': run(2, shas[3], 1),
+      'actions/runs/2/jobs': lanes('2'),
+      'actions/runs/1/jobs': lanes('1'),
+      'actions/jobs/20/logs': lane([OLD]),
+      'actions/jobs/10/logs': lane([OLD]),
+      'actions/jobs/99/logs': '',
+      'actions/runs/9/jobs': { jobs: [] },
+      'actions/artifacts?name=line-reds': { artifacts: [] },
+    });
+    assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
+    const told = step(root, hub, 'tell', '--watch', '9');
+    assert.equal(told.status, 1);
+    assert.match(told.stdout, /server \(2\/2\): cancelled/);
+  }
 });
 
 test('an old red that only moved down, or shows other values each time, accuses nobody', () => {

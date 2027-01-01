@@ -1,12 +1,17 @@
-import { describe, expect, it } from "vitest";
-import { normalizeExperimentalSettings } from "../services/instance-settings.js";
+import { expect, it } from "vitest";
+import { instanceSettings } from "@paperclipai/db";
+import { instanceSettingsRoutes } from "../routes/instance-settings.js";
+import { boardHttp } from "./helpers/authenticated-routes.fork.js";
+import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
-// Fork-only cases moved out of instance-settings-service.test.ts, which stays byte-equal to upstream
-// paperclipai/paperclip. Setup and helpers are copied from that file.
+describeEmbeddedPostgres("instance settings service", () => {
+  const ctx = useEmbeddedPostgres("experimental-settings-");
 
-describe("instance settings service", () => {
-  it("ignores retired experimental flags without resetting current settings", () => {
-    expect(normalizeExperimentalSettings({
+  it("ignores retired experimental flags without resetting current settings", async () => {
+    const { userId } = await seedCompanyWithBoardAccess(ctx.db, "Experimental settings");
+    const http = await boardHttp(ctx.db, userId, instanceSettingsRoutes(ctx.db));
+    // A stored row from an older release can contain flags that a new PATCH would reject.
+    const experimental = {
       enableEnvironments: true,
       enableNativeRunner: false,
       enableAiConnectionRouters: false,
@@ -24,7 +29,12 @@ describe("instance settings service", () => {
       enableNewestFirstIssueThread: true,
       enablePipelines: true,
       enableCases: true,
-    })).toEqual({
+    };
+    await ctx.db.insert(instanceSettings).values({ experimental }).onConflictDoUpdate({
+      target: instanceSettings.singletonKey, set: { experimental },
+    });
+    const response = await http.get("/api/instance/settings/experimental").expect(200);
+    expect(response.body).toEqual({
       enableEnvironments: true,
       enableNativeRunner: false,
       remoteWorkspaceStorageEnabled: true,
@@ -35,7 +45,8 @@ describe("instance settings service", () => {
       enableStreamlinedLeftNavigation: true,
       enableStreamlinedUi: true,
       enableApps: true,
-    enableMcpAggregators: true,
+      enableMcpAggregators: true,
+      enablePrimaryAgentLinks: false,
       enableAgentChat: true,
       enablePublicMcp: true,
       enableOpenAiDot: false,

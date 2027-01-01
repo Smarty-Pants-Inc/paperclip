@@ -1,29 +1,15 @@
-// Fork-only guards (Smarty-Pants-Inc/paperclip). Re-homed from the fork's
-// issue-chat-bootstrap-routes.test.ts when the upstream merge took upstream's
-// file byte for byte. Keep upstream's test file untouched.
-//
-// Guards: 33c6bbb3 G03 "Pick the exact Pi model and thinking level, and show
-// which model answered" and e5a45820 G07 (run model projection: saved launch
-// model vs Pi response report, on every run endpoint; report ordering and
-// durable-receipt repair on replay).
-// Frame (embedded Postgres harness, privacy env, fake Date, app, url, seedTask)
-// is upstream's file's, unchanged; upstream's Google Workspace mock is left out
-// because no case here uses it.
 import { randomUUID } from "node:crypto";
-import express from "express";
-import request from "supertest";
+import { boardHttp, issueApi } from "./helpers/authenticated-routes.fork.js";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import {
-  activityLog, agents, assets, completionContracts, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions,
+  activityLog, agents, assets, companies, completionContracts, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions,
 } from "@paperclipai/db";
-import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
-import { errorHandler } from "../middleware/index.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
+import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
   const ctx = useEmbeddedPostgres("paperclip-issue-chat-bootstrap-");
@@ -38,15 +24,8 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-09T12:00:00.000Z") }); });
   afterEach(() => { vi.useRealTimers(); });
 
-  function app(actor: BoardActor | Express.Request["actor"]) {
-    const result = express();
-    result.use(express.json());
-    result.use((req, _res, next) => { req.actor = actor as Express.Request["actor"]; next(); });
-    result.use("/api", issueRoutes(ctx.db, {} as never));
-    result.use("/api", activityRoutes(ctx.db));
-    result.use("/api", agentRoutes(ctx.db));
-    result.use(errorHandler);
-    return result;
+  function app(userId: string) {
+    return boardHttp(ctx.db, userId, issueApi(ctx.db), activityRoutes(ctx.db), agentRoutes(ctx.db));
   }
   const url = (companyId: string) => `/api/companies/${companyId}/issues/chat-bootstrap`;
 
@@ -57,10 +36,8 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
     const issueId = randomUUID();
     const runId = randomUUID();
     const number = ++issueCounter;
-    const [company] = await ctx.db.execute<{ issue_prefix: string }>(
-      `select issue_prefix from companies where id = '${companyId}'` as never,
-    ) as unknown as Array<{ issue_prefix: string }>;
-    const identifier = `${company!.issue_prefix}-${number}`;
+    const [company] = await ctx.db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
+    const identifier = `${company!.prefix}-${number}`;
     await ctx.db.insert(issues).values({
       id: issueId, companyId, identifier, issueNumber: number, title: `Task ${number}`,
       description: options.description === undefined ? "Do the thing" : options.description,
@@ -114,7 +91,7 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
       runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc", model: "saved-launch-model" } } },
     }).where(eq(heartbeatRuns.id, task.runId));
     const port = new PaperclipControlPlanePort(ctx.db, binding);
-    await port.openRun({ identity, backendKind: "mock", sourceInstanceId });
+    await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
     const measurement = { inputTokens: 1, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, activeSeconds: 0, requests: 1 };
     const usage = (sourceSeq: number, model: string | null, provider = "pi_rpc"): PrpEvent => ({
       schema: "paperclip.prp.event.v1", schemaVersion: 1, priority: 0,
@@ -126,13 +103,13 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
     return { port, binding, identity, usage };
   }
 
-  async function expectRunModel(server: express.Express, companyId: string,
+  async function expectRunModel(server: Awaited<ReturnType<typeof app>>, companyId: string,
     task: Awaited<ReturnType<typeof seedTask>>, expected: unknown) {
-    const live = await request(server).get(`/api/issues/${task.issueId}/live-runs`).expect(200);
-    const active = await request(server).get(`/api/issues/${task.issueId}/active-run`).expect(200);
-    const batch = await request(server).get(url(companyId)).query({ ids: task.issueId }).expect(200);
-    const single = await request(server).get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
-    const companyLive = await request(server).get(`/api/companies/${companyId}/live-runs`).expect(200);
+    const live = await server.get(`/api/issues/${task.issueId}/live-runs`).expect(200);
+    const active = await server.get(`/api/issues/${task.issueId}/active-run`).expect(200);
+    const batch = await server.get(url(companyId)).query({ ids: task.issueId }).expect(200);
+    const single = await server.get(`/api/issues/${task.issueId}/chat-bootstrap`).expect(200);
+    const companyLive = await server.get(`/api/companies/${companyId}/live-runs`).expect(200);
     const models = {
       issueLive: live.body.find((run: { id: string }) => run.id === task.runId)?.runModel,
       issueActive: active.body.runModel,
@@ -150,7 +127,7 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Provider model");
     const task = await seedTask(f.companyId, { userId: f.userId });
     const { port, usage } = await openModelPort(f.companyId, task);
-    const server = app(f.actor);
+    const server = await app(f.userId);
     const launch = { name: "saved-launch-model", source: "launch" };
     await expectRunModel(server, f.companyId, task, launch);
     // Codex reconciliation can contain the requested model, not a response model.
@@ -188,7 +165,7 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Provider model replay");
     const task = await seedTask(f.companyId, { userId: f.userId });
     const { port, binding, identity, usage } = await openModelPort(f.companyId, task);
-    const server = app(f.actor);
+    const server = await app(f.userId);
     // Fail the real PG projection statement, after the event itself commits.
     const failProjection = async (event: PrpEvent) => {
       await ctx.db.execute(sql`create function fail_model_projection() returns trigger language plpgsql as $$
@@ -209,7 +186,7 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
     await port.appendEvent(usage(1, "response-X"));
     await expectRunModel(server, f.companyId, task, { name: "response-X", source: "provider" });
     const reopened = new PaperclipControlPlanePort(ctx.db, binding);
-    await reopened.openRun({ identity, backendKind: "mock", sourceInstanceId: binding.sourceInstanceId });
+    await reopened.openRun({ identity, backendKind: "runner", sourceInstanceId: binding.sourceInstanceId });
     expect((await reopened.appendEvent(usage(2, "response-Y"))).disposition).toBe("duplicate");
     expect((await reopened.appendEvent(usage(1, "response-X"))).disposition).toBe("duplicate");
     await expectRunModel(server, f.companyId, task, { name: "response-Y", source: "provider" });
@@ -236,17 +213,17 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
   it("projects null before selection and the saved launch model after agent configuration changes", async () => {
     const f = await seedCompanyWithBoardAccess(ctx.db, "Run model");
     const task = await seedTask(f.companyId, { userId: f.userId });
-    const server = app(f.actor);
+    const server = await app(f.userId);
     const expectModel = async (expected: unknown) => {
-      const live = await request(server).get(`/api/issues/${task.issueId}/live-runs`).expect(200);
-      const active = await request(server).get(`/api/issues/${task.issueId}/active-run`).expect(200);
-      const bootstrap = await request(server).get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
+      const live = await server.get(`/api/issues/${task.issueId}/live-runs`).expect(200);
+      const active = await server.get(`/api/issues/${task.issueId}/active-run`).expect(200);
+      const bootstrap = await server.get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
       expect(live.body[0].runModel).toEqual(expected);
       expect(active.body.runModel).toEqual(expected);
       expect(bootstrap.body.items[0].liveRuns[0].runModel).toEqual(expected);
       expect(bootstrap.body.items[0].activeRun.runModel).toEqual(expected);
       // The company poll shares the same required UI run type.
-      const companyLive = await request(server).get(`/api/companies/${f.companyId}/live-runs`).expect(200);
+      const companyLive = await server.get(`/api/companies/${f.companyId}/live-runs`).expect(200);
       expect(companyLive.body.find((run: { id: string }) => run.id === task.runId).runModel).toEqual(expected);
     };
     await expectModel(null);
@@ -278,11 +255,11 @@ describeEmbeddedPostgres("task chat bootstrap (fork guards)", () => {
       companyId: f.companyId, runId: task.runId, agentId: task.agentId, seq: index + 1, eventType,
       payload: { prpEvent: { payload: { providerDescriptor: { effectiveModel: "observed-model" } } } },
     })));
-    const server = app(f.actor);
+    const server = await app(f.userId);
     const readModels = async () => {
-      const live = await request(server).get(`/api/issues/${task.issueId}/live-runs`).expect(200);
-      const active = await request(server).get(`/api/issues/${task.issueId}/active-run`).expect(200);
-      const bootstrap = await request(server).get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
+      const live = await server.get(`/api/issues/${task.issueId}/live-runs`).expect(200);
+      const active = await server.get(`/api/issues/${task.issueId}/active-run`).expect(200);
+      const bootstrap = await server.get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
       return [live.body[0].runModel, active.body.runModel,
         bootstrap.body.items[0].liveRuns[0].runModel, bootstrap.body.items[0].activeRun.runModel];
     };
