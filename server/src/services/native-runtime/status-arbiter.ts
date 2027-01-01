@@ -2,7 +2,7 @@ import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
-import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL, PROVIDER_POLICY_REFUSAL_ACTION } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
@@ -411,7 +411,7 @@ export function arbitrateNativeStatus(input: {
   if (input.providerPolicyRefused && input.terminalState === "failed") {
     // Never repeat the refused prompt, replace what a person was already asked to do, or take a task out of review.
     // A block that asks nobody (it waits for a subtask, say) would leave the person untold: only they can go on now.
-    const action = "The AI provider refused this work. Write on the task what to change, or choose another model and then write. The task goes on from there.";
+    const action = PROVIDER_POLICY_REFUSAL_ACTION;
     const preserve = (input.priorIssueStatus === "blocked" && !input.blockNamesNoPerson) || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
     return {

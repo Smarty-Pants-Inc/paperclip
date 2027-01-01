@@ -4,7 +4,7 @@ import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, 
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, and, asc, eq, inArray, isNotNull, isNull, min, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -87,6 +87,7 @@ import {
 import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
+import { PROVIDER_POLICY_REFUSAL, PROVIDER_POLICY_REFUSAL_ACTION } from "./native-runtime/native-provider-failure.js";
 import {
   authorizationService,
   canActorReadApproval,
@@ -1647,6 +1648,34 @@ async function loadStopBlockAddressees(db: Db, companyId: string, roots: readonl
   return addressees;
 }
 
+/** Keep an agent-created refusal in Company for one hour. Match the
+ * current hold, but count from the first applied refusal, even on a retry. */
+async function refusalCardDeadlines(db: Db, companyId: string, roots: readonly BlockedAttentionIssue[], now: number) {
+  const deadlines = new Map<string, string>();
+  const enabled = process.env.PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS;
+  if (!enabled?.split(",").some(id => id.trim() === companyId)) return deadlines;
+
+  const held = roots.filter(issue => issue.unblockDescriptor?.owner === "board"
+    && issue.unblockDescriptor.action === PROVIDER_POLICY_REFUSAL_ACTION).map(issue => issue.id);
+  for (const ids of chunkValues(held, ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const rows = await db.select({ id: issues.id, first: min(statusDecisions.appliedAt) })
+      .from(issues)
+      .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issues.id)))
+      .where(and(
+        eq(issues.companyId, companyId), inArray(issues.id, ids), eq(issues.status, "blocked"),
+        isNotNull(issues.createdByAgentId), isNull(issues.createdByUserId), ne(issues.originKind, "routine_execution"),
+        eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL),
+      ))
+      .groupBy(issues.id);
+    for (const { id, first } of rows) {
+      if (!first) continue;
+      const due = first.getTime() + 60 * 60_000;
+      if (due > now) deadlines.set(id, new Date(due).toISOString());
+    }
+  }
+  return deadlines;
+}
+
 /** The task is locked first, as in resolution, before locking its interaction.
  * Read access and mutation authority are rechecked against that task snapshot. */
 async function lockAttentionRoutingSource(db: Db, companyId: string, sourceId: string, actor: AuthorizationActor) {
@@ -2536,6 +2565,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         : Promise.resolve(dedupedItems);
       void summaryEnrichmentPromise.catch(() => undefined);
 
+      let nextSnoozeAt: string | null = null;
       const currentItems = await timing.time("audience", async () => {
         const audienceContextIssueIds = dedupedItems.flatMap((item) => {
           const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
@@ -2556,9 +2586,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const earlyRetryChainsPromise = !hasProviderLimitDismissal && hasRetryChainItems
           ? attachProviderRetryChains(readDb, companyId, dedupedItems, EMPTY_DISMISSAL_MAP)
           : Promise.resolve(new Map<string, string>());
-        const [audienceContext, earlyLegacyLimitDismissals] = await Promise.all([
+        const [audienceContext, earlyLegacyLimitDismissals, deadlines] = await Promise.all([
           audienceContextPromise,
           earlyRetryChainsPromise,
+          options.userId && options.actor?.type !== "agent"
+            ? refusalCardDeadlines(readDb, companyId, blockedIssues, now)
+            : null,
         ]);
         const audienceConfig: AttentionAudienceCompanyConfig = {
           defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
@@ -2581,6 +2614,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             now,
           });
           if (!keepForViewer) continue;
+          // Both blocker cards name the held issue. Change only their placement,
+          // before grouping and personal dismissals, never an explicit recipient.
+          if (deadlines?.size && item.sourceKind === "blocker_attention" && !input.addresseeUserId && !input.ownerUserId) {
+            const until = deadlines.get(item.subject.id);
+            if (until) {
+              item.audience = { kind: "company", userId: null, reason: "none" };
+              if (!nextSnoozeAt || until < nextSnoozeAt) nextSnoozeAt = until;
+            }
+          }
           resolvedItems.push(item);
         }
         // Rule 11: one card for each obligation. Members share one placement, so
@@ -2618,7 +2660,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const collectedItems = currentItems.sort(compareAttentionItems);
       let waitingCount = 0;
-      let nextSnoozeAt: string | null = null;
       const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
       let eagerBlockedWorkCountsPromise: Promise<Map<string, number>> | null = null;
 
