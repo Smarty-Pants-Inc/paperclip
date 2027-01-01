@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt as nativeTest, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation-hq.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -20,6 +21,9 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+
+const parts = 5;
+const realProcessIt = inParts(nativeTest, parts);
 
 // Pi gives no answer while it opens the saved conversation, and the start fails. It has already moved the last good
 // Runner state aside in the computer and left its own there. What a person asks for next goes on in that conversation. On this line it
@@ -229,7 +233,7 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
 describeEmbeddedPostgres("the second start in a row that Pi does not answer", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? nativeTest : nativeTest.skip, parts);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
