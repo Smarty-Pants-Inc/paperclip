@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('./line-reds.mjs', import.meta.url));
 const hoursAgo = (hours) => new Date(Date.now() - hours * 3_600_000).toISOString();
 
-/** A real repository with one older commit and three landings; files/late.test.ts comes with the second. */
+/** A real repository with one older commit and three landings; late.test.ts comes with the second, and the third splits split.test.ts. */
 function line() {
   const root = mkdtempSync(join(tmpdir(), 'line-reds-'));
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8',
@@ -17,9 +17,13 @@ function line() {
   git('init', '-q');
   mkdirSync(join(root, 'pkg/src'), { recursive: true });
   writeFileSync(join(root, 'pkg/package.json'), '{"name":"@example/pkg"}');
-  for (const name of ['known', 'broken', 'chance']) writeFileSync(join(root, `pkg/src/${name}.test.ts`), '');
+  for (const name of ['known', 'broken', 'chance', 'split']) writeFileSync(join(root, `pkg/src/${name}.test.ts`), '');
   const shas = ['start', 'One (#11)', 'Two (#12)', 'Three (#13)'].map((subject, index) => {
     if (index === 2) writeFileSync(join(root, 'pkg/src/late.test.ts'), '');
+    if (index === 3) {
+      rmSync(join(root, 'pkg/src/split.test.ts'));
+      for (const part of [1, 2]) writeFileSync(join(root, `pkg/src/split.part-${part}.test.ts`), '');
+    }
     writeFileSync(join(root, 'step'), String(index));
     git('add', '-A');
     git('commit', '-qm', subject);
@@ -35,7 +39,7 @@ const stamp = (text) => text.split('\n').map((row) => `2027-01-01T00:00:00.00000
 const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source, more]) => failure(`@example/pkg src/${name}.test.ts > works`, error, source, more)).join('')}\n##[error]Process completed with exit code 1.`);
 /** The same file alone, as selected-vitest.py prints it. */
 const alone = (files) => files.map(([name, error, source, more]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
-  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source, more) : ` \u2713 src/${name}.test.ts > works 12ms`].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
+  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source, more) : ` \u2713 src/${name}.test.ts > ${more?.only ?? 'works'} 12ms`, '      Tests  1 passed (1)'].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
 
 /** Only GitHub stands in: `gh` answers from a table, and keeps what is posted. */
 function github(answers) {
@@ -168,6 +172,37 @@ test('an old red that only moved down, or shows other values each time, accuses 
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 0, told.stdout + told.stderr);
   assert.deepEqual(hub.posted(), []);
+});
+
+test('a file that was split later, or a case that was added to an old file, still leads to the right landing', () => {
+  const { root, shas } = line();
+  const error = CHANCE.slice(1);
+  const split = (name) => [name, ...BROKEN.slice(1)];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([split('split.part-2'), ['chance', ...error]]),
+    'actions/jobs/10/logs': lane([OLD]),
+    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
+    'actions/jobs/90/logs': alone([split('split.part-2'), ['chance', ...error]]),
+    'actions/jobs/91/logs': alone([['split'], ['chance', '', '', { only: 'another case' }]]),
+    'actions/jobs/92/logs': alone([['split'], ['chance', ...error]]),
+    'actions/jobs/93/logs': alone([split('split'), ['chance', ...error]]),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+    ...Object.fromEntries(shas.map((sha) => [`commits/${sha}/pulls`, []])),
+    ...Object.fromEntries([11, 12].map((pull) => [`issues/${pull}/comments`, []])),
+  });
+  assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
+  const narrowed = step(root, hub, 'narrow', '--watch', '9');
+  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => machine.files.some((file) => file.endsWith('/split.test.ts'))), [true, true, true]);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 0, told.stdout + told.stderr);
+  const posted = Object.fromEntries(hub.posted().map(({ path, body }) => [path, body]));
+  assert.deepEqual(Object.keys(posted).sort(), ['issues/11/comments', 'issues/12/comments']);
+  assert.match(posted['issues/11/comments'], /chance\.test\.ts > works/);
+  assert.match(posted['issues/12/comments'], /split\.test\.ts > works/);
 });
 
 test('a line whose full runs are all cut off is red after six hours', () => {

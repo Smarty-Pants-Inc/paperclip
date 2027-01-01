@@ -34,9 +34,11 @@ const exec = promisify(execFile);
 const WORKFLOW = 'fix-line-ci.yml';
 const ARTIFACT = 'line-reds';
 const STALE_HOURS = 6;
-const FILES_PER_MACHINE = 12;
+// Setting a machine up takes about four minutes, and one slow file up to an hour.
+const FILES_PER_MACHINE = 4;
 const MOST_FILES = 60;
 const MOST_LANDINGS = 12;
+const MOST_MACHINES = 48;
 const COUNT_JOB = /^Count of own reds/;
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -76,9 +78,12 @@ function keysOf(name, { error, at }) {
 }
 const only = (list) => [...new Set(list.filter(Boolean))];
 
+/** A large file is split into parts, and its cases move from one to another. That's no news about a case. */
+const whole = (file) => file.replace(/\.part-\d+(?=\.)/, '');
+
 /** The case without the package's name in front: a full run prints it, a run of single files doesn't. */
 function nameOf({ title, file }) {
-  return /\.test\.\w+(?: |$)/.test(title) && file && !title.startsWith('[') ? [file, ...title.split(' > ').slice(1)].join(' > ') : title;
+  return /\.test\.\w+(?: |$)/.test(title) && file && !title.startsWith('[') ? [whole(file), ...title.split(' > ').slice(1)].join(' > ') : title;
 }
 
 const packageDirs = () => Object.fromEntries(git('ls-files', 'package.json', '*/package.json').split('\n')
@@ -138,11 +143,14 @@ function ageOf(last) {
 }
 
 /** Vitest files can run alone. Browser flows, Rust tests and whole jobs can't yet. */
-const canRepeat = (red) => /\.test\.[cm]?[jt]sx?$/.test(red.file) && red.name.startsWith(red.file) && !red.file.startsWith('tests/runner-e2e/');
-const filesAt = (sha, files) => new Set(git('ls-tree', '--name-only', sha, '--', ...files).split('\n'));
-function machines(sha, files) {
-  const there = filesAt(sha, files);
-  const list = files.filter((file) => there.has(file));
+const canRepeat = (red) => /\.test\.[cm]?[jt]sx?$/.test(red.file) && red.name.startsWith(whole(red.file)) && !red.file.startsWith('tests/runner-e2e/');
+const partsAt = (sha, file) => git('ls-tree', '--name-only', sha, '--', `${file.slice(0, file.lastIndexOf('/') + 1)}`).split('\n').filter((other) => whole(other) === whole(file));
+/** Where the file was split otherwise, every part has to run: the case can stand in any of them. */
+function machines(sha, files, head) {
+  const list = only(files.flatMap((file) => {
+    const there = partsAt(sha, file);
+    return there.join() === partsAt(head, file).join() ? [file] : there;
+  }));
   return Array.from({ length: Math.ceil(list.length / FILES_PER_MACHINE) }, (_, index) => ({ sha, files: list.slice(index * FILES_PER_MACHINE, (index + 1) * FILES_PER_MACHINE) }));
 }
 
@@ -181,10 +189,10 @@ async function compare() {
     .map((red) => ({ ...red, sameFailure: red.loose ? redBefore.has(red.loose) : then.names.has(red.name) }))
     .map((red) => ({ ...red, by: red.sameFailure ? 'strict' : 'loose', key: red.sameFailure ? red.strict : red.loose }))
     .filter((red) => !red.key || (!listed.has(red.key) && listed.add(red.key)))
-    .map((red) => ({ ...red, wasRed: then.names.has(red.name), ranBefore: !canRepeat(red) || then.ran.has(red.file), repeat: canRepeat(red) }));
+    .map((red) => ({ ...red, wasRed: then.names.has(red.name), ranBefore: !canRepeat(red) || [...then.ran].some((file) => whole(file) === whole(red.file)), repeat: canRepeat(red) }));
   const files = [...new Set(state.reds.filter((red) => red.repeat).map((red) => red.file))].sort();
   for (const red of state.reds) if (files.indexOf(red.file) >= MOST_FILES) red.repeat = false;
-  output(state, 'again', machines(run.head_sha, files.slice(0, MOST_FILES)));
+  output(state, 'again', machines(run.head_sha, files.slice(0, MOST_FILES), run.head_sha));
   console.log(`${state.reds.length} new reds against run ${before.id}; ${files.length} files to repeat. ${state.age.text}`);
 }
 
@@ -197,11 +205,12 @@ function readAlone(log, dirs, into) {
   for (const chunk of text.split(/^(?=\S+ Running node \S+run-selected-vitest)/m)) {
     const file = /run-selected-vitest\.mjs .* \/home\/runner\/work\/[^/\s]+\/[^/\s]+\/(\S+)/.exec(chunk)?.[1];
     if (!file) continue;
+    if (/^\S+ +Tests +.*\d+ (?:passed|failed)/m.test(chunk)) into.ran.add(whole(file));
     for (const failure of readFailures(chunk, dirs)) for (const shown of failure.errors) {
       const name = nameOf({ ...failure, file });
       into.red.set(name, [...(into.red.get(name) ?? []), { ...shown, ...keysOf(name, shown) }]);
     }
-    for (const [, title] of chunk.matchAll(/^\S+ +✓ (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) into.green.add(`${file} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\))+$/, ''))}`);
+    for (const [, title] of chunk.matchAll(/^\S+ +✓ (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) into.green.add(`${whole(file)} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\))+$/, ''))}`);
   }
 }
 
@@ -215,7 +224,7 @@ async function results(state, kind) {
     return machine ? [{ id: job.id, sha: machine.sha }] : [];
   }) : values.log.map((pair) => ({ sha: git('rev-parse', pair.split('=')[0]), id: pair.split('=')[1] }));
   await eachOf(jobs, async ({ id, sha }) => {
-    if (!found.has(sha)) found.set(sha, { red: new Map(), green: new Set() });
+    if (!found.has(sha)) found.set(sha, { red: new Map(), green: new Set(), ran: new Set() });
     // A machine that was lost leaves no log. Its cases stay without a result, and the report says so.
     const log = await ghApi(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
     readAlone(log, dirs, found.get(sha));
@@ -235,10 +244,11 @@ async function narrow() {
   const files = [...new Set(state.reds.filter((red) => red.again === 'red').map((red) => red.file))];
   const between = (state.landings ?? []).slice(0, -1);
   // Too many landings for a machine each: every n-th, and the report names the stretch that is left.
-  const step = Math.ceil(between.length / MOST_LANDINGS) || 1;
+  const most = Math.max(1, Math.min(MOST_LANDINGS, Math.floor(MOST_MACHINES / (Math.ceil(files.length / FILES_PER_MACHINE) || 1)) - 1));
+  const step = Math.ceil(between.length / most) || 1;
   const commits = files.length ? [state.before.sha, ...between.filter((_, index) => index % step === step - 1).map((landing) => landing.sha)] : [];
   state.commits = commits;
-  output(state, 'alone', commits.flatMap((sha) => machines(sha, files)));
+  output(state, 'alone', commits.flatMap((sha) => machines(sha, files, state.run.sha)));
   console.log(`${files.length} files are red again; to run on ${commits.length} earlier commits.`);
 }
 
@@ -249,7 +259,9 @@ export function findLanding(red, commits, seen, landed) {
     const shown = result?.red.get(red.name);
     if (shown) return shown.some((error) => red.alone.includes(error[red.by])) ? 'red' : 'other error';
     if (result?.green.has(red.name)) return 'green';
-    return filesAt(sha, [red.file]).has(red.file) ? 'no result' : 'not there yet';
+    // A file that didn't load ran none of its cases: then a missing case says nothing.
+    const loaded = result?.ran.has(whole(red.file)) && !result.red.has(whole(red.file));
+    return loaded || !partsAt(sha, red.file).length ? 'not there yet' : 'no result';
   });
   let first = at.length;
   while (first > 0 && at[first - 1] === 'red') first -= 1;
