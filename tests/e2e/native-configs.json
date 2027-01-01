@@ -54,6 +54,12 @@
       "reason": "new: it passes in a local run, and has not run in the native CI job yet"
     },
     {
+      "config": "playwright-float-live.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "new: it passes in a local run with a real Runner, and has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-float-full-menus.config.ts",
       "mode": "report",
       "reason": "new: the full-menu Float guard journey has not run in native CI yet"

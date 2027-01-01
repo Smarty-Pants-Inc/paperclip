@@ -15,6 +15,7 @@ export const ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = ne
   "heartbeat.run.event",
   "heartbeat.run.progress",
   "heartbeat.run.startup_stage",
+  "heartbeat.run.startup_step",
   "heartbeat.run.activity",
   "heartbeat.run.tool_progress",
 ]);

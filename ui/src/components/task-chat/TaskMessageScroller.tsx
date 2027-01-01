@@ -1,3 +1,4 @@
+import { LivePill, useLivePill } from "@/float/LiveActivity";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { readThreadScrollAnchor, refreshThreadScrollAnchor, threadScrollAnchorDelta, type ThreadScrollAnchor } from "./scroll-anchor";
 import { cn } from "@/lib/utils";
@@ -470,6 +471,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     }
   }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);
 
+  const livePill = useLivePill();
   return (
     <TaskChatReaderAwayProvider value={readerAway}>
     <div className="relative min-h-0 flex-1">
@@ -610,10 +612,11 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
           className={cn(
             "absolute left-1/2 flex size-8 items-center justify-center rounded-full border border-border bg-background shadow-sm hover:bg-muted",
             streamlined ? "bottom-7" : "bottom-3",
+            livePill && "fl-live-pill",
             pillPhase === "out" ? "tc-scroll-pill-out" : "tc-scroll-pill-in",
           )}
         >
-          <ArrowDown className="h-4 w-4" />
+          <LivePill /><ArrowDown className="h-4 w-4" />
         </button>
       ) : null}
     </div>

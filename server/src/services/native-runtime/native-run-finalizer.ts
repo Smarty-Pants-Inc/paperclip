@@ -1,3 +1,4 @@
+import { toolTotalsOf } from "../heartbeat/run-tool-totals.fork.js";
 import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
@@ -1396,6 +1397,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+            ...(await toolTotalsOf(tx, run, resolved.decision.sourceEventId)),
             presentationDecision: { ...resolved.decision, commentId: comment.id,
               reasonCodes: [...resolved.decision.reasonCodes, "committed_monitor_response_recovered"] },
           })}::jsonb`, updatedAt: new Date(),
@@ -1575,6 +1577,7 @@ async function recoverCommittedNativeChatResponseInScope(
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
                 continuousReplies,
+                ...(await toolTotalsOf(tx, run, resolved.decision.sourceEventId)),
                 presentationDecision: { ...resolved.decision, commentId,
                   reasonCodes: [...resolved.decision.reasonCodes, "steered_chat_replies_materialized"] },
               })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
@@ -1595,6 +1598,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // it but did not record its decision). Record it; never post again.
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+              ...(await toolTotalsOf(tx, run, resolved.decision.sourceEventId)),
               presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : resolved.decision),
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
               // The final the reused reply holds (resolver-proven, ids only): the thread pairs them by it.
@@ -1609,6 +1613,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // leaves the pending presentation set.
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+              ...(await toolTotalsOf(tx, run, resolved.decision.sourceEventId)),
               presentationDecision: { ...resolved.decision,
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_conversation_interaction_presented"] },
             })}::jsonb`, updatedAt: new Date(),
@@ -1627,6 +1632,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+            ...(await toolTotalsOf(tx, run, resolved.decision.sourceEventId)),
             presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : { ...resolved.decision, commentId: comment.id }),
               reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_recovered"] },
           })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
@@ -1691,6 +1697,7 @@ async function recoverCommittedNativeChatResponseInScope(
         .set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(
             {
+              ...(await toolTotalsOf(tx, run, resolved.decision.sourceEventId)),
               presentationDecision,
               nativeCommittedChatResponse: {
                 schema: "paperclip.native_committed_chat_response.v1",

@@ -3226,7 +3226,7 @@ function handleLiveEvent(
 
   // Tool call progress is read by the tool row itself (useToolCallProgress); it
   // changes no cached run state and must not invalidate queries several times a second.
-  if (event.type === "heartbeat.run.tool_progress") return;
+  if (event.type === "heartbeat.run.tool_progress" || event.type === "heartbeat.run.startup_step") return;
   const payload = event.payload ?? {};
   // Resolve membership before terminal lifecycle patches remove live-run rows.
   const suppressRunToast =

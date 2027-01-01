@@ -38,6 +38,7 @@ import { latestReasoningHeadline } from "./reasoning-summary";
 import { readableSubject, retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+import { useLiveSteps } from "@/float/live-steps-context";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
 import { useTaskReferenceLabel, withTaskReference } from "./task-reference";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -112,7 +113,7 @@ function providerTrailing(item: Extract<Activity, { kind: "protocol" }>): Pick<A
   return {};
 }
 
-function presentation(item: Activity, active: boolean, taskLabel?: string): ActivityRowPresentation | null {
+export function presentation(item: Activity, active: boolean, taskLabel?: string): ActivityRowPresentation | null {
   if (item.kind === "tool") {
     const tool = toolPresentation(item);
     const running =
@@ -220,7 +221,7 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
 }
 
 /** Ours: the same activity as the one line of a folded group says it, in words. The opened list and "Full" keep what was sent. */
-function inWords(item: Activity): Activity {
+export function inWords(item: Activity): Activity {
   if (item.kind === "tool") {
     return { ...item, rawName: item.appToolName ?? item.rawName ?? item.name,
       target: item.targetIsArguments ? undefined : readableSubject(item.target) };
@@ -372,17 +373,20 @@ function ActivityRowContent({
 }
 
 /** Only a new logical activity moves; token and status updates stay mounted. */
-function RollingActivity({
+export function RollingActivity<T extends { id: string } = Activity>({
   item,
   active,
+  row = (item, active) => <ActivityContent item={item as unknown as Activity} active={active} folded />,
 }: {
-  item: Activity;
+  item: T;
   active: boolean;
+  /** Ours: what one row says. The Float look's live activity rolls its own rows through here. */
+  row?: (item: T, active: boolean) => ReactNode;
 }) {
   const reducedMotion = usePrefersReducedMotion();
   const [frame, setFrame] = useState({
     current: item,
-    previous: null as Activity | null,
+    previous: null as T | null,
   });
   if (frame.current.id !== item.id)
     setFrame({ current: item, previous: reducedMotion ? null : frame.current });
@@ -407,7 +411,7 @@ function RollingActivity({
             )
           }
         >
-          <ActivityContent item={frame.previous} active={false} folded />
+          {row(frame.previous, false)}
         </span>
       ) : null}
       <span
@@ -417,7 +421,7 @@ function RollingActivity({
           frame.previous && !reducedMotion && "runner-activity-roll-in",
         )}
       >
-        <ActivityContent item={item} active={active} folded />
+        {row(item, active)}
       </span>
     </span>
   );
@@ -744,7 +748,9 @@ function FoldedActivityGroup({
     defaultExpanded,
   );
   const full = useContext(ToolDisplayContext)?.full;
-  const expanded = full || (controlledExpanded ?? localExpanded);
+  // The Float look: while the turn runs its steps stay behind the row at its foot, which opens them here.
+  const liveSteps = useLiveSteps(useTaskChatSessionRun());
+  const expanded = full || (liveSteps ?? controlledExpanded ?? localExpanded);
   const setExpanded = (value: boolean) => {
     if (controlledExpanded !== undefined) onExpandedChange?.(value);
     else setLocalExpanded(value);
@@ -784,9 +790,9 @@ function FoldedActivityGroup({
         </TaskChatPlacedAnswer>
       ) : null}
       <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />
-      {latest ? (
+      {latest && (full || liveSteps !== false) ? (
         <div className="min-w-0">
-          {!full && <ActivityDisclosureButton
+          {!full && liveSteps === null && <ActivityDisclosureButton
             expanded={expanded}
             controls={historyId}
             testId="task-chat-activity-phase-toggle"

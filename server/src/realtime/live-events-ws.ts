@@ -558,7 +558,7 @@ export function setupLiveEventsWebSocketServer(
       const usePrepared = supportsPreparedStatements(db);
       const isStreamingRunEvent = event.type === "heartbeat.run.event"
         || event.type === "heartbeat.run.log"
-        || event.type === "heartbeat.run.tool_progress";
+        || event.type === "heartbeat.run.tool_progress" || event.type === "heartbeat.run.startup_step";
       const payload = event.payload;
       const detailsRecord =
         payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)

@@ -1,3 +1,5 @@
+import type { ToolCallTotals } from "@paperclipai/shared/tool-call-totals";
+import { runToolTotals } from "./run-tool-totals.fork.js";
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
@@ -671,13 +673,15 @@ type RunPresentationWrite = {
   companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision;
   /** The final a reused reply holds (resolver-proven, ids only); saved only for that same reply. */
   heldFinal?: { commentId: string; sourceEventId: string };
+  /** Fork: what the page shows beside "Worked for" (run-tool-totals.fork.ts). */
+  toolTotals?: ToolCallTotals | null;
 };
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresentationWrite) {
   await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision,
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision, ...(input.toolTotals ? { toolTotals: input.toolTotals } : {}),
       ...(input.heldFinal && input.heldFinal.commentId === input.decision.commentId ? { presentationHeldFinal: input.heldFinal } : {}) })}::jsonb
       || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
     updatedAt: new Date(),
@@ -686,6 +690,7 @@ async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresent
 
 /** Persist the resolved presentation and wake dependents in its committing transaction. */
 export async function recordRunPresentationDecision(db: Db, input: RunPresentationWrite) {
+  input = { ...input, toolTotals: await runToolTotals(db, { ...input, answerEventId: input.decision.sourceEventId }) };
   await db.transaction(tx => writeRunPresentationDecision(tx, input));
 }
 

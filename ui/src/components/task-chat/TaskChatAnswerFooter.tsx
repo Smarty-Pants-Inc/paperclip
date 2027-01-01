@@ -12,6 +12,7 @@ import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlac
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 import { formatAnswerDuration, taskChatAnswerElapsed } from "./answer-clock";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+import { FinishedTotals } from "@/float/RunTotals";
 import { TaskChatInterruptedRuns, TaskChatOpenAnswer } from "./open-answer-context.fork";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
@@ -102,7 +103,7 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
       <div className={`flex min-w-0 flex-1 gap-2${wrap ? " items-baseline flex-wrap whitespace-normal" : " items-center"}${errorTone ? " text-destructive" : ""}`}>
         <>{timeOnly ? null : override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
           <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className={`size-3 shrink-0${open ? " rotate-180" : ""}`} aria-hidden />
-        </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span>}
+        </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state"><FinishedTotals runId={runId} answerId={answerId} at={at} duration={duration} label={label}>{alertIcon}{label}</FinishedTotals></span>}
         {override !== undefined && duration ? <span className="shrink-0" aria-label={`Run length: ${duration}`}>{duration}</span> : null}
         {override === undefined && retry ? <span className="shrink-0">{retry}</span> : null}</>
       </div>
