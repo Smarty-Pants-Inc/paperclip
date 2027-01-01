@@ -8,7 +8,8 @@ import type { Flow, Made, Product, Stage, Unit } from './types.ts';
 // As a press on a link does: the page stays, only the address changes.
 const press = `(to) => { history.pushState({}, '', to); return dispatchEvent(new PopStateEvent('popstate', { state: {} })); }`;
 
-export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X>>, made: Made<W>, units: Unit[]) {
+export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X>>, made: Made<W>, units: Unit[],
+  measure?: (id: string) => Promise<() => Promise<void>>) {
   for (const unit of units) test(unit.id, async ({ app, screen, browser }) => {
     const world = made.worlds[unit.id], does = flows.get(unit.flow)?.roles[unit.role];
     if (!world || !does) throw new Error(`nothing was made for "${unit.id}"`);
@@ -42,7 +43,11 @@ export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X
       });
     };
     const kit: Stage = { app, screen, browser, role: unit.role, size: unit.size, person: unit.person, go, step };
+    // Open a blank page before starting coverage so the first navigation counts, too.
+    if (measure) await browser.goto('about:blank');
+    const finish = await measure?.(unit.id);
     await does(product.stage(made, world, kit));
+    await finish?.();
     if (!n) throw new Error('this flow has no step');
   });
 }

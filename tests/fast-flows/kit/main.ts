@@ -55,7 +55,7 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
   if (command === 'make') {
     const state = path.resolve(args[0]), t0 = Date.now(), id = randomUUID();
     const shares = cut(units(), known, machines, workers).map((s) => s.units);
-    const warm = unitsOf(flows, Object.keys(product.sizes), /./, 1).filter((u) => flows.get(u.flow)!.warms).slice(0, 3).map((u, i) => ({ ...u, id: u.id + ' | warm', person: `${u.role}-warm-${i + 1}` }));
+    const warm = process.env.FLOWS_REACH ? [] : unitsOf(flows, Object.keys(product.sizes), /./, 1).filter((u) => flows.get(u.flow)!.warms).slice(0, 3).map((u, i) => ({ ...u, id: u.id + ' | warm', person: `${u.role}-warm-${i + 1}` }));
     if (fs.existsSync(state)) throw Error(state + ' is there already');
     fs.mkdirSync(state, { recursive: true, mode: 0o700 });
     const server = await product.start(state, { fresh: true, log: path.join(state, 'server.log') });
@@ -71,6 +71,9 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
   // share STATE OUT --run ID --share K: one machine's part, on a server of its own. 7+57 are two shares on one machine
   if (command === 'share') {
     const [state, out] = args, tag = values.tag ?? 'share-' + values.share, plan = planOf(path.join(state, 'plan.json'), values.run), s = stateOf(state);
+    // Coverage is a separate untimed pass with one worker and no parallel warm-up.
+    if (process.env.FLOWS_REACH) s.warm = [];
+    if (process.env.FLOWS_REACH) process.env.FLOWS_RUN = plan.run;
     const mine = values.share.split('+').map(whole), file = path.join(out, tag + '.result.json');
     if (new Set(mine).size !== mine.length || mine.some((k) => k > s.shares.length)) throw Error(`no share ${values.share} of ${s.shares.length}`);
     if (s.run !== plan.run || JSON.stringify(s.shares.map(ids)) !== JSON.stringify(plan.shares)) throw Error('the state is not the one of this plan');

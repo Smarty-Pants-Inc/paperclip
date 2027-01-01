@@ -51,6 +51,23 @@ node run.ts sum /tmp/state/plan.json /tmp/out --run ID          # the verdict
 takes the seconds out of results into `times.json`. A flow without a time counts as an average one. Take them from GitHub's machines:
 a crowded one makes flows that start an agent look three times as long as they are.
 
+## Measure which files each flow reaches
+
+On a landing (and on the staging branch), the same plan runs separately on coverage workers. Each runs one flow at a time.
+The server reports V8 function hits between the start and end of the flow, not during startup or company setup. Chromium
+records JavaScript ranges across navigation. The production build's hidden maps translate those offsets to source files.
+The `flow-reach` artifact contains the run, commit, time and file names per role and window size. Missing, duplicate or
+foreign rows fail the join. Coverage never changes the timed verdict.
+
+For a local measurement, add `--sourcemap hidden` to the page build above, then run here:
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/reach"
+FLOWS_REACH="$work/reach" node run.ts here "$work/run" --only 'task: comment' --workers 1
+node reach/collect.mjs "$work/run/state/plan.json" "$work/reach" "$work/map.json"
+```
+
 ## Add a flow
 
 Change one file, `flows/<area>.flow.ts`. Its default export is a list; a flow is one entry:

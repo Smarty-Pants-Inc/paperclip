@@ -5,6 +5,7 @@
   "dependencies": {
     "@e2e-dev/core": "0.26.0",
     "@e2e-dev/web": "0.17.1",
+    "@jridgewell/trace-mapping": "0.3.31",
     "e2e": "0.26.0"
   }
 }

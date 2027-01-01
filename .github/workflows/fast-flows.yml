@@ -29,6 +29,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       run: ${{ steps.make.outputs.run }}
+      coverage: ${{ steps.make.outputs.coverage }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         timeout-minutes: 3
@@ -46,7 +47,11 @@ jobs:
       - name: The page as releases build it, the test tool and its browser
         run: |
           (cd tests/fast-flows && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install e2e-web install chromium) & tool=$!
-          node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_BASE_REF" == test/fast-user-flows ]]; then
+            args+=(--sourcemap hidden)
+          fi
+          node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir "${args[@]}"
           wait $tool
         env:
           NODE_ENV: production
@@ -57,6 +62,17 @@ jobs:
         run: |
           node run.ts make "$STATE" --machines 150 --workers 2
           echo "run=$(node -p 'require(process.argv[1]).run' "$STATE/plan.json")" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_BASE_REF" == test/fast-user-flows ]]; then
+            # Three shares per worker in a second, untimed pass. Use the same plan as the timed run.
+            node -e 'const n = require(process.argv[1]).shares.length; const groups = Array.from({ length: Math.ceil(n / 3) }, () => []); for (let i = 0; i < n; i++) groups[i % groups.length].push(i + 1); console.log("coverage=" + JSON.stringify(groups.map(g => g.join("+"))))' "$STATE/plan.json" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: steps.make.outputs.coverage != ''
+        with:
+          name: page-maps
+          path: server/ui-dist/assets/*.js.map
+          if-no-files-found: error
+          retention-days: 1
       - name: Pack
         run: tests/fast-flows/pack.sh "$RUNNER_TEMP/package.tar.zst" && ls -l "$RUNNER_TEMP/package.tar.zst"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -119,6 +135,70 @@ jobs:
             ${{ runner.temp }}/results/*.log
             tests/fast-flows/.e2e/
           include-hidden-files: true
+          retention-days: 14
+
+  coverage:
+    name: Measure files for shares ${{ matrix.shares }}
+    needs: prepare
+    if: needs.prepare.outputs.coverage != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        shares: ${{ fromJSON(needs.prepare.outputs.coverage) }}
+    steps:
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: package
+          path: ${{ runner.temp }}
+      - run: zstd -dc -T0 "$RUNNER_TEMP/package.tar.zst" | tar -x -C /
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: page-maps
+          path: server/ui-dist/assets
+      - name: One flow at a time
+        working-directory: tests/fast-flows
+        env:
+          FLOWS_REACH: ${{ runner.temp }}/reach
+        run: |
+          mkdir -m700 "$FLOWS_REACH"
+          node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "${{ needs.prepare.outputs.run }}" --share "${{ matrix.shares }}" --workers 1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: measured-${{ matrix.shares }}
+          path: ${{ runner.temp }}/reach/flows.jsonl
+          if-no-files-found: error
+          retention-days: 1
+
+  map:
+    name: Check every measurement
+    needs: [prepare, coverage]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.coverage != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fast-flows/reach
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: measured-*
+          path: ${{ runner.temp }}/measurements
+      - run: node tests/fast-flows/reach/collect.mjs "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/measurements" reach.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: flow-reach
+          path: reach.json
           retention-days: 14
 
   verdict:

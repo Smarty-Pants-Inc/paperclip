@@ -213,7 +213,8 @@ async function start(state: string, how: { fresh?: boolean; log: string }) {
   const database = path.join(state, 'database');
   // The loader and not tsx's own command: that one passes a signal on a second time when the server is busy for 30 ms, and at the
   // second one the database ends at once, without what was written last.
-  const child = launch([process.execPath, '--import', loader, 'tests/e2e/start-e2e-server.ts'], root, how.log, {
+  const measure = process.env.FLOWS_REACH && !how.fresh ? ['--import', './tests/fast-flows/reach/server.mjs'] : [];
+  const child = launch([process.execPath, '--import', loader, ...measure, 'tests/e2e/start-e2e-server.ts'], root, how.log, {
       ...process.env, ...keys(state), NODE_ENV: 'production', PORT: String(port),
       // what the first server translated and compiled is not done again by the others
       NODE_COMPILE_CACHE: path.join(state, 'compiled'), TMPDIR: path.join(state, 'tmp'),
