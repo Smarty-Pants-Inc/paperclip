@@ -597,8 +597,6 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     handsBack?: boolean;
     /** Commands run as an ordinary user: a file that its owner closed can't be read. */
     ordinaryUser?: boolean;
-    /** Commands run without the right to listen on a port that is closed to ordinary users. */
-    noClosedPorts?: boolean;
     /** A stop is over when this is. */
     stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -655,12 +653,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
     provider.onBoxCommand?.(command, args);
-    const without = [...(provider.ordinaryUser ? ["-dac_override", "-dac_read_search"] : []), ...(provider.noClosedPorts ? ["-net_bind_service"] : [])];
     // Use the router already inside this box. Forking nsenter from the
     // whole Vitest worker for every command dwarfs many commands themselves.
     return runBoxCommand(box.commands, {
-      command: without.length ? "setpriv" : command,
-      args: without.length ? [`--bounding-set=${without}`, "--", command, ...args] : args,
+      command: provider.ordinaryUser ? "setpriv" : command,
+      args: provider.ordinaryUser ? ["--bounding-set=-dac_override,-dac_read_search", "--", command, ...args] : args,
       cwd: cwd ?? HOME, stdin, timeoutMs: timeoutMs ?? 30_000,
       env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env },
     });

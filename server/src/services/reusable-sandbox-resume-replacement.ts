@@ -13,7 +13,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { isDamagedSave } from "./native-runtime/native-harness-object.js";
-import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, verifyDurableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { saveIsReadByStart } from "./native-runtime/unread-saved-conversation.fork.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
@@ -348,7 +348,7 @@ export async function lastTurnsOpen(db: Db, lease: Pick<EnvironmentLease, "compa
     const [newer] = storage ? await db.select({ manifestSha256: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, lease.companyId),
       eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.status, "current"), gt(nativeHarnessBackups.createdAt, lastTurn))) : [];
     if (!newer || newer.manifestSha256 === stamp.manifestSha256 || !await verifyDurableNativeHarnessBackup({ db, storage: storage!, companyId: lease.companyId,
-      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256, beforeRemoval: true }).catch(notDamaged)) return false;
+      scopeDigest: stamp.sessionScopeSha256, manifestSha256: newer.manifestSha256, beforeRemoval: true, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }).catch(notDamaged)) return false;
   }
   return true;
 }

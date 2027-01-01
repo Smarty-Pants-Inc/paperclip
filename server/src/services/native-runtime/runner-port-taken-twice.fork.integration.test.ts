@@ -146,6 +146,26 @@ describeEmbeddedPostgres("a sandbox whose Runner port stays taken", () => {
     expect(await t.heard(WORDS)).toBe(1);
   }, 400_000);
 
+  boxIt("leaves two sandboxes at most, and then stays in the third as long as its port is taken, too", async () => {
+    let taken = true;
+    takePort(() => taken);
+    await t.say(WORDS);
+    await t.drain();
+    const boxes: string[] = [];
+    for (let run = 1; run <= 3; run++) {
+      const box = boxOf((await t.runs()).at(-1)!)!;
+      expect(boxes, `the sandbox of run ${run} is a new one`).not.toContain(box);
+      boxes.push(box);
+      await endsOnPort(run, box);
+      await nextRun(run + 1);
+    }
+    expect(boxOf((await t.runs()).at(-1)!), "the sandbox of the fourth run").toBe(boxes[2]);
+    taken = false;
+    await expect.poll(async () => (await pass()).at(-1)!.status, { timeout: 60_000 }).toBe("succeeded");
+    expect([...t.boxes.keys()]).toEqual(boxes);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 400_000);
+
   boxIt.each([["leaves", "is saved"], ["stays in", "is only there"]] as const)("%s a sandbox whose port the Runner of an earlier turn holds from another folder, when that turn %s", async (what, _turn) => {
     // The server that ran the turn dies, and its Runner lives on.
     const server = await t.otherServer();
@@ -205,11 +225,10 @@ describeEmbeddedPostgres("a sandbox whose Runner port stays taken", () => {
   }, 400_000);
 
   boxIt("starts again in the same run and sandbox, as after any other failure, when nobody holds the port and the Runner may not listen on it", async () => {
-    // The kernel keeps the ports below this one for programs with a right that the Runner does not have here.
+    // The kernel keeps the ports below this one for programs with a right that no command in this box has.
     const closePortsBelow = (box: string, port: number) => execFileSync("nsenter", ["--preserve-credentials", "--user", "--net", "--target", String(t.boxes.get(box)!.pid), "--",
       "sh", "-c", `echo 60001 65000 > /proc/sys/net/ipv4/ip_local_port_range && echo ${port} > /proc/sys/net/ipv4/ip_unprivileged_port_start`]);
     const closed = new Set<string>();
-    t.provider.noClosedPorts = true;
     t.provider.before = async (method, box) => {
       if (method !== "environmentExecute" || !box || closed.has(box)) return;
       closed.add(box);

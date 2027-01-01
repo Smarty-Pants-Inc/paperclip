@@ -2,7 +2,7 @@
 // counts as a try (native-restart-recovery.ts), and after the second fall the task leaves the sandbox: its hold is not lifted when the
 // files are saved (workspace-restore-hold-settlement.ts), as for one whose Runner was silent twice. A new conversation makes both falls
 // in one run. A saved one gets the same sandbox for one more run first.
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, countDistinct, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
@@ -17,6 +17,9 @@ import { portTakenBefore, portTakenIn } from "./pre-turn-session.js";
 
 type Lease = typeof environmentLeases.$inferSelect;
 
+/** A sandbox that a task leaves keeps its disk, and nothing takes it down by itself. So a task leaves only so many. */
+const MOST_LEFT = 2;
+
 /**
  * Called once the files of this ended run are saved, before its sandbox is stopped and before anything is locked: a save is read here.
  * Without the whole proof nothing is written, and the hold is lifted as before.
@@ -24,7 +27,7 @@ type Lease = typeof environmentLeases.$inferSelect;
 export async function leaveSandboxWithTakenPort(db: Db, input: { companyId: string; issueId: string; runId: string }, lease: Lease): Promise<void> {
   try {
     if (!lease.providerLeaseId || lease.companyId !== input.companyId || lease.heartbeatRunId !== input.runId
-      || !await fellTwice(db, input, lease.providerLeaseId) || !await nothingOnlyHere(db, input.runId, lease)) return;
+      || !await fellTwice(db, input, lease.providerLeaseId) || await leftEnough(db, input, lease.providerLeaseId) || !await nothingOnlyHere(db, input.runId, lease)) return;
     await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
       [LEFT_FOR_TAKEN_PORT_KEY]: { runId: input.runId, recordedAt: new Date().toISOString() } })}::jsonb` }).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id), eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.leasePolicy, "retain_on_failure")));
@@ -44,6 +47,15 @@ async function fellTwice(db: Db, input: { companyId: string; issueId: string; ru
     return run.history.filter(entry => portTakenIn(entry) === box).length > 1;
   }
   return portTakenBefore(db, { ...input, agentId: run.agentId }, box);
+}
+
+/** Whether the task already has as many other sandboxes that it left for a taken port. Then it stays, as it did before there was this way out. */
+async function leftEnough(db: Db, input: { companyId: string; issueId: string }, box: string): Promise<boolean> {
+  const [left] = await db.select({ count: countDistinct(environmentLeases.providerLeaseId) }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId), eq(environmentLeases.leasePolicy, "retain_on_failure"),
+    inArray(environmentLeases.status, ["released", "retained", "failed", "pending_cleanup"]), ne(environmentLeases.providerLeaseId, box),
+    sql`${environmentLeases.metadata} ? ${LEFT_FOR_TAKEN_PORT_KEY}`));
+  return Number(left?.count ?? 0) >= MOST_LEFT;
 }
 
 /** Every last turn that was made in this sandbox is in a save, also that of a conversation which another one replaced there, and the
