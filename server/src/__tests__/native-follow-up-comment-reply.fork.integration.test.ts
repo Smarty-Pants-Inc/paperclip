@@ -31,6 +31,7 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
   // What the scripted model does in a turn, and how it closes it.
   let onTurn: (run: { runId: string; issueId: string }) => Promise<void>;
   let closing: string | null;
+  let summary: string, checks: boolean;
   let failures: number;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
@@ -60,9 +61,15 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
           result: { ...turn.result, reportedWorkDisposition: "needs_review" as const, summary: "The model is gone.", evidence: [],
             verification: [], attentionRequests: [], completionClaim: { ...turn.result.completionClaim, objectiveSatisfied: false,
               remainingWork: [{ description: "Answer the comment.", blocksCompletion: true }] } } };
+        if (checks) return { ...turn,
+          terminal: { ...turn.terminal, reportedWorkDisposition: "yielded" as const },
+          result: { ...turn.result, reportedWorkDisposition: "yielded" as const, summary, evidence: [], verification: [], attentionRequests: [],
+            completionClaim: { ...turn.result.completionClaim, objectiveSatisfied: false,
+              remainingWork: [{ description: "Look at the build.", blocksCompletion: true }] },
+            continuation: { kind: "monitor" as const, summary: "Look again later.", idempotencyKey: `check-${runId}` } } };
         return { ...turn,
           terminal: { ...turn.terminal, reportedWorkDisposition: "yielded" as const },
-          result: { ...turn.result, reportedWorkDisposition: "yielded" as const, summary: SUMMARY, evidence: [], verification: [],
+          result: { ...turn.result, reportedWorkDisposition: "yielded" as const, summary, evidence: [], verification: [],
             attentionRequests: [], continuation: { kind: "response_wake" as const, summary: "Wait for a reply.",
               idempotencyKey: `reply-${runId}` } } };
       },
@@ -82,6 +89,8 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     db = createDb(fixture.current.temporary.connectionString, { maxConnections: 8 });
     onTurn = async () => {};
     closing = ANSWER;
+    summary = SUMMARY;
+    checks = false;
     failures = 0;
     userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
@@ -127,6 +136,17 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     .where(and(eq(issueComments.companyId, companyId), eq(issueComments.createdByRunId, runId)))
     .orderBy(asc(issueComments.createdAt))).map(row => row.body);
 
+  const uses = (tool: string, args: Record<string, unknown>): typeof onTurn => async run => {
+    const tools = new PaperclipRunnerToolAuthority(db, { companyId, agentId, ...run });
+    try { await tools.execute({ tool, callId: randomUUID(), arguments: { ...args, idempotencyKey: randomUUID() } }); }
+    finally { tools.close(); }
+  };
+  const posts = (body: string) => uses("report_progress", { body });
+  /** Everything the agent's turns have written on the task. */
+  const saidOn = async (issueId: string) => (await db.select({ body: issueComments.body }).from(issueComments)
+    .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, agentId)))
+    .orderBy(asc(issueComments.createdAt))).map(row => row.body);
+
   /** The task's next run stays queued until `free` is called. */
   async function busy() {
     const start = await holdAgentStarts(db, agentId);
@@ -139,11 +159,7 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
     await assign(issueId);
     await quiet();
     const [first] = await runsOf(issueId);
-    if (script.posts) onTurn = async run => {
-      const tools = new PaperclipRunnerToolAuthority(db, { companyId, agentId, ...run });
-      try { await tools.execute({ tool: "report_progress", callId: randomUUID(), arguments: { body: script.posts!, idempotencyKey: randomUUID() } }); }
-      finally { tools.close(); }
-    };
+    if (script.posts) onTurn = posts(script.posts);
     const free = await busy();
     const look = () => heartbeat.reconcileStrandedAssignedIssues({ issueId });
     // Without a comment the waiting task is left alone.
@@ -238,6 +254,43 @@ describe.skipIf(!support.supported)("the answer of a run that took a person's co
       expect(runs.length).toBeGreaterThan(1);
       expect(await repliesOf(answered.id)).toEqual([text ? BOTH : SUMMARY]);
     }, 90_000);
+
+  it("shows an answer once that the failed turn had posted already", async () => {
+    const issueId = await task("Report");
+    closing = null;
+    failures = 1;
+    onTurn = async run => { onTurn = async () => {}; await posts(SUMMARY)(run); };
+    await wake(issueId, await write(issueId));
+    await quiet();
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await quiet();
+    expect((await runsOf(issueId)).map(run => run.status)).toEqual(["failed", "succeeded"]);
+    expect((await saidOn(issueId)).filter(text => text.includes(SUMMARY))).toEqual([SUMMARY]);
+  }, 90_000);
+
+  it.each([`${ANSWER}\n\nShall I send it?`, `${ANSWER} Shall I send it?`])("shows a closing line once that the summary repeats: %j", async text => {
+    summary = text;
+    expect(await repliesOf(await joinedFollowUp({}))).toEqual([text]);
+  }, 90_000);
+
+  it("shows the answer of the turn after a check that the agent had set", async () => {
+    const issueId = await task("Report");
+    closing = summary = "Checking the build.";
+    checks = true;
+    onTurn = uses("set_task_monitor", { monitor: { nextCheckAt: new Date(Date.now() + 120_000).toISOString(), notes: "Look at the build." } });
+    await wake(issueId, await write(issueId));
+    await quiet();
+    closing = null;
+    summary = SUMMARY;
+    checks = false;
+    onTurn = async () => {};
+    expect(await heartbeat.tickIssueMonitors(new Date(Date.now() + 180_000))).toMatchObject({ triggered: 1 });
+    await quiet();
+    const runs = await runsOf(issueId);
+    expect(runs.map(run => [run.status, run.resultJson?.finalizationReasonCode])).toEqual([
+      ["succeeded", "scheduled_monitor_waiting"], ["succeeded", "response_wake_waiting_for_input"]]);
+    expect(await saidOn(issueId)).toEqual(["Checking the build.", SUMMARY]);
+  }, 90_000);
 
   it("says nothing for a later turn when the comment was answered already", async () => {
     const issueId = await task("Report");

@@ -1,9 +1,10 @@
 import { and, desc, eq, exists, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { heartbeatRuns as runs, issueComments as comments, nativeRunResults as results, type Db, type issues } from "@paperclipai/db";
+import { heartbeatRuns as runs, issueComments as comments, nativeRunFinalizations as finalizations, nativeRunResults as results,
+  type Db, type issues } from "@paperclipai/db";
 import { redactNativeReplyText } from "../../redaction.js";
 import { isConversation } from "../agent-conversations.js";
-import { holdsWholeLines, isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
+import { holdsClosingMessage, isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { readBoundBoardFinal } from "./native-board-response-wait.js";
 import { conversationTurnAnswered } from "./native-governance.js";
@@ -24,10 +25,15 @@ export async function readUnansweredCommentReply(tx: Db, issue: typeof issues.$i
   const { runId, agentId, resultId } = input;
   if (isConversation(issue) || issue.originKind === "chat_channel" || issue.hiddenAt || issue.assigneeAgentId !== agentId) return null;
 
-  // A turn that ended well after the comment had its say on it, and so did one that took it in while at work. What
-  // answered the person's newest comment came after all older ones, so that one decides.
-  const earlier = alias(runs, "earlier_run");
-  const answered = exists(tx.select({ id: earlier.id }).from(earlier).where(and(
+  // A turn that ended well after the comment answered it, and so did one that took it in while at work. One that only
+  // went on to wait for a check, another task or a card did not. What answered the person's newest comment came after all
+  // older ones, so that one decides.
+  const earlier = alias(runs, "earlier_run"), ended = alias(results, "earlier_result");
+  const answered = exists(tx.select({ id: earlier.id }).from(earlier)
+    .leftJoin(finalizations, eq(finalizations.runId, earlier.id)).leftJoin(ended, eq(ended.id, finalizations.resultId)).where(and(
+    sql`(${ended.id} is null or ${ended.resultJson} #>> '{result,reportedWorkDisposition}' in ('done', 'needs_review')
+      or (${ended.resultJson} #>> '{result,continuation,kind}' = 'response_wake'
+        and ${ended.resultJson} #>> '{result,continuation,idempotencyKey}' not like 'interaction-response:%'))`,
     eq(earlier.companyId, companyId), eq(earlier.issueId, issueId), eq(earlier.status, "succeeded"),
     sql`${earlier.startedAt} < ${runs.startedAt}`,
     sql`(${earlier.startedAt} >= ${comments.createdAt}
@@ -35,7 +41,7 @@ export async function readUnansweredCommentReply(tx: Db, issue: typeof issues.$i
   )));
   const [turn] = await tx.select({ sessionId: runs.nativeSessionId, context: runs.contextSnapshot, runResult: runs.resultJson,
     turnId: results.turnId, summary: sql<string | null>`${results.resultJson} #>> '{result,summary}'`,
-    owed: sql<boolean>`(${directHumanCommentCondition()} and not ${answered})`,
+    askedAt: sql<string>`${comments.createdAt}::text`, owed: sql<boolean>`(${directHumanCommentCondition()} and not ${answered})`,
   }).from(runs)
     .innerJoin(results, and(eq(results.id, resultId), eq(results.runId, runs.id), eq(results.companyId, companyId),
       eq(results.issueId, issueId), eq(results.schemaStatus, "accepted"),
@@ -52,13 +58,15 @@ export async function readUnansweredCommentReply(tx: Db, issue: typeof issues.$i
       !(await conversationTurnAnswered({ db: tx, companyId, issueId, runId }))) return null;
 
   const final = (await readBoundBoardFinal(tx, { companyId, issueId, agentId, runId }, turn.sessionId, turn.turnId))?.text ?? "";
-  const notes = await tx.select({ body: comments.body }).from(comments).where(and(eq(comments.companyId, companyId),
-    eq(comments.issueId, issueId), eq(comments.createdByRunId, runId), isNull(comments.deletedAt)));
-  // Only what the task doesn't show yet: a note of this run can hold either part already.
-  const shown = (part: string, texts: string[]) => texts.some(text => holdsWholeLines(text, part));
-  const saved = notes.map(note => note.body), summary = turn.summary?.trim() ?? "";
-  const parts = [...(final.trim() && !shown(final, saved) ? [final] : []),
-    ...(summary && !shown(summary, [final, ...saved]) ? [summary] : [])];
+  // Only what the task doesn't show yet. A note of this run can hold either part already. An earlier, failed turn can have
+  // posted the summary's answer since the person wrote.
+  const notes = await tx.select({ body: comments.body, runId: comments.createdByRunId }).from(comments).where(and(
+    eq(comments.companyId, companyId), eq(comments.issueId, issueId), eq(comments.authorAgentId, agentId), isNull(comments.deletedAt),
+    sql`(${comments.createdByRunId} = ${runId} or ${comments.createdAt} >= ${turn.askedAt}::timestamptz)`));
+  const shown = (part: string, texts: string[]) => texts.some(text => holdsClosingMessage(text, part));
+  const saved = notes.map(note => note.body), own = notes.filter(note => note.runId === runId).map(note => note.body);
+  const summary = turn.summary?.trim() ?? "", asks = Boolean(summary) && !shown(summary, [final, ...saved]);
+  const parts = [...(final.trim() && !shown(final, asks ? [summary, ...own] : own) ? [final] : []), ...(asks ? [summary] : [])];
   if (!parts.length) return null;
   const sourceReplyText = parts.join("\n\n");
   return { source: { agentId }, replyText: redactNativeReplyText(sourceReplyText), sourceReplyText };
