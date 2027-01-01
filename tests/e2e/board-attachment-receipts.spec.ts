@@ -540,7 +540,7 @@ for (const classic of [false, true])
     const chooser = await openAttachmentChooser(page, fixture.composer);
     await chooser.setFiles(files[1]!);
     await expect.poll(() => arrived).toBe(true);
-    await expect(fixture.send).toBeDisabled();
+    await expect(fixture.send).toBeEnabled({ enabled: !classic });
     try {
       await expect(
         fixture.composer.getByText(
