@@ -59,7 +59,7 @@ describe("what the server starts by itself on a person's own computer", () => {
       let skipped = "", failed = "";
       await heartbeatService(db).wakeup(hers, { source: "automation", triggerDetail: "system", reason, payload, contextSnapshot, requestedByActorType, requestedByActorId, onSkip: (why: string) => { skipped = why; }, ...over.more }).catch(error => { failed = String(error); });
       const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, hers))).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
-      const why = skipped || saved!.reason || "", atTheDoor = why.startsWith("own_computer.") ? "refused" : why === "agent.not_invokable" ? "hers" : `${why} ${failed}`;
+      const why = skipped || saved!.reason || "", atTheDoor = why.startsWith("own_computer.") ? "refused" : why === "agent.not_invokable" || failed.includes("not invokable") ? "hers" : `${why} ${failed}`;
       const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId: hers, source: "automation", reason, payload, requestedByActorType, requestedByActorId, requestedAt: next() }).returning();
       const run = await turn(hers, wake!.id, contextSnapshot);
       return [atTheDoor, ...[await refuseOwnComputerStart(db, run), await refuseOwnComputerRun(db, { run, ownerId: anna })].map(refusal => refusal ? "refused" : "hers")];
@@ -209,7 +209,7 @@ describe("what the server starts by itself on a person's own computer", () => {
     expect(await s.start("issue_assignment_recovery")).toEqual(Array(3).fill("refused"));
   });
 
-  const long: Array<[string, "anna" | "bob", "hers" | "second"]> = [["carries on her long work on her computer", "anna", "hers"],
+  const long: Array<[string, "anna" | "bob", "hers" | "second"]> = [["carries on her long work on her computer", "anna", "hers"], ["doesn't trust what her computer took before these checks came", "bob", "hers"],
     ["carries on her long work of an agent on the server", "anna", "second"], ["finds the teammate at the beginning of long work", "bob", "second"]];
   for (const [name, who, by] of long) it(`${name}: the agent handed on to itself thirty times`, async () => {
     const s = await scene();
@@ -218,7 +218,7 @@ describe("what the server starts by itself on a person's own computer", () => {
       const startedAt = s.next(), run = await s.turn(s[by], wake.id, {}, { status: "succeeded", startedAt, finishedAt: new Date(startedAt.getTime() + 1_500) });
       // Only what passed the last check goes out to the computer.
       if (by === "hers") await db.insert(museRunnerAssignments).values({ companyId: s.companyId, bindingId: s.bindingId, bindingGeneration: 1, runId: run.id, agentId: s.hers, normalizedSessionId: "s", turnId: run.id,
-        controllerGeneration: 1, catalogDigest: "d", status: "settled", projection: {}, acceptBy: startedAt, expiresAt: startedAt, claimedAt: startedAt } as unknown as typeof museRunnerAssignments.$inferInsert);
+        controllerGeneration: 1, catalogDigest: "d", status: "settled", projection: {}, acceptBy: startedAt, expiresAt: startedAt, claimedAt: who === "bob" ? new Date("2026-12-31T00:00:00Z") : startedAt } as unknown as typeof museRunnerAssignments.$inferInsert);
       wake = (await db.insert(agentWakeupRequests).values({ companyId: s.companyId, agentId: part === 29 ? s.hers : s[by], payload: { issueId: s.issueId }, source: "assignment", reason: "issue_assigned", status: "completed",
         requestedByActorType: "agent", requestedByActorId: s[by], requestedAt: s.next() }).returning())[0]!;
     }

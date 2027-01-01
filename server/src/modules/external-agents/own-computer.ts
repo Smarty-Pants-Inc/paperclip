@@ -335,11 +335,14 @@ async function othersActAsAgent(db: Reader, scope: { companyId: string; askingAg
   return false;
 }
 
+/** When the checks in this file came. What a computer took before that proves nothing about who asked for it. */
+const CHECKED_SINCE = new Date("2027-01-01T17:00:00Z");
+
 /** Whether a turn was handed to this person's own computer. Only a start of theirs gets that far, so the way back ends there. */
 async function wentOutToOwnersComputer(db: Reader, turn: { id: string; companyId: string; agentId: string }, ownerId: string): Promise<boolean> {
   const a = museRunnerAssignments, b = museAgentBindings;
   const [work] = await db.select({ id: a.id }).from(a).innerJoin(b, eq(b.id, a.bindingId)).where(and(eq(a.companyId, turn.companyId), eq(a.runId, turn.id),
-    eq(a.agentId, turn.agentId), isNotNull(a.claimedAt), eq(b.kind, "own_computer"), eq(b.operatorId, ownerId))).limit(1);
+    eq(a.agentId, turn.agentId), gte(a.claimedAt, CHECKED_SINCE), eq(b.kind, "own_computer"), eq(b.operatorId, ownerId))).limit(1);
   return work !== undefined;
 }
 
