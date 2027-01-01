@@ -35,6 +35,8 @@ export interface McpConnectionSetup {
 }
 
 export interface McpConnection {
+  /** Owner-supplied label, independent of the registered client name. */
+  name?: string | null;
   companyPrefix?: string;
   agent?: { id: string; name: string; provider: string } | null;
   id: string;

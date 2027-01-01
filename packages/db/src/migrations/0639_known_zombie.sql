@@ -1,0 +1,1 @@
+ALTER TABLE "mcp_oauth_grants" ADD COLUMN "name" varchar(80);

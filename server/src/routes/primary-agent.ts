@@ -243,6 +243,7 @@ export function primaryAgentLinkRoutes(db: Db) {
       throw adminRequired();
     }
     await assertCompanyExists(companyId);
+    req.noteBoardCallCompany?.(companyId);
   }
 
   function signedInPerson(req: Request) {

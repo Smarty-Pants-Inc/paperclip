@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { readFile, readdir } from "node:fs/promises";
+import { Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import postgresJs from "postgres";
 import { connectPostgres as postgres } from "./postgres-connection.js";
@@ -180,6 +182,8 @@ export interface DatabaseClientOptions {
   maxConnections?: number;
   /** On the API's main pool, queue work for the next free connection instead of behind a busy one. */
   requestPool?: boolean;
+  /** Opens the connection's socket, for an owner that has to watch and close it itself. */
+  openSocket?: (driver: { host: string[]; port: number[]; path?: string | false; auto_select_family_attempt_timeout?: number }) => Promise<Socket>;
   /** postgres.js `idle_timeout` in seconds (driver default: disabled). */
   idleTimeoutSeconds?: number;
   /** postgres.js `connect_timeout` in seconds (driver default: 30). */
@@ -509,14 +513,15 @@ export const PRIVATE_POOL_MAX_CONNECTIONS = {
   liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2, runEvents: 4, accounting: 3,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
+export const CALL_ACTIVITY_CONNECTIONS = 1;
 
 export function databaseConnectionBudget(options: DatabaseClientOptions = {}) {
   const main = options.maxConnections ?? DEFAULT_DATABASE_POOL_MAX;
   const privatePools = Object.values(PRIVATE_POOL_MAX_CONNECTIONS).reduce((sum, value) => sum + value, 0);
   const dedicatedLimit = options.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
   const dedicated = 2 * dedicatedLimit + DEDICATED_CONNECTION_IDLE_MAX;
-  return { main, privatePools, listeners: DATABASE_LISTENER_CONNECTIONS, dedicatedLimit, dedicated,
-    total: main + privatePools + DATABASE_LISTENER_CONNECTIONS + dedicated };
+  return { main, privatePools, listeners: DATABASE_LISTENER_CONNECTIONS, callActivity: CALL_ACTIVITY_CONNECTIONS, dedicatedLimit, dedicated,
+    total: main + privatePools + DATABASE_LISTENER_CONNECTIONS + CALL_ACTIVITY_CONNECTIONS + dedicated };
 }
 
 const preparedQueryStates = new WeakMap<object, PreparedQueryState>();
@@ -731,6 +736,25 @@ export async function closeAccountingDb(db: Db, timeoutSeconds: number): Promise
   await accountingPool.close(db, timeoutSeconds);
 }
 
+/** The one connection for saving rows about calls. */
+export type CallActivityConnection = {
+  db: Db;
+  /** Bytes from the database so far. While this grows, the connection is slow, not dead. */
+  received(): number;
+  /** Closes it, dead or alive. The next use opens a new one. */
+  drop(): void;
+};
+
+// Rows about calls are saved after the responses. A row that is stuck must not
+// hold a connection that a request, a lock or a lease needs.
+const callActivityConnections = new WeakMap<object, { open(): CallActivityConnection; current?: CallActivityConnection }>();
+
+/** Test doubles are returned unchanged. */
+export function callActivityConnection(db: Db): CallActivityConnection {
+  const own = callActivityConnections.get(db);
+  return own ? own.current ??= own.open() : { db, received: () => 0, drop() {} };
+}
+
 export function createDb(url: string, options?: DatabaseClientOptions) {
   const envOptions = databaseClientOptionsFromEnv();
   const resolved = resolveDatabaseClientOptions(
@@ -743,6 +767,8 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   const sql = postgres(url, {
     ...postgresJsOptions(resolved),
     ...(!owner && resolved.requestPool && { max_pipeline: 0 }),
+    // Its owner needs no array types, and asking for them costs a round trip.
+    ...(resolved.openSocket && { socket: resolved.openSocket, fetch_types: false }),
   });
   const preparedState = resolved.prepare === true
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
@@ -795,6 +821,34 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   registerPool(healthPool, PRIVATE_POOL_MAX_CONNECTIONS.health, "paperclip-health");
   registerPool(runEventsPool, PRIVATE_POOL_MAX_CONNECTIONS.runEvents, "paperclip-run-events");
   registerPool(accountingPool, PRIVATE_POOL_MAX_CONNECTIONS.accounting, "paperclip-accounting");
+  let attempts = 0;
+  callActivityConnections.set(db, { open() {
+    let socket: Socket | undefined;
+    const client = createDbClient(url, {
+      ...resolved, maxConnections: CALL_ACTIVITY_CONNECTIONS, applicationName: "paperclip-call-activity",
+      openSocket: async ({ host, port, path, auto_select_family_attempt_timeout: autoSelectFamilyAttemptTimeout }) => {
+        const index = attempts++ % port.length;
+        const endpoint = { host: host[index]!, port: port[index]! };
+        const opening = socket = new Socket();
+        await once(opening.connect(path ? { path } : { ...endpoint, ...(autoSelectFamilyAttemptTimeout && { autoSelectFamilyAttemptTimeout }) }), "connect");
+        // The driver reads these for TLS and in its errors.
+        return Object.assign(opening, endpoint);
+      },
+    }, db);
+    const connection: CallActivityConnection = {
+      db: client,
+      received: () => socket?.bytesRead ?? 0,
+      drop() {
+        const own = callActivityConnections.get(db)!;
+        if (own.current === connection) own.current = undefined;
+        // The driver says goodbye and waits for the other side to close. A silent
+        // database never does, and the open socket would keep this process alive.
+        void client.$client.end({ timeout: 0 }).catch(() => undefined).finally(() => socket?.destroy());
+      },
+    };
+    return connection;
+  } });
+  trackClientEnd(db, () => callActivityConnections.get(db)!.current?.drop());
   return db;
 }
 

@@ -1,7 +1,7 @@
 import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
 import { Router } from "express";
-import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -191,6 +191,7 @@ async function loadWindowStats(
     eq(activityLog.companyId, companyId),
     eq(activityLog.actorType, "user"),
     eq(activityLog.actorId, userId),
+    ne(activityLog.action, "board_api_key.called"),
   ];
   if (from) activityConditions.push(gte(activityLog.createdAt, from));
   const [activityStats] = await db
@@ -260,6 +261,7 @@ async function loadDailyStats(db: Db, companyId: string, userId: string): Promis
         eq(activityLog.companyId, companyId),
         eq(activityLog.actorType, "user"),
         eq(activityLog.actorId, userId),
+        ne(activityLog.action, "board_api_key.called"),
         gte(activityLog.createdAt, firstDay),
       ),
     )
@@ -386,6 +388,7 @@ export function userProfileRoutes(db: Db) {
             eq(activityLog.companyId, companyId),
             eq(activityLog.actorType, "user"),
             eq(activityLog.actorId, userId),
+            ne(activityLog.action, "board_api_key.called"),
             // As the company feed: a person's own private entries (their links, say) show to them only.
             dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
             // Fork: nor do the entries of a link thread.

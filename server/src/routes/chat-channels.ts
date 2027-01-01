@@ -577,6 +577,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       assertSupportSessionMayMintCredentials(req.actor);
       const { userId, experimental } = await assertIdentityLinkAccess(req);
       const preview = await service.previewIdentityLink(req.body.token, userId);
+      // Only an active member can confirm. The token names the company, not the path.
+      if (preview.canConfirm) req.noteBoardCallCompany?.(preview.companyId);
       assertIdentityProviderEnabled(preview.provider, experimental);
       res.json(await service.confirmIdentityLink(req.body.token, userId, req.actor));
     },

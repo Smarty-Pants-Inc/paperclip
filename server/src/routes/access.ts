@@ -3385,10 +3385,12 @@ export function accessRoutes(
       finishOnly = (await writer.getMembership(companyId, "user", userId))?.status === "active";
       if (finishOnly && !invite.acceptedAt) throw conflict("You already belong to this company");
     }
-    if (!finishOnly) {
+    if (finishOnly) input.req.noteBoardCallJoining?.({ companyId });
+    else {
       const defaults = invite.defaultsPayload as Record<string, unknown> | null;
       const role = resolveHumanInviteRole(defaults);
-      await writer.ensureMembership(companyId, "user", userId, role, "active");
+      await writer.ensureMembership(companyId, "user", userId, role, "active",
+        ...(input.req.noteBoardCallJoining ? [input.req.noteBoardCallJoining] as const : []));
       await writer.setPrincipalGrants(companyId, "user", userId, humanJoinGrantsFromDefaults(defaults, role), invite.invitedByUserId);
     }
     if (joinRequest.status === "approved") return joinRequest;
@@ -4086,6 +4088,8 @@ export function accessRoutes(
           invalidateMembershipReadCache(db, scope);
           invalidatePermissionGrantReadCache(db, scope);
         }
+        // Finishes an earlier accept. The caller may have become a member after signing in to this call.
+        req.noteBoardCallJoining?.({ companyId });
         const primaryAgent = await bindInvitedPrimaryAgent(db, binding);
         res.status(202).json({ ...toJoinRequestResponse(finishRequest), primaryAgent });
         return;
@@ -4239,6 +4243,8 @@ export function accessRoutes(
             // gets its request back, without another approval or a second grant.
             const same = await claimedHumanJoinRequest(tx as unknown as Db, companyId, invite.id, actorRequestingUserId);
             if (!same) throw notFound("Invite not found");
+            // The winner has made the caller a member, after they signed in to this call.
+            req.noteBoardCallJoining?.({ companyId });
             return same;
           }
           if (active) throw conflict("You already belong to this company");
@@ -4310,6 +4316,8 @@ export function accessRoutes(
           return complete(tx, row);
         });
 
+      // The invite names the company, not the path.
+      req.noteBoardCallCompany?.(companyId);
       for (const publication of publications) publishActivity(publication);
       if (requestType === "human" && created.requestingUserId) {
         const scope = { companyId, userId: created.requestingUserId };

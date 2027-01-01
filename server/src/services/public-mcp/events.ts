@@ -7,7 +7,8 @@ import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, 
 import { dotRunnerBroker } from "../dot-runner-broker.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
-import { logActivity } from "../activity-log.js";
+import { logActivityAfterCommit } from "../activity-log.js";
+import { toolCallActivity } from "./call-activity.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
@@ -223,8 +224,11 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
             references: { assignmentId: assignment.id, runId: assignment.runId, revision: assignment.revision },
           }).onConflictDoNothing();
         }
-        await logActivity(tx as unknown as Db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
+        await logActivityAfterCommit(tx, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
           action: "mcp.event_subscribed", entityType: "mcp_subscription", entityId: id, details: { name: input.name, taskId: input.arguments.taskId, expiresAt: expiresAt.toISOString() } });
+        if (current.grant.purpose === "personal") {
+          await logActivityAfterCommit(tx, toolCallActivity(current, "events/subscribe"));
+        }
         return { id, refreshBefore: expiresAt.toISOString(), cursor: null, truncated: false };
       });
     } finally {
@@ -239,8 +243,11 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       await tx.update(admissions).set({ finishedAt: new Date(now()) }).where(and(eq(admissions.subscriptionId, id), isNull(admissions.finishedAt)));
       await notifyDeliveryWork(tx, queue, id);
       await tx.delete(subscriptions).where(and(eq(subscriptions.id, id), eq(subscriptions.grantId, principal.grant.id)));
-      await logActivity(tx as unknown as Db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
+      await logActivityAfterCommit(tx, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
         action: "mcp.event_unsubscribed", entityType: "mcp_subscription", entityId: id, details: { name: input.name, taskId: input.arguments.taskId } });
+      if (principal.grant.purpose === "personal") {
+        await logActivityAfterCommit(tx, toolCallActivity(principal, "events/unsubscribe"));
+      }
     });
     return {};
   }

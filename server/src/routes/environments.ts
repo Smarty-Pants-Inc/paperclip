@@ -476,11 +476,10 @@ export function environmentRoutes(
 
   function assertEnvironmentCompanyAccess(req: Request, companyId: string) {
     assertBoard(req);
-    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
-    const allowedCompanies = req.actor.companyIds ?? [];
-    if (!allowedCompanies.includes(companyId)) {
+    if (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin && !req.actor.companyIds?.includes(companyId)) {
       throw forbidden("User does not have access to this company");
     }
+    req.noteBoardCallCompany?.(companyId);
   }
 
   /** The same rule as assertEnvironmentCompanyAccess, as a question: a lease belongs to one company, environments are instance-scoped. */

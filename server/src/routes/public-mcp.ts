@@ -298,7 +298,27 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
     enabled: await oauth.isEnabled(), serverUrl: oauth.config.resource,
     invitationUrl: mcpSetupUrl(oauth.config.resource), invitation: mcpInvitation(oauth.config.resource),
   }));
-  router.get("/mcp/connections", realUser, async (req, res) => res.json(await oauth.listConnections(req.actor.userId!)));
+  // Listing and naming are the only exceptions to interactive management.
+  // Bearer keys carry their restrictions from authentication. Never treat an
+  // assistant's own OAuth grant as a personal key.
+  const connectionOwner: RequestHandler = (req, res, next) => {
+    const actor = req.actor;
+    if (actor.type !== "board" || actor.source !== "board_key") return realUser(req, res, next);
+    if (!actor.userId || !actor.keyId || actor.keyCompanyId || actor.keyLockedProfile || actor.keyScopes) {
+      throw new McpOAuthError("access_denied", "An unrestricted personal key is required.", 403);
+    }
+    next();
+  };
+  router.get("/mcp/connections", connectionOwner, async (req, res) => res.json(await oauth.listConnections(req.actor.userId!)));
+  router.patch("/mcp/connections/:id", connectionOwner, (req, res, next) =>
+    req.actor.source === "board_key" ? next() : sameOrigin(req, res, next), async (req, res) => {
+    const body = z.object({ name: z.string().trim().min(1).max(80).nullable() }).strict().safeParse(req.body);
+    const id = z.uuid().safeParse(req.params.id);
+    if (!body.success || !id.success) throw new McpOAuthError("invalid_request", "Use a valid connection ID and a name of 1–80 characters or null.");
+    const { companyId } = await oauth.renameConnection(id.data, req.actor.userId!, body.data.name);
+    req.noteBoardCallCompany?.(companyId);
+    res.json({ id: id.data, name: body.data.name });
+  });
   router.delete("/mcp/connections/:id", realUser, sameOrigin, async (req, res) => {
     if (!z.uuid().safeParse(req.params.id).success) throw new McpOAuthError("invalid_request", "Invalid connection ID.");
     await oauth.revokeConnection(String(req.params.id), req.actor.userId!); res.status(204).end();

@@ -517,11 +517,32 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+export function isCallActivity(action: string) {
+  return action === "board_api_key.called" || action === "mcp.tool_called";
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
   options: ActivityFormatOptions = {},
 ): string {
+  if (action === "board_api_key.called") {
+    const key = readText(details?.keyName);
+    const method = readText(details?.method);
+    const route = readText(details?.route);
+    const answer = details?.answer;
+    const target = method && route ? `${method} ${route}` : "the API";
+    const result = typeof answer === "number" || answer === "client_left" ? `: ${answer}` : "";
+    return `with ${key ? `key “${key}”` : "a personal key"}, called ${target}${result}`;
+  }
+  if (action === "mcp.tool_called") {
+    const name = readText(details?.connectionName);
+    const client = readText(details?.clientName);
+    const label = name ? `“${name}”` : "an unnamed connection";
+    const via = client ? `${label} (${client})` : label;
+    return `through ${via}, called ${readText(details?.operation) ?? "a tool"}`;
+  }
+  if (action === "mcp.connection_renamed") return "renamed";
   if (action.startsWith("tool_gateway.")) {
     const tool = formatToolLabel(details);
     const isTest = details?.source === "test";

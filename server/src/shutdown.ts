@@ -296,6 +296,12 @@ export async function finalizeServerShutdown(input: {
    */
   drainPendingRunFailureReports?: (() => Promise<void>) | null;
   /**
+   * Saves the activity rows about calls that are still waiting, with a time
+   * limit of its own. Runs last before the database pool ends, because a
+   * background import may still decide which company its row belongs to.
+   */
+  drainCallActivity?: (() => Promise<void>) | null;
+  /**
    * Ends the server's PostgreSQL client pools. Runs after the application
    * services (which still need the database) and before the embedded
    * provider stops, so the backends close in order and none outlive the
@@ -343,6 +349,14 @@ export async function finalizeServerShutdown(input: {
   if (drainPendingRunFailureReports) {
     await runBoundedShutdownStep({ step: "run_failure_report_drain", signal, timeoutMs: boundedStepTimeoutMs,
       run: () => drainPendingRunFailureReports(), log: input.log });
+  }
+
+  // Not part of the shared deadline: a stalled service must not cost the rows
+  // of calls that were already answered. The drain gives up a little earlier.
+  const drainCallActivity = input.drainCallActivity;
+  if (drainCallActivity) {
+    await runBoundedShutdownStep({ step: "call_activity_drain", signal, timeoutMs: LATE_SHUTDOWN_STEP_TIMEOUT_MS + 1_000,
+      run: () => drainCallActivity(), log: input.log });
   }
 
   // End the client pools once nothing needs them any more. Without this the

@@ -23,7 +23,7 @@ import {
   principalPermissionGrants,
   projects as projectsTable,
 } from "@paperclipai/db";
-import { eq, and, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { eq, and, like, desc, inArray, notInArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import type {
   HostServices,
   Company,
@@ -83,7 +83,7 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
-import { logActivity } from "./activity-log.js";
+import { CALL_ACTIVITY_ACTIONS, logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -1853,6 +1853,9 @@ export function buildHostServices(
 
     activity: {
       async log(params) {
+        if (CALL_ACTIVITY_ACTIONS.includes(params.message.trim().toLowerCase())) {
+          throw new Error("Call activity cannot be submitted directly");
+        }
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         await logActivity(db, {
@@ -3609,6 +3612,7 @@ export function buildHostServices(
           : null;
         const conditions = [
           eq(activityLog.companyId, companyId),
+          notInArray(activityLog.action, [...CALL_ACTIVITY_ACTIONS]),
           params.action ? eq(activityLog.action, params.action) : undefined,
           params.actorType ? eq(activityLog.actorType, params.actorType) : undefined,
           params.actorId ? eq(activityLog.actorId, params.actorId) : undefined,

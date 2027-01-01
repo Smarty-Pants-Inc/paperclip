@@ -7,7 +7,7 @@ import { retryTransientLockContention } from "./transient-lock-contention.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, is } from "drizzle-orm";
+import { and, eq, is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 
@@ -98,6 +98,19 @@ export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
 }
 
+export const CALL_ACTIVITY_ACTIONS: readonly string[] = ["board_api_key.called", "mcp.tool_called"];
+
+// Call labels can identify the machine even if instance log censorship is off.
+// Do not apply username substitution to route patterns or operation names.
+const redactCallDetails: ActivityDetailsRedactor = details => {
+  if (!details) return null;
+  const safe = sanitizeRecord(details);
+  for (const field of ["keyName", "connectionName", "clientName"]) {
+    if (typeof safe[field] === "string") safe[field] = redactCurrentUserValue(safe[field]);
+  }
+  return safe;
+};
+
 export async function createActivityDetailsRedactor(db: ActivityDb): Promise<ActivityDetailsRedactor> {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
@@ -183,6 +196,7 @@ export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input:
 function isRowOnlyActivity({ action, details }: Record<string, unknown>): boolean {
   const { decision, outcome, operationId } = (details ?? {}) as Record<string, unknown>;
   switch (action) {
+    case "board_api_key.called":
     case "provider_trace.metadata_listed":
       return true;
     case "tool_gateway.discovery":
@@ -310,7 +324,7 @@ function buildActivityPublication(
     responsibleUserId,
     details: redactedDetails,
   };
-  const pluginEventType = eventTypeForActivityAction(input.action);
+  const pluginEventType = CALL_ACTIVITY_ACTIONS.includes(input.action) ? null : eventTypeForActivityAction(input.action);
   const pluginEvent: PluginEvent | null = pluginEventType
     ? {
         eventId: randomUUID(),
@@ -379,7 +393,8 @@ export async function persistActivity(
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(db, input, options);
+  const prepared = await prepareActivityRow(db, input,
+    CALL_ACTIVITY_ACTIONS.includes(input.action) ? { redactor: redactCallDetails } : options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -423,6 +438,140 @@ export async function logActivity(
 /** Fork: a person began a fresh session, for one task (`taskKey`) or for all of the agent's (null). It also lifts a refusal
  * (native-runtime/refused-conversation.fork.ts). */
 export const SESSION_RESET_ACTION = "agent.runtime_session_reset";
+
+/** A company that a call may have made its actor a member of. */
+export type CallJoining = {
+  companyId: string;
+  /**
+   * The transaction that makes it a member. Without one, the call has found the
+   * membership, so any membership proves it, even one that has ended since.
+   */
+  transactionId?: string;
+  /** The version of an earlier membership that it found there. Only a newer one can be its own. */
+  found?: string | null;
+};
+
+export type CallTimeLimits = {
+  /** For a lock that somebody else holds. */
+  lockMs: number;
+  /** For a whole statement, such a wait included. */
+  statementMs: number;
+};
+
+/**
+ * Sends the limits and the work on these values in one message, which the
+ * database runs as one transaction. So a slow way to it costs one round trip, not one
+ * for each step, and nothing stays open if an answer gets lost or an attempt fails.
+ */
+async function briefly(db: Db, { lockMs, statementMs }: CallTimeLimits, values: object[], statement: (values: string) => string) {
+  // Only a message without parameters can hold two statements. In E'' nothing but these two has a meaning.
+  const literal = `E'${JSON.stringify(values).replace(/['\\]/g, "$&$&")}'`;
+  // Before the server stops, it leaves a slow write to the database. That must go on even if it checks for clients that have left.
+  const results = await db.execute(sql.raw(`select set_config('lock_timeout', '${lockMs}', true), set_config('statement_timeout', '${statementMs}', true),
+      set_config('client_connection_check_interval', '0', true);
+    ${statement(literal)}`));
+  return results[results.length - 1] as unknown as Record<string, unknown>[];
+}
+
+/**
+ * Tells for each call whether its actor did join, or undefined while that isn't
+ * decided. Asks the database, not the request: a membership can be saved
+ * although its answer got lost, even some time later, and it can have ended since.
+ */
+export async function callsThatJoined(db: Db, calls: { actorId: string; joining: CallJoining }[], limits: CallTimeLimits) {
+  const outcomes = await briefly(db, limits, calls.map(({ actorId, joining }, index) => ({ index, actorId, ...joining })), values => `
+    select call.index, case
+      when member.status = 'active' then 'joined'
+      when call."transactionId" is null then case when member.id is not null then 'joined' end
+      -- After a failover, the database may not know the transaction, and asking for it would fail.
+      -- Or it has given its number to another one, which hasn't touched the membership.
+      when call."transactionId" < pg_current_xact_id() then case
+        when not pg_visible_in_snapshot(call."transactionId", pg_current_snapshot()) then 'in progress'
+        when member.id is not null and member.xmin::text is distinct from call.found then pg_xact_status(call."transactionId")
+      end
+    end as outcome
+    from jsonb_to_recordset(${values}) as call (index int, "actorId" text, "companyId" uuid, "transactionId" xid8, found text)
+    left join company_memberships member on member.company_id = call."companyId"
+      and member.principal_type = 'user' and member.principal_id = call."actorId"`);
+  const byIndex = new Map(outcomes.map(row => [row.index, row.outcome]));
+  return calls.map((_, index) => {
+    const outcome = byIndex.get(index);
+    return outcome === "in progress" ? undefined : outcome === "joined" || outcome === "committed";
+  });
+}
+
+/** Saves rows about calls, which reach no viewer or plugin live. A row whose ID is already saved is left as it is. */
+export async function saveCallActivities(
+  db: Db,
+  calls: { id: string; row: LogActivityInput }[],
+  limits: CallTimeLimits & { budgetMs: number; lockWaits: number },
+) {
+  const prepared = await prepareActivityRows(db, calls.map(call => call.row), { redactor: redactCallDetails });
+  // Keep data outside the dollar-quoted program. Decode the fields inside each
+  // savepoint, so a bad value can't keep the whole batch from being read.
+  const [answer] = await briefly(db, limits, prepared.map((row, index) => buildActivityLogRow(row, { id: calls[index]!.id })), values => `
+    select set_config('paperclip.call_rows', ${values}, true) is not null;
+    do $write$
+    declare
+      batch json[] := array(select json_array_elements(current_setting('paperclip.call_rows')::json));
+      last_row int := cardinality(batch);
+      outcomes text[] := array_fill(null::text, array[last_row]);
+      deadline timestamptz := clock_timestamp() + interval '${limits.budgetMs} milliseconds';
+      saved_any boolean := false;
+      locks int := 0;
+      whole int4range := int4range(1, last_row, '[]');
+      pending int4range[] := array[whole];
+      part int4range;
+      lo int;
+      hi int;
+      mid int;
+    begin
+      set constraints all immediate;
+      while cardinality(pending) > 0 loop
+        part := pending[1];
+        pending := pending[2:];
+        lo := lower(part);
+        hi := upper(part) - 1;
+        begin
+          insert into "activity_log" (id, company_id, actor_type, actor_id, action, entity_type, entity_id, responsible_user_id, details)
+          select id, "companyId", "actorType", "actorId", action, "entityType", "entityId", "responsibleUserId", details
+          from unnest(batch[lo:hi]) item, json_to_record(item) as call (id uuid, "companyId" uuid, "actorType" text,
+            "actorId" text, action text, "entityType" text, "entityId" text, "responsibleUserId" text, details jsonb)
+          on conflict (id) do nothing;
+          outcomes[lo:hi] := array_fill('saved'::text, array[hi - lo + 1]);
+          exit when part = whole;
+          -- The fault may be over. Try one insert instead of many; saved IDs are skipped.
+          if not saved_any and cardinality(pending) > 2 then
+            pending := whole || pending;
+          end if;
+          saved_any := true;
+        exception when others or assert_failure then
+          -- Even an internal error can come from a trigger on just one row.
+          if sqlstate = '55P03' then
+            locks := locks + 1;
+            if locks = 1 then perform set_config('lock_timeout', '10ms', true); end if;
+          elsif sqlstate ~ '^(08|25|28|3D|40|53|57|58)' then
+            raise;
+          end if;
+          if lo = hi then
+            outcomes[lo] := sqlstate;
+          elsif part <> whole or not saved_any then
+            -- Leave the bigger parts ahead of these halves. A second try of
+            -- the whole batch already has its remaining parts in the queue.
+            mid := (lo + hi) / 2;
+            pending := pending || array[int4range(lo, mid, '[]'), int4range(mid + 1, hi, '[]')];
+          end if;
+        end;
+        -- Always try the original batch, even with no time for smaller parts.
+        exit when not saved_any and locks > ${limits.lockWaits};
+        exit when clock_timestamp() >= deadline;
+      end loop;
+      perform set_config('paperclip.call_outcomes', json_build_object('rows', outcomes, 'locked', locks > 0)::text, true);
+    end $write$;
+    select current_setting('paperclip.call_outcomes')::json as outcomes`);
+  // "saved" includes a retry whose original answer was lost. Null means we hit a limit.
+  return answer!.outcomes as { rows: (string | null)[]; locked: boolean };
+}
 
 /** Save in the caller's transaction, but tell viewers and plugins only after its outermost commit. */
 export async function logActivityAfterCommit(tx: ActivityDb, input: LogActivityInput) {

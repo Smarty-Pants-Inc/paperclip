@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid, varchar } from "drizzle-orm/pg-core";
 import { authUsers } from "./auth.js";
 import { companies } from "./companies.js";
 import { agents } from "./agents.js";
@@ -29,6 +29,7 @@ export const mcpOauthGrants = pgTable("mcp_oauth_grants", {
   userId: text("user_id").notNull().references(() => authUsers.id, { onDelete: "cascade" }),
   clientId: text("client_id").notNull().references(() => mcpOauthClients.id, { onDelete: "cascade" }),
   resource: text("resource").notNull(),
+  name: varchar("name", { length: 80 }),
   purpose: text("purpose").$type<"personal" | "agent">().notNull().default("personal"),
   agentId: uuid("agent_id").references(() => agents.id, { onDelete: "cascade" }),
   scopes: jsonb("scopes").$type<string[]>().notNull(),

@@ -465,6 +465,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     if (authenticatedBoardKey) {
       const { key: boardKey, access } = authenticatedBoardKey;
       touchBoardApiKeyInBackground(boardKey.id);
+      req.boardKeyName = boardKey.name;
       const scopedCompanyIds = boardKey.companyId
         ? access.companyIds.filter((id) => id === boardKey.companyId)
         : access.companyIds;

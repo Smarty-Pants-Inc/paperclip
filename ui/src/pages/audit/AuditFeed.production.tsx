@@ -20,7 +20,7 @@ import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
-import { formatActivityVerb } from "@/lib/activity-format";
+import { formatActivityVerb, isCallActivity } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
@@ -198,8 +198,8 @@ function AuditRow({
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-foreground">
             <AuditActor record={record} agentMap={agentMap} userProfileMap={userProfileMap} />
-            <span className="text-muted-foreground">{verb}</span>
-            <AuditEntityNode record={record} />
+            <span className={`break-words text-muted-foreground ${isCallActivity(record.action) ? ANALYTICS_WORK_CONTENT_CLASS : ""}`}>{verb}</span>
+            {!isCallActivity(record.action) && <AuditEntityNode record={record} />}
           </div>
           {excerpt ? (
             <p className="line-clamp-2 border-l-2 border-border pl-2 text-muted-foreground">

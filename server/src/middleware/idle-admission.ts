@@ -4,7 +4,12 @@ import type { Application, Request, RequestHandler } from "express";
 import { beginIdleTrackedWork, isIdleTaskDrainActive } from "../services/task-admission.js";
 import { invokeRunCallHandler, isLiveRunCallDuringDrain } from "../http/live-run-call-admission.js";
 
-type RequestWork = { application: Application; pending: number; ended: boolean; closed: boolean; responseFinished: boolean; asyncRoute: boolean; routeSequence: number; active: boolean; finish: () => void };
+type RequestObserver = {
+  route: (base: string, path: unknown) => void;
+  closed: () => void;
+};
+
+type RequestWork = { observer?: RequestObserver; application: Application; pending: number; ended: boolean; closed: boolean; responseFinished: boolean; asyncRoute: boolean; routeSequence: number; active: boolean; finish: () => void };
 const requests = new WeakMap<Request, RequestWork>();
 const trackedApplications = new WeakSet<Application>();
 const httpWork = new WeakMap<Application, { requests: Set<RequestWork>; waiters: Set<() => void> }>();
@@ -13,7 +18,24 @@ function applicationHttpWork(app: Application) {
   if (!state) { state = { requests: new Set(), waiters: new Set() }; httpWork.set(app, state); }
   return state;
 }
+/** Observe the selected route before Express unwinds its mounts. A client can
+ * leave during authentication or a handler: in that case finish observing
+ * after the admitted handler settles, including its company checks. */
+export function observeRequest(req: Request, observer: RequestObserver) {
+  const work = requests.get(req);
+  if (!work || !trackedApplications.has(work.application)) return false;
+  work.observer = observer;
+  return true;
+}
+
 function settle(work: RequestWork) {
+  // A normal close does not have to wait for post-response work. Don't
+  // require end(): a destroyed stream can close without ever calling it.
+  if (work.closed && work.observer && (work.responseFinished || !work.pending)) {
+    const observer = work.observer;
+    delete work.observer;
+    observer.closed();
+  }
   if (work.active && (work.ended || (work.closed && work.asyncRoute)) && work.pending === 0) {
     work.active = false;
     work.finish();
@@ -125,7 +147,10 @@ export function trackIdleRequestHandlers(app: Application): void {
         if (!work.active) { work.active = true; work.finish = beginIdleTrackedWork(); applicationHttpWork(work.application).requests.add(work); }
         work.pending++;
         const routeSequence = route ? ++work.routeSequence : undefined;
-        if (route) work.asyncRoute = false;
+        if (route) {
+          work.asyncRoute = false;
+          work.observer?.route(req.baseUrl, req.route?.path);
+        }
         let calledNext = false;
         const originalNext = args[args.length - 1] as (...args: unknown[]) => unknown;
         args[args.length - 1] = (...nextArgs: unknown[]) => { calledNext = true; return originalNext(...nextArgs); };

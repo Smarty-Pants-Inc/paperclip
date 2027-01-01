@@ -1,4 +1,5 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import type { CallJoining } from "./activity-log.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { endPrimaryAgentLinksFor, onPrimaryAgentLinkMembershipChanged } from "./primary-agent-links.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -1040,8 +1041,16 @@ export function accessService(db: Db) {
     principalId: string,
     membershipRole: string | null = "member",
     status: "pending" | "active" | "suspended" = "active",
+    /** Gets the transaction. It tells later whether this was saved, even if the answer to its commit got lost. */
+    noteJoining?: (joining: CallJoining, principalId: string) => void,
   ) {
     const result = await db.transaction(async tx => {
+      if (noteJoining) {
+        const [current] = await tx.execute<{ transactionId: string; found: string | null }>(sql`
+          select pg_current_xact_id()::text as "transactionId", (select xmin::text from ${companyMemberships}
+            where company_id = ${companyId} and principal_type = ${principalType} and principal_id = ${principalId}) as found`);
+        noteJoining({ companyId, ...current! }, principalId);
+      }
       const existing = await tx.select().from(companyMemberships).where(and(
         eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, principalType),
         eq(companyMemberships.principalId, principalId),
@@ -1126,7 +1135,11 @@ export function accessService(db: Db) {
     invalidatePermissionGrantReadCache(db, { companyId, principalType, principalId });
   }
 
-  async function copyActiveUserMemberships(sourceCompanyId: string, targetCompanyId: string) {
+  async function copyActiveUserMemberships(
+    sourceCompanyId: string,
+    targetCompanyId: string,
+    noteJoining?: Parameters<typeof ensureMembership>[5],
+  ) {
     const sourceMemberships = await listActiveUserMemberships(sourceCompanyId);
     for (const membership of sourceMemberships) {
       await ensureMembership(
@@ -1135,6 +1148,7 @@ export function accessService(db: Db) {
         membership.principalId,
         membership.membershipRole,
         "active",
+        noteJoining,
       );
       await ensureHumanRoleDefaultGrants(db, {
         companyId: targetCompanyId,

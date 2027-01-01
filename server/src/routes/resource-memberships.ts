@@ -80,6 +80,7 @@ export function resourceMembershipRoutes(db: Db) {
         starred: req.body.starred,
         actor: req.actor,
       });
+      req.noteBoardCallCompany?.(companyId);
       if (result.changed && result.changeKind) {
         await logMembershipChange(db, req, {
           companyId,
@@ -113,6 +114,7 @@ export function resourceMembershipRoutes(db: Db) {
         starred: req.body.starred,
         actor: req.actor,
       });
+      req.noteBoardCallCompany?.(companyId);
       if (result.changed && result.changeKind) {
         await logMembershipChange(db, req, {
           companyId,
@@ -145,6 +147,7 @@ export function resourceMembershipRoutes(db: Db) {
         starred: req.body.starred,
         actor: req.actor,
       });
+      req.noteBoardCallCompany?.(companyId);
       if (result.changed && result.changeKind) {
         await logMembershipChange(db, req, {
           companyId,

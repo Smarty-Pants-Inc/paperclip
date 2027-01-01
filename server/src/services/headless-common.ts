@@ -232,6 +232,7 @@ function assertBoardCompanyAccess(
   companyId: string,
   isReadAction: boolean,
 ): boolean {
+  req.noteBoardCallCompany?.(companyId, false);
   const isLocalImplicit = req.actor.source === "local_implicit";
   if (
     !isLocalImplicit &&
@@ -249,6 +250,7 @@ function assertBoardCompanyAccess(
       throw forbidden("Viewer access is read-only");
     }
   }
+  req.noteBoardCallCompany?.(companyId);
   return isLocalImplicit;
 }
 
