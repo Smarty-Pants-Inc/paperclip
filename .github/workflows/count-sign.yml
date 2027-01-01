@@ -1,0 +1,145 @@
+name: Count sign
+
+# Count start runs on a pull request. Only this workflow on the default branch
+# signs. Neither job checks out the pull request, its merge or its artifacts.
+# The counter has read access only. The writer runs no checked-out code.
+on:
+  workflow_run:
+    workflows: [Count start]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: count-sign-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+env:
+  REPO: repos/${{ github.repository }}
+  RUN: ${{ github.event.workflow_run.id }}
+  ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  judge:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/count-start.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.display_title, 'Count #')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.look.outputs.pr }}
+      line: ${{ steps.look.outputs.line }}
+      state: ${{ steps.count.outputs.state }}
+      description: ${{ steps.count.outputs.description }}
+    steps:
+      - name: Check the pull request and both parents of the tested merge
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
+        run: |
+          none() { echo "Nothing is signed: $1"; exit 0; }
+          [[ "$TITLE" =~ ^Count\ \#([1-9][0-9]*)$ ]] || none 'Not a count.'
+          pr="${BASH_REMATCH[1]}"
+          gh api "$REPO/pulls/$pr" > pull.json
+          jq -r '[.state,.head.repo.full_name,.head.sha,.base.ref] | @tsv' pull.json > pull
+          read -r state repo head line < pull
+          [[ "$state" == open && "$repo" == "$GITHUB_REPOSITORY" && "$head" == "$HEAD_SHA" ]] || none 'The pull request closed or moved.'
+          [[ "$line" == future-line || "$line" == fix-line ]] || none 'Not a counted line.'
+          # The run's head_sha is the PR head, not the merge used by the called workflow.
+          gh api "$REPO/actions/runs/$RUN" > run.json
+          merge="$(jq -r --arg pr "$pr" --arg line "$line" '
+            select(.status == "completed" and .run_attempt == (env.ATTEMPT | tonumber) and .head_sha == env.HEAD_SHA)
+            | select(.event == "pull_request" and .path == ".github/workflows/count-start.yml")
+            | select(any(.pull_requests[]?; .number == ($pr | tonumber) and .base.ref == $line and .head.sha == env.HEAD_SHA))
+            | .referenced_workflows[]? | select(.ref == "refs/pull/" + $pr + "/merge" and
+              .path == env.GITHUB_REPOSITORY + "/.github/workflows/fix-line-ci.yml@" + .sha) | .sha' run.json)"
+          [[ "$merge" =~ ^[a-f0-9]{40}$ ]] || none 'No unique tested merge for this attempt.'
+          gh api "$REPO/git/commits/$merge" --jq '[.parents[].sha] | @tsv' > parents
+          read -r tip merged more < parents
+          [[ "$merged" == "$HEAD_SHA" && -z "$more" ]] || none 'The tested merge does not have this head as its second parent.'
+          # The PR's base.sha can still name the tested base after the line advances.
+          source="$(gh api "$REPO/git/ref/heads/$line" --jq .object.sha)"
+          [[ "$source" =~ ^[a-f0-9]{40}$ ]] || none 'No current tip for the target line.'
+          where="$(gh api "$REPO/compare/$source...$tip?per_page=1" --jq .status)"
+          [[ "$where" == identical || "$where" == behind ]] || none 'The first parent is not on the target line.'
+          printf 'pr=%s\ntip=%s\nline=%s\nsource=%s\n' "$pr" "$tip" "$line" "$source" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.look.outputs.pr != ''
+        with:
+          ref: ${{ github.sha }}
+          path: signer
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.look.outputs.pr != ''
+        with:
+          # Pin both the counter and its list to the same tip of the PR's base.
+          ref: ${{ steps.look.outputs.source }}
+          path: line
+          persist-credentials: false
+      - name: Read the finished attempt using the line's counter and list
+        if: steps.look.outputs.pr != ''
+        id: count
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINE: ${{ steps.look.outputs.line }}
+          SOURCE: ${{ steps.look.outputs.source }}
+          TIP: ${{ steps.look.outputs.tip }}
+          ENDED: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          # Diagnostics can quote test output. Never interpret it as workflow commands.
+          marker="$(uuidgen --random)"
+          echo "::stop-commands::$marker"
+          trap 'printf "\n::%s::\n" "$marker"' EXIT
+          node signer/.github/scripts/count-sign.mjs
+
+  sign:
+    needs: judge
+    if: ${{ !cancelled() && needs.judge.outputs.pr != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Sign only the current head and only under the trial name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.judge.outputs.pr }}
+          LINE: ${{ needs.judge.outputs.line }}
+          RESULT: ${{ needs.judge.result }}
+          STATE: ${{ needs.judge.outputs.state }}
+          DESCRIPTION: ${{ needs.judge.outputs.description }}
+        run: |
+          if [[ "$RESULT" != success || ! "$STATE" =~ ^(success|failure|error)$ || -z "$DESCRIPTION" ]]; then
+            STATE=error
+            DESCRIPTION='Could not read the count. Check the judge job.'
+          fi
+          # Completion events and reruns can arrive out of order.
+          latest="$(gh api --paginate --slurp -X GET "$REPO/actions/workflows/count-start.yml/runs" -f head_sha="$HEAD_SHA" -f per_page=100 |
+            jq -r '[.[].workflow_runs[] | select(.display_title == "Count #" + env.PR)] | max_by(.id) | "\(.id) \(.run_attempt) \(.status)"')"
+          if [[ "$latest" != "$RUN $ATTEMPT completed" ]]; then echo 'Not the latest completed attempt. Nothing signed.'; exit 0; fi
+          # A commit status is shared even by different branches at the same SHA.
+          # Do not let one pull request turn another's trial green.
+          if [[ "$STATE" == success ]]; then
+            gh api --paginate --slurp "$REPO/pulls?state=open&per_page=100" > open.json
+            if ! jq -e '[.[][] | select(.head.sha == env.HEAD_SHA) | .number] == [(env.PR | tonumber)]' open.json > /dev/null; then
+              STATE=error
+              DESCRIPTION='Could not verify a unique open pull request for this commit. Check each count by hand.'
+            fi
+          fi
+          now="$(gh api "$REPO/pulls/$PR" --jq '[.state,.head.repo.full_name,.head.sha,.base.ref] | join(" ")')"
+          if [[ "$now" != "open $GITHUB_REPOSITORY $HEAD_SHA $LINE" ]]; then echo 'The pull request closed, moved or changed its base. Nothing signed.'; exit 0; fi
+          gh api -X POST "$REPO/statuses/$HEAD_SHA" -f context=ci-count-trial -f state="$STATE" \
+            -f description="$DESCRIPTION" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent

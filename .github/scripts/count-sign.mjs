@@ -1,0 +1,183 @@
+// Read a single finished Count start attempt. Only the trusted line supplies
+// executable code and exceptions. The PR supplies paths, never executable files.
+import { execFile } from 'node:child_process';
+import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const { REPO, RUN, ATTEMPT, HEAD_SHA, TIP, LINE, SOURCE, ENDED } = process.env;
+const api = async (path, ...flags) => (await exec('gh', ['api', ...flags, `${REPO}/${path}`], {
+  maxBuffer: 1 << 28, encoding: 'utf8',
+})).stdout;
+const json = path => JSON.parse(readFileSync(path, 'utf8'));
+const finished = item => item.status === 'completed' && ['success', 'failure'].includes(item.conclusion);
+
+export async function reader(line) {
+  const counter = await import(pathToFileURL(resolve(line, 'scripts/ci/ci-count.mjs')));
+  const known = counter.checkKnown(json(resolve(line, 'scripts/ci/known-reds.json')));
+  if (typeof counter.failureKey !== 'function' || !known.standing.every(row =>
+    typeof row.at === 'string' && typeof row.file === 'string' && counter.failureKey(row))) return null;
+  const paths = (await exec('git', ['-C', line, 'ls-files', '-z', 'package.json', '*/package.json'])).stdout;
+  const dirs = Object.fromEntries(paths.split('\0').filter(Boolean).map(path =>
+    [json(resolve(line, path)).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
+  return { counter, known, dirs };
+}
+
+// The run's PR entry identifies the line and head, but its base SHA can move.
+// TIP is the first parent of the tested merge, verified by the workflow.
+function planContext(run, pull, paths) {
+  if (run.event !== 'pull_request' || run.path !== '.github/workflows/count-start.yml' ||
+      String(run.id) !== RUN || run.head_sha !== HEAD_SHA || !/^[a-f0-9]{40}$/.test(TIP) ||
+      !Array.isArray(pull.labels)) return;
+  const matches = run.pull_requests.filter(entry => entry.number === pull.number &&
+    entry.base.ref === LINE && entry.head.sha === HEAD_SHA &&
+    entry.base.repo.id === run.repository.id && entry.head.repo.id === run.repository.id);
+  if (matches.length !== 1) return;
+  return { base: TIP, head: HEAD_SHA, files: paths, fullCi: pull.labels.some(label => label.name === 'full-ci') };
+}
+
+// These are the restores: true rows in native-session-executor.test.ts.
+// The same failure can hide a skipped restore. Match the case, not a line
+// number or error, until the test can distinguish those paths.
+const restartTitle = 'restores the saved session after a restart';
+function restoreCase({ file, title }) {
+  if (!file.endsWith('/native-session-executor.test.ts') || !title.includes(restartTitle)) return false;
+  const [, left, backup] = /\(left: (.+), claimed: true, backup: (.+)\)$/.exec(title) ?? [];
+  if (backup === 'damaged') return left === 'nothing';
+  if (backup === 'stored remotely') return left === 'nothing' || left === 'half the provider directory';
+  return backup === 'matching' && (
+    ['nothing', 'staged files', 'a cut-off Runner state', 'a cut-off provider state',
+      'only the Runner directory', 'half the provider directory'].includes(left) ||
+    left.startsWith('half the provider directory, before the') // Vitest can shorten this title.
+  );
+}
+
+// Older strict readers can match the first assertion but ignore an error
+// after its frame. Only guard a potential success; let newer readers name it.
+function hasTrailingError(log) {
+  if (!log?.includes('FAIL') && !log?.includes('✖')) return false;
+  let inFailure = false;
+  let afterFrame = false;
+  let bareError = false;
+  for (const raw of log.split('\n')) {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /, '').trim();
+    // An error without a message prints its name alone, then a stack.
+    const stack = /^(?:❯|at)\s+/.test(line);
+    if (bareError && stack) return true;
+    bareError = afterFrame && /^\w*Error$/.test(line);
+    const heading = /^(?:FAIL\s|✖ )/.test(line);
+    if (heading || /^(?:⎯{3,}|##\[|test at |\[check:static\] --- )/.test(line)) {
+      inFailure = heading;
+      afterFrame = false;
+    } else if (inFailure && (stack || /^\|\s*\^/.test(line))) {
+      afterFrame = true;
+    } else if (afterFrame && /^\w*Error(?: \[\w+\])?:/.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function count({ jobs, files, conclusion, run, pull }, { counter, known, dirs }) {
+  const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
+  const ownTests = paths.filter(counter.holdsTests);
+  const pr = run && pull && planContext(run, pull, paths);
+  // The reusable workflow prefixes names with "suite / "; the line's summaryJobs use bare names.
+  const suite = jobs.map(job => {
+    const name = job.name.replace(/^suite \/ /, '');
+    // Only the line's reader knows which jobs may be skipped for this change.
+    if (job.status === 'completed' && job.conclusion === 'skipped') return { ...job, name };
+    let logError;
+    if (!finished(job) || !job.steps.some(step => step.name === 'Complete job' && step.conclusion === 'success')) {
+      logError = `no complete result (${job.conclusion})`;
+    } else if (!/^[\dT:.-]+Z Cleaning up orphan processes\r?$/m.test(job.log ?? '')) {
+      logError = 'missing or incomplete log';
+    }
+    return { ...job, name, logError };
+  });
+  const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
+  // An API record proves that a job was skipped, not that skipping it was
+  // allowed. Only the trusted reader can confirm that from this run's plan.
+  const verifiedSkips = new Set(verdict.verifiedSkippedJobIds ?? []);
+  for (const job of suite) {
+    if (job.conclusion === 'skipped' && !verifiedSkips.has(job.id)) {
+      verdict.unread.push(`${job.name}: the reader did not confirm this skip`);
+    }
+    if (verdict.state === 'success' && hasTrailingError(job.log)) {
+      verdict.unread.push(`${job.name}: check the extra error after the test failure`);
+    }
+  }
+  const restoreFailures = new Set();
+  if (files.some(file => [file.filename, file.previous_filename].some(path =>
+    path?.startsWith('server/src/services/native-runtime/')))) {
+    for (const job of suite) {
+      if (!job.log?.includes(restartTitle)) continue;
+      for (const failure of counter.readFailures(job.log, dirs)) {
+        if (restoreCase(failure)) restoreFailures.add(failure.title);
+      }
+    }
+    for (const title of restoreFailures) verdict.unread.push(`Review the session restore by hand: ${title}`);
+  }
+  if (!jobs.some(job => job.name.startsWith('suite / ') && finished(job) &&
+      !known.summaryJobs.includes(job.name.slice('suite / '.length)))) {
+    verdict.unread.push('No test suite ran.');
+  }
+  if (files.some(file => [file.filename, file.previous_filename].some(path =>
+    /^\.github\/workflows\/(count-start|fix-line-ci|e2e-native)\.yml$/.test(path)))) {
+    verdict.unread.push('The change edits the test workflow. Check what it ran.');
+  }
+  const failures = suite.filter(job => job.conclusion === 'failure');
+  // A failed aggregate is only a repeat if it reports a failed dependency.
+  for (const job of failures.filter(job => known.summaryJobs.includes(job.name))) {
+    if (!job.log?.includes("actual: 'failure'")) verdict.unread.push(`${job.name}: check the summary failure`);
+  }
+  if (conclusion !== (failures.length ? 'failure' : 'success') ||
+      (failures.length && failures.every(job => known.summaryJobs.includes(job.name)))) {
+    verdict.unread.push('The run result is not explained by the test jobs.');
+  }
+  const missing = verdict.unread.length + verdict.notRun.length;
+  const fresh = verdict.own.length;
+  const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
+  const description = restoreFailures.size ? 'Native runtime changed. Review the failed session restores by hand in the job summary.'
+    : state === 'success' ? 'No new failures. All required results are present.'
+    : `${fresh} new or changed failures, ${missing} missing or unverified results. Read the job summary.`;
+  return { state, description, verdict, report: counter.report(verdict, description) };
+}
+
+async function main() {
+  const source = await reader('line');
+  if (!source) return { state: 'error', description: 'The line cannot compare whole assertions yet. Read the failed tests by hand.' };
+  const pages = JSON.parse(await api(`actions/runs/${RUN}/attempts/${ATTEMPT}/jobs?per_page=100`, '--paginate', '--slurp'));
+  const jobs = pages.flatMap(page => page.jobs);
+  if (!jobs.length || jobs.length !== pages[0].total_count || new Set(jobs.map(job => job.id)).size !== jobs.length) {
+    throw new Error('Empty or incomplete job list');
+  }
+  const run = json('run.json');
+  const pull = json('pull.json');
+  const files = JSON.parse(await api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp')).flat();
+  const now = JSON.parse(await api(`pulls/${pull.number}`));
+  if (files.length !== pull.changed_files || files.length !== now.changed_files ||
+      now.head.sha !== HEAD_SHA || now.base.ref !== LINE || now.base.sha !== pull.base.sha || now.state !== 'open') {
+    throw new Error('The pull request moved or the changed file list is incomplete');
+  }
+  for (let i = 0; i < jobs.length; i += 6) {
+    await Promise.all(jobs.slice(i, i + 6).map(async job => {
+      if (String(job.run_id) !== RUN || String(job.run_attempt) !== ATTEMPT || job.head_sha !== HEAD_SHA) {
+        throw new Error('Job does not belong to this head and attempt');
+      }
+      if (finished(job)) job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
+    }));
+  }
+  return count({ jobs, files, conclusion: ENDED, run, pull }, source);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  const result = await main();
+  // No free-form text from logs goes into workflow commands, outputs or statuses.
+  const text = (result.report ?? result.description).slice(0, 120000).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+    `Count ${RUN}, attempt ${ATTEMPT}, tested base ${TIP}. Reader: ${LINE} at ${SOURCE}.\n\n<pre>${text}</pre>\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT, `state=${result.state}\ndescription=${result.description}\n`);
+}
