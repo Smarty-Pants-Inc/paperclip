@@ -1,19 +1,65 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { instrumentNavLog } from "./helpers/onboarding-landing";
 import { assertOnlyChatExists, installLaunchIntercepts, runOnboardingWizard } from "./conference-room-onboarding.shared";
+
+// The shared server can already contain companies from another journey. Only
+// the first-company case needs a private instance; use the normal E2E bootstrap.
+const firstCompany = test.extend({
+  baseURL: [async ({}, use) => {
+    const socket = createServer().listen(0, "127.0.0.1");
+    await once(socket, "listening");
+    const address = socket.address();
+    socket.close();
+    await once(socket, "close");
+    if (!address || typeof address === "string") throw new Error("Expected a loopback port");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const server = spawn(process.execPath, [
+      "--import", path.resolve("cli/node_modules/tsx/dist/loader.mjs"),
+      "--input-type=module", "-e", 'await import("./tests/e2e/start-e2e-server.ts"); process.send("ready");',
+    ], {
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+      env: {
+        ...process.env, NODE_ENV: "test", PORT: String(address.port), PAPERCLIP_API_URL: origin,
+        // Let the bootstrap allocate its own temporary home and PostgreSQL database.
+        PAPERCLIP_HOME: undefined, PAPERCLIP_CONFIG: undefined, PAPERCLIP_E2E_SERVER_CONFIG: undefined,
+        PAPERCLIP_BIND: "loopback", PAPERCLIP_DEPLOYMENT_MODE: "local_trusted",
+        PAPERCLIP_OPEN_ON_LISTEN: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_E2E_BUILD_UI: "0",
+      },
+    });
+    const exited = once(server, "exit");
+    try {
+      const [ready] = await Promise.race([once(server, "message"), exited]);
+      if (ready !== "ready") throw new Error("Onboarding server exited before startup");
+      await use(origin);
+    } finally {
+      server.kill("SIGTERM");
+      await exited;
+    }
+  }, { timeout: 120_000 }],
+});
 
 test.describe("Chat launch after onboarding wizard", () => {
   for (const [title, existing] of [
     ["opens chat without creating a task or project", false],
     ["lands on chat even when a company already exists", true],
   ] as const) {
-    test(title, async ({ page, baseURL }) => {
+    const journey = existing ? test : firstCompany;
+    journey(title, async ({ page, baseURL }) => {
       await instrumentNavLog(page);
       await installLaunchIntercepts(page, baseURL);
       if (existing) {
         const seed = await page.request.post("/api/companies", { data: { name: `Existing ${Date.now()}` } });
         expect(seed.ok()).toBe(true);
       }
+      const before = await page.request.get("/api/companies");
+      expect(before.ok()).toBe(true);
+      const companies = await before.json();
+      if (existing) expect(companies.length).toBeGreaterThan(0);
+      else expect(companies).toEqual([]);
 
       const company = `Welcome ${Date.now()}`;
       await runOnboardingWizard(page, company);
