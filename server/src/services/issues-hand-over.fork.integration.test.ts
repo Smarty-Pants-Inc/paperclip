@@ -6,21 +6,28 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
+import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { agentRoutes } from "../routes/agents.js";
+import { createLifecycleDriver } from "./agent-lifecycle-driver.js";
+import { configureAgentLifecycle } from "./agent-lifecycle.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import type { HeadlessActorContext } from "./headless-common.js";
 import { assignTask, handoffTask } from "./headless-task-workflows.js";
 import { createReassignmentStop } from "./heartbeat/runtime-execution.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./heartbeat/run-admission.js";
 import { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
 import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.js";
 import { PaperclipRunnerToolAuthority } from "./native-runtime/paperclip-runner-tool-authority.js";
+import { createPluginWorkerManager } from "./plugin-worker-manager.js";
 import { questionResponseDeliveryService } from "./question-response-delivery.js";
 import { createRunStartHandover, registerRunStartHandover } from "./run-start-handover.js";
 import { requestedRunCancellation } from "./run-cancellation.js";
@@ -628,6 +635,40 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await settled(s, 2);
     expect(await s.turns()).toEqual([["clerk"], ["clerk", card]]);
   }, 90_000);
+
+  // The question came out of a comment, so the answer's request names that comment too. Pause and Resume go through their route and worker.
+  it.each([1, 2, 3])("without a hand-over Mara's answer to the paused clerk is heard once, with %i pauses before he begins", async times => {
+    const s = await scene(), outbox = questionResponseDeliveryService(s.db, { heartbeat: s.beat }), worker = configureAgentLifecycle(s.db, createLifecycleDriver(s.db, createPluginWorkerManager()));
+    const actor = { type: "board", userId: MARA, companyIds: [s.company], source: "session", isInstanceAdmin: true };
+    const app = express().use(express.json(), (req, _res, next) => { Object.assign(req, { actor }); next(); }).use("/api", agentRoutes(s.db), errorHandler);
+    const press = async (action: "pause" | "resume") => {
+      const answer = await request(app).post(`/api/agents/${s.clerk}/${action}`).send({});
+      expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+      await worker.process(s.clerk);
+    };
+    try {
+      await s.free(s.clerk);
+      closeProcessRunAdmission(); // No turn begins between the pauses.
+      let card = "";
+      for (let n = 0; n < times; n += 1) {
+        await press("pause");
+        card ||= await answers(s);
+        await press("resume");
+        await s.db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` }).where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
+        await s.beat.resumeDeferredExecutionReceipts({ companyId: s.company });
+        await outbox.sweepPending();
+        expect((await s.waiting(s.clerk))[0]).toBe(1);
+      }
+      resetProcessRunAdmissionForTests();
+      await settled(s);
+      await outbox.sweepPending();
+      await settled(s);
+      expect(await s.turns()).toEqual([["clerk"], ["clerk", card]]);
+    } finally {
+      resetProcessRunAdmissionForTests();
+      await worker.stop();
+    }
+  }, 120_000);
 
   it.each(["nothing", "only the server's own start"])("control: one start for the colleague if %s waited", async what => {
     const s = await scene();

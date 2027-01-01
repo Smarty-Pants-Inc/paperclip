@@ -6494,7 +6494,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
             // Fork: the answer keeps its own wake, with its key: another pause or a Stop before its run begins finds it by that key.
-            if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !wakeCommentId &&
+            // So it does when it names the comment that had prompted the question.
+            if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId &&
                 pending.idempotencyKey?.startsWith("question-response:")) pausedAnswerId = pending.id;
             // Fork: as in the release drain. A person's own "send now" works on the access of whoever pressed it.
             if (pending.payload?.[HANDED_ON_FOR] && !opts.queuedCommentInterruptId && !await worksOnTheirAccess(tx as unknown as Db, issueId, pending)) {
