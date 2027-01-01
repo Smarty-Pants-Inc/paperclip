@@ -12,6 +12,7 @@ import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-i
 import type { IssueComment, IssueQueuedCommentEntry } from "@paperclipai/shared";
 import { withoutMarks } from "./question-answer-mark.fork.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
+import { toldToLeaveAnswer } from "./answers-not-brought.fork.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -118,6 +119,7 @@ export function queuedInteractionSummary(interaction: {
 // A person's comment cannot stand in for the run's own reply.
 // Ours: the run that asked never counts. It goes on after its question, and a look at its cards says nothing about whether it has taken the answer up:
 // its next words may be about something else. The answer has a turn of its own, which is told that this one may have used it already.
+// Nor does one that was told to leave the answer to the next turn: counted here, nobody would act on it.
 // A connection request stays as it is: what comes back there isn't an answer in words, and its turn has always gone on.
 function consumedInteractionResponseExists(companyId: string, issueId: string, runId?: string, agentId?: string) {
   // Keep the assignee join outside the issue lookup. Otherwise PostgreSQL
@@ -145,6 +147,7 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
         OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
       AND (issue_thread_interactions.kind = 'connection_intent' OR consuming_run.id IS DISTINCT FROM issue_thread_interactions.source_run_id)
+      AND NOT ${toldToLeaveAnswer(companyId, sql`consuming_run.id`, sql`issue_thread_interactions.resolved_at`)}
       AND response_read.created_at >= issue_thread_interactions.resolved_at
       AND response_read.created_at >= consuming_run.started_at
       AND consuming_run.finished_at >= date_trunc('milliseconds', response_read.created_at)

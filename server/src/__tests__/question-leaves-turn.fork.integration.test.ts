@@ -9,6 +9,7 @@ import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issu
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { projectNativeRuntimeRequest } from "../services/native-runtime/native-question-bridge.js";
 import { materializeRuntimeQuestionFallback } from "../services/native-runtime/native-session-executor.js";
+import { ANSWER_COMES_NEXT } from "../services/answers-not-brought.fork.js";
 import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
 import { issueService } from "../services/issues.js";
 import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
@@ -435,6 +436,92 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     await until("both answers to be brought", async () => brought().every(times => times > 0), f);
     await f.ended();
     expect({ brought: brought(), waiting: await f.waiting(), runs: await bad(f) }, await f.dump()).toEqual({ brought: [1, 1], waiting: 0, runs: [] });
+  }, 180_000);
+
+  /** One turn has asked and ended. While a second one works, the person writes a message and then answers the card. The message's turn goes first, and it's told
+   * to leave the answer to the next one. What that turn does is the case's own. */
+  const messageThenAnswer = async (where: "a chat" | "a task" | "a blocked task", told: (turn: Turn, says: (words: string) => Promise<void>) => Promise<void>, during: (f: Chat) => Promise<void> = async () => undefined) => {
+    vi.stubEnv("PAPERCLIP_AGENT_CHAT_STEERING", "false");
+    const conversation = where === "a chat", f = await t.chat(conversation), written = Promise.withResolvers<void>(), MESSAGE = "Is the gate shut?";
+    let works = false;
+    t.play(async turn => {
+      // On a task, a turn hands in its report as well.
+      const says = async (words: string) => { await turn.final(words); if (!conversation) await turn.finish(words); };
+      if (turn.number === 1) { await turn.card("questions", QUESTION); await turn.card("questions", "Which size?"); return turn.final("See the cards."); }
+      if (turn.number === 2) { works = true; await written.promise; return says("The ledger is right."); }
+      if (turn.opening.includes(MESSAGE) && turn.opening.includes(ANSWER_COMES_NEXT)) return told(turn, says);
+      await says(`Answer ${turn.number}.`);
+    });
+    await f.send(ORDER);
+    await f.ended();
+    if (where === "a blocked task") {
+      const [other] = await t.db().insert(issues).values({ companyId: f.companyId, title: "Buy the paint", status: "in_progress" }).returning();
+      await t.db().insert(issueRelations).values({ companyId: f.companyId, issueId: other!.id, relatedIssueId: f.issueId, type: "blocks" });
+      await t.db().update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    } else if (!conversation) await t.db().update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    const cards = await asks(f), ids = [QUESTION, "Which size?"].map(title => cards.find(one => one.title === title)!.id);
+    await f.send("Look at the ledger.");
+    try {
+      await until("the second turn to work", async () => works, f);
+      await f.send(MESSAGE);
+      await answerAs(f, ids[0]!, "session");
+      await until("the message and the answer to wait", async () => await f.waiting() === 2, f);
+    } finally { written.resolve(); }
+    await during(f);
+    return { f, ids, brought: (id: string) => t.turns().filter(turn => turn.opening.includes(`{"interactionId":"${id}","kind"`)).length,
+      noted: () => t.turns().filter(turn => turn.opening.includes(ANSWER_COMES_NEXT)).length };
+  };
+
+  it.each(["a chat", "a task", "a blocked task"] as const)("in %s, the person writes a message and then answers, and the message's turn is told to leave the answer, looks at its cards and replies: the answer still gets its turn, once", async where => {
+    const { f, ids, brought, noted } = await messageThenAnswer(where, async (turn, says) => { await turn.look(); await says("The gate is shut."); });
+    await until("the answer to be brought", async () => brought(ids[0]!) > 0, f);
+    await f.ended();
+    // The server's worker goes over what it has saved, and the person writes once more.
+    await questionResponseDeliveryService(t.db(), { heartbeat: t.heartbeat() }).sweepPending();
+    await f.ended();
+    if (await f.status() === "done") await issueService(t.db()).update(f.issueId, { status: "todo", actorUserId: f.userId });
+    await f.send(LATER);
+    await until("the later message to be read", async () => t.turns().some(turn => turn.opening.includes(LATER)), f);
+    await f.ended();
+    expect({ brought: brought(ids[0]!), noted: noted(), waiting: await f.waiting(), runs: await bad(f) }, await f.dump()).toEqual({ brought: 1, noted: 1, waiting: 0, runs: [] });
+  }, 180_000);
+
+  it("the message's turn is told to leave one answer, and the person answers another card while it works: that one it has read and replied to, so it isn't brought again", async () => {
+    const answered = Promise.withResolvers<void>();
+    let toldTurn = false;
+    const { f, ids, brought } = await messageThenAnswer("a task", async (turn, says) => { toldTurn = true; await answered.promise; await turn.look(); await says("The gate is shut, and the small size it is."); }, async f => {
+      try {
+        await until("the message's turn to work", async () => toldTurn, f);
+        await answerAs(f, (await asks(f)).find(one => one.title === "Which size?")!.id, "session");
+        await until("both answers to wait", async () => await f.waiting() === 2, f);
+      } finally { answered.resolve(); }
+    });
+    await until("the first answer to be brought", async () => brought(ids[0]!) > 0, f);
+    await f.ended();
+    expect({ brought: ids.map(brought), waiting: await f.waiting(), runs: await bad(f) }, await f.dump()).toEqual({ brought: [1, 0], waiting: 0, runs: [] });
+  }, 180_000);
+
+  it.each(["a chat", "a task"] as const)("in %s, the message's turn is told to leave the answer and looks at its cards, and the person presses Stop: the answer is kept, and it comes with their next message, once", async where => {
+    const stop = Promise.withResolvers<void>();
+    let looked = "";
+    const { f, ids, brought } = await messageThenAnswer(where, async (turn, says) => { await turn.look(); looked = turn.runId; await stop.promise; await says(DONE); }, async f => {
+      try {
+        await until("the message's turn to have looked at its cards", async () => looked !== "" && await f.waiting() === 1, f);
+        const stopped = await t.person().post(`/api/heartbeat-runs/${looked}/cancel`).send({});
+        expect(stopped.status, JSON.stringify(stopped.body)).toBeLessThan(300);
+        // As the route goes on for a turn that the real Runner works on.
+        await t.db().transaction(tx => returnQueuedStopInput(tx, { id: looked, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId }, { userId: f.userId, pressedAt: new Date().toISOString() }));
+      } finally { stop.resolve(); }
+    });
+    await f.ended();
+    expect(brought(ids[0]!), await f.dump()).toBe(0);
+    for (const words of ["Go on, please.", LATER]) {
+      if (where !== "a chat") await issueService(t.db()).update(f.issueId, { status: "todo", actorUserId: f.userId });
+      await f.send(words);
+      await until("the message to be read", async () => t.turns().some(turn => turn.opening.includes(words)), f);
+      await f.ended();
+    }
+    expect({ brought: brought(ids[0]!), waiting: await f.waiting() }, await f.dump()).toEqual({ brought: 1, waiting: 0 });
   }, 180_000);
 
   const answerAs = async (f: Chat, id: string, as: Parameters<typeof t.person>[0]) => {
