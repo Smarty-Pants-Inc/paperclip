@@ -91,6 +91,7 @@ import {
   type GuardedRemoteHttpFetchOptions,
 } from "./remote-http-fetch.js";
 import { logger } from "../middleware/logger.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
 import {
@@ -882,7 +883,9 @@ export function buildHostServices(
       try {
         return await pluginReadsProject(event.entityId!, event.companyId);
       } catch (err) {
-        logger.warn({ err, pluginId, eventType: event.eventType, eventId: event.eventId }, "plugin event waits: its project could not be read");
+        // Only PostgreSQL's five-character code: the error itself can quote the statement and its values.
+        logger.warn({ databaseCode: postgresErrorCode(err), pluginId, eventType: event.eventType, eventId: event.eventId },
+          "plugin event waits: its project could not be read");
         await new Promise<void>((resolve) => { setTimeout(resolve, wait).unref(); });
       }
     }
@@ -1842,6 +1845,8 @@ export function buildHostServices(
           // waits for the one before it, so that this question does not change their order.
           const turn = eventTurn.then(async () => {
             if (event.entityType === "project" && event.entityId && !(await pluginReadsEventProject(event))) return;
+            // A closed host has no subscriptions any more, so what still waited here goes to no later worker either.
+            if (disposed) return;
             notifyWorker?.("onEvent", { event });
           });
           eventTurn = turn.catch(() => {});

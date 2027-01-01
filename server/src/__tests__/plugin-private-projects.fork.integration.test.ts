@@ -4,11 +4,10 @@ import { createServer as createHttpServer } from "node:http";
 import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { inspect } from "node:util";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { createDb, instanceUserRoles, plugins } from "@paperclipai/db";
-import { createPluginEventBus } from "../services/plugin-event-bus.js";
-import { buildHostServices } from "../services/plugin-host-services.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 
@@ -280,44 +279,83 @@ describe("a plugin and the private projects of its company, on the running serve
     expect(JSON.stringify(events)).not.toMatch(/Hidden/);
   });
 
-  it("P10 is told of an open project's change later, in its place, when the database did not answer at first", async () => {
-    // The host's own event bus and services on this database, over one connection that can be made to fail and mended again.
-    const db = createDb(database.connectionString, { maxConnections: 1 });
-    const [installed] = await db.select().from(plugins).where(eq(plugins.pluginKey, PLUGIN));
-    const bus = createPluginEventBus();
-    const told: string[] = [];
-    let onTold: () => void = () => {};
-    const host = buildHostServices(db, installed!.id, PLUGIN, bus, (_method, params) => {
-      told.push((params as { event: { eventId: string } }).event.eventId);
-      onTold();
-    });
-    const event = (eventId: string, eventType: "project.updated" | "issue.created", entityId: string) => bus.emit({
-      eventId, eventType, companyId, occurredAt: new Date().toISOString(), actorType: "system", actorId: "test",
-      entityType: eventType.split(".")[0]!, entityId, payload: {},
-    });
-    try {
-      for (const eventPattern of ["project.updated", "issue.created"]) await host.events.subscribe({ eventPattern });
-      await event("before", "project.updated", id.open);
-      await db.execute(sql`set search_path to pg_catalog`);
-      await expect(db.select().from(plugins)).rejects.toThrow();
-      const waiting = [event("hidden", "project.updated", id.private), event("update", "project.updated", id.open), event("issue", "issue.created", randomUUID())];
-      await db.execute(sql`select pg_sleep(0.3)`);
-      expect(told).toEqual(["before"]);
-      const last = new Promise<void>((resolve) => { onTold = () => { if (told.includes("after")) resolve(); }; });
-      await db.execute(sql`set search_path to public`);
-      waiting.push(event("after", "project.updated", id.open));
-      await last;
-      expect(told).toEqual(["before", "update", "issue", "after"]);
-      expect((await Promise.all(waiting)).flatMap((result) => result.errors)).toEqual([]);
-    } finally {
-      host.dispose();
-      await db.$client.end();
-    }
-  });
-
   it("P9 changes nothing for the people of the project", async () => {
     for (const key of ["private", "archived"] as const) {
       expect((await api("GET", `/projects/${id[key]}`)).body).toMatchObject({ id: id[key], name: `Name of ${key}`, visibility: "private" });
     }
+  });
+
+  describe("when the database does not answer", () => {
+    // The host's own event bus and services on this database, over one connection that can be made to fail and mended
+    // again. They need no running server, so it is stopped first.
+    const openHost = async () => {
+      const { createPluginEventBus } = await import("../services/plugin-event-bus.js");
+      const { buildHostServices } = await import("../services/plugin-host-services.js");
+      const db = createDb(database.connectionString, { maxConnections: 1 });
+      const [installed] = await db.select().from(plugins).where(eq(plugins.pluginKey, PLUGIN));
+      const bus = createPluginEventBus();
+      const told: string[] = [];
+      let onTold: () => void = () => {};
+      const host = buildHostServices(db, installed!.id, PLUGIN, bus, (_method, params) => {
+        told.push((params as { event: { eventId: string } }).event.eventId);
+        onTold();
+      });
+      for (const eventPattern of ["project.updated", "issue.created"]) await host.events.subscribe({ eventPattern });
+      return {
+        db, host, told,
+        toldOf: (eventId: string) => new Promise<void>((resolve) => { onTold = () => { if (told.includes(eventId)) resolve(); }; }),
+        event: (eventId: string, eventType: "project.updated" | "issue.created", entityId: string) => bus.emit({
+          eventId, eventType, companyId, occurredAt: new Date().toISOString(), actorType: "system", actorId: "test",
+          entityType: eventType.split(".")[0]!, entityId, payload: {},
+        }),
+        fail: async () => {
+          await db.execute(sql`set search_path to pg_catalog`);
+          await expect(db.select().from(plugins)).rejects.toThrow();
+        },
+        mend: () => db.execute(sql`set search_path to public`),
+        close: async () => { host.dispose(); await db.$client.end(); },
+      };
+    };
+    beforeAll(async () => { await server.stop(); });
+
+    it("P10 is told of an open project's change later, in its place, and the log has no word of the failed question", async () => {
+      const { logger } = await import("../middleware/logger.js");
+      const warned = vi.spyOn(logger, "warn");
+      const at = await openHost();
+      try {
+        await at.event("before", "project.updated", id.open);
+        await at.fail();
+        const waiting = [at.event("hidden", "project.updated", id.private), at.event("update", "project.updated", id.open), at.event("issue", "issue.created", randomUUID())];
+        await at.db.execute(sql`select pg_sleep(0.3)`);
+        expect(at.told).toEqual(["before"]);
+        const last = at.toldOf("after");
+        await at.mend();
+        waiting.push(at.event("after", "project.updated", id.open));
+        await last;
+        expect(at.told).toEqual(["before", "update", "issue", "after"]);
+        expect((await Promise.all(waiting)).flatMap((result) => result.errors)).toEqual([]);
+        const logged = warned.mock.calls.filter(([fields]) => (fields as { eventId?: string }).eventId === "hidden");
+        expect(logged[0]?.[0]).toEqual({ databaseCode: "42P01", pluginId: expect.any(String), eventType: "project.updated", eventId: "hidden" });
+        expect(inspect(logged, { depth: 10 })).not.toMatch(new RegExp(`select|visibility|${id.private}|${companyId}`));
+      } finally {
+        warned.mockRestore();
+        await at.close();
+      }
+    }, 120_000);
+
+    it("P11 is told nothing more once its host is closed, also not of what was waiting", async () => {
+      const at = await openHost();
+      try {
+        await at.event("before", "project.updated", id.open);
+        await at.fail();
+        const waiting = [at.event("update", "project.updated", id.open), at.event("issue", "issue.created", randomUUID())];
+        at.host.dispose();
+        await at.mend();
+        expect((await Promise.all(waiting)).flatMap((result) => result.errors)).toEqual([]);
+        expect(at.told).toEqual(["before"]);
+      } finally {
+        await at.close();
+      }
+    }, 120_000);
   });
 });

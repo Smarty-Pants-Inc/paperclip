@@ -146,9 +146,12 @@ one answers as it does for a project that does not exist:
   authorization policy cannot be changed or previewed. If a managed routine's
   `projectRef` names it, the routine gets the status `missing_refs`. A routine that
   is already in the project stays there, and reconcile changes nothing on it, so a
-  schedule that a person removed does not come back.
+  schedule that a person removed does not come back. Once a person moves it into an
+  open project, reconcile works on it as usual, even if `projectRef` still names a
+  private one.
 - **Events** — `project.*` events about it are not sent. If the database does not
-  answer the question, the event and those after it wait until it does.
+  answer the question, the event and those after it wait until it does, or until the
+  plugin is stopped or reloaded.
 - **Managed projects** — when a person makes the plugin's own managed project
   private, the plugin gets the status `missing`. Reconcile and reset then change
   nothing and make no second project.
