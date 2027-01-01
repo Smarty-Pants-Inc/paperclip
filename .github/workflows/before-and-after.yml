@@ -1,0 +1,38 @@
+name: Before and after
+on:
+  push:
+    branches: ["ci/both/final"]
+permissions:
+  contents: read
+jobs:
+  side:
+    name: The two refusals, ${{ matrix.side }} the repair
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [without, with]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false, ref: ce302e2f9ce5485479d1a4efc15240ae0c35a310 }
+      - name: Take the repair out
+        if: matrix.side == 'without'
+        run: |
+          git fetch -q --depth=1 origin 754bf1e79d15734a875a04dc5e2999aec406e14c
+          git checkout -q 754bf1e79d15734a875a04dc5e2999aec406e14c -- ui/src/components/NewGoalDialog.tsx ui/src/pages/CompanySettings.tsx
+          git status --short
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with: { node-version-file: .nvmrc, package-manager-cache: false }
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with: { version: 9.15.4 }
+      - uses: ./.github/actions/setup-ci-dependencies
+      - name: The page as releases build it, the test tool and its browser
+        env: { NODE_ENV: production, E2E_TELEMETRY_DISABLED: "1" }
+        run: |
+          (cd tests/fast-flows && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install e2e-web install chromium)
+          node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir
+      - name: The flows
+        working-directory: tests/fast-flows
+        run: |
+          node run.ts here "$RUNNER_TEMP/out" --workers 2 --only '^(goal: add one|settings: approval for new hires)'
