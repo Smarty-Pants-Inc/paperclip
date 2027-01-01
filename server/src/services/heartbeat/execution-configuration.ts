@@ -20,7 +20,7 @@ import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
-import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
+import { AI_SECRET_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
@@ -628,7 +628,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           ...managedAiRuntime.config,
           ...(preservedSkillSync !== undefined ? { paperclipSkillSync: preservedSkillSync } : {}),
         };
-        for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
+        for (const key of AI_SECRET_ENV_KEYS) secretKeys.add(key);
         identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, secretKeys));
         context.aiConnection = {
           ...managedAiRuntime.attribution,
@@ -666,7 +666,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       // The first review read starts immediately, so install this turn's masks before preparing it.
       const githubReviewOpening = prepareGitHubReviewOpening({
         identityRedactor, identityReady: async () => undefined,
-        aiValues: Promise.resolve(managedAiRuntime ? secretEnvironmentValues(cached.resolvedConfig.env, AI_AUTH_ENV_KEYS) : []),
+        aiValues: Promise.resolve(managedAiRuntime ? secretEnvironmentValues(cached.resolvedConfig.env, AI_SECRET_ENV_KEYS) : []),
       });
       context.paperclipWake = {
         ...wakeWithoutOpening(),
@@ -1006,7 +1006,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const githubReviewOpening = prepareGitHubReviewOpening({
     identityRedactor, identityReady: prepareAgentIdentity,
     aiValues: aiRuntimePreparation.then((outcome) => outcome?.kind === "managed"
-      ? secretEnvironmentValues(parseObject(outcome.runtime.config).env, AI_AUTH_ENV_KEYS)
+      ? secretEnvironmentValues(parseObject(outcome.runtime.config).env, AI_SECRET_ENV_KEYS)
       : outcome?.kind === "cloud_trial" ? outcome.runtime.secretValues : []),
   });
   const [preparedAiRuntime, preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity, preparedMcpSkills, preparedMcpAppContext] = await withToolDiscoveryScope(
@@ -1105,7 +1105,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
       }
       Object.assign(resolvedConfig, managedAiRuntime.config);
-    for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
+    for (const key of AI_SECRET_ENV_KEYS) secretKeys.add(key);
     identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
     aiConnectionSnapshotPatch = {
@@ -1121,7 +1121,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       ...cloudTrialRuntime.env,
     };
     resolvedConfig.model = cloudTrialRuntime.defaultModel;
-    for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
+    for (const key of AI_SECRET_ENV_KEYS) secretKeys.add(key);
     identityRedactor.addSecretValues(cloudTrialRuntime.secretValues);
   }
   if (pendingSkillSnapshotPatch) {
