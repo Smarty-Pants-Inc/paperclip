@@ -69,20 +69,11 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
     save("c"), save("d", PROJECTS), fetchOf("c"), fetchOf("d"), save("e", TASK, chat.id), ...look("f", TASK, chat.id), fetchOf("f"),
   ]);
   await reached("start");
-  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(
-    JSON.parse(fs.readFileSync(path.join(root, "config.json"), "utf8")).database.connectionString, { max: 1 });
-  const held = await sql.reserve();
-  try {
-    await held`begin`;
-    await held`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${company.id}`}, 0))`;
+  await withLock((lock) => lock`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${company.id}`}, 0))`, async () => {
     release("start");
     await expect(liveLine).toHaveText("Looking something up", { timeout: 45_000 });
     await shot("1-running");
-  } finally {
-    await held`rollback`;
-    held.release();
-    await sql.end();
-  }
+  });
   await reached("two");
   await expect(liveLine).toHaveText("Looked something up", { timeout: 45_000 });
   await page.reload();
@@ -154,6 +145,23 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
   release("closed");
   await settled();
 
+  // Two answers saved, and the first is fetched after the second: while it is, the reply is still looking something up.
+  // The download's own entry in the activity log waits for this lock, so the download stays in progress.
+  await ask("Fetch the first of two.", [save("a"), save("b", PROJECTS), { hold: "both" }, fetchOf("a"), { hold: "first" }]);
+  await reached("both");
+  await expect(liveLine).toHaveText("Looked something up", { timeout: 45_000 });
+  await withLock((lock) => lock`lock table activity_log in exclusive mode`, async () => {
+    release("both");
+    await expect(liveLine).toHaveText("Looking something up", { timeout: 45_000 });
+    await turn.getByTestId("task-chat-activity-phase-toggle").click();
+    await expect.poll(() => rows(history)).toEqual(["Looking something up", "Looked something up"]);
+    await shot("7b-fetching-the-first");
+  });
+  await reached("first");
+  await expect.poll(() => rows(history), { timeout: 45_000 }).toEqual(["Looked up 2 things"]);
+  release("first");
+  await settled();
+
   // 5. A provider that also reports its own call of each tool draws the same lines.
   await ask("Look as the other providers do.", [...look("a"), ...look("b", PROJECTS), { download: realFile }, { say: "Read." }, ...look("c"), { hold: "native" }], true);
   await reached("native");
@@ -177,6 +185,21 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
   await shot("8-phone");
   await page.setViewportSize({ width: 1280, height: 900 });
 
+  // The run log, read back through the server's own route: of a saved file it holds the ID and nothing else.
+  const runs = await json(await request.get(`/api/companies/${company.id}/heartbeat-runs`)) as { id: string }[];
+  const results: { apiOperationId: string; artifact?: Record<string, unknown>; data: unknown }[] = [];
+  for (const run of runs) {
+    const events = await json(await request.get(`/api/heartbeat-runs/${run.id}/events?limit=1000`)) as any[];
+    results.push(...events.map(event => event.payload?.prpEvent?.payload?.item)
+      .filter(item => item?.type === "tool_result" && item.result?.apiOperationId).map(item => item.result));
+  }
+  const saved = results.filter(result => result.artifact);
+  expect(saved.length).toBeGreaterThan(10);
+  for (const result of saved) {
+    expect(Object.keys(result.artifact!)).toEqual(["artifactId"]);
+    expect(result.data).toBe("***REDACTED***");
+  }
+
   // 7. "Show tools: Full": every call keeps its own row, in its old words.
   await page.getByTestId("task-chat-composer-model-label").last().click();
   await page.getByLabel("Show tools").selectOption("full");
@@ -187,6 +210,22 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
     .toEqual(["Saved a file", "Downloaded a file", "Downloaded a file", "Saved a file", "Downloaded a file", "Check passed"]);
   await shot("9-full");
 });
+
+/** Holds a lock of the server's own database while `work` runs, to keep one step of a call from finishing. */
+async function withLock(take: (lock: any) => Promise<unknown>, work: () => Promise<void>) {
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(
+    JSON.parse(fs.readFileSync(path.join(root, "config.json"), "utf8")).database.connectionString, { max: 1 });
+  const lock = await sql.reserve();
+  try {
+    await lock`begin`;
+    await take(lock);
+    await work();
+  } finally {
+    await lock`rollback`;
+    lock.release();
+    await sql.end();
+  }
+}
 
 async function comments(request: APIRequestContext, issueId: string, agentId: string) {
   const all = await json(await request.get(`/api/issues/${issueId}/comments?order=asc`)) as { authorAgentId?: string; body: string }[];

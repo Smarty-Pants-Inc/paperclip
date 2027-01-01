@@ -128,13 +128,24 @@ export function shownActivities(activities: Activity[], full: boolean | undefine
   return activities.filter((item) => !(("partOfLookup" in item) && item.partOfLookup));
 }
 
-function lookupLabel(lookup: TaskChatLookup, active: boolean, retried: boolean): string {
+/**
+ * Ours: what the live line shows. A look-up's download draws no row of its own, so the row begun last can be finished
+ * while an earlier look-up is still being fetched: that one is what the agent does now.
+ */
+function liveActivity(activities: Activity[]): Activity | undefined {
+  const last = activities.at(-1);
+  if (!last || presentation(last, true)?.running) return last;
+  return activities.findLast((item) => lookupOf(item)?.state === "running") ?? last;
+}
+
+function lookupLabel(lookup: TaskChatLookup, retried: boolean): string {
   if (lookup.state === "failed") {
     const failed = "Looked something up · failed";
     return retried ? retriedLabel(failed) : failed;
   }
   if (lookup.state === "stopped") return "Stopped looking something up";
-  return lookup.state === "running" && active ? "Looking something up" : "Looked something up";
+  // Only a run that goes on holds a running look-up, whether or not its row is the last one.
+  return lookup.state === "running" ? "Looking something up" : "Looked something up";
 }
 
 function presentation(item: Activity, active: boolean, taskLabel?: string): ActivityRowPresentation | null {
@@ -143,7 +154,7 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
     // One quiet line: no arguments and no file name. Inside an opened run, the operation tells the rows apart.
     return {
       icon: Search,
-      label: lookupLabel(lookup, active, item.kind === "tool" && Boolean(item.retried)),
+      label: lookupLabel(lookup, item.kind === "tool" && Boolean(item.retried)),
       target: lookup.named ? lookup.operation : undefined,
       mono: true,
       running: active && lookup.state === "running",
@@ -849,7 +860,7 @@ function FoldedActivityGroup({
     (activity) => presentation(activity, false) !== null &&
       !(dockRunId && activity.kind === "thinking" && !activity.lines.some(line => line.trim())),
   );
-  const latest = activities.at(-1);
+  const latest = liveActivity(activities);
   // Whole prose can leave finished work in the trailing live phase. Its
   // expanded title still names that work; the collapsed live row is unchanged.
   const showSummary = !item.active || (expanded && !activities.some((activity) => presentation(activity, true)?.running));
