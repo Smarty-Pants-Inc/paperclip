@@ -48,7 +48,7 @@ function startedBeforeByOrderSql(run: StalledRunColumns) {
         - case when ${cutOffSql(run, id)} then 0.5 else 0 end end)`;
   };
   // Among equal waits the line goes by the run's id.
-  const wait = (alias: string, source: string) => sql`row(${waitsSinceSql({ ...aliasedRun(source), startedAt: began }, sql.raw(`${alias}.id`))}, ${sql.raw(`${source}.id`)})`;
+  const wait = (alias: string, source: string) => sql`row(${waitsSinceSql({ ...aliasedRun(source), startedAt: began, contextSnapshot: sql.raw(`${source}.context_snapshot`) }, sql.raw(`${alias}.id`))}, ${sql.raw(`${source}.id`)})`;
   return sql`and not exists (select 1 from heartbeat_runs waits
     left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
     left join issues other on other.company_id = started.company_id and other.id = ${task("started")}
