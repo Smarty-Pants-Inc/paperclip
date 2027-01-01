@@ -2,7 +2,7 @@
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, environments, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -14,6 +14,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -256,6 +257,35 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect(t.boxes.has(box)).toBe(false);
     expect(await lease()).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "destroyed" } } });
     await expectBothTurnsKnown(first);
+  }, 280_000);
+
+  // The Runner of the new box starts, but its provider falls while it opens the saved conversation. No turn was sent there.
+  boxIt("puts a new box away at the task's end when its start fell before any turn", async () => {
+    await firstTurn();
+    t.provider.reopenRecordedFolder = true;
+    const [old] = t.boxes.keys();
+    await changeEnvironment();
+    await t.holdNextResume();
+    await t.say(WORDS);
+    const fallen = (await t.drain()).at(-1)!, box = [...t.boxes.keys()].at(-1)!;
+    expect(box, "a box of its own").not.toBe(old);
+    expect(fallen, fallen.error ?? "opening").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    expect(await t.heard(WORDS), "no turn was sent").toBe(0);
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box)).orderBy(desc(environmentLeases.createdAt)).limit(1))[0]!;
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    const files = async () => ((await t.runs()).find(run => run.id === fallen.id)!.runnerProfileJson as { remoteWorkspace?: { state?: string } }).remoteWorkspace?.state;
+    await expect.poll(async () => {
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      return [await files(), (await lease()).leasePolicy];
+    }, { timeout: 90_000, interval: 1_000 }).toEqual(["saved", "reuse_by_environment"]);
+    const held = await lease(), note = held.metadata!.nativeHarnessBackup as { sourceProviderLeaseId: string };
+    expect(note.sourceProviderLeaseId, "its note is about the old box").toBe(old);
+    await t.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, t.issueId));
+    await runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId, failureReason: "issue_terminal_cancelled" });
+    for (let pass = 0; pass < 2; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(t.boxes.has(box), "nothing is only there").toBe(false);
+    expect(await lease()).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "destroyed" } } });
   }, 280_000);
 
   boxIt("goes on from the newest save when the box of a session another server holds is gone", async () => {

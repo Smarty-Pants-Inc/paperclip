@@ -335,7 +335,7 @@ import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEme
   stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { conversationsGoBack } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
-import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, sandboxMayHoldTurn, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -4966,7 +4966,8 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   if (!Number.isFinite(completedAt)) return true;
   // Fork: a new sandbox gets the note of the save that its conversation was opened from. That save came out of another sandbox, and
   // can have been made during this run's own start. Only one out of this very sandbox has a turn that was sent there.
-  if (isRecord(stamp) && typeof stamp.sourceProviderLeaseId === "string" && stamp.sourceProviderLeaseId !== lease.providerLeaseId) return true;
+  if (isRecord(stamp) && typeof stamp.sourceProviderLeaseId === "string" && stamp.sourceProviderLeaseId !== lease.providerLeaseId
+    && await sandboxMayHoldTurn(db, lease, options.earlierRuns === true)) return true;
   if (completedAt >= startedAt.getTime()) return false;
   // Fork: a save that was kept because nothing had changed since is captured before the run's end, but holds everything up to its close.
   // Older stamps lack the scope that ties a later close to this copy. The early capture alone isn't enough.

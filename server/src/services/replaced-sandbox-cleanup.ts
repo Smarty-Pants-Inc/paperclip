@@ -112,6 +112,17 @@ export async function lastRunnerStartInSandbox(db: Db, lease: Parameters<typeof 
   return null;
 }
 
+/** Whether a run can have been sent a turn in this sandbox: the lease's own run, and with earlierRuns every run that held it. */
+export async function sandboxMayHoldTurn(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1] & { heartbeatRunId: string | null },
+  earlierRuns: boolean): Promise<boolean> {
+  const { nativeRunSentNoTurn } = await import("./native-runtime/turn-never-sent.fork.js");
+  for (const run of await runsThatHeldSandbox(db, lease)) {
+    if (run.runtimeMode !== "native" || (!earlierRuns && run.id !== lease.heartbeatRunId)) continue;
+    if (!await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId) && !await nativeRunSentNoTurn(db, lease.companyId, run.id)) return true;
+  }
+  return false;
+}
+
 /**
  * Whether a replaced sandbox can hold the only copy of a run's last turn. Its session counts as saved only when the
  * verified save of this very sandbox was made after the end of every run that worked in it, and after the last turn
