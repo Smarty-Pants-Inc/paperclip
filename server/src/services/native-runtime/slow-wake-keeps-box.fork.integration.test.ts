@@ -116,4 +116,33 @@ describeEmbeddedPostgres("a kept sandbox that another server is waking", () => {
     expect(waited).toBeLessThanOrEqual(100_000);
     expect((await t.turns()).at(-1)!.before).toBe(0);
   }, 240_000);
+
+  boxIt("ends the long wait when the person stops it, and the next message goes on in the same box", async () => {
+    const box = await asleep("saved"), now = Date.now.bind(Date);
+    let asked = 0;
+    clock = vi.spyOn(Date, "now").mockImplementation(() => now() + Math.min(asked, 2) * ANSWER_MS);
+    t.provider.before = async method => {
+      if (method !== "environmentResumeLease") return;
+      asked++;
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat sandbox is still provisioning at its start deadline" });
+    };
+    await t.say("Please go on.");
+    let over = false;
+    const start = t.drain().finally(() => { over = true; });
+    await expect.poll(() => asked, { timeout: 30_000, interval: 50 }).toBeGreaterThanOrEqual(4);
+    await t.heartbeat.cancelRun((await t.runs())[2]!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+    await expect.poll(() => over, { timeout: 20_000, interval: 100 }).toBe(true);
+    await start;
+    realTime();
+    expect([...t.boxes.keys()], "no new box for a stopped run").toEqual([box]);
+    // The other server's wake has started the box. Nobody writes, so it is stopped again.
+    t.provider.before = undefined;
+    t.running.add(box);
+    await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, box));
+    await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(box); }, { timeout: 30_000, interval: 1_000 }).toBe(false);
+    await t.say("And May?");
+    expect((await t.drain()).slice(2).map(run => run.status)).toEqual(["cancelled", "succeeded"]);
+    expect([...t.boxes.keys()]).toEqual([box]);
+    expect((await t.turns()).at(-1)!.before).toBe(2);
+  }, 240_000);
 });

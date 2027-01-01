@@ -43,6 +43,7 @@ import {
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
+  oweStopAfterWake,
   RESUME_RETRY_FIRST_DELAY_MS,
   resumeFailureTimedOut,
   sandboxStateTransitionFailure,
@@ -2647,6 +2648,7 @@ function createSandboxEnvironmentDriver(
           leavesUnsavedAnswer = replacingUnretiredOwner && unsavedRunId !== null;
           const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
+          let stoppedWhileWaiting = false;
           let confirmedAbsent = false;
           const askedSince = Date.now();
           let noSaveForReplacement = false;
@@ -2712,6 +2714,8 @@ function createSandboxEnvironmentDriver(
             let retryDelayMs = RESUME_RETRY_FIRST_DELAY_MS;
             let idleStartWaitExtended = false;
             let everyResumeTimedOut = true;
+            const runWasStopped = async () => input.heartbeatRunId !== null && (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.heartbeatRunId))))[0]?.status === "cancelled";
             lastRun = await measureRunPhase("environment.acquire.last_run", () => resumeLeaseLastRun(db, reusableLease));
             let resumed: PluginEnvironmentResumeLeaseResult;
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
@@ -2750,6 +2754,11 @@ function createSandboxEnvironmentDriver(
                     idleStartWaitExtended = true;
                   }
                   await delay(jitteredResumeRetryDelayMs(retryDelayMs));
+                  // Fork: after a Stop nobody waits for it any more, and the person's next message is not held up behind this start.
+                  if (await runWasStopped()) {
+                    stoppedWhileWaiting = true;
+                    throw new Error("The run was stopped while it waited for its sandbox.", { cause: error });
+                  }
                   retryDelayMs = nextResumeRetryBaseDelayMs(retryDelayMs);
                 }
               }
@@ -2773,6 +2782,11 @@ function createSandboxEnvironmentDriver(
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
             if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            // Fork: a stopped run gets no other sandbox. A wake can have started this one, so it owes a stop.
+            if (stoppedWhileWaiting) {
+              await oweStopAfterWake(db, reusableLease);
+              throw error;
+            }
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await planFor(error, false);

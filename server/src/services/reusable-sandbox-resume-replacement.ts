@@ -377,7 +377,7 @@ export async function waitForOnlyCopy<Back extends object>(db: Db, input: Parame
  * sandbox that nobody uses: the ordinary idle expiry stops it, keeps its disk and writes a new receipt, and a message before that
  * finds the sandbox as before. Nothing is written over a lease that a cleanup, a replacement or another run has taken.
  */
-async function oweStopAfterWake(db: Db, lease: EnvironmentLease): Promise<void> {
+export async function oweStopAfterWake(db: Db, lease: EnvironmentLease): Promise<void> {
   await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "retained", updatedAt: new Date(),
     metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'` })
     .where(and(predecessor(lease, lease.companyId), eq(environmentLeases.status, "released"),
