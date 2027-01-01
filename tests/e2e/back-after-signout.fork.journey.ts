@@ -100,24 +100,29 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
           sender.postMessage(returns);
           sender.close();
         };
-        let frame: number;
+        let frame = 0;
         const onHide = (exit: PageTransitionEvent) => {
           cancelAnimationFrame(frame);
+          layout.disconnect();
           if (visible()) result.stayedHidden = false;
           if (!exit.persisted || !result.stayedHidden) report();
         };
-        const sample = () => {
+        // A later animation callback can show the text for just this frame. Read after
+        // animation callbacks, at layout. Re-observe to get a delivery even at unchanged size.
+        const watch = () => layout.observe(document.documentElement);
+        const layout = new ResizeObserver(() => {
+          layout.disconnect();
           if (visible()) {
             result.stayedHidden = false;
             result.textAfterMs = Math.round(performance.now() - start);
             window.removeEventListener("pagehide", onHide, true);
             report();
           } else {
-            frame = requestAnimationFrame(sample);
+            frame = requestAnimationFrame(watch);
           }
-        };
+        });
         window.addEventListener("pagehide", onHide, { capture: true, once: true });
-        frame = requestAnimationFrame(sample);
+        watch();
       }, { capture: true });
     }, { body: text, taskPage });
 
