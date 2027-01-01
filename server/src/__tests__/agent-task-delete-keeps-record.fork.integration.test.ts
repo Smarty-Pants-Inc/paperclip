@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
@@ -19,12 +19,16 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   let agentKey: string;
   // The agent works for as long as this file exists, so a test decides when its run ends.
   let busy: string;
+  // The agent's program writes this file once it has begun. A run says "running" a little earlier, and a task closed in between has its
+  // start called off: then nothing worked on it, and the server writes no summary.
+  let begun: string;
 
   beforeAll(async () => {
     server = await startServer(WITHOUT_PERIODIC_RECOVERY);
     companyId = (await server.api<Json>("create company", "POST", "/companies", { name: "Task delete" })).id;
     busy = path.join(server.agentDir, "busy");
-    agentId = await processAgent(server, companyId, "Tidy agent", `while [ -e '${busy}' ]; do sleep 0.1; done; echo worked`);
+    begun = path.join(server.agentDir, "begun");
+    agentId = await processAgent(server, companyId, "Tidy agent", `touch '${begun}'; while [ -e '${busy}' ]; do sleep 0.1; done; echo worked`);
     agentKey = (await server.api<Json>("create agent key", "POST", `/agents/${agentId}/keys`, { name: "test" })).token;
     expect(agentKey).toBeTruthy();
   }, 600_000);
@@ -62,9 +66,11 @@ describe.skipIf(!support.supported)("an agent's delete of a task, on the running
   /** A task that was closed while the agent worked on it, so no run follows the first. With no assignee, a later
    * message starts none either. */
   async function workedTask(title: string) {
+    rmSync(begun, { force: true });
     writeFileSync(busy, "");
     const taskId = (await server.api<Json>("create task", "POST", `/companies/${companyId}/issues`, { title, status: "todo", assigneeAgentId: agentId })).id as string;
     const run = await until("the task's run to work", async () => (await runsOn(taskId)).find((row) => row.status === "running"));
+    await until("the agent's program to begin", async () => existsSync(begun));
     await server.api("close task", "PATCH", `/issues/${taskId}`, { status: "done" });
     rmSync(busy);
     await until("the task's run to end", async () => (await runsOn(taskId)).every((row) => terminal.includes(row.status)));
