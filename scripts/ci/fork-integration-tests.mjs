@@ -85,6 +85,20 @@ function readers({ nodes, parents }, name, inside) {
   });
 }
 
+// Does nothing take this call's value? It's a statement of its own, or a short function gives it back: one handed to
+// another call, as in beforeEach(() => vi.useFakeTimers()), or a named one whose own calls are all left like this.
+function isLeft(file, call, seen = new Set()) {
+  const up = holder(file, call);
+  if (up.type === "ExpressionStatement") return true;
+  if (up.type === "AwaitExpression" || up.operator === "void") return isLeft(file, up, seen);
+  if (up.type !== "ArrowFunctionExpression" || seen.has(up)) return false; // seen: functions that call each other
+  seen.add(up);
+  const taker = holder(file, up);
+  if (taker.type === "VariableDeclarator" && taker.id.type === "Identifier")
+    return readers(file, taker.id.name).every((node) => node === taker.id || (bare(holder(file, node).callee) === node && isLeft(file, holder(file, node), seen)));
+  return taker.type === "CallExpression" && taker.arguments.some((given) => bare(given) === up);
+}
+
 // ---- Mocks of our own modules ----
 
 // The one way to change a part of a module of ours and keep the rest, as in Vitest's documentation. Code can say it in
@@ -198,10 +212,15 @@ function mocks(file) {
     if (name === undefined || (vitest === "unsure" && OUR_MODULE.test(name))) found.add("unread");
     else if (OUR_MODULE.test(name)) found.add(spies(second) || keepsOriginal(file, name, second) ? "partial" : "whole");
   }
-  // Every use of vi has to be a plain vi.something(...). Handed on, taken apart or asked for a computed name, it can mock unseen.
+  // Every use of vi has to be a plain vi.something(...), also of the vi that one of its calls gives back. Handed on, taken
+  // apart or asked for a computed name, it can mock unseen.
   wholeVitest.delete("globalThis");
-  for (const node of [...readers(file, new Set([...names, ...wholeVitest])), ...file.nodes.filter(isMember)]) {
-    if (isMaking(node)) continue;
+  const givesViBack = (node) => {
+    const callee = node.type === "CallExpression" && bare(node.callee);
+    return callee?.type === "MemberExpression" && GIVES_VI_BACK.test(property(callee)) && isVi(bare(callee.object));
+  };
+  for (const node of [...readers(file, new Set([...names, ...wholeVitest])), ...file.nodes.filter(isMember), ...file.nodes.filter(givesViBack)]) {
+    if (isMaking(node) || (givesViBack(node) && isLeft(file, node))) continue;
     const member = holder(file, node);
     const name = bare(member.object) === node ? property(member) : undefined;
     if (!name || (isMock(name) && bare(holder(file, member).callee) !== member)) found.add("unread");

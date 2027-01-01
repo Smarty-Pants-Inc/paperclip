@@ -240,6 +240,13 @@ test("a mock is seen however it is called, and named when only a run would tell"
     bound: ["NAMED unread-mock", 'const swap = vi.doMock.bind(vi);\nswap("./store", () => ({}));'],
     "handed-on": ["NAMED unread-mock", 'import { vi as v } from "vitest";\nfakeStore(v);'],
     "handed-on-in-an-object": ["NAMED unread-mock", "fakeStore({ vi });"],
+    "given-back-and-kept": ["NAMED unread-mock", 'const fresh = vi.resetModules();\nfresh.doMock("./store", () => ({}));'],
+    "given-back-and-taken-apart": ["NAMED unread-mock", 'const { doMock: swap } = vi.resetModules();\nswap("./store", () => ({}));'],
+    "given-back-and-taken-out": ["NAMED unread-mock", 'const swap = vi.useRealTimers().resetModules().doMock;\nswap("./store", () => ({}));'],
+    "given-back-later": ["NAMED unread-mock", 'const fresh = await vi.runAllTimersAsync();\nfresh.doMock("./store", () => ({}));'],
+    "given-back-and-handed-on": ["NAMED unread-mock", "fakeStore(vi.resetModules());"],
+    "given-back-in-a-circle": ["NAMED unread-mock", "const a = () => vi.resetModules();\n{ const b = () => a(); const a = () => b(); }"],
+    "given-back-by-a-function": ["NAMED unread-mock", 'const fresh = () => vi.resetModules();\nfresh().doMock("./store", () => ({}));'],
     "imported-while-it-runs": ["NAMED unread-mock", 'const { vi: swap } = await import("vitest");\nswap.doMock("./store", () => ({}));'],
     "global-taken-out": ["NAMED unread-mock", 'const swap = globalThis.vi.doMock;\nswap("./store", () => ({}));'],
     // One name for two things: the check doesn't guess which one the call means.
@@ -254,6 +261,8 @@ test("a mock is seen however it is called, and named when only a run would tell"
     broken: ["NAMED syntax-error", 'vi.mock("./store", () => ({);'],
     // No mock of a module of ours.
     outside: ["PASS ok", 'vi.mock("node:http", () => ({}));\nvi.useFakeTimers();\nconst f = vi.fn();\nf.mock.calls.at(0);'],
+    "given-back-by-a-helper": ["PASS ok", 'const setEnv = (value) => vi.stubEnv("NAME", value);\nsetEnv("a");\nit("b", async () => { await setEnv("b"); });'],
+    "given-back-and-left": ["PASS ok", 'vi.resetModules();\nvi.useFakeTimers().setSystemTime(0);\nawait vi.runAllTimersAsync();\nvoid vi.clearAllMocks();\nbeforeEach(() => vi.resetModules());\nafterEach(async () => await vi.advanceTimersByTimeAsync(1));'],
     "another-api": ["PASS ok", 'server.mock("./store", () => ({}));'],
     "another-api-by-name": ["PASS ok", 'const route = "./store";\nserver.mock(route, () => ({}));'],
     "another-api-chained": ["PASS ok", 'createHttp().get("/").doMock("@/store", () => ({}));\nthis.http.mock("./store");'],
