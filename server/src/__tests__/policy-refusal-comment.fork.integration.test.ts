@@ -149,7 +149,7 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     await writeFile(t.mode, "ok");
     const runs = (await personWrites(h, "Go on.")).filter(run => run.id !== h.actorRun);
     expect(runs).toHaveLength(3);
-    expect(runs[2]!.status).toBe("succeeded");
+    expect(runs[2]!.status, `${runs[2]!.errorCode} ${runs[2]!.error}`).toBe("succeeded");
     expect((await h.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
     for (const heard of ["deliveries", "edited"]) {
       const turns = (await readFile(join(t.root, heard), "utf8")).trim().split("\n").map(Number);
