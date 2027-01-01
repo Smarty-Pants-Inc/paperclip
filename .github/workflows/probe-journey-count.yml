@@ -19,8 +19,7 @@ jobs:
             /package.json
             /.github/workflows/fix-line-ci.yml
             /scripts/ci-profile/*
-            /scripts/ci/ci-count.mjs
-            /scripts/ci/known-reds.json
+            /scripts/ci/*
             /tests/e2e/native-configs.json
             /tests/e2e/playwright.config.ts
             /tests/e2e/fork-journeys.playwright.config.ts
