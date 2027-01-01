@@ -158,6 +158,16 @@ export interface TaskInterruptionPresentation {
   workspaceFailure?: { message: string };
   runtimeSecretFailure?: { body: string; nextAction: string };
   /**
+   * The agent's run configuration (skills, instructions, connected tools, or
+   * launch arguments) exceeded a deterministic runner or provider limit before
+   * work started (`native_run_payload_too_large`). Plain-language copy only;
+   * never raw internal IDs, file paths, or stack traces.
+   */
+  configurationLimitFailure?: {
+    message: string;
+    manageSkills?: boolean;
+  };
+  /**
    * A configured workspace setup command exited non-zero before the agent
    * started (`setup_failed`). Bounded and redacted: the step, the configured
    * command, its exit status and a short tail of its output.
@@ -169,6 +179,21 @@ export interface TaskInterruptionPresentation {
     output: string | null;
     message: string;
   };
+  /**
+   * Fork: the run got no computer, or its workspace could not be set up. `waiting`: Paperclip tries again by itself. `stopped`: it stopped trying,
+   * and a person decides. `blocked`: a person blocked the task meanwhile. Plain-language copy only. `state` stays "failed", because nothing is scheduled at a set time.
+   */
+  setupWait?: { state: "waiting" | "stopped" | "blocked"; title: string; message: string;
+    /** The message for a person who cannot press Retry. */
+    readerMessage?: string;
+    /** Name the agent's environment as the place to look: a link for who may change it. */
+    checkEnvironment?: true };
+  /**
+   * Fork: the store doesn't have the task's saved files, so nothing started and a person decides. Retry looks for them again and gives nothing up;
+   * a Retry with `withoutSavedFiles` goes on without them, and `lost` says what that costs. `lookedAgainAt`: this start looked for them
+   * after an earlier one of the task had, in vain as well. Plain-language copy only.
+   */
+  savedFilesMissing?: { title: string; message: string; lost: string; lookedAgainAt?: string };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
   /** This saved Agent Chat turn can be retried with a different model, not unchanged. */
@@ -197,6 +222,8 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
   observedRunPersonStopped?: boolean;
+  /** That attempt fell and the server starts again by itself: a Stop of that attempt ends that start, although no run is live. */
+  observedRunStartOwed?: true;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

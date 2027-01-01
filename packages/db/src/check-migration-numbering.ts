@@ -4,12 +4,55 @@ import { fileURLToPath } from "node:url";
 const migrationsDir = fileURLToPath(new URL("./migrations", import.meta.url));
 const journalPath = fileURLToPath(new URL("./migrations/meta/_journal.json", import.meta.url));
 
-type JournalFile = {
-  entries?: Array<{
-    idx?: number;
-    tag?: string;
-  }>;
+type JournalEntry = {
+  idx?: number;
+  tag?: string;
+  when?: number;
 };
+
+type JournalFile = {
+  entries?: JournalEntry[];
+};
+
+// The checked-in journal has 20 historical `when` inversions through idx 512.
+// Leave those entries untouched, and require every later entry to increase
+// strictly so Drizzle's migrator never skips it on a database that applied an
+// earlier migration.
+const LEGACY_JOURNAL_MAX_IDX = 512;
+
+function journalEntryLabel(entry: JournalEntry, position: number): string {
+  const tag = typeof entry.tag === "string" && entry.tag.length > 0 ? entry.tag : `(missing tag at position ${position})`;
+  return typeof entry.idx === "number"
+    ? `idx ${entry.idx} (${tag})`
+    : `entry at position ${position} (${tag})`;
+}
+
+function ensureIncreasingJournalWhen(entries: JournalEntry[]) {
+  let maxWhen: number | null = null;
+  let maxEntry: JournalEntry | null = null;
+  let maxPosition = -1;
+
+  for (let position = 0; position < entries.length; position += 1) {
+    const entry = entries[position];
+    const label = journalEntryLabel(entry, position);
+    if (typeof entry.when !== "number" || !Number.isFinite(entry.when)) {
+      throw new Error(`Migration journal ${label} is missing a numeric when value`);
+    }
+
+    const checked = typeof entry.idx !== "number" || entry.idx > LEGACY_JOURNAL_MAX_IDX;
+    if (checked && maxWhen !== null && maxEntry !== null && entry.when <= maxWhen) {
+      throw new Error(
+        `Migration journal "when" values must rise with the migration index: ${journalEntryLabel(maxEntry, maxPosition)} has when ${maxWhen}, but later ${label} has when ${entry.when}`,
+      );
+    }
+
+    if (maxWhen === null || entry.when > maxWhen) {
+      maxWhen = entry.when;
+      maxEntry = entry;
+      maxPosition = position;
+    }
+  }
+}
 
 function migrationNumber(value: string): string | null {
   const match = value.match(/^(\d{4})_/);
@@ -73,7 +116,8 @@ async function main() {
 
   const rawJournal = await readFile(journalPath, "utf8");
   const journal = JSON.parse(rawJournal) as JournalFile;
-  const journalTags = (journal.entries ?? [])
+  const journalEntries = journal.entries ?? [];
+  const journalTags = journalEntries
     .map((entry, index) => {
       if (typeof entry.tag !== "string" || entry.tag.length === 0) {
         throw new Error(`Migration journal entry ${index} is missing a tag`);
@@ -84,6 +128,7 @@ async function main() {
   ensureNoDuplicates(journalTags, "migration journal");
   ensureStrictlyOrdered(journalTags, "migration journal");
   ensureJournalMatchesFiles(migrationFiles, journalTags);
+  ensureIncreasingJournalWhen(journalEntries);
 }
 
 await main();

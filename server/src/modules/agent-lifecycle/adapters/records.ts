@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, notInArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, type Db } from "@paperclipai/db";
 import { conflict, notFound } from "../../../errors.js";
-import { agentRecordQueries, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
+import { agentRecordQueries, isPlainRecord, withSavedReservedRuns, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
 import { isAgentSetupDraft, canConfigureAgentConnection } from "../domain/policy.js";
 
 export function agentRecords(db: Db, effects: LifecycleEffects) {
@@ -57,7 +57,14 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
-          ...(setup ? { permissions: preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
+          // Fork: finishing a setup draft that does not mention permissions keeps the draft's: an omission is
+          // never read as "standard" (it would lift a trust restriction the draft was saved with).
+          ...(setup ? { permissions: data.permissions === undefined ? setup.permissions
+            : preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
+          // Fork: nor does it take away the reserved places that an admin of the server gave the draft. Only such an admin
+          // brings another number.
+          ...(setup && !(options?.maySetReservedRuns && isPlainRecord(data.runtimeConfig?.heartbeat) && data.runtimeConfig.heartbeat.reservedRuns !== undefined)
+            ? { runtimeConfig: withSavedReservedRuns(prepared.runtimeConfig ?? {}, setup.runtimeConfig) } : {}),
           createdByUserId: setup?.createdByUserId ?? options?.createdByUserId ?? null,
           lifecycleState,
           lifecycleVersion: !setup ? 1 : joinsPreparation ? setup.lifecycleVersion : setup.lifecycleVersion + 1,
@@ -77,6 +84,9 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           : tx.insert(agents).values(values))
           .returning()
           .then((rows) => rows[0]);
+        if (setup) await effects.afterHirePermissionsChange?.(txDb, {
+          companyId, agentId: created.id, before: setup.permissions, after: created.permissions, source: "hire_completion",
+        });
         await effects.initializeHire(txDb, created, options);
         if (!options?.setupOnly && status !== "pending_approval" && status !== "terminated"
           && created.budgetMonthlyCents > 0 && options?.initialBudgetPolicyUserId) {
@@ -121,14 +131,17 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       return getById(updated.id);
     },
 
-    rejectPendingHire: async (id: string) => {
+    rejectPendingHire: async (id: string, expectedCompanyId?: string) => {
+      const pendingCondition = expectedCompanyId
+        ? and(eq(agents.id, id), eq(agents.companyId, expectedCompanyId), eq(agents.lifecycleState, "pending_approval"))
+        : and(eq(agents.id, id), eq(agents.lifecycleState, "pending_approval"));
       const [pending] = await db.select({ companyId: agents.companyId, status: agents.status }).from(agents)
-        .where(and(eq(agents.id, id), eq(agents.lifecycleState, "pending_approval"))).for("update");
+        .where(pendingCondition).for("update");
       if (!pending) return [];
       await effects.beforeStatusChange(db, pending.companyId, id, pending.status, "terminated");
       const rows = await db.update(agents).set({ status: "terminated", lifecycleState: "rejected",
         lifecycleVersion: sql`${agents.lifecycleVersion} + 1`, lifecycleOperation: null,
-        updatedAt: new Date() }).where(and(eq(agents.id, id), eq(agents.lifecycleState, "pending_approval"))).returning();
+        updatedAt: new Date() }).where(pendingCondition).returning();
       for (const row of rows) {
         await effects.clearPrimary(db, row.companyId, id);
         await db.update(agentApiKeys).set({ revokedAt: new Date() }).where(eq(agentApiKeys.agentId, id));
@@ -137,11 +150,17 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       return rows;
     },
 
-    activatePendingApproval: async (id: string, approvedPayload?: Record<string, unknown> | null, requestedByUserId?: string | null) => {
+    activatePendingApproval: async (
+      id: string,
+      approvedPayload?: Record<string, unknown> | null,
+      requestedByUserId?: string | null,
+      expectedCompanyId?: string,
+    ) => {
       const activatedAgent = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const existing = await agentRecordQueries(txDb).getById(id);
         if (!existing || existing.status !== "pending_approval") return null;
+        if (expectedCompanyId && existing.companyId !== expectedCompanyId) return null;
         const patch = await effects.prepareHireApproval(txDb, existing, approvedPayload);
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");
@@ -152,10 +171,17 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const updated = await tx
           .update(agents)
           .set({ ...patch, status: "paused", lifecycleState: holds.length ? "pausing" : "preparing", lifecycleHolds: holds, pauseReason: holds[0] ?? null, lifecycleVersion: existing.lifecycleVersion + 1, lifecycleError: null, lifecycleOperation: sql`jsonb_build_object('id', ${randomUUID()}::text, 'hostComplete', false, 'completedPluginIds', '[]'::jsonb, 'attempts', 0, 'responsibleUserId', coalesce(nullif(${agents.lifecycleOperation}->'responsibleUserId', 'null'::jsonb), to_jsonb(${requestedByUserId ?? null}::text)))`, updatedAt: new Date() })
-          .where(and(eq(agents.id, id), eq(agents.status, "pending_approval")))
+          .where(
+            expectedCompanyId
+              ? and(eq(agents.id, id), eq(agents.companyId, expectedCompanyId), eq(agents.status, "pending_approval"))
+              : and(eq(agents.id, id), eq(agents.status, "pending_approval")),
+          )
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
+        await effects.afterHirePermissionsChange?.(txDb, {
+          companyId: existing.companyId, agentId: updated.id, before: existing.permissions, after: updated.permissions, source: "hire_approval",
+        });
         await effects.completeHireApproval(txDb, updated, existing);
         await effects.recordCreation(txDb, existing.companyId, updated.id);
         const agent = await agentRecordQueries(txDb).getById(updated.id);

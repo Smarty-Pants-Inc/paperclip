@@ -13,6 +13,7 @@ import {
 import {
   describeAdapterExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -204,9 +205,10 @@ export async function testEnvironment(
       }
     }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
 
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, env, { localEnv: runtimeEnv });
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "grok_command_resolvable",
       level: "info",

@@ -38,6 +38,12 @@ Projects and individual issues can set `sharedWorkspaceConcurrency` in their exe
 
 A reused shared execution workspace follows the same rules. For example, a child task can inherit the shared execution workspace of a parent whose run is still live. In `auto` or `serialize` mode on a sandbox, the child waits for the parent run to finish and then continues automatically. A parent run that is still running but has produced no output for more than an hour still holds the folder. In that case the child fails with `configuration_incomplete` (`shared_realization_unsupported`). It does not share the folder with the parent, and it does not wait without limit.
 
+For an open task, the stranded-task sweep compares the failed workspace wait with the task's own earlier holder by execution time, not row creation time. A person's Stop on either run prevents automatic continuation. Otherwise, the holder's scheduled check or committed wait still applies unless the task owes a reply to a message the holder never received. The two recovery sweeps check the task, both runs and any pending work under the task lock before starting a successor. If the system exhausts or refuses the retry, the board gets the workspace step. A missing secret still gets the secret step, even on a workspace retry.
+
+If a shared workspace kept a review from starting and that review's retry chain ran out, the board action and task notice ask you to free the workspace or choose a separate one, then press Retry. If only the task-wide limit stopped the retry, the usual review instructions still apply.
+
+The immediate release of an execution lock can already have blocked the task before this sweep. The sweep does not reopen such tasks. Use `GET /api/issues/:id/recovery-actions?inspectSourceRunId=<run-id>` to find a stranded action by its latest run. A recorded file source takes precedence when one exists.
+
 Issue settings override the project policy, which overrides the default `auto`. The final execution environment determines whether workspace serialization applies; an instance forced to Kubernetes is a sandbox even if the agent normally runs locally. Local and SSH folder runs never wait for exclusive workspace ownership. Task checkout and per-agent concurrency limits still apply. When concurrency is allowed and a live holder exists, Paperclip adds the holder run and issue to the dispatched task context so agents can coordinate concurrent mutations through commits. The setting is optional JSON policy data, so existing databases require no migration.
 
 ## Hidden UI entrypoints

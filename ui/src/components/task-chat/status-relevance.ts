@@ -1,6 +1,7 @@
 import type { ExecutionProjection, IssueRecoveryAction } from "@paperclipai/shared";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { isTerminalIssueStatus } from "@/lib/liveIssueIds";
+import { isSupersededChatCompletion } from "../execution-blocker-policy";
 import type { TaskChatItem } from "./task-chat-model";
 import { isStatusNotice } from "./status-notice-presentation";
 import { isConversationSessionStartComment } from "./task-chat-adapter";
@@ -40,6 +41,8 @@ export function taskChatStatusRelevance(
   const latestByAgent = new Map<string, number>();
   const latestAttemptByAgent = new Map<string, number>();
   for (const run of byId.values()) {
+    // A discarded delivery replaces neither an attempt nor an admission wait.
+    if (isSupersededChatCompletion(run.status, run.errorCode)) continue;
     // Admission order, not finish order: an old attempt can finish late.
     const createdAt = timestamp(run.createdAt);
     const order = Number.isFinite(createdAt) ? createdAt : timestamp(run.startedAt);
@@ -55,6 +58,7 @@ export function taskChatStatusRelevance(
     if (terminal) return true;
     const run = byId.get(runId);
     if (!run) return false;
+    if (isSupersededChatCompletion(run.status, run.errorCode)) return true;
     if (run.execution?.successorRunId || run.execution?.phase === "completed") return true;
     const wait = run.resultJson?.executionWait;
     if (recoveryAction && wait && typeof wait === "object" && "recoveryActionId" in wait

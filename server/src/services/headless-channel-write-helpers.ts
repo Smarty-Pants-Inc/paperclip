@@ -21,6 +21,8 @@ import {
   type CreateChannelInput,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
   logActivity,
   type ActivityPublication,
@@ -459,6 +461,16 @@ export async function ensureChannel(
     return existingChannel;
   }
 
+  if (input.visibility === "private" && newPrivateRootsDisabled()) {
+    // The channel or its ancestor may have opened since the path check. Hold the privacy we rely on until commit.
+    const paths = collectChannelAndAncestorPaths([normalizedPath]);
+    const [standing] = await dbOrTx.select({ id: channels.id }).from(channels)
+      .where(and(eq(channels.companyId, companyId), inArray(channels.path, paths),
+        isNull(channels.archivedAt), eq(channels.visibility, "private")))
+      .orderBy(channels.path).limit(1).for("no key update");
+    if (!standing) assertNewPrivateRootAllowed("channel");
+  }
+
   let existing = existingChannel;
   if (!existing) {
     if (validatedQueueConfig?.managedPool) {
@@ -669,7 +681,7 @@ export async function ensureChannel(
           await addChannelCreatorMembership(dbOrTx, companyId, childId, actor);
         }
       }
-      await dbOrTx
+      const restricted = await dbOrTx
         .update(issues)
         .set({
           visibility: "private",
@@ -682,7 +694,8 @@ export async function ensureChannel(
             inArray(issues.channelId, affectedChannelIds),
             ne(issues.visibility, "private"),
           ),
-        );
+        ).returning({ id: issues.id });
+      await recordTaskContentWithdrawn(dbOrTx, { companyId, issueIds: restricted.map(row => row.id) });
     }
     if (updated && opts.publications) {
       await logActivity(

@@ -6,7 +6,7 @@ import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { Option, type Command } from "commander";
 import type { Agent, Company, InstanceExperimentalSettings } from "@paperclipai/shared";
-import { PaperclipApiClient } from "../client/http.js";
+import { ApiRequestError, PaperclipApiClient } from "../client/http.js";
 import { openUrl } from "../client/board-auth.js";
 import {
   expandHomePrefix,
@@ -396,6 +396,10 @@ export async function bootstrapTestDrive(input: {
       try {
         await input.api.delete(`/api/companies/${company.id}`);
       } catch (cleanupError) {
+        // A company that already has saved run history is kept, not deleted: that is not a cleanup failure.
+        if (cleanupError instanceof ApiRequestError && cleanupError.status === 409 && (cleanupError.body as { code?: unknown } | null)?.code === "company_run_history_retained") {
+          throw new Error(`${errorMessage(error)} The newly-created company ${company.id} has saved run history, so it was kept.`, { cause: error });
+        }
         throw new Error(
           `${errorMessage(error)} Cleanup also failed for newly-created company ${company.id}: ${errorMessage(cleanupError)}`,
           { cause: error },

@@ -1,5 +1,7 @@
 import { hashKey, type QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
+import { legacyPinKey } from "./navigation-pin-keys";
+import { legacyReasoningKeyPrefix } from "./reasoning-display-keys";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
 import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
@@ -215,7 +217,11 @@ function clearAccountKeys(name: StorageName, leaving: string | null = null, arri
     const present = new Set(keys);
     const returning = new Map<string, { owner: string; keys: string[]; members: Array<[parked: string, key: string]> }>();
     const parking = new Map<string, { owner: string; keys: string[]; ownOwner: boolean }>();
+    // First upgrade only: let the verified account import its own legacy pins and Show reasoning choices.
+    const importing = name === "localStorage" && leaving === null && to
+      ? (key: string) => key === legacyPinKey(to) || key.startsWith(legacyReasoningKeyPrefix(to)) : null;
     for (const key of keys) {
+      if (importing?.(key)) continue;
       const parked = parkedEntry(key);
       if (parked) {
         if (!claims(parked[0])) continue;
@@ -372,7 +378,7 @@ export async function reconcileBrowserDataOwner(userId: string | null): Promise<
   await deleting;
 }
 
-function sessionUserId(session: unknown): string | null {
+export function sessionUserId(session: unknown): string | null {
   if (!session || typeof session !== "object") return null;
   const value = session as { user?: { id?: unknown } | null; session?: { userId?: unknown } | null };
   const id = value.user?.id ?? value.session?.userId;

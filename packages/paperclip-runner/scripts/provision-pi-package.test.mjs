@@ -36,8 +36,8 @@ test("public server tar layout carries a self-contained host provisioner and exa
   const tarballs = [
     "earendil-works-pi-agent-core-1.10.0-771b0e79e248.tgz",
     "earendil-works-pi-ai-1.10.0-3efb3c2e2a62.tgz",
-    "earendil-works-pi-codemode-1.10.0-4236b536ad6f.tgz",
-    "earendil-works-pi-coding-agent-1.10.0-8506f961f4e4.tgz",
+    "earendil-works-pi-codemode-1.10.0-2119eff0baf3.tgz",
+    "earendil-works-pi-coding-agent-1.10.0-7f3f1237213a.tgz",
     "earendil-works-pi-mcp-1.10.0-4fd3f39a4d23.tgz",
     "earendil-works-pi-schema-1.10.0-db242d06c3bc.tgz",
     "earendil-works-pi-telemetry-1.10.0-ef447c832fe8.tgz",

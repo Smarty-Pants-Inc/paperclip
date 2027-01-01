@@ -4,13 +4,15 @@ import { issueRecoveryActions, issueRelations, issues, type Db } from "@papercli
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import { decodeIssueRecoveryHint, ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FULL_BACKSTOP_MS, ISSUE_RECOVERY_RELOAD_HINT, issueRecoveryBackstopHint,
-  issueRecoveryScopeMatches, resolveAgentIssues, resolveIssueGraph, type IssueRecoveryScope } from "../issue-recovery-notifications.js";
+  issueRecoveryScopeMatches, resolveAgentIssues, resolveIssueGraph, type IssueRecoveryScope, type RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { setDatabaseWorkReconnectHint } from "@paperclipai/db/work-signals";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
-import { recoveryActionSweepCondition } from "./blocker-stall-wakeups.js";
+import { hasRecentEmptyPendingRecoveryWakes, recordEmptyPendingRecoveryWakes } from "./legacy-workspace-rehome.js";
+import type { PrefetchedAssignedWork } from "./assigned-work-sweep.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
+import { loadStallWaiterPage } from "./blocker-stall-wakeups.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
@@ -38,7 +40,7 @@ export function registerIssueRecoveryWork(
   owner: {
     stranded(scope: Scope): Promise<unknown>;
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
-    recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
+    recoveryActions(scope: RecoveryActionScope): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
     watchdogs(scope: { companyId: string; watchdogId: string; onDeferredDeadline: (at: number) => void }): Promise<{ incomplete: number; failed?: number }>;
@@ -47,7 +49,8 @@ export function registerIssueRecoveryWork(
     assignedWork?: {
       listSuspects(scope: { companyId?: string; issueId?: string; issueIds?: string[]; changed?: SQL }, cursor: string | null, limit: number):
         Promise<Array<{ id: string; companyId: string; updatedAt: Date }>>;
-      checkIssue(scope: Scope): Promise<unknown>;
+      prefetchBatch?(companyId: string, issueIds: readonly string[]): Promise<Map<string, PrefetchedAssignedWork>>;
+      checkIssue(scope: Scope & { preloaded?: PrefetchedAssignedWork | null }): Promise<unknown>;
     };
   },
   canRun: () => boolean,
@@ -336,6 +339,8 @@ export function registerIssueRecoveryWork(
     const cursors = new Map<string, string>();
     const passes = fullPasses(DELIVERY_QUEUES.assignedWorkInvariant);
     let enabled = false;
+    let batchIssueIdsByCompany = new Map<string, string[]>();
+    let batchPrefetchByCompany = new Map<string, Promise<Map<string, PrefetchedAssignedWork>>>();
     const worker: ReturnType<typeof registerScopedDeadlineWork<Suspect, IssueRecoveryScope>> = registerScopedDeadlineWork<Suspect, IssueRecoveryScope>(coordinator, {
       queue: DELIVERY_QUEUES.assignedWorkInvariant,
       reconstructionIntervalMs,
@@ -343,6 +348,16 @@ export function registerIssueRecoveryWork(
       backstop: passes.backstop,
       batchSize: 25,
       beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
+      beforeChecks: entries => {
+        batchIssueIdsByCompany = new Map();
+        batchPrefetchByCompany = new Map();
+        if (!sweep.prefetchBatch || entries.length <= 1) return;
+        for (const entry of entries) {
+          const list = batchIssueIdsByCompany.get(entry.companyId);
+          if (list) list.push(entry.id);
+          else batchIssueIdsByCompany.set(entry.companyId, [entry.id]);
+        }
+      },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
       priority: entry => entry.updatedAt,
@@ -369,8 +384,20 @@ export function registerIssueRecoveryWork(
         if (!enabled) return null;
         if (workSignalDebug.enabled) workSignalDebug.event(DELIVERY_QUEUES.assignedWorkInvariant, "check", { issueId: entry.id,
           companyId: entry.companyId, wake: entry.fromDeadline ? "deadline" : entry.origin ?? "load", dueAt: entry.dueAt });
+        let preloaded: PrefetchedAssignedWork | null | undefined = undefined;
+        const companyIds = sweep.prefetchBatch ? batchIssueIdsByCompany.get(entry.companyId) : undefined;
+        if (sweep.prefetchBatch && companyIds && companyIds.length > 1) {
+          let promise = batchPrefetchByCompany.get(entry.companyId);
+          if (!promise) {
+            promise = sweep.prefetchBatch(entry.companyId, companyIds);
+            batchPrefetchByCompany.set(entry.companyId, promise);
+          }
+          const map = await promise;
+          preloaded = map.get(entry.id) ?? null;
+        }
         let next: number | null = null, unchanged = false;
         await sweep.checkIssue({ companyId: entry.companyId, issueId: entry.id,
+          ...(preloaded !== undefined ? { preloaded } : {}),
           onDeferredDeadline: (at, detail) => { next = next === null ? at : Math.min(next, at); unchanged ||= detail?.unchanged === true; } });
         if (await passes.deferral(entry.id, entry.companyId, next)) await passes.checked(entry.id);
         const { unchanged: _previous, fromBackstop: _source, ...rest } = entry;
@@ -380,25 +407,117 @@ export function registerIssueRecoveryWork(
     }, canRun);
     return worker;
   }
-  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: { companyId: string }) => Promise<number | null | void>) {
+  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: RecoveryActionScope) => Promise<number | null | void>) {
+    type CompanyEntry = Entry & RecoveryActionScope;
+    const releaseKey = (scope: IssueRecoveryScope) => `${scope.companyId}:${JSON.stringify(scope.stallGate)}`;
     const cursors = new Map<string, string>();
     let enabled = false;
-    return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
+    return registerScopedDeadlineWork<CompanyEntry, IssueRecoveryScope>(coordinator, {
       queue,
-      reconstructionIntervalMs: 30_000,
+      // The same gate may reopen just after it closed. Keep the normal
+      // company scan limit, but act on that change in the next pass.
+      reconstructionIntervalMs: scope => scope?.stallGate ? 0 : 30_000,
       beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
       decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as IssueRecoveryScope,
-      matches: (entry, scope) => !scope || entry.companyId === scope.companyId,
+      matches: (entry, scope) => scope?.stallGate ? entry.id.startsWith(`${releaseKey(scope)}:`)
+        : !entry.stallTarget && (!scope || entry.companyId === scope.companyId),
       load: async scope => {
-        const key = scope?.companyId ?? "*";
+        const key = scope?.stallGate ? releaseKey(scope) : scope?.companyId ?? "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
+        // Gate changes don't invalidate the company's normal recovery scan
+        // or its deadlines. Each pair is a separate, bounded delivery check.
+        if (kind === "actions" && scope?.stallGate) {
+          const { companyId, stallGate: gate } = scope;
+          const page = await loadStallWaiterPage(db, companyId, gate, cursor);
+          if (page.next) cursors.set(key, page.next); else cursors.delete(key);
+          return { rows: page.rows.map(({ waiterId, blockerId }) => ({
+            id: `${key}:${waiterId}:${blockerId}`, companyId, dueAt: Date.now(), stallTarget: { gate, waiterId, blockerId },
+          })), complete: !page.next };
+        }
         const rows = kind === "actions"
-          ? await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
-            .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
-              scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
-              cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined))
-            .orderBy(asc(issueRecoveryActions.companyId)).limit(PAGE_SIZE)
+          ? scope?.companyId
+            ? await (async () => {
+                // Fast-path scoped company check using indexed branches with LIMIT 1
+                // instead of `SELECT DISTINCT` over every resolved recovery action.
+                const [active] = await db.select({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                  .from(issueRecoveryActions)
+                  .where(and(eq(issueRecoveryActions.companyId, scope.companyId), sql`${issueRecoveryActions.status} in ('active', 'escalated')`))
+                  .limit(1);
+                if (active) return [active];
+                const [blockedStall] = await db.select({ id: issues.companyId, companyId: issues.companyId })
+                  .from(issues)
+                  .innerJoin(issueRecoveryActions, and(
+                    eq(issueRecoveryActions.companyId, issues.companyId),
+                    eq(issueRecoveryActions.sourceIssueId, issues.id),
+                  ))
+                  .where(and(
+                    eq(issues.companyId, scope.companyId),
+                    eq(issues.status, "blocked"),
+                    eq(issueRecoveryActions.status, "resolved"),
+                    eq(issueRecoveryActions.outcome, "blocked"),
+                    eq(issueRecoveryActions.ownerType, "board"),
+                  ))
+                  .limit(1);
+                if (blockedStall) return [blockedStall];
+                if (hasRecentEmptyPendingRecoveryWakes(scope.companyId)) return [];
+                const pendingWakes = await db.select({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                  .from(issueRecoveryActions)
+                  .where(and(
+                    eq(issueRecoveryActions.companyId, scope.companyId),
+                    sql`${issueRecoveryActions.status} = 'resolved'`,
+                    sql`((${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending')`,
+                  ))
+                  .limit(1);
+                if (!pendingWakes.length) recordEmptyPendingRecoveryWakes(scope.companyId);
+                return pendingWakes;
+              })()
+            : await (async () => {
+                // Split the unscoped sweep into three indexed branches (active/escalated,
+                // blocked-issue board stalls driven from `issues`, and resolved pending wakes)
+                // instead of a single OR-predicate full table scan on `issue_recovery_actions`.
+                const [activeCompanies, blockedStallCompanies, pendingWakeCompanies] = await Promise.all([
+                  db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                    .from(issueRecoveryActions)
+                    .where(and(
+                      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                      cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined,
+                    ))
+                    .orderBy(asc(issueRecoveryActions.companyId))
+                    .limit(PAGE_SIZE),
+                  db.selectDistinct({ id: issues.companyId, companyId: issues.companyId })
+                    .from(issues)
+                    .innerJoin(issueRecoveryActions, and(
+                      eq(issueRecoveryActions.companyId, issues.companyId),
+                      eq(issueRecoveryActions.sourceIssueId, issues.id),
+                    ))
+                    .where(and(
+                      eq(issues.status, "blocked"),
+                      eq(issueRecoveryActions.status, "resolved"),
+                      eq(issueRecoveryActions.outcome, "blocked"),
+                      eq(issueRecoveryActions.ownerType, "board"),
+                      cursor ? gt(issues.companyId, cursor) : undefined,
+                    ))
+                    .orderBy(asc(issues.companyId))
+                    .limit(PAGE_SIZE),
+                  db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                    .from(issueRecoveryActions)
+                    .where(and(
+                      sql`${issueRecoveryActions.status} = 'resolved'`,
+                      sql`((${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}') = 'pending' or (${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}') = 'pending')`,
+                      cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined,
+                    ))
+                    .orderBy(asc(issueRecoveryActions.companyId))
+                    .limit(PAGE_SIZE),
+                ]);
+                const merged = new Map<string, { id: string; companyId: string }>();
+                for (const row of [...activeCompanies, ...blockedStallCompanies, ...pendingWakeCompanies]) {
+                  if (!merged.has(row.companyId)) merged.set(row.companyId, row);
+                }
+                return [...merged.values()]
+                  .sort((a, b) => (a.companyId < b.companyId ? -1 : a.companyId > b.companyId ? 1 : 0))
+                  .slice(0, PAGE_SIZE);
+              })()
           : await db.selectDistinct({ id: issues.companyId, companyId: issues.companyId }).from(issues).where(and(
               inArray(issues.status, ["todo", "blocked"]), isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId),
               isNotNull(issues.createdByAgentId),
@@ -415,7 +534,7 @@ export function registerIssueRecoveryWork(
       },
       check: async entry => {
         if (!enabled) return null;
-        const next = await check({ companyId: entry.companyId });
+        const next = await check({ companyId: entry.companyId, ...(entry.stallTarget ? { stallTarget: entry.stallTarget } : {}) });
         return typeof next === "number" ? { ...entry, dueAt: next } : null;
       },
     }, canRun);

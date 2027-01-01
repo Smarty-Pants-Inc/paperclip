@@ -59,8 +59,6 @@ type TransitionResult = {
   patch: Record<string, unknown>;
   decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
-  /** The policy entered a pending stage for a submission or advanced after approval. */
-  forwardExecutionStage?: true;
 };
 
 /**
@@ -346,8 +344,13 @@ export function setIssueExecutionPolicyMonitorScheduledBy(
   };
 }
 
-export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPolicy | null {
+export function normalizeIssueExecutionPolicy(input: unknown, generatedIds?: Set<string>): IssueExecutionPolicy | null {
   if (input == null) return null;
+  function newId() {
+    const id = randomUUID();
+    generatedIds?.add(id);
+    return id;
+  }
   const parsed = issueExecutionPolicySchema.safeParse(input);
   if (!parsed.success) {
     throw unprocessable("Invalid execution policy", parsed.error.flatten());
@@ -357,7 +360,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
     .map((stage) => {
       const participants: IssueExecutionStage["participants"] = stage.participants
         .map((participant) => ({
-          id: participant.id ?? randomUUID(),
+          id: participant.id ?? newId(),
           type: participant.type,
           agentId: participant.type === "agent" ? participant.agentId ?? null : null,
           userId: participant.type === "user" ? participant.userId ?? null : null,
@@ -375,7 +378,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
 
       if (dedupedParticipants.length === 0) return null;
       return {
-        id: stage.id ?? randomUUID(),
+        id: stage.id ?? newId(),
         type: stage.type,
         approvalsNeeded: 1 as const,
         participants: dedupedParticipants,
@@ -907,7 +910,6 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             body: input.commentBody.trim(),
           },
           workflowControlledAssignment: true,
-          forwardExecutionStage: true,
         };
       }
 
@@ -1115,9 +1117,6 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   return {
     patch,
     workflowControlledAssignment: true,
-    // Only the holder's own submission hands its work on; anyone else moving
-    // the task into review is a takeover.
-    ...(principalsEqual(currentAssignee, actor) ? { forwardExecutionStage: true as const } : {}),
   };
 }
 
@@ -1320,7 +1319,7 @@ export const COMPLETION_REVIEW_STAGE_REJECTED_REASON = "execution_stage_transiti
 
 export type CompletionReviewStageEntry =
   | { kind: "none" }
-  | { kind: "starts"; patch: Record<string, unknown>; state: IssueExecutionState; forwardExecutionStage?: true }
+  | { kind: "starts"; patch: Record<string, unknown>; state: IssueExecutionState }
   | { kind: "rejected"; message: string };
 
 /**
@@ -1330,11 +1329,11 @@ export type CompletionReviewStageEntry =
  * task free to close, or refuse the transition. Refusals fail closed.
  */
 export function completionReviewStageEntry(issue: IssueLike, actorAgentId: string): CompletionReviewStageEntry {
-  let patch: Record<string, unknown>, forwardExecutionStage: true | undefined;
+  let patch: Record<string, unknown>;
   try {
     const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
     if (!policy) return { kind: "none" };
-    ({ patch, forwardExecutionStage } = applyIssueExecutionPolicyTransition({
+    ({ patch } = applyIssueExecutionPolicyTransition({
       issue, policy, previousPolicy: policy, requestedStatus: "done",
       requestedAssigneePatch: {}, actor: { agentId: actorAgentId, userId: null },
     }));
@@ -1343,7 +1342,7 @@ export function completionReviewStageEntry(issue: IssueLike, actorAgentId: strin
   }
   const state = patch.executionState as IssueExecutionState | null | undefined;
   if (patch.status !== "in_review" || state?.status !== "pending" || !state.currentParticipant) return { kind: "none" };
-  return { kind: "starts", patch, state, forwardExecutionStage };
+  return { kind: "starts", patch, state };
 }
 
 export function applyIssueMonitorPolicyTransition(input: TransitionInput): TransitionResult {

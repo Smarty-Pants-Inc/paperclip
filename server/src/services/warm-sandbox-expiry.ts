@@ -95,7 +95,7 @@ function warmExpiryDueAtSql() {
  */
 export function warmSandboxExpiryCandidateCondition() {
   return and(
-    eq(environmentLeases.status, "retained"),
+    sql`${environmentLeases.status} = 'retained'`,
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
     sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,
@@ -103,8 +103,11 @@ export function warmSandboxExpiryCandidateCondition() {
     sql`${environmentLeases.providerLeaseId} is not null`,
     sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['nativeWorkspaceExportResume',
       'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup',
-      'portableTaskSuccessor', 'reusableLeaseSuccessor', 'reusableSandboxLeaseSuperseded',
+      'portableTaskSuccessor', 'reusableLeaseSuccessor',
       ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`,
+    // Fork: a box whose saved session went on in another box still runs, and no later settle stops it while its task stays.
+    sql`coalesce(${environmentLeases.metadata}#>>'{reusableSandboxLeaseSuperseded,reason}', 'harness_backup_restored_elsewhere')
+      = 'harness_backup_restored_elsewhere'`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
     sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}

@@ -7,7 +7,7 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { cn } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { SidePanelFrame, SidePanelWindowControls } from "@/components/side-panel";
+import { SidePanelFrame, SidePanelWindowControls } from "@/components/side-panel/SidePanelFrame";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
@@ -392,8 +392,24 @@ function ResizablePropertiesPanel({
   // handleMaximize measures live geometry, which needs a committed DOM.
   useEffect(() => {
     if (!maximizeRequested || !panelVisible) return;
-    clearMaximizeRequest();
-    if (!maximized) handleMaximize();
+    const consume = () => {
+      clearMaximizeRequest();
+      if (!maximized) handleMaximize();
+    };
+    // Fork: a task page is prepared while the shell still hides it. There every measure is zero, and the pane would
+    // stay zero wide. Keep the request until the row is on screen.
+    const row = asideRef.current?.parentElement;
+    if (!row?.closest("[hidden]")) {
+      consume();
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (row.closest("[hidden]")) return;
+      observer.disconnect();
+      consume();
+    });
+    observer.observe(row);
+    return () => observer.disconnect();
   }, [maximizeRequested, panelVisible, maximized, handleMaximize, clearMaximizeRequest]);
 
   const handleTransitionEnd = useCallback(

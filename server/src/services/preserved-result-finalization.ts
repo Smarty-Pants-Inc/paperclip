@@ -49,6 +49,19 @@ async function readPreservedResult(db: Db, companyId: string, runId: string, loc
   return { coordinator, issue, run, result, recovery, intent, generationId };
 }
 
+// Fork: admission and finalization must agree on which attempts overtake a result.
+// Do not count only successful runs: a cancelled start also closes this generation.
+export async function newerResultAttempt(db: Db, companyId: string, issueId: string,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">) {
+  const [newer] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, run.id),
+    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+    gte(heartbeatRuns.createdAt, run.createdAt),
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return newer;
+}
+
 /** The facts that do not depend on the saved-work proof: an accepted, succeeded
  * result held by a terminal coordinator, no Stop, no newer run, and the same
  * agent owner with no current execution. */
@@ -73,13 +86,7 @@ async function readApplicableResult(db: Db, companyId: string, runId: string, lo
   if (!issue || !run || run.status === "cancelled" || preservedResultHasStop(run.resultJson)
       || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status) ||
       issue.executionRunId || issue.checkoutRunId) return null;
-  const [newer] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId),
-    or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    gte(heartbeatRuns.createdAt, run.createdAt),
-  )).limit(1);
-  if (newer) return null;
+  if (await newerResultAttempt(db, companyId, issue.id, run)) return null;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issue.id),
     eq(nativeRunResults.runId, runId), eq(nativeRunResults.id, coordinator.resultId),
