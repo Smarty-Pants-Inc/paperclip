@@ -372,12 +372,14 @@ function killAll(pid: number, named?: string) {
   }
 }
 
-/** The Runners alive on the network of this box, as the host knows them. */
+/** The Runners alive on the network of this box, as the host knows them. The save of a folder starts the same program for a moment, as
+ * `reap-lineage`, to end what a Runner left behind. That one is no Runner. */
 function runnersOf(pid: number): number[] {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   return !own || own === network(process.pid) ? [] : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
+    && (() => { try { const [program, work] = readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0");
+      return program!.endsWith("paperclip-runnerd") && work !== "reap-lineage"; } catch { return false; } })()).map(Number);
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false) {
