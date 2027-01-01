@@ -17,15 +17,24 @@ with execution paused and a safe error message. Its saved lifecycle operation
 records `retryRequired`; process restarts and queue scans retain that wait.
 Changing execution configuration or using **Retry now** clears it and runs the
 normal verification again. Name and title edits do not restart verification.
-Timeouts, unavailable test environments, plugin outages and unclassified runtime
-failures retain automatic retry. Pause, termination, resource cleanup and idle
-sleep checks keep their existing safety gates.
+While verifying, `status=paused` means that the agent cannot run yet, not that
+somebody paused it. API reads, the agents' own tools and the task say so in
+`setupNotice` and `interruption.retryWait`. A saved hold or pause reason is a real
+pause: no check starts until **Resume** lifts it.
+A timeout, an unavailable test environment or another host error that says nothing
+certain about the configuration counts in `unavailablePasses`. The waits are 1, 2,
+4, 8 and 10 minutes. The sixth failure stops automatic checks, because each one can
+open a paid sandbox. A configuration repair or **Retry now** resets both counts.
+An agent that an older server left past the limit stops before its next check.
+Rate limits, an overloaded provider, Runner revision updates, external signal waits
+and plugin steps retain automatic retry. Pause, termination, resource cleanup and
+idle sleep checks keep their existing safety gates.
 
 Remote directory and command checks preserve timeout, interruption and transport
 failures as typed execution-target failures. Adapters carry that signal in the
 optional `AdapterEnvironmentCheck.retryable` field. A retryable error becomes
-`test_environment_unavailable` before configuration classification, so it neither
-parks verification nor consumes the generic failed-test budget. A completed check
+`test_environment_unavailable` before configuration classification, so it counts in
+`unavailablePasses` and not in the generic failed-test budget. A completed check
 that confirms a missing directory or command still waits for configuration repair.
 
 The retry persistence tests can use a dedicated local PostgreSQL database ending
