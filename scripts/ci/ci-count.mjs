@@ -339,8 +339,12 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       verdict.unread.push('Missing or inconsistent browser shards');
     } else {
       if (shards.every(s => s.ended.has('specs'))) finished.add('playwright.config.ts');
-      if (shards.every(s => s.ended.has('journeys') && (s.index !== s.count || s.ended.has('serial-journeys')))) {
-        finished.add('fork-journeys.playwright.config.ts');
+      // The serial run can move to any shard. It does not replace that shard's regular journeys.
+      const config = 'fork-journeys.playwright.config.ts';
+      if (shards.every(s => s.ended.has('journeys')) && shards.some(s => s.ended.has('serial-journeys'))) {
+        finished.add(config);
+      } else if (changed.includes('tests/e2e/' + config) || ownTests.includes('tests/e2e/' + config)) {
+        verdict.unread.push(config + ': incomplete journey results');
       }
     }
   }

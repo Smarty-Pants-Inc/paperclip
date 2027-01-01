@@ -288,6 +288,25 @@ test('full shards prove both configs only after every required command finished'
   assert.deepEqual(result().notRun, files);
 });
 
+test('the fork config needs journeys on every shard and serial journeys on any one shard', () => {
+  const file = 'tests/e2e/fork-journeys.playwright.config.ts';
+  const shards = numbered(16, n => ({ ...shard, name: `suite / e2e shard (${n})`, log: ended('specs') + ended('journeys') }));
+  const result = () => runFull([planned('The whole suite runs: label full-ci.'), own, ...shards], { FULL: '1' }, [file]);
+  const incomplete = () => {
+    const verdict = result();
+    assert.deepEqual(verdict.notRun, [file]);
+    assert.equal(verdict.state, 'pending');
+  };
+  shards[4].log += ended('serial-journeys');
+  assert.equal(result().state, 'success');
+  shards[4].log = shards[0].log;
+  incomplete();
+  shards[1].log += ended('serial-journeys');
+  assert.equal(result().state, 'success');
+  shards[15].log = ended('specs');
+  incomplete();
+});
+
 test('a failed suite load with zero tests does not prove a changed file ran', () => {
   const log = ` ❯ ${one} (0 test)\n FAIL  ${one} [ ${one} ]\nError: cannot load the suite\n`;
   const result = run([planned(list([one])), { ...lane(log), conclusion: 'failure' }, own, shard], {}, [one]);
