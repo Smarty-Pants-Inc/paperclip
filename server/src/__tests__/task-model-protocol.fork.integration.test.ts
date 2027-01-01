@@ -7,6 +7,8 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, environments, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -119,6 +121,57 @@ describeEmbeddedPostgres("task model on the assignee's Pi connection", () => {
       });
     }
 
+    for (const choice of ["compatible", "inherited", "incompatible"] as const) {
+      it(`${provider}: checks the ${choice} model against the incoming review stage assignee`, async () => {
+        const f = await fixture(provider);
+        const review = { mode: "normal", commentRequired: false, stages: [{ id: randomUUID(), type: "review", approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: f.alternative.id, userId: null }] }] };
+        await f.db.update(issues).set({ status: "in_progress", executionPolicy: review }).where(eq(issues.id, f.targetId));
+        const before = await f.snapshot();
+        const result = await f.patch({ status: "in_review", comment: "Please review",
+          ...(choice === "inherited" ? {} : { assigneeAdapterOverrides: choice === "compatible" ? f.wrong : f.right }) });
+        if (choice === "compatible") {
+          expect(result.status, result.body.error).toBe(200);
+          expect(result.body).toMatchObject({ assigneeAgentId: f.alternative.id, assigneeAdapterOverrides: f.wrong });
+        } else {
+          expect(result.status, result.body.error).toBe(422);
+          expect(result.body.details).toMatchObject({ code: "task_model_connection_mismatch", assigneeAgentId: f.alternative.id });
+          expect(await f.snapshot()).toEqual(before);
+        }
+      });
+    }
+
+    it(`${provider}: resending the same bare model does not block a comment`, async () => {
+      const f = await fixture(provider);
+      const bare = { adapterConfig: { ...f.wrong.adapterConfig, model: f.wrong.adapterConfig.model.slice("paperclip/".length) } };
+      for (const [old, next] of [[f.wrong, bare], [bare, f.wrong]]) {
+        await f.db.update(issues).set({ assigneeAdapterOverrides: old }).where(eq(issues.id, f.targetId));
+        const res = await f.patch({ assigneeAdapterOverrides: next, comment: "A note, not a change of model" });
+        expect(res.status, res.body.error).toBe(200);
+      }
+      expect((await f.snapshot()).comments).toHaveLength(2);
+    });
+
+    it(`${provider}: plug-in writes reject a mismatch with only the code`, async () => {
+      const f = await fixture(provider);
+      const host = buildHostServices(f.db, randomUUID(), "test-extension", createPluginEventBus());
+      try {
+        const before = await f.snapshot();
+        const create = { companyId: f.companyId, title: "Example", assigneeAgentId: f.holder.id, status: "backlog" };
+        const update = (patch: Record<string, unknown>) => host.issues.update({ companyId: f.companyId, issueId: f.targetId, patch });
+        const code = "task_model_connection_mismatch";
+        const refusal = { status: 422, message: code, details: { code } };
+        await expect.soft(host.issues.create({ ...create, assigneeAdapterOverrides: f.wrong })).rejects.toMatchObject(refusal);
+        await expect.soft(update({ assigneeAdapterOverrides: f.wrong })).rejects.toMatchObject(refusal);
+        await expect.soft(update({ assigneeAgentId: f.alternative.id })).rejects.toMatchObject(refusal);
+        expect(await f.snapshot()).toEqual(before);
+        const created = await host.issues.create({ ...create, assigneeAdapterOverrides: f.right });
+        expect(created.assigneeAgentId).toBe(f.holder.id);
+        await expect(update({ assigneeAgentId: f.alternative.id, assigneeAdapterOverrides: f.wrong }))
+          .resolves.toMatchObject({ assigneeAgentId: f.alternative.id });
+      } finally { host.dispose(); }
+    });
+
     it(`${provider}: an old mismatch can be edited, commented on and repaired, even to a model absent from the connection settings`, async () => {
       const f = await fixture(provider);
       await f.db.update(issues).set({ assigneeAdapterOverrides: f.wrong }).where(eq(issues.id, f.targetId));
@@ -164,6 +217,18 @@ describeEmbeddedPostgres("task model on the assignee's Pi connection", () => {
     expect(response.status, response.body.error).toBe(422);
     expect(response.body.error).toMatch(/no .*agent/i);
     expect(response.body.details.compatibleAgentIds).toEqual([]);
+  });
+
+  it("excludes a recipient who cannot receive the required handoff comment", async () => {
+    const f = await fixture("openai");
+    const quiet = await addWorker(f.db, f.companyId, f.userId, gateway.url, "openai", "Quiet");
+    await f.db.update(agents).set({ permissions: { interactions: { canReceiveCommentsFromAgents: false } } })
+      .where(eq(agents.id, quiet.id));
+    const move = (id: string) => f.authority.execute({ tool: "reassign_task", callId: randomUUID(), arguments: {
+      taskId: f.targetId, assigneeActorId: id, expectedAssigneeActorId: f.holder.id, expectedStatusVersion: 0,
+      reason: "Hand off", idempotencyKey: randomUUID() } });
+    await expect(move(quiet.id)).rejects.toMatchObject({ status: 403 });
+    await expect(move(f.alternative.id)).rejects.toMatchObject({ status: 422, details: { compatibleAgentIds: [f.holder.id] } });
   });
 
   it("does not suggest an agent who refuses assignments from agents", async () => {

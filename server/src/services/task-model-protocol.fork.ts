@@ -17,18 +17,18 @@ import { readPinnedPiChatModels } from "./native-runtime/remote-provider-pack.js
 type Agent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "name" | "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
 export type TaskModelPlacement = { id?: string; projectId: string | null; parentId: string | null; executionPolicy?: unknown; environmentId?: unknown };
 
-export function taskModel(overrides: unknown) {
+// Compare the effective model: a bare id inherits the provider of the agent's saved model.
+export function taskModel(overrides: unknown, agent?: Agent) {
   const model = parseObject(parseObject(overrides).adapterConfig).model;
-  return typeof model === "string" ? model.trim() : null;
+  if (typeof model !== "string") return null;
+  const id = model.trim();
+  const saved = parseObject(agent?.adapterConfig).model;
+  return id && !id.includes("/") && typeof saved === "string" && saved.startsWith("paperclip/") ? `paperclip/${id}` : id;
 }
 
-// A task can name a bare id; only a managed Pi route has a fixed gateway protocol.
 async function selection(db: Db, agent: Agent, userId: string | null, overrides: unknown, task: TaskModelPlacement) {
-  const id = taskModel(overrides);
-  if (!id || !isNativePiAgent(agent)) return;
-  const saved = parseObject(agent.adapterConfig).model;
-  const model = !id.includes("/") && typeof saved === "string" && saved.startsWith("paperclip/") ? `paperclip/${id}` : id;
-  if (!model.startsWith("paperclip/")) return;
+  const model = taskModel(overrides, agent);
+  if (!model?.startsWith("paperclip/") || !isNativePiAgent(agent)) return;
   const route = await getPiGatewaySelection(db, agent, userId, { adapterConfig: { model } });
   const provider = route?.protocol === "responses" ? "openai" : route?.protocol === "messages" ? "anthropic" : null;
   if (!route || !provider) return;
@@ -70,7 +70,8 @@ async function explainMismatch(db: Db, actor: AuthorizationActor | null, agent: 
   const access = authorizationService(db);
   const readable = async (agentId: string) => actor && (await access.decide({ actor, action: "agent:read",
     resource: { type: "agent", companyId, agentId } })).allowed;
-  if (!actor || !await readable(agent.id)) return unprocessable("The assignee's AI connection can't run this model.");
+  if (!actor) return unprocessable("task_model_connection_mismatch", { code: "task_model_connection_mismatch" });
+  if (!await readable(agent.id)) return unprocessable("The assignee's AI connection can't run this model.");
   const [existing] = task.id ? await db.select().from(issues).where(and(eq(issues.id, task.id), eq(issues.companyId, companyId))) : [];
   const choices: { id: string; name: string }[] = [];
   const candidates = await db.select().from(agents).where(and(eq(agents.companyId, companyId), ne(agents.id, agent.id),
@@ -85,6 +86,9 @@ async function explainMismatch(db: Db, actor: AuthorizationActor | null, agent: 
     if (!fit?.catalog.has(id)) continue;
     if (await agentInteractionDenial(db, { companyId, actorAgentId: actor.agentId, operation: "assign",
       issueId: task.id, parentIssueId: task.parentId, targetAgentId: candidate.id })) continue;
+    // reassign_task must also deliver a comment to its recipient.
+    if (task.id && actor.type === "agent" && await agentInteractionDenial(db, { companyId, actorAgentId: actor.agentId,
+      operation: "comment", delivery: true, targetAgentId: candidate.id })) continue;
     try {
       await assertAssignableAgent(db, companyId, candidate.id, { kind: "work" });
       await assertAgentTaskInAssigneeTrustBoundary(db, actor, companyId, candidate.id, task);

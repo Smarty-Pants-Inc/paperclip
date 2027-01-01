@@ -8,7 +8,9 @@ import { expect, test } from "@playwright/test";
 import { removeTestHome } from "../helpers/remove-test-home.js";
 
 // A separate server so the two protocol catalogs and gateway do not affect any other journey.
-test("a rejected task model restores the saved model and keeps the draft", async ({ page }, testInfo) => {
+let taskUrl: string;
+let stopServer: (() => Promise<void>) | undefined;
+test.beforeAll(async () => {
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
   const address = socket.address();
@@ -43,61 +45,67 @@ test("a rejected task model restores the saved model and keeps the draft", async
     PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: home, PAPERCLIP_DEPLOYMENT_MODE: "local_trusted",
     PAPERCLIP_E2E_BUILD_UI: "0", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false" } });
   const exited = once(server, "exit");
-  try {
-    const [path] = await Promise.race([once(server, "message"), exited]);
-    if (typeof path !== "string") throw new Error("Test server exited before setup finished");
-    const refusal = /North's AI connection can't run Claude Sonnet 4.6; agents who can: South/;
-    const chooseClaude = async () => {
-      await page.getByRole("button", { name: "Choose exact model" }).click();
-      await page.getByRole("searchbox", { name: "Search or paste a model ID" }).fill("paperclip/claude-sonnet-4-6");
-      await page.getByRole("button", { name: /Use exact ID/ }).click();
-      await page.keyboard.press("Escape");
-    };
-    for (const width of [1280, 390]) {
-      await page.setViewportSize({ width, height: 844 });
-      await page.goto(origin + path);
-      const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
-      await editor.fill("Check the next paragraph");
-      const label = page.getByTestId("task-chat-composer-model-label");
-      await expect(label).toHaveText(/gpt-5.4/i);
-      await label.click();
-      await chooseClaude();
-      await expect(label).toHaveText(/sonnet/i);
-      const result = page.waitForResponse(response => response.request().method() === "PATCH" && response.url().includes("/api/issues/"));
-      await page.getByTestId("task-chat-composer-send").click();
-      expect((await result).status()).toBe(422);
-      await expect(page.getByText(refusal).first()).toBeVisible();
-      await expect(editor).toHaveText("Check the next paragraph");
-      await expect(label).toHaveText(/gpt-5.4/i);
-      await page.screenshot({ path: testInfo.outputPath(`refusal-${width}.png`) });
-    }
-
-    await page.setViewportSize({ width: 1280, height: 844 });
-    await page.goto(origin + path);
-    await page.getByRole("button", { name: "Show properties" }).click();
-    await page.getByRole("option", { name: "Properties" }).click();
-    const holder = page.getByText("North", { exact: true }).last();
-    await holder.click();
-    await page.getByRole("button", { name: /South/ }).click();
-    await expect(page.getByText(/South's AI connection can't run .*agents who can: North/).first()).toBeVisible();
-    await expect(holder).toBeVisible();
-
-    await page.getByRole("button", { name: "New task", exact: true }).first().click();
-    const dialog = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "New task" }) });
-    const draft = dialog.getByRole("textbox", { name: "editable markdown" });
-    await draft.fill("Another draft");
-    await dialog.getByTestId("task-chat-composer-assignee").click();
-    await page.getByRole("option", { name: /North/ }).click();
-    const model = dialog.getByTestId("task-chat-composer-model-label");
-    await model.click();
-    await chooseClaude();
-    await dialog.getByTestId("task-chat-composer-send").click();
-    await expect(dialog.getByText(refusal).first()).toBeVisible();
-    await expect(draft).toHaveText("Another draft");
-    await expect(model).toHaveText(/gpt-5.4/i);
-  } finally {
+  stopServer = async () => {
     server.kill("SIGTERM");
     await exited;
     removeTestHome(home);
+  };
+  const [path] = await Promise.race([once(server, "message"), exited]);
+  if (typeof path !== "string") throw new Error("Test server exited before setup finished");
+  taskUrl = origin + path;
+});
+test.afterAll(async () => { await stopServer?.(); });
+
+test("a rejected task model restores the saved model and keeps the draft", async ({ page }, testInfo) => {
+  const refusal = /North's AI connection can't run Claude Sonnet 4.6; agents who can: South/;
+  const chooseClaude = async () => {
+    await page.getByRole("button", { name: "Choose exact model" }).click();
+    await page.getByRole("searchbox", { name: "Search or paste a model ID" }).fill("paperclip/claude-sonnet-4-6");
+    await page.getByRole("button", { name: /Use exact ID/ }).click();
+    await page.keyboard.press("Escape");
+  };
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(taskUrl);
+    const editor = page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]');
+    await editor.fill("Check the next paragraph");
+    const label = page.getByTestId("task-chat-composer-model-label");
+    await expect(label).toHaveText(/gpt-5.4/i);
+    await label.click();
+    await chooseClaude();
+    await expect(label).toHaveText(/sonnet/i);
+    const result = page.waitForResponse(response => response.request().method() === "PATCH" && response.url().includes("/api/issues/"));
+    await page.getByTestId("task-chat-composer-send").click();
+    expect((await result).status()).toBe(422);
+    await expect(page.getByText(refusal).first()).toBeVisible();
+    await expect(editor).toHaveText("Check the next paragraph");
+    await expect(label).toHaveText(/gpt-5.4/i);
+    await page.screenshot({ path: testInfo.outputPath(`refusal-${width}.png`) });
   }
+
+  await page.setViewportSize({ width: 1280, height: 844 });
+  await page.goto(taskUrl);
+  const panel = page.getByRole("button", { name: /^(Show|Hide) properties$/ });
+  await expect(panel).toBeVisible();
+  if (await panel.getAttribute("aria-label") === "Show properties") await panel.click();
+  await page.getByRole("option", { name: "Properties" }).click();
+  const holder = page.getByText("North", { exact: true }).last();
+  await holder.click();
+  await page.getByRole("button", { name: /South/ }).click();
+  await expect(page.getByText(/South's AI connection can't run .*agents who can: North/).first()).toBeVisible();
+  await expect(holder).toBeVisible();
+
+  await page.getByRole("button", { name: "New task", exact: true }).first().click();
+  const dialog = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "New task" }) });
+  const draft = dialog.getByRole("textbox", { name: "editable markdown" });
+  await draft.fill("Another draft");
+  await dialog.getByTestId("task-chat-composer-assignee").click();
+  await page.getByRole("option", { name: /North/ }).click();
+  const model = dialog.getByTestId("task-chat-composer-model-label");
+  await model.click();
+  await chooseClaude();
+  await dialog.getByTestId("task-chat-composer-send").click();
+  await expect(dialog.getByText(refusal).first()).toBeVisible();
+  await expect(draft).toHaveText("Another draft");
+  await expect(model).toHaveText(/gpt-5.4/i);
 });
