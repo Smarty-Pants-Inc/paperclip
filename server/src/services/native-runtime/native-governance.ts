@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
@@ -264,7 +264,7 @@ export async function conversationTurnPresentsAnswer(input: {
  * a blocker or an awaited message holds the task, but none of them presents that answer. Turns that a person's comment
  * started and that wait for a reply keep the rule below, whatever else they report, such as a request for a review.
  */
-export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentsAnswer>[0]): Promise<boolean> {
+export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentation>[0]): Promise<boolean> {
   if (input.finalizationPhase !== "committed") return false;
   if (["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound"].includes(String(input.finalizationReasonCode))) return true;
   // The second one is a turn whose own card was answered before the turn had ended.
@@ -280,13 +280,34 @@ export async function personAsked(input: { db: Db; companyId: string; issueId: s
   return Boolean(run);
 }
 
-/**
- * The one rule for whether a committed Board comment response-wait turn on an
- * ordinary task presents its written answer. A run woken by a user comment
- * that yields `response_wake` still answered the person unless this run itself
- * created a pending question or confirmation card to present the turn.
- */
-export async function boardResponseWaitPresentsAnswer(input: {
+/** An ordinary question from an earlier turn does not govern chat
+ * finalization. It can still be open beside this turn's response. Check
+ * the start of the turn, not recovery time: answering at the boundary
+ * must not change which text the earlier turn delivers. */
+export async function chatHadEarlierQuestion(
+  db: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "createdAt" | "startedAt">,
+  issueId: string,
+  reason: unknown,
+  result: unknown,
+): Promise<boolean> {
+  const native = record(result);
+  if (native.reportedWorkDisposition !== "yielded" || record(native.continuation).kind !== "response_wake") return false;
+  if (reason !== "conversation_turn_finished") return false;
+  const start = run.startedAt ?? run.createdAt;
+  const [question] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
+    ne(issueThreadInteractions.sourceRunId, run.id), ordinaryQuestionCondition(),
+    lte(issueThreadInteractions.createdAt, start),
+    or(isNull(issueThreadInteractions.dismissedAt), gte(issueThreadInteractions.dismissedAt, start)),
+    or(eq(issueThreadInteractions.status, "pending"), gte(issueThreadInteractions.resolvedAt, start)),
+  )).limit(1);
+  return !!question;
+}
+
+/** A direct Board response can carry a final message even when its own card is the action.
+ * Keep the two cases distinct: a card alone should not acquire a fallback reply. */
+export async function boardResponseWaitPresentation(input: {
   db: Db;
   companyId: string;
   issueId: string;
@@ -294,25 +315,17 @@ export async function boardResponseWaitPresentsAnswer(input: {
   agentId: string;
   finalizationPhase: unknown;
   finalizationReasonCode: unknown;
-}): Promise<boolean> {
-  if (input.finalizationPhase !== "committed") return false;
-  if (
-    input.finalizationReasonCode !== "board_response_waiting" &&
-    input.finalizationReasonCode !== "board_response_wait_superseded" &&
-    input.finalizationReasonCode !== "governed_response_waiting"
-  ) {
-    return false;
+}): Promise<"answer" | "own_card" | null> {
+  if (input.finalizationPhase !== "committed") return null;
+  const answeredAtCommit = input.finalizationReasonCode === "governance_response_continuation_queued";
+  if (input.finalizationReasonCode === "governed_response_waiting" || answeredAtCommit) {
+    if (!await readNativeBoardResponseWaitOrigin(input.db, input)) return null;
+    // The answer owns the sole continuation; the original turn still owns
+    // its explicit final, but must not acquire a fallback waiting notice.
+    if (answeredAtCommit) return "own_card";
+  } else if (input.finalizationReasonCode !== "board_response_waiting" &&
+             input.finalizationReasonCode !== "board_response_wait_superseded") {
+    return null;
   }
-  if (!(await conversationTurnAnswered(input))) return false;
-  if (input.finalizationReasonCode === "governed_response_waiting") {
-    return Boolean(
-      await readNativeBoardResponseWaitOrigin(input.db, {
-        companyId: input.companyId,
-        issueId: input.issueId,
-        runId: input.runId,
-        agentId: input.agentId,
-      }),
-    );
-  }
-  return true;
+  return await conversationTurnAnswered(input) ? "answer" : "own_card";
 }
