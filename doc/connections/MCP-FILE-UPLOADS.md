@@ -71,12 +71,24 @@ For a write, the bytes of each named file are part of which call it is:
 - A corrected file at the same path is a new call, and the app gets it.
 - The same file again, in the same run, returns the first answer. The order of
   the arguments does not matter.
-- After a failure that certainly left the action undone, the same call goes out
-  again. The call's record says so (`mcpFileAction: "not_run"`).
-- After an unknown outcome (`"unknown"`) it does not. The agent is told to check
-  in the app, and to send the file under a new name, or attached again, if the
-  action did not run. If a person had approved the call, this holds for every
-  later run on the task: no second approval is asked for the same call.
+- When the action certainly did not run, the record says
+  `mcpFileAction: "not_run"`. A repeat must pass current policy. If approval
+  is needed, it needs a fresh yes. An app question instead continues the
+  existing approval; answering it does not approve a second execution.
+- While an attempt is in progress or its outcome is unclear, Paperclip does
+  not send it again or ask for another approval. This includes a crash that
+  left no outcome mark. The check follows the task, not the run, agent,
+  idempotency key or approval setting. It compares the connection, action,
+  complete arguments (including the path or attachment ID), and file
+  fingerprints. Array order and which file goes in which field matter.
+- Check in the app. Only if it did not run, use a new filename or attach
+  the file again. A recovery run can also have a broader outstanding
+  operation to reconcile (`recovery_effect_outcome_unresolved`).
+
+The gateway serializes the check and the recording of the call in one short
+database transaction. It checks again before dispatch, including when an
+existing signed review runs. It does not share results or approvals between
+agents. No database lock is held while waiting for approval or sending bytes.
 
 An answer a person gave, and the app's state, go out at most once after the app
 has used them or may have used them.
@@ -101,6 +113,12 @@ be saved count as unusable. Every such message begins with the warning that the
 action may have run, for a call that a person approved too. If the app refuses
 the call before it has the files, the action did not run.
 
+A valid `input_required` means the action is still pending. An app that acts
+and then asks for input violates the draft; the gateway cannot detect that.
+
+These are **invocation codes**. An assigned tool prefixes 4xx refusals with
+the code, but not 5xx messages. Read the warning even without a code prefix.
+
 | What happened | Code | Did the action run? |
 | --- | --- | --- |
 | The run stopped before the repeat | `mcp_file_stopped` | No |
@@ -112,8 +130,15 @@ the call before it has the files, the action did not run.
 | The app did not answer before it had the files | `mcp_file_app_unreachable` | No |
 | A question waited after the upload, and the server restarted | `mcp_file_session_expired` | No |
 | The repeat, or a later call of the same upload, got no answer (including Stop or deadline), a malformed one, or a JSON-RPC error (also `-32602`, the app refusing its own state) | `mcp_file_call_outcome_unknown` | Not known. Paperclip never repeats the call. |
-| The app says that its action failed | `tool_error`, or the app's own stable code | Not known. Paperclip never repeats the call. |
+| The app returns `isError: true` | `tool_error` for an allowed call or one run with `approvedActionRequestId`; `tool_execution_failed` when the server executes on approval | No before upload. Not known after upload. |
 | The answer may not reach the agent, or could not be saved | `prompt_injection_blocked`, `tool_execution_failed` | Not known. Paperclip never repeats the call. |
+| A review is interrupted during execution | `tool_execution_outcome_unknown` | Not known. The stale-review sweep reports it. |
+| An identical call is held | `failed_call_not_repeated` | It was not sent again. Check the earlier attempt in the app. |
+
+For `tool_error`, the assigned tool shows `assigned_tool_error:` unless the
+app supplied a stable code (a simple word gets a `tool_` prefix). This is
+different from the stored code. A server-run review reports the outcome on
+the accepted card. A successful approval is not proof of a successful upload.
 
 The stored execution evidence of a failed call holds the host, the HTTP
 status, method, and the byte count of each transfer, and nothing else of the target.

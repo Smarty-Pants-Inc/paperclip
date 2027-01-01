@@ -241,6 +241,7 @@ import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRai
 import { RAILWAY_SSH_SECRET_PATH, runRailwaySshCommand } from "./railway-ssh.js";
 import { saveMcpNegotiation } from "./tool-access/mcp-protocol-config.js";
 import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
+import { heldMcpFileCall, mcpFileCallConflict } from "./mcp-file-call-guard.js";
 import { changedMcpFile, watchMcpFileRun, mcpTaskFileOpener, type RunWorkspaceFileOpener } from "./mcp-task-files.js";
 import {
   initializeMcpHttpSession,
@@ -2126,6 +2127,19 @@ export function createToolGatewayService(
       );
     }
     try {
+      const { connectionId, toolName, contentIdentity } = input.request;
+      const issueId = input.runContext?.issueId;
+      if (issueId && connectionId && contentIdentity) {
+        return await db.transaction(async tx => {
+          const conflict = await mcpFileCallConflict(tx, {
+            companyId: input.companyId, issueId, connectionId, toolName, fingerprint: contentIdentity,
+            parameters: input.request.arguments, signingSecret: options.toolActionSigningSecret,
+          });
+          if (conflict) throw new ToolGatewayHttpError(409, conflict.message, conflict.code);
+          return toolAccessPolicyService(tx, { toolActionSigningSecret: options.toolActionSigningSecret })
+            .recordInvocation(input, decision, recordOptions);
+        });
+      }
       return await policyService.recordInvocation(input, decision, recordOptions);
     } catch (error) {
       const details = error instanceof HttpError ? asRecord(error.details) : null;
@@ -10507,6 +10521,17 @@ export function createToolGatewayService(
         execution.request.dispatched = false;
         throw changedMcpFile();
       }
+      if (fileCall && session.issueId && invocationId) {
+        const issueId = session.issueId;
+        const conflict = await db.transaction(tx => mcpFileCallConflict(tx, {
+          companyId: session.companyId, issueId, connectionId: connection.id, toolName: tool.name,
+          parameters, fingerprint: fileCall.fingerprint, signingSecret: options.toolActionSigningSecret,
+        }, invocationId));
+        if (conflict) {
+          execution.request.dispatched = false;
+          throw new ToolGatewayHttpError(409, conflict.message, conflict.code, { execution });
+        }
+      }
       const assertWorkspaceGrantCurrent = async () => {
         if (!workspaceTarget) return;
         const [currentGrant] = await db.select().from(connectionGrants).where(and(
@@ -13894,8 +13919,8 @@ export function createToolGatewayService(
       if (intent && isNewHumanIntentAfterToolRejection({ session: input.session, rejection: match.actionRequest,
         invocation: match.invocation, ...intent })) return null;
     }
-    if (match.actionRequest.status === "failed" && match.invocation.errorCode !== "provider_interaction_required"
-      && match.invocation.policyExplanation?.mcpFileAction !== "unknown") return null;
+    // Failed file calls must match the bytes too. Check them at admission after opening the current files.
+    if (match.actionRequest.status === "failed" && match.invocation.errorCode !== "provider_interaction_required") return null;
     // The gateway builds an ask-first request in two steps inside one call: it
     // inserts the row with a null signature and a null expiry, then signs the
     // row and sets the expiry. A concurrent matching call can observe the row in
@@ -13970,11 +13995,6 @@ export function createToolGatewayService(
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
     const { actionRequest, invocation } = match;
-    if (actionRequest.status === "failed" && invocation.errorCode !== "provider_interaction_required") {
-      // A person's yes covered one try, and that one may have run. Asking for another yes would hide it, in this run and in later ones.
-      throw new ToolGatewayHttpError(409, mcpFileCallNotRepeatedMessage(invocation) ?? ACTION_MAY_HAVE_RUN, "failed_call_not_repeated",
-        { invocationId: invocation.id, actionRequestId: actionRequest.id });
-    }
     if (input.runDigest && invocation.policyExplanation?.runOperationDigest !== input.runDigest) {
       const newRequest = input.session.runId !== invocation.runId ||
         (input.idempotencyKey && input.idempotencyKey !== invocation.idempotencyKey);
@@ -16730,7 +16750,7 @@ export function createToolGatewayService(
       // re-project only for a compatibility comparison and dispatch the
       // already-reviewed signed payload unchanged.
       let governedRemote: GovernedRemoteToolContext | null = null;
-      let fileApproval: { fingerprint: unknown } | undefined;
+      let fileApproval: { fingerprint: unknown; claimedAt: Date } | undefined;
       if (!input.approvedActionRequestId) {
         const governed = await resolveGovernedToolCall(
           session,
@@ -17018,6 +17038,11 @@ export function createToolGatewayService(
           }
         }
         if (actionRequest.status !== "approved") {
+          if (actionRequest.status === "failed" && storedInvocation.policyExplanation?.mcpFiles
+            && storedInvocation.policyExplanation.mcpFileAction !== "not_run") {
+            throw new ToolGatewayHttpError(409, mcpFileCallNotRepeatedMessage(storedInvocation) ?? ACTION_MAY_HAVE_RUN,
+              "failed_call_not_repeated");
+          }
           throw new ToolGatewayHttpError(
             409,
             "Tool action request is not approved or was already consumed",
@@ -17189,7 +17214,7 @@ export function createToolGatewayService(
         });
         invocationId = storedInvocation.id as typeof invocationId;
         effectiveParameters = storedParameters;
-        fileApproval = { fingerprint: asRecord(signedPayload.approvalSnapshot)?.mcpFiles };
+        fileApproval = { fingerprint: asRecord(signedPayload.approvalSnapshot)?.mcpFiles, claimedAt: claimed.updatedAt };
         effectiveArgumentsSummary = storedArgumentValidation.forEvents(storedInvocation);
         await db
           .update(toolInvocations)
@@ -17257,6 +17282,8 @@ export function createToolGatewayService(
           if (files) {
             // The bytes are part of the request: a corrected file at the same path is a new call, not the earlier one again.
             const fingerprint = decisionInput.request.contentIdentity = files.call?.fingerprint ?? unopenedMcpFiles();
+            // Even a tool advertised as a read can send these bytes. Record its full request identity.
+            decisionInput.request.sideEffecting = true;
             accessDecision.policyExplanation = { ...accessDecision.policyExplanation, mcpFiles: fingerprint, ...(files.error ? { mcpFileAction: "not_run" } : {}) };
           }
           if (files?.call && !accessDecision.allowed) reviewedFiles = { fingerprint: files.call.fingerprint, names: files.call.files.map(({ file }) => file.name) };
@@ -17363,7 +17390,9 @@ export function createToolGatewayService(
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           // A failed call with files has no result to replay. Say so, never hand back an empty one.
-          const notRepeated = openFiles.of ? mcpFileCallNotRepeatedMessage(recorded.invocation) : null;
+          // Another caller can spend the answer between reading the invocation and checking its waiting round.
+          const notRepeated = openFiles.of && recorded.invocation.errorCode === "elicitation_required"
+            ? heldMcpFileCall(true).message : openFiles.of ? mcpFileCallNotRepeatedMessage(recorded.invocation) : null;
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -17466,12 +17495,22 @@ export function createToolGatewayService(
           })
           .where(and(
             eq(toolInvocations.id, invocationId),
+            // Two answer carriers can have read the same waiting row. Only one can start it.
+            retryingElicitation && openFiles.of?.call ? eq(toolInvocations.status, recorded.invocation.status) : undefined,
             recorded.replayed
               ? sql`coalesce(${toolInvocations.resultSummary}->>'contentDeletedAt', ${toolInvocations.argumentsSummary}->>'contentDeletedAt') is null`
               : undefined,
           ))
           .returning({ id: toolInvocations.id });
         if (!started) {
+          if (retryingElicitation && openFiles.of?.call) {
+            const [current] = await db.select({ status: toolInvocations.status }).from(toolInvocations)
+              .where(and(eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.id, invocationId)));
+            if (current && current.status !== recorded.invocation.status) {
+              const held = heldMcpFileCall(true);
+              throw new ToolGatewayHttpError(409, held.message, held.code);
+            }
+          }
           throw new ToolGatewayHttpError(
             409,
             "The saved data of this call was deleted, so it cannot continue. Call the tool again with a new idempotency key to start over.",
@@ -17736,8 +17775,14 @@ export function createToolGatewayService(
         const message = scrubbed.message;
         normalizedError = scrubbed.error;
         if (reasonCode === "elicitation_required") {
+          if (fileApproval?.fingerprint && input.approvedActionRequestId) {
+            // As on server execution, keep the same approval for the answer, not a spent execution claim.
+            await resumeApprovedActionForPendingTask({ actionRequestId: input.approvedActionRequestId,
+              invocationId, claimUpdatedAt: fileApproval.claimedAt, message, errorCode: reasonCode });
+          }
           throw normalizedError;
         }
+        fileAction ??= executionAuditFromError(normalizedError)?.fileAction;
         const completedAt = new Date();
         await db
           .update(toolInvocations)
@@ -17750,7 +17795,9 @@ export function createToolGatewayService(
                   : "failed",
             errorCode: reasonCode,
             errorMessage: message,
-            ...withMcpFileAction(fileAction ?? executionAuditFromError(normalizedError)?.fileAction),
+            ...withMcpFileAction(fileAction),
+            // A definite refusal releases the automatic run key too: policy may now require a new review.
+            ...(fileAction === "not_run" && (fileApproval || !input.idempotencyKey) ? { idempotencyKey: null } : {}),
             completedAt,
             updatedAt: completedAt,
           })
