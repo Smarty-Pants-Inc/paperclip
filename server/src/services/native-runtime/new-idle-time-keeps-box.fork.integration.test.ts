@@ -1,4 +1,4 @@
-// Fork: changing the Runner's idle time should not disqualify a task's sandbox.
+// Fork: changing the Runner's idle time, or how long the provider lets the sandbox live, should not disqualify a task's sandbox.
 // The queue, leases, PostgreSQL, executor, Runner and bwrap boxes are real. A script stands in
 // for the model, an in-memory store for file storage, and an RPC double for the sandbox provider at the plugin boundary.
 import { and, eq } from "drizzle-orm";
@@ -86,6 +86,43 @@ describeEmbeddedPostgres("a new idle time for the Runners of an environment", ()
     expect(first).toMatchObject({ idle: 420_000, mode: "warm" });
     expect(await saved("Check April.", { ...warm, runnerIdleTimeoutMs: 240_000 })).toEqual({ box: first.box, idle: 240_000, mode: "warm" });
     expect(await saved("Check May.", {})).toEqual({ box: first.box, idle: undefined, mode: undefined });
+  });
+
+  taskIt("keeps the box and conversation when the sandbox lifetime is set, raised, lowered and removed", async (task) => {
+    // The provider also returns the lease's old settings. They must not hide the new lifetime from the turn after next.
+    const sent: unknown[] = [];
+    const call = task.pluginWorkerManager.call.bind(task.pluginWorkerManager) as (...args: unknown[]) => Promise<{ metadata?: object }>;
+    task.pluginWorkerManager.call = (async (...args: unknown[]) => {
+      const answer = await call(...args);
+      if (args[1] !== "environmentResumeLease") return answer;
+      const { config, leaseMetadata } = args[2] as { config: { ttlSeconds?: number }; leaseMetadata?: object };
+      sent.push(config.ttlSeconds);
+      return { ...answer, metadata: { ...leaseMetadata, ...answer.metadata } };
+    }) as typeof task.pluginWorkerManager.call;
+    const saved = async (words: string, settings: Record<string, unknown>) => {
+      const { box, run } = await ask(task, words, settings);
+      const [lease] = await task.db.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, task.companyId),
+        eq(environmentLeases.heartbeatRunId, run.id),
+      ));
+      return { box, lifetime: lease!.metadata!.ttlSeconds };
+    };
+    const { box } = await saved("Check March.", {});
+    expect(await saved("Check April.", { ttlSeconds: 5_580 })).toEqual({ box, lifetime: 5_580 });
+    expect(await saved("Check May.", { ttlSeconds: 16_380 })).toEqual({ box, lifetime: 16_380 });
+    expect(await saved("Check June.", { ttlSeconds: 16_380 })).toEqual({ box, lifetime: 16_380 });
+    expect(await saved("Check July.", { ttlSeconds: 5_580 })).toEqual({ box, lifetime: 5_580 });
+    expect(await saved("Check August.", {})).toEqual({ box, lifetime: undefined });
+    expect(sent).toEqual([5_580, 16_380, 16_380, 5_580, undefined]);
+    expect(task.boxes.size).toBe(1);
+    expect((await task.opens()).filter(open => open.event === "start")).toHaveLength(1);
+    expect((await task.turns()).map(turn => turn.before)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  taskIt("gets another box when the image changes along with the sandbox lifetime", async (task) => {
+    const { box } = await ask(task, "Check March.", { ttlSeconds: 5_580 });
+    const next = await ask(task, "Check April.", { ttlSeconds: 16_380, image: "second" });
+    expect(next.box).not.toBe(box);
   });
 
   taskIt("gets another box when the image changes along with the idle time", async (task) => {
