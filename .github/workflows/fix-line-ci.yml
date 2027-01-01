@@ -714,6 +714,9 @@ jobs:
 
       - name: Typecheck, CLI guidance safety and release registry tests
         if: ${{ hashFiles('scripts/ci-typecheck-lane.mjs') != '' }}
+        env:
+          # By its exact key: a landing has compiled this very Runner, so cargo needn't check it again (3 minutes).
+          PAPERCLIP_RUNNER_CRATE_RESTORED: ${{ steps.runner_release_crate.outputs.cache-hit }}
         run: node scripts/ci-typecheck-lane.mjs
 
       - name: Typecheck a checkout that predates the typecheck lane script
