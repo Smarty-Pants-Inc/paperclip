@@ -23,11 +23,10 @@ const STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON = "stopped_accepted_confirmatio
 const isStoppedAcceptedConfirmation = (presentation: TaskInterruptionPresentation | null | undefined) =>
   presentation?.canRetry === true && presentation.retryWait?.reason === STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON;
 
-/** The page notice and the inline Retry both ask this: a person's own Stop is never a Retry unless the server
- * explicitly offers Retry for a stranded accepted confirmation card, and the server refuses a Retry of a run whose
- * agent no longer has the task. */
+/** Only a stranded accepted card or a stopped continuation can offer Retry after Stop.
+ * Neither overrides a change of assignee. */
 export function isObservedRunRefused(presentation: TaskInterruptionPresentation | null | undefined, run: ObservedRun, assigneeAgentId?: string | null) {
-  return (!isStoppedAcceptedConfirmation(presentation) && isObservedPersonStop(presentation, run))
+  return (isObservedPersonStop(presentation, run) && !isStoppedAcceptedConfirmation(presentation) && !isStoppedContinuationWait(presentation))
     || !!run?.agentId && !!assigneeAgentId && run.agentId !== assigneeAgentId;
 }
 
@@ -54,5 +53,11 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
     && (presentation.state !== "working" || Boolean(presentation.recoveryStep)
       || ["failed", "cancelled", "timed_out", "interrupted", "scheduled_retry"].includes(observedStatus ?? ""));
 }
+
+/** Fork: a person's Stop cancelled a scheduled continuation before its first turn. The task waits for a person,
+ * no decision card names that wait, and the server accepts a Retry. */
+export const isStoppedContinuationWait = (presentation: TaskInterruptionPresentation | null | undefined) =>
+  presentation?.stoppedContinuation != null && presentation.state === "waiting_for_user" && presentation.responsibility === "user"
+    && !presentation.userAction && presentation.canRetry === true;
 
 export { isObservedPersonStop, isStoppedAcceptedConfirmation };

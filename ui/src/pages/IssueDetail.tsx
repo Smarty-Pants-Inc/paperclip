@@ -4910,7 +4910,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     // Fork: missing saved files leave a choice, which only the page's notice offers.
     issue?.interruption?.state === "failed" && !issue.interruption.savedFilesMissing && isConversationRecovery(issue.interruption, interruptionRun?.status);
   // The page notice's own gates, shared with the inline control: wait until the run's record shows the ending the verdict
-  // names; never a person's Stop, nor a run whose agent no longer has the task.
+  // names; respect the server's Stop exceptions and reject a former assignee's run.
   const observedRunPending = !!interruptionRunId && (interruptionRunId === issue?.interruption?.observedRunId && issue.interruption.observedRunStatus
     ? interruptionRun?.status !== issue.interruption.observedRunStatus : !isTerminalRunStatus(interruptionRun?.status));
   const observedRunRefused = isObservedRunRefused(issue?.interruption, interruptionRun, issue?.assigneeAgentId);
@@ -10034,6 +10034,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
+                  stoppedByViewer={!!currentUserId && issue.interruption?.stoppedContinuation?.userId === currentUserId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
                   blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}

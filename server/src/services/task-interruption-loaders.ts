@@ -30,7 +30,8 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
-import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_RETRY_KEY } from "./native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED, CROSS_ISSUE_CAP_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
@@ -184,6 +185,7 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "firstTurnDispatchCommitted" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "finalizationReasonCode" jsonb,
@@ -218,7 +220,8 @@ export async function loadLatestInterruptionRuns(
       eq(statusDecisions.companyId, heartbeatRuns.companyId),
       eq(statusDecisions.issueId, reqIssue.id),
       eq(statusDecisions.runId, heartbeatRuns.id),
-      inArray(statusDecisions.reasonCode, [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, CAP_START_REFUSED]),
+      inArray(statusDecisions.reasonCode, [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+        CROSS_ISSUE_CAP_EXHAUSTED_CODE, CAP_START_REFUSED]),
       sql`${statusDecisions.applicationState} = 'applied'`,
     ))
     .limit(1)
@@ -318,6 +321,11 @@ export async function loadLatestInterruptionRuns(
             'recoveryProviderFailure', ${nrf.failureDetail}->'recoveryProviderFailure',
             'providerEventsExist', ${nrf.failureDetail}->'providerEventsExist'))) end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      // A second start has its own retry reason. Only the scheduler's direct link carries the original limit.
+      capStartRetryReason: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled'
+        and ${heartbeatRuns.retryOfRunId} is not null
+        and ${heartbeatRuns.contextSnapshot}->>${CAP_START_RETRY_KEY} = ${heartbeatRuns.retryOfRunId}::text
+        then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->'livenessContinuationReason'`, 80)} end`,
       // Fork: why the try before this one could not read the saved conversation (unread-saved-conversation.fork.ts).
       savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
         select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
@@ -370,6 +378,7 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'firstTurnDispatchCommitted', ${rjCol("firstTurnDispatchCommitted")} = 'true'::jsonb,
         'personStopped', coalesce(${rjCol("personStop")} is not null
           or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},

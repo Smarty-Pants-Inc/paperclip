@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { and, eq, like, sql } from "drizzle-orm";
-import { agents, companies, issueComments, issues, type Db } from "@paperclipai/db";
-import { conflict, forbidden, notFound, tooManyRequests, unprocessable } from "../errors.js";
+import { agents, issueComments, issues, type Db } from "@paperclipai/db";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { crossIssueInfluenceLimitError, observeCrossIssueInfluence } from "./cross-issue-influence-limit.js";
+import { chatDeliveryTransaction, observeCrossIssueInfluence } from "./cross-issue-influence-limit.js";
 import { issueService } from "./issues.js";
 import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
 import { primaryAgentOf } from "./primary-agent.js";
@@ -54,12 +54,7 @@ export async function sendPrimaryAgentMessage(
   // their primary agent changed is still the first message. The same key with other text is refused, not sent.
   const keyPrefix = `${PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX}${sha256(`${userId}\n${input.idempotencyKey}`)}:`;
   const requestId = `${keyPrefix}${sha256(body)}`;
-  const receipt = await db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
-    // The lock order of sendAgentChatMessage, which also opens a chat: the company row, the company privacy tree,
-    // then the chat's row. A refused message rolls back a chat it opened.
-    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+  const receipt = await chatDeliveryTransaction(db, companyId, async tx => {
     // One send per sender, person and key at a time, across every chat of that person.
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${senderId}:${keyPrefix}`}, 0))`);
     const [prior] = await tx.select({ id: issueComments.id, clientRequestId: issueComments.clientRequestId })
@@ -99,13 +94,9 @@ export async function sendPrimaryAgentMessage(
       assigneeAgentId: locked.assigneeAgentId, assigneeUserId: locked.assigneeUserId, status: locked.status,
     } });
     if (!decision.allowed) throw forbidden(decision.explanation);
-    const influence = await observeCrossIssueInfluence(tx, { companyId, runId, agentId: senderId,
-      responsibleUserId: actor.onBehalfOfUserId ?? null, targetIssueId: chatId, kind: "comment" });
-    if (influence && !influence.allowed) {
-      // The denial names no task: the chat's identifier stays with its person.
-      const denial = crossIssueInfluenceLimitError(influence, {});
-      throw tooManyRequests(denial.error, denial.details);
-    }
+    // No labels in the denial: the chat's identifier stays with its person.
+    await observeCrossIssueInfluence(tx, { companyId, runId, agentId: senderId,
+      responsibleUserId: actor.onBehalfOfUserId ?? null, targetIssueId: chatId, kind: "comment", chat: { requestKey: keyPrefix } });
     const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: locked,
       actor: { actorType: "agent", actorId: senderId, agentId: senderId, runId } });
     const comment = await issueService(tx).addComment(chatId, body,

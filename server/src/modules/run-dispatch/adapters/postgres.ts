@@ -18,7 +18,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { personBlockedWaitingRun } from "../../../services/native-runtime/person-block.fork.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
@@ -229,17 +229,17 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 }
 
 function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
-  // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
-  // a person's block after scheduling still stops it.
-  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
+  // Fork: a run-limit continuation (tool calls, or writes to other tasks) stays one through a resource wait
+  // (workspace_busy keeps the wake's context): a person's block after scheduling still stops it.
+  if (isRunLimitContinuationCode(contextSnapshot?.livenessContinuationReason)) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
   if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
-    "native_resume_refused_continuation", "interrupted_preparation",
-    // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
+    "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")
+    // Fork: a run-limit continuation is owned like the other native continuations: a person's
     // later block or another run's lock stops it before dispatch.
-    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
+    || isRunLimitContinuationCode(retryReason)) return "native_safe_replacement";
   return "other";
 }
 
@@ -1228,7 +1228,7 @@ export function createPostgresRunDispatchAdapter(
         if (result === "cleanup" && await deferRetryForCleanupInTx(tx, run, run.issueId!, now, capCleanup(run))) {
           return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
         }
-        if (result === "restored" || result === "handed_over" || (gate.allowed && result === "superseded")) {
+        if (result === "restored" || result === "handed_over" || result === "stopped" || (gate.allowed && result === "superseded")) {
           gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
             reason: CAP_START_MESSAGE, details: {} };
         }
@@ -1835,6 +1835,7 @@ export function createPostgresRunDispatchAdapter(
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
+      let stoppedBehindHold = false;
       // A retained lease may enter cleanup after promotion. Do not strand
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
@@ -1843,9 +1844,11 @@ export function createPostgresRunDispatchAdapter(
           const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, capCleanup(run));
           if (deferred) return deferred;
         }
-        if (result === "restored" || result === "handed_over" || (!decision.stale && result === "superseded")) {
+        // When an older run's hold also keeps a stopped continuation back, it ends below: that records the wait and settles the hold.
+        stoppedBehindHold = result === "stopped" && Boolean(executionBlocker);
+        if (result === "restored" || result === "handed_over" || (result === "stopped" && !stoppedBehindHold) || (!decision.stale && result === "superseded")) {
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
-            errorCode: result === "restored" || result === "handed_over" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
+            errorCode: result === "superseded" ? "issue_execution_lock_changed" : CAP_START_REFUSED }, "queued", input.now);
         }
       }
       if (!decision.stale || !issueId) {
@@ -1863,7 +1866,7 @@ export function createPostgresRunDispatchAdapter(
         }
         return { outcome: "not_stale" as const };
       }
-      if (input.expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required") {
+      if (input.expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required" && !stoppedBehindHold) {
         const deferred = await deferRetryForCleanupInTx(tx, run, issueId, input.now, executionBlocker);
         if (deferred) return deferred;
       }

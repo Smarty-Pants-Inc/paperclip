@@ -4,11 +4,12 @@ import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { lockQueuedStopWakes, recordRetirementRetryStop, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
 import { logActivity } from "../activity-log.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { cancellationIntentId } from "./native-cancellation-request.js";
-import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck,
+import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, readLatestNativeTurn, waitForNativeCommandAck,
   type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
 /** Fork: runs whose held Stop this process waits for itself (routes/agents.ts, a server of its own). Their Stop goes to the provider from there. It
@@ -22,9 +23,10 @@ type Attempt = { companyId: string; turnId: string; attemptId: string; state: "p
   dispatchedAt?: string; ownerBootId?: string; ownerGeneration?: number; settledAt?: string; fallback?: "cancel_run" | "cancel_requested";
   /** The one request identity the owed run cancellation is made under, chosen when the debt is recorded. */
   cancel?: { requestId: string; userId: string | null; admittedBy?: { bootId: string; generation: number } } };
-/** One person's press, with its own id, user, time and request id. A turn press is answered by its own attempt only. */
+/** One person's press, with its own id, user, time and request id. A turn press is answered by its own attempt only.
+ * A press that found no open turn names the turn it came after. */
 type Press = { pressId: string; userId: string | null; pressedAt: string; requestId: string | null;
-  target: "turn" | "hold" | "no_op" | "startup" | "finalization"; attemptId: string | null };
+  target: "turn" | "hold" | "no_op" | "startup" | "finalization"; attemptId: string | null; afterTurnId?: string | null };
 /** The run-level mark every reader of a Stop checks; `interrupt` shows the newest attempt. */
 type Stop = Record<string, unknown> & { requestedAt?: string; userId?: string | null; interrupt?: Attempt; returned?: unknown };
 type Records = { mark: Stop | null; attempts: Attempt[]; presses: Press[] };
@@ -32,7 +34,7 @@ type Owned = NativeCommandOwnerTarget & { issueId: string; agentId: string };
 /** The run cancellation a single server's Stop falls back to when its interrupt fails. */
 export type PersonStopRunCancellation = Pick<ReturnType<typeof heartbeatService>, "cancelRun">;
 export type PersonStopAdmission = { kind: "turn"; pressId: string; attemptId: string; turnId: string; state: Attempt["state"] }
-  | { kind: "hold"; pressId: string } | { kind: "no_op" } | { kind: "startup"; run: Run }
+  | { kind: "hold"; pressId: string } | { kind: "no_op"; recorded: boolean } | { kind: "startup"; run: Run }
   | { kind: "retirement_retry_stopped"; run: Run } | { kind: "finalization"; pressId: string };
 const topic = DELIVERY_QUEUES.nativeCancellation;
 const endedTurn = ["turn.completed", "turn.failed", "turn.cancelled"];
@@ -80,6 +82,40 @@ function holdsStop(press: Press, attempts: Attempt[]) {
   if (press.target === "finalization") return true;
   if (press.target !== "turn" && press.target !== "hold") return false;
   return attempts.find(attempt => attempt.attemptId === press.attemptId)?.state !== "no_turn";
+}
+
+/** Fork: the person whose Stop on this run also ends what the server continues behind a per-run limit, or null. A Stop
+ * that holds does. So does a press that found its turn already over, as long as no later turn began: the turn's result
+ * stands and the press stays recorded as a miss, but the person stopped the run while it ran. A mark kept only for
+ * returned input is not a press. */
+export async function personStopOnLimitedRun(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId">, result: Run["resultJson"]): Promise<{ userId: string | null } | null> {
+  if (result?.cancelledByActorType === "user") return { userId: typeof result.cancelledByUserId === "string" ? result.cancelledByUserId : null };
+  const { mark, attempts, ...records } = readRecords(result, run.id);
+  const claims = mark?.pending !== undefined, presses = claims && !Array.isArray(result?.personStopPresses) ? [] : records.presses;
+  const holding = presses.find(press => press.target === "startup" || holdsStop(press, attempts));
+  if (claims ? personStopOutcome(result) !== null : holding || !presses.length && (result?.personStopHeld || mark?.requestedAt))
+    return { userId: holding?.userId ?? mark?.userId ?? null };
+  if (!presses.length) return null;
+  const latest = await readLatestNativeTurn(db, run.companyId, run.id);
+  const missed = presses.find(press => {
+    const after = press.afterTurnId ?? attempts.find(attempt => attempt.attemptId === press.attemptId)?.turnId;
+    return !after || !latest || after === latest.turnId;
+  });
+  return missed ? { userId: missed.userId } : null;
+}
+
+/** Adds a press to the run's record without touching its mark. The one-process route records a miss here, and every later
+ * outcome of that run beside it. False when only a live run was meant and this one is over: its result stays as it was. */
+export async function recordPersonStopPress(tx: Pick<Db, "select" | "update">, run: { id: string; companyId: string }, press: Press, onlyWhileLive = false) {
+  const [current] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(scope(run.companyId, run.id)).for("no key update");
+  if (!current || onlyWhileLive && !["queued", "running"].includes(current.status)) return false;
+  // An unsettled or kept mark is not a press of its own; a confirmed one from before the list is.
+  const presses = Array.isArray(object(current.resultJson).personStopPresses) || personStopOutcome(current.resultJson) === "confirmed"
+    ? readRecords(current.resultJson, run.id).presses : [];
+  if (!presses.some(saved => saved.pressId === press.pressId)) await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+    || ${JSON.stringify({ personStopPresses: [...presses, press] })}::jsonb` }).where(scope(run.companyId, run.id));
+  return true;
 }
 
 /** The run mark names only the first person. Read all effective presses on the locked run,
@@ -168,7 +204,8 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
     if (!run || run.status !== "running") {
       const stoppedRetry = run && !input.requestId ? await recordRetirementRetryStop(tx, task, run, input) : null;
-      return stoppedRetry ? { kind: "retirement_retry_stopped", run: stoppedRetry } : { kind: "no_op" };
+      if (stoppedRetry) return { kind: "retirement_retry_stopped", run: stoppedRetry };
+      return { kind: "no_op", recorded: false };
     }
     const records = readRecords(run.resultJson, run.id), presses = records.presses;
     let attempts = records.attempts;
@@ -177,7 +214,8 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const press = { pressId: randomUUID(), userId: input.userId, pressedAt: input.pressedAt, requestId: input.requestId };
     // An existing mark keeps its first press, as the route's mark does.
     const mark: Stop = records.mark?.requestedAt !== undefined ? records.mark : { ...records.mark, requestedAt: input.pressedAt, userId: input.userId };
-    const turnId = run.runtimeMode === "native" ? await readActiveNativeTurn(tx, run.companyId, run.id) : null;
+    const latest = run.runtimeMode === "native" ? await readLatestNativeTurn(tx, run.companyId, run.id) : null;
+    const turnId = latest?.active ? latest.turnId : null;
     if (turnId) {
       const joined = attempts.findLast(saved => saved.turnId === turnId && (saved.state === "pending" || saved.state === "acknowledged"));
       const attempt: Attempt = joined ?? { companyId: run.companyId, turnId, attemptId: randomUUID(), state: "pending" };
@@ -219,10 +257,11 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
         .where(scope(run.companyId, run.id));
       return { kind: "hold", pressId: press.pressId };
     }
-    await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: records.mark, attempts, presses: [...presses, { ...press, target: "no_op", attemptId: null }] });
+    await writeRecords(tx, run.companyId, run.id, run.resultJson, { mark: records.mark, attempts, presses: [...presses, { ...press, target: "no_op", attemptId: null,
+      afterTurnId: latest?.turnId ?? null }] });
     await tx.insert(personStopReceipts).values({ runId: run.id })
       .onConflictDoNothing({ target: personStopReceipts.runId });
-    return { kind: "no_op" };
+    return { kind: "no_op", recorded: true };
   });
 }
 
@@ -380,7 +419,7 @@ async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
     }
     const bindTo = attempt?.attemptId ?? null;
     const bound = presses.map(press => press.target === "hold" && !press.attemptId
-      ? bindTo ? { ...press, attemptId: bindTo } : { ...press, target: "no_op" as const } : press);
+      ? bindTo ? { ...press, attemptId: bindTo } : { ...press, target: "no_op" as const, afterTurnId: first.turnId } : press);
     await writeRecords(tx, companyId, runId, run.resultJson, { mark: records.mark, attempts, presses: bound });
     return attempt ?? null;
   });

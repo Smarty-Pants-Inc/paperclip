@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { agentApiKeys, agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { agentApiKeyScopeSchema, isUuidLike, sendChatMessageSchema, type AgentApiKeyScope } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, HttpError, tooManyRequests } from "../errors.js";
+import { badRequest, conflict, forbidden, HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
@@ -13,7 +13,7 @@ import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { resolveTaskWatchdogMutationScope } from "./task-watchdog-scope.js";
 import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { nativeRunKeyScope } from "./native-runtime/native-skill-test-scope.js";
-import { crossIssueInfluenceLimitError, observeCrossIssueInfluence } from "./cross-issue-influence-limit.js";
+import { chatDeliveryTransaction, observeCrossIssueInfluence } from "./cross-issue-influence-limit.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 /** Whole-transaction attempts for one send. PostgreSQL rolls back a deadlock
@@ -62,10 +62,7 @@ export async function sendAgentChatMessage(
   const input = parsed.data;
   const contentHash = createHash("sha256").update(input.body).digest("hex");
   const publications: ActivityPublication[] = [];
-  const sendOnce = () => db.transaction(async transaction => {
-    const tx = transaction as unknown as Db;
-    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, actor.companyId)).for("no key update");
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${actor.companyId}`}, 0))`);
+  const sendOnce = () => chatDeliveryTransaction(db, actor.companyId, async tx => {
     const runWhere = and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, actor.companyId), eq(heartbeatRuns.agentId, actor.agentId));
     const [initial] = await tx.select().from(heartbeatRuns).where(runWhere);
     const sourceId = initial && runTask(initial);
@@ -185,14 +182,11 @@ export async function sendAgentChatMessage(
       return receipt(prior.id, true);
     }
     if (options.receiptOnly) return null;
-    const influence = await observeCrossIssueInfluence(tx, { companyId: actor.companyId, agentId: actor.agentId,
+    await observeCrossIssueInfluence(tx, { companyId: actor.companyId, agentId: actor.agentId,
       runId: actor.runId, responsibleUserId: userId, targetIssueId: conversation.id,
-      targetIssueIdentifier: conversation.identifier, kind: "comment" });
-    if (influence && !influence.allowed) {
-      const denial = crossIssueInfluenceLimitError(influence, { actorLabel: current.agent.name,
-        assigneeLabel: current.agent.name, issueIdentifier: conversation.identifier });
-      throw tooManyRequests(denial.error, denial.details);
-    }
+      targetIssueIdentifier: conversation.identifier, kind: "comment",
+      chat: { requestKey: requestId, labels: { actorLabel: current.agent.name,
+        assigneeLabel: current.agent.name, issueIdentifier: conversation.identifier } } });
     const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: source,
       actor: { actorType: "agent", actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId } });
     const comment = await svc.addComment(conversation.id, input.body, { agentId: actor.agentId, runId: actor.runId }, {

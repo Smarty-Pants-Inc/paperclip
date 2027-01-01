@@ -1,7 +1,7 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
-import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, isRunLimitContinuationCode } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
@@ -133,6 +133,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   runtimeMode?: string;
   startedAt?: Date | null;
   scheduledRetryReason?: string | null;
+  capStartRetryReason?: string | null;
   createdAt?: Date | null;
   finishedAt?: Date | null;
   processPid?: number | null;
@@ -517,8 +518,15 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
   if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
-  // Intentional Stop is not an unsuccessful attempt unless it stranded a
-  // person-accepted confirmation card (which has no draft to re-send). This is
+  // Stopping the queued continuation itself returns the task to To do; stopping its source
+  // leaves it in progress. Offer the notice before resolving ordinary Stops, but let a
+  // stranded accepted card keep its own Retry.
+  const stoppedContinuation = run.status === "cancelled" && run.resultJson?.cancelledByActorType === "user"
+    && run.resultJson.firstTurnDispatchCommitted !== true
+    && (run.errorCode === CAP_START_REFUSED || isRunLimitContinuationCode(run.scheduledRetryReason) || isRunLimitContinuationCode(run.capStartRetryReason))
+    && run.agentId === issue.assigneeAgentId && (issue.status === "in_progress" || issue.status === "todo")
+    && !wait && !retryWait && !action;
+  // A stranded person-accepted confirmation card has no draft to re-send. This is
   // presentation only; physical containment and pending cleanup keep their
   // execution-side gates, and no automatic replay runs. Legacy runs only qualify
   // when preparation settled without starting a process (`legacyUserStop`); a
@@ -540,6 +548,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && hasAcknowledgedNativeRunStopRequest({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
   const livePiUserStop = livePiStoppedAcceptedCard;
   if (
+    stoppedContinuation ||
     legacyUserStop ||
     nativeUserStop ||
     (canOfferStoppedAcceptedCard && (legacyAcceptedCardStop || nativeAcceptedCardStop || nativeBeforeTurnUserStop || livePiUserStop))
@@ -570,6 +579,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
           message,
         },
       };
+    }
+    if (stoppedContinuation) {
+      const userId = run.resultJson?.cancelledByUserId;
+      return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true,
+        stoppedContinuation: { userId: typeof userId === "string" ? userId : null } };
     }
     return base;
   }
