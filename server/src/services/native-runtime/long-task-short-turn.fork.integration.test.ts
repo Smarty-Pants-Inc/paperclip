@@ -307,6 +307,8 @@ child.on('exit', code => process.exit(code ?? 0));
     const block = prompt.split("\n").find(line => line.startsWith('{"version":1,'));
     return json(JSON.parse(block!)).messages as Shown[];
   };
+  /** The turn says how many new messages wait for a later one. */
+  const waitingIn = (turn: Turn) => Number(/(\d+) more new messages? do(?:es)? not fit in this turn\./.exec(turn.text)?.[1] ?? 0);
   /** The messages of a turn that have a sentence beside them. */
   const notes = (messages: Shown[]) => messages.flatMap(({ id, note }) => note ? [[id, note]] : []);
 
@@ -601,8 +603,8 @@ child.on('exit', code => process.exit(code ?? 0));
       .toEqual([[], [[big[0]!.id, SHORTENED_BEFORE_LATER], [big[1]!.id, SHORTENED_BEFORE_LATER]], []]);
   }, 300_000);
 
-  // Not one of them fits whole beside the others' long cuts. Each turn still carries at least one whole, also when every
-  // wake brings a long message of its own.
+  // Not one of them fits whole beside the others' long cuts. The first turn shows them all. Each turn carries at least one
+  // whole, also when every wake brings a long message of its own.
   realProcessIt.each([[11, 100_000, 10], [3, 230_000, 10], [2, 239_000, 10], [3, 230_000, 18_000]] as const)(
     "sends each of %i messages of %i characters whole, as its turns say (wakes of %i)", async (count, size, wakeSize) => {
       const t = await task();
@@ -615,12 +617,14 @@ child.on('exit', code => process.exit(code ?? 0));
       while (waiting.size) {
         const { turn, comment } = await t.send(`Next: ${"w".repeat(wakeSize)}`);
         expect(turn.compact).toBe(true);
-        expect(t.ids(turn), "every one that waits, in the order of writing").toEqual([...big.filter(({ id }) => waiting.has(id)), comment].map(({ id }) => id));
+        const shown = new Set(t.ids(turn)), cut = turn.messages.filter(({ bodyTruncated }) => bodyTruncated).length;
+        expect(t.ids(turn), "in the order of writing").toEqual([...big.filter(({ id }) => waiting.has(id) && shown.has(id)), comment].map(({ id }) => id));
+        expect(cut, "the cuts stand in the first turn only").toBe(left.length ? 0 : waiting.size - turn.messages.length + 1 + cut);
         for (const message of turn.messages) if (!message.bodyTruncated) {
           expect(message.body).toBe([...big, comment].find(({ id }) => id === message.id)!.body);
           waiting.delete(message.id);
         }
-        expect(/(\d+) earlier messages? (?:is|are) shortened here/.exec(turn.text)?.[1] ?? "0", "what the turn says").toBe(String(waiting.size));
+        expect(Number(/(\d+) earlier messages? (?:is|are) shortened here/.exec(turn.text)?.[1] ?? 0) + waitingIn(turn), "what the turn says").toBe(waiting.size);
         expect(waiting.size, `whole in turn ${left.length + 1}`).toBeLessThan(left.at(-1) ?? count);
         left.push(waiting.size);
       }
@@ -638,7 +642,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const sent: Sent[] = [];
     for (const body of ["And May.", "And June.", "And July.", "And August."]) sent.push(await t.send(body));
     const whole = sent.map(({ turn }) => turn.messages.filter(message => !message.bodyTruncated).map(({ id }) => id));
-    expect(whole).toEqual([[note.id], [big[1]!.id], [big[0]!.id], []].map((ids, index) => [...ids, sent[index]!.comment.id]));
+    expect(whole).toEqual([[note.id], [big[0]!.id], [big[1]!.id], []].map((ids, index) => [...ids, sent[index]!.comment.id]));
   }, 300_000);
 
   // The third message, which wakes the agent, corrects the second. The three are over the limit together.
@@ -665,7 +669,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect([second, third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[], [[total.id, SHORTENED_BEFORE_LATER]], []]);
   }, 300_000);
 
-  // The writer corrects it at once, and the turn after that has no room for it either: it stays owed until one carries it whole.
+  // The writer corrects it at once. Then a wake brings a message as long: the one that has waited comes whole, and the wake's own follows.
   realProcessIt.each(["a person's long message", "a helper's handoff"] as const)("keeps %s owed after a turn shortened it beside its correction, until it has gone out whole", async what => {
     const t = await task(), by = what === "a helper's handoff" ? t.helper : t.avery;
     await t.send("Please check April.");
@@ -676,13 +680,13 @@ child.on('exit', code => process.exit(code ?? 0));
     const shown = [second, third, fourth, fifth].map(({ turn }) => turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ? "shortened" : "whole"]));
     expect(shown).toEqual([
       [[long.id, "shortened"], [second.comment.id, "whole"]],
-      [[long.id, "shortened"], [third.comment.id, "whole"]],
-      [[long.id, "whole"], [fourth.comment.id, "whole"]],
+      [[long.id, "whole"], [third.comment.id, "shortened"]],
+      [[third.comment.id, "whole"], [fourth.comment.id, "whole"]],
       [[fifth.comment.id, "whole"]],
     ]);
     for (const { turn } of [second, third]) expect(turn.text).toContain("1 earlier message is shortened here; it follows whole.");
-    expect(fourth.turn.messages[0]!.body).toBe(long.body);
-    expect(notes(fourth.turn.messages)).toEqual([[long.id, SHORTENED_BEFORE_LATER]]);
+    expect(third.turn.messages[0]!.body).toBe(long.body);
+    expect([third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[[long.id, SHORTENED_BEFORE_LATER]], [[third.comment.id, SHORTENED]]]);
   }, 300_000);
 
   // Alone it fits in a short turn, but only just: not beside its correction. The largest one leaves room for a few words.
@@ -850,9 +854,6 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(t.ids(third.turn), "only what was shortened, and no note again").toEqual([...all.filter(({ id }) => waiting.has(id)), third.comment].map(({ id }) => id));
   }, 300_000);
 
-  /** The turn says how many new messages wait for a later one. */
-  const waitingIn = (turn: Turn) => Number(/(\d+) more new messages? do(?:es)? not fit in this turn\./.exec(turn.text)?.[1] ?? 0);
-
   // Even cut they don't fit in one turn. A long opening has no room for them either, behind what was written since.
   realProcessIt("tells a conversation of 111 messages that were taken back, a group at a time", async () => {
     const t = await task(), back: string[] = [];
@@ -904,6 +905,53 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(waitingIn(turn) + cut, "what the turn says").toBe(waiting.size);
     }
     process.stderr.write(`[160 new, wakes of ${wakeSize}] still to come after each turn: ${left.join(", ")}\n`);
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  /** The messages that the turn shows cut for the last time. */
+  const notComing = (turn: Turn) => turn.compact ? json(json(JSON.parse(String(json(JSON.parse(turn.text.split("\n")[0]!)).events).split("\n")[0]!)).notComingWhole).messageIds as string[] ?? [] : [];
+
+  // Each one fits in a turn by itself, and only just. What the turn says of the others takes the room.
+  realProcessIt("does not promise 12 sheets again and again when none of them fits whole beside what the turn says", async () => {
+    const t = await task({ history: 6 });
+    const sheet = (index: number) => `Sheet ${String(index).padStart(2, "0")}: ${'"",'.repeat(14_972)}END`;
+    await t.send("Please check April.");
+    const zero = await t.say(sheet(0)), may = await t.send("Next.");
+    expect(may.turn.messages, "one of them arrives whole").toEqual([zero, may.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const sheets: string[] = [];
+    for (let index = 1; index <= 12; index += 1) sheets.push((await t.say(sheet(index))).id);
+    const open = new Set(sheets), left: number[] = [];
+    while (open.size) {
+      const { turn, comment } = await t.send("June.");
+      expect(turn.compact).toBe(true);
+      expect(turn.messages.at(-1)).toMatchObject({ id: comment.id, body: comment.body });
+      expect(Buffer.byteLength(JSON.stringify(turn.text)), "the size of one turn").toBeLessThan(260_000);
+      const settled = notComing(turn);
+      for (const message of turn.messages) if (!message.bodyTruncated || settled.includes(message.id)) open.delete(message.id);
+      left.push(open.size);
+      expect(left.length, "turns until each came whole, or cut with the last word on it").toBeLessThan(14);
+    }
+    process.stderr.write(`[12 sheets] open after each turn: ${left.join(", ")}\n`);
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // Neither fits whole beside the other's excerpt. Many small ones go first in the second form.
+  realProcessIt.each([0, 100] as const)("brings two pastes whole that fill a turn each, one after the other (%i notes before them)", async count => {
+    const t = await task({ history: 6 });
+    await t.send("Please check April.");
+    for (let index = 0; index < count; index += 1) await t.say(`Note ${index}: ${"n".repeat(2_800)}`);
+    const paste = (label: string) => t.say(`${label} start. ${"r".repeat(126_990)}Required in the middle of ${label}.${"t".repeat(126_990)} End ${label}.`);
+    const pastes = [await paste("ONE"), await paste("TWO")], whole: string[][] = [];
+    for (let index = 0; whole.flat().length < 2 && index < 8; index += 1) {
+      const { turn } = await t.send("And?");
+      expect(turn.compact).toBe(true);
+      expect(notComing(turn)).toEqual([]);
+      whole.push(pastes.filter(({ id, body }) => turn.messages.some(message => message.id === id && message.body === body)).map(({ id }) => id));
+    }
+    process.stderr.write(`[two pastes, ${count} notes] whole in the turns: ${whole.map(ids => ids.length).join(", ")}\n`);
+    expect(whole.flat().sort(), "each whole, once").toEqual(pastes.map(({ id }) => id).sort());
     const last = await t.send("Anything missing?");
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
   }, 300_000);
