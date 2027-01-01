@@ -10,6 +10,7 @@ import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueRelations, issues, issueThreadInteractions } from "@paperclipai/db";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -51,12 +52,14 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     async function press(path: string, body: object) {
       const busy = randomUUID();
       await t.db.insert(heartbeatRuns).values({ id: busy, companyId: t.companyId, agentId: t.agentId, status: "running", startedAt: new Date(), responsibleUserId: t.owner });
+      const letStart = await holdAgentStarts(t.db, t.agentId);
       const known = (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).length;
       const response = await request(api).post(`/api/issues/${t.issueId}/${path}`).send(body);
       expect(response.status, JSON.stringify(response.body)).toBeLessThan(300);
       await expect.poll(async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).length,
         { timeout: 60_000 }).toBeGreaterThan(known);
       await t.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, busy));
+      await letStart();
       return response;
     }
     const pass = async (at = new Date()) => {

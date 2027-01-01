@@ -20,6 +20,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 import { checkedWith, openQueue, taskWritesDatabase } from "./helpers/task-writes.fork.js";
 import { waitingMessages } from "./helpers/waiting-messages.fork.js";
 
@@ -672,11 +673,11 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     }, 60_000);
     it("is refused also while the agent has no free place for her run", async () => {
       await t.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.worker));
-      const close = await openQueue(database, t.heartbeat);
+      const close = await openQueue(database, t.heartbeat), letStart = await holdAgentStarts(t.db, t.worker);
       try {
         const hers = await t.personWrites();
         await isRefused(() => request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send(to["another agent"]()));
-        await t.end(t.yRun);
+        await t.end(t.yRun); await letStart();
         await t.db.update(issues).set({ status: "done", completedAt: new Date(), checkoutRunId: null, executionRunId: null }).where(eq(issues.id, t.y));
         expect(await t.listens(hers, 25_000)).toBe(true);
         expect(await t.hearers(hers)).toEqual([t.worker]);

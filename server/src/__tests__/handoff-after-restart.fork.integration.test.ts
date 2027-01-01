@@ -408,10 +408,12 @@ describe("a run started again before its provider conversation opened", () => {
     expectHandoff(entries, marker);
   }, CASE_MS);
 
-  realProcessIt.each([false, true])("a task with no earlier turn gets what an ordinary first open gives it (a person wrote before: %s)", async wrote => {
+  // What a person wrote last starts the turn and is its message. What she wrote before that is history, so it comes in the handoff.
+  realProcessIt.each([[false, []], [true, ["The north side is closed.", "The south side is open."]], ["only the message that starts it", ["The south side is open."]]] as const)(
+    "a task with no earlier turn gets what an ordinary first open gives it (a person wrote before: %s)", async (_wrote, notes) => {
     const firstInput = async (restarted: boolean) => {
       const c = await company("pi_rpc"), from = (await seen()).length, issueId = await c.issue({});
-      if (wrote) await c.comment(issueId, "The north side is closed.");
+      for (const note of notes) await c.comment(issueId, note);
       const stop = restarted ? await gate("open") : undefined;
       await api("PATCH", `/issues/${issueId}`, { assigneeAgentId: c.agentId });
       if (stop) expect((await replaceServer(c, issueId, stop)).disposition).toEqual(["bootstrap_incomplete"]);
@@ -423,7 +425,8 @@ describe("a run started again before its provider conversation opened", () => {
         .replaceAll(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replaceAll(/\b[A-Z]+\d*-1\b/g, "<task>").replaceAll(/[0-9a-f]{64}/g, "<digest>");
     };
     const ordinary = await firstInput(false), restarted = await firstInput(true);
-    expect({ ordinary: copies(ordinary, HANDOFF), restarted: copies(restarted, HANDOFF) }).toEqual(wrote ? { ordinary: 1, restarted: 1 } : { ordinary: 0, restarted: 0 });
+    expect({ ordinary: copies(ordinary, HANDOFF), restarted: copies(restarted, HANDOFF) }).toEqual(notes.length > 1 ? { ordinary: 1, restarted: 1 } : { ordinary: 0, restarted: 0 });
+    for (const note of notes) expect(ordinary).toContain(note);
     expect(restarted).toBe(ordinary);
   }, CASE_MS);
 
