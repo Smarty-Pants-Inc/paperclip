@@ -35,11 +35,28 @@ export function unitTestFiles() {
 
 // The Node launcher has an explicit inventory. Do not read the whole test
 // tree on every policy step just to decide one file.
-/** @param {string[]} [candidates] */
-function excludedFiles(candidates) {
+/** @param {string[]} [candidates] @param {string[]} [requests] */
+function excludedFiles(candidates, requests) {
   const files = new Set(execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\0"));
   const { guards, realStarts, pendingReview } = JSON.parse(readFileSync(new URL("./unit-gate-keep.json", import.meta.url), "utf8"));
   const keep = new Set([...guards, ...realStarts, ...pendingReview]);
+  if (requests && candidates) {
+    // Globs only return surviving files. Also check the committed list and
+    // the merge's first parent so dropping a keep entry cannot approve zero.
+    const required = new Set(guards);
+    const git = (/** @type {string[]} */ args) =>
+      execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
+    const revisions = git(["rev-list", "--first-parent", "--max-count=2", "HEAD"]).trim().split("\n");
+    for (const revision of revisions) {
+      const list = JSON.parse(git(["show", revision + ":scripts/ci/unit-gate-keep.json"]));
+      for (const guard of list.guards) required.add(guard);
+    }
+    const found = new Set(candidates);
+    const lost = [...required].filter(file => found.has(file)
+      ? !files.has(file) || !keep.has(file)
+      : requests.some(pattern => path.matchesGlob(path.join(root, file), pattern)));
+    if (lost.length) throw new Error("Missing required Node guards: " + lost.join(", "));
+  }
   /** @type {Map<string, string>} */
   const texts = new Map();
   const text = (/** @type {string} */ file) => {
@@ -73,13 +90,17 @@ export function nodeTestArgs(args) {
   if (!unitTestsOff()) return args;
   /** @type {Map<string, string>} */
   const files = new Map();
+  /** @type {string[]} */
+  const requests = [];
+  let unmatched;
   const takesValue = /^--(?:test-name-pattern|test-skip-pattern|test-reporter|test-reporter-destination|test-concurrency|test-timeout|test-shard|import|require)$/;
   const expanded = args.flatMap((arg, index) => {
     if (arg.startsWith("-") || takesValue.test(args[index - 1])) return [arg];
     // Delegate glob syntax (including brace alternatives) to Node before
     // checking the concrete filenames, not the literal pattern.
+    requests.push(path.resolve(arg));
     const matches = globSync(arg);
-    if (!matches.length) throw new Error("No Node tests match " + arg);
+    if (!matches.length) unmatched ??= arg;
     for (const file of matches) {
       if (!/\.(?:test|spec|node-test)\.[cm]?[jt]sx?$/.test(file)) throw new Error("Expected explicit Node test paths or globs");
       if (!statSync(file).isFile()) throw new Error("Not a Node test file: " + file);
@@ -87,8 +108,9 @@ export function nodeTestArgs(args) {
     }
     return matches;
   });
-  if (!files.size) throw new Error("No Node test files requested");
-  const excluded = new Set(excludedFiles([...files.values()]));
+  if (!requests.length) throw new Error("No Node test files requested");
+  const excluded = new Set(excludedFiles([...files.values()], requests));
+  if (unmatched !== undefined) throw new Error("No Node tests match " + unmatched);
   const kept = expanded.filter(arg => !excluded.has(files.get(arg) ?? ""));
   const empty = !kept.some(arg => files.has(arg));
   console.error("[unit-gate] Node excluded " + excluded.size + " of " + files.size + "; intentionally-empty=" + empty);
