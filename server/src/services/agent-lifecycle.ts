@@ -65,6 +65,9 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     beforeConnectionEligibilityRestore: async (tx, companyId, agentId) => {
       await notifyMuseContactVerification(tx, { companyId, agentId });
     },
+    notifyPausedHoldsChanged(companyId, agentId) {
+      afterTransactionCommit(() => publishLiveEvent({ companyId, type: "agent.status", payload: { agentId, status: "paused" } }));
+    },
     async beforeStatusChange(tx, companyId, agentId, before, after) {
       await notifyAttentionRetentionWork(tx, { companyId });
       const becameInvokable = !isAgentStatusInvokable(before) && isAgentStatusInvokable(after);

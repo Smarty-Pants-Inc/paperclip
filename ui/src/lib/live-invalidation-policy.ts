@@ -542,9 +542,9 @@ export function applyAgentStatusToList(
   const index = existing.findIndex((agent) => agent.id === agentId);
   if (index === -1) return false;
   const current = existing[index]!;
-  if (current.status === status) return true;
-  // A status-only event can't tell the sidebar whether Pause or Resume is available.
+  // Even paused -> paused can change the holds behind the sidebar's Pause/Resume action.
   if (status === "paused" || current.status === "paused") return false;
+  if (current.status === status) return true;
   const next = existing.slice();
   next[index] = { ...current, status: status as Agent["status"] };
   queryClient.setQueryData<Agent[]>(listKey, next);

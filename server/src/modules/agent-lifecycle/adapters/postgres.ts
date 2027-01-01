@@ -189,6 +189,11 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   if (next === agent.lifecycleState && !supersedesPause) {
     if (JSON.stringify(holds) !== JSON.stringify(agent.lifecycleHolds) || agent.pauseReason !== (holds[0] ?? null)) {
       const [updated] = await tx.update(agents).set({ lifecycleHolds: holds, pauseReason: holds[0] ?? null }).where(eq(agents.id, agent.id)).returning();
+      // Company holds can be projected after the company event. A manual pause
+      // keeps the same status, so there will be no status transition to publish.
+      if (agent.status === "paused" && agent.lifecycleHolds.includes("company_paused") !== holds.includes("company_paused")) {
+        effects.notifyPausedHoldsChanged(agent.companyId, agent.id);
+      }
       return updated;
     }
     return agent;
