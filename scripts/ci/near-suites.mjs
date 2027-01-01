@@ -191,6 +191,13 @@ function main() {
       [...changed].some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file)));
     for (const [name, include] of Object.entries(lanes)) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${JSON.stringify({ include })}\n`);
     console.log(`Machines: ${lanes.near_general.length} for the server and the workspaces, ${lanes.near_runner.length} for the Runner.`);
+    // The count can read job logs but not the step summary. Emit the complement of the held list in short lines.
+    console.log('::group::Server files expected in the results');
+    for (let i = 0; i < Math.max(result.run.length, 1); i += 32) {
+      const row = { chosen: result.run.length, held: result.held.length, files: result.run.slice(i, i + 32) };
+      console.log('ci-count: server plan ' + JSON.stringify(row));
+    }
+    console.log('::endgroup::');
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${say}\n\n<details><summary>These run</summary>\n\n${result.run.map(file => `- ${file}`).join('\n')}\n\n</details>\n`);
     return;
   }
