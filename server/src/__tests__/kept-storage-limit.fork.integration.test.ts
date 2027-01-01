@@ -435,8 +435,12 @@ describe("what is kept while connection content deletion is off, and its limit, 
         where company_id = (select company_id from kept_storage_usage order by kept_bytes desc limit 1)`);
       const stale = await read();
       expect(stale.row).toBe(stale.kept - 30);
+      // The test locks the queue against all readers. Use a real API-only process so
+      // a background cleanup scan cannot take its one connection and wait on our lock.
       const fresh = await startServerProcess(database.connectionString, poolHome, {
         PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT), DATABASE_POOL_MAX: "1",
+        PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "api",
+        PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS: new URL(database.connectionString).host,
       });
       poolServer = fresh;
       // The count is over before the queue is locked: still running, it would wait on that lock and look like a removal's
