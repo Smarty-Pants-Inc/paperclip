@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ApiError } from "@/api/api-error";
 import { authApi } from "@/api/auth";
 import { codeOf, linkRequest, reasonFor, type Account, type AccountLink, type Choice, type Company, type LinkPage } from "@/api/person-links";
 import { Button } from "@/components/ui/button";
@@ -80,10 +81,10 @@ export default function PersonLinks() {
   }, [nextDeadline]);
   const stillWaiting = waiting.some(link => Date.parse(link.deadline) > now);
   useEffect(() => {
-    if (busy || !(stillWaiting || pressed.current)) return;
-    const timer = window.setTimeout(() => void lookAgain().catch(() => undefined).finally(() => setLooks(n => n + 1)), lookAgainMs);
+    if (busy || failed || !(stillWaiting || pressed.current)) return;
+    const timer = window.setTimeout(() => void lookAgain().catch(stopIfSignedOut).finally(() => setLooks(n => n + 1)), lookAgainMs);
     return () => window.clearTimeout(timer);
-  }, [busy, stillWaiting, looks]);
+  }, [busy, failed, stillWaiting, looks]);
   const canUndo = (link: AccountLink) => link.state !== "waiting" || link.canUnlink || Date.parse(link.deadline) <= now;
 
   async function load() {
@@ -97,9 +98,19 @@ export default function PersonLinks() {
     setMessage("Waiting for confirmation. This page goes on by itself.");
   }
 
+  /** In another tab he can sign out, or in as somebody else. Then this page can't go on, and it says so. Any other failure passes. */
+  function stopIfSignedOut(error: unknown) {
+    if (!(error instanceof ApiError && error.status === 403)) return;
+    pressed.current = undefined;
+    setFailed(true);
+    setMessage("You’re no longer signed in here with that account. Sign in again and open this page to see whether the link was made.");
+  }
+
   /** The servers settle a waiting link by themselves. Then the companies of that press are linked too, as after an answer at once. */
   async function lookAgain() {
-    const data = await load(), link = data.links.find(l => l.id === pressed.current);
+    const data = await load();
+    if (data.account.id !== page?.account.id) throw new ApiError("Another account", 403, null);
+    const link = data.links.find(l => l.id === pressed.current);
     if (link?.state === "waiting" && !link.canUnlink) return;
     if (pressed.current) setMessage(!link ? resultNames.failed : link.state === "linked" ? "" : resultNames[link.state]);
     else if (!data.links.some(l => l.state === "waiting")) setMessage("");
@@ -120,7 +131,7 @@ export default function PersonLinks() {
       }
     }
     setMessage("Continuing to " + link.peer + "…");
-    go(link.peer!, { step: "return", id: link.id, tickets, labels: companies.filter(c => tickets.some(t => t.local === c.id)) });
+    go(link.peer!, { step: "return", id: link.id, tickets, labels: companies.filter(c => link.companies.some(l => l.local === c.id)) });
   }
 
   async function finish(link: AccountLink, companies: Company[]) {
@@ -225,7 +236,7 @@ export default function PersonLinks() {
         if (result.state === "waiting") {
           waitFor(id);
           // The servers may have settled it by now. If this look fails, the next one follows like any other.
-          await lookAgain().catch(() => undefined);
+          await lookAgain().catch(stopIfSignedOut);
           return;
         }
         setMessage(result.reason ?? resultNames[result.state]);

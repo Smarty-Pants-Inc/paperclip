@@ -25,7 +25,8 @@ export function foreignText(text: unknown) {
  * the number of the company in this list makes sure that no two marks are equal.
  */
 export function marked(companies: Company[]): Company[] {
-  const same = new Set(companies.map(({ name }) => foreignText(name))).size < companies.length;
+  // An accent can be stored in two ways that look the same.
+  const same = new Set(companies.map(({ name }) => foreignText(name).normalize("NFC"))).size < companies.length;
   return companies.map(({ id, name, prefix = "" }, n) => {
     const shown = [...foreignText(prefix)].slice(0, longestPrefix).join("");
     return { id, name, ...(same && { prefix: shown === prefix ? prefix : shown + "… no. " + (n + 1) }) };

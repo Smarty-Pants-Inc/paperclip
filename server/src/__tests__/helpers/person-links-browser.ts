@@ -2,7 +2,7 @@ import { chromium, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
-import { agentLinksOf, offline } from "./person-link-requests.js";
+import { agentLinksOf, loseAnswers, offline } from "./person-link-requests.js";
 import { agents, authSessions, authUsers, companies, companyMemberships, personLinks, userCompanyPreferences, type Db } from "@paperclipai/db";
 
 // Run on the two disposable authenticated servers of the integration fixture
@@ -265,6 +265,97 @@ async function proveSameNames(page: Page, sites: [Server, Server]) {
   assert.deepEqual((await results.allInnerTexts()).map(line).sort(), [`Example (A${run}0) ↔ ${seen(1)}: Linked`, `Other (A${run}3) ↔ ${seen(1)}: Linked`]);
   // The line that was left ticked is the company that is linked.
   assert.deepEqual((await agentLinksOf(sites[1].db, people[1]!.userId)).map(half => half.companyId), [second[0], second[0]]);
+  // The same accent, stored in two ways: nobody sees a difference between the names, so each has its mark.
+  const accents = await member(page, sites[0], "Cedar", false, 2);
+  await mark(sites[0], accents.userId, ["Caf\u00e9", "Cafe\u0301"], n => "C" + run + n);
+  await page.goto(sites[0].origin + "/link-accounts");
+  await address.waitFor();
+  assert.deepEqual((await lines()).map(text => text.normalize("NFC")).sort(), [`Caf\u00e9 (C${run}0)`, `Caf\u00e9 (C${run}1)`]);
+}
+
+/** What the list says about the companies is true on both servers, also in a second round after Unlink. */
+async function proveLeft(page: Page, sites: [Server, Server]) {
+  const open = async (server: Server) => {
+    await page.goto(server.origin + "/link-accounts");
+    await page.getByRole("button", { name: "Unlink", exact: true }).waitFor();
+  };
+  const left = page.getByText("These companies aren’t linked:"), finish = page.getByRole("button", { name: "Finish linking the companies" });
+  const link = page.getByRole("button", { name: "Link", exact: true }), results = page.locator("main > p").filter({ hasText: " ↔ " });
+  const again = async () => {
+    await page.goto(sites[0].origin + "/link-accounts");
+    await page.getByLabel("Other server address").fill(sites[1].origin);
+    await link.click();
+    await page.getByText("Link these two accounts").waitFor();
+    await link.click();
+    await results.first().waitFor();
+  };
+  const unlink = async (other: string) => {
+    await open(sites[0]);
+    await page.getByRole("button", { name: "Unlink", exact: true }).click();
+    await page.getByText(/Unlinked here/).waitFor();
+    for (const end = Date.now() + 60_000; (await sites[1].db.select().from(personLinks).where(eq(personLinks.userId, other))).some(row => row.state !== "ended"); await page.waitForTimeout(300)) {
+      assert.ok(Date.now() < end, "Unlink arrives");
+    }
+  };
+
+  // In the second round the other server takes the code, but its answer is lost. Both lists say that the company is left.
+  const { a, b } = await twoAccounts(page, sites);
+  await again();
+  await unlink(b.userId);
+  const cut = loseAnswers(sites[1], "account_link");
+  try { await again(); } finally { cut.off(); }
+  assert.equal(cut.lost(), 1);
+  for (const site of sites) {
+    await open(site);
+    await left.waitFor();
+    assert.equal(await finish.count(), 1);
+  }
+  await finish.click();
+  await results.waitFor();
+  assert.deepEqual(await results.allInnerTexts(), ["Aster Company 1 ↔ Birch Company 1: Linked"]);
+  for (const site of sites) {
+    await open(site);
+    assert.equal(await left.count(), 0);
+  }
+
+  // He stopped the link on the first server before the next Unlink. The Stop stays, and both servers call the company linked.
+  const [half] = (await agentLinksOf(sites[0].db, a.userId)).filter(row => !row.endedReason);
+  const stopped = await page.request.post(`${sites[0].origin}/api/companies/${half!.companyId}/primary-agent-links/me/${half!.id}/stop`, { headers: { origin: sites[0].origin }, data: {} });
+  assert.equal(stopped.status(), 200);
+  await unlink(b.userId);
+  await again();
+  for (const site of sites) {
+    await open(site);
+    assert.equal(await left.count(), 0);
+  }
+
+  // One of two companies is linked. What links the other one also names the first by its name.
+  await member(page, sites[0], "Maple", false, 2);
+  await member(page, sites[1], "Cedar", false, 1);
+  let redeemed = 0;
+  await page.route(sites[0].origin + "/api/person-links/redeem", route => ++redeemed === 2 ? route.abort() : route.continue());
+  await again();
+  await left.waitFor();
+  await page.unroute(sites[0].origin + "/api/person-links/redeem");
+  await finish.click();
+  await page.waitForURL(sites[1].origin + "/**");
+  await results.nth(1).waitFor();
+  assert.deepEqual((await results.allInnerTexts()).sort(), ["Cedar Company 1 ↔ Maple Studio: Linked", "Cedar Company 1 ↔ Maple Workshop: Linked"]);
+
+  // He signs out in another tab while the page waits. It says so, and asks no more.
+  const gone = await twoAccounts(page, sites), press = await gone.press();
+  await offline(sites[0], async () => {
+    await press.click();
+    await page.getByText("Waiting for confirmation. This page goes on by itself.").waitFor();
+    const out = await page.request.post(sites[1].origin + "/api/auth/sign-out", { headers: { origin: sites[1].origin }, data: {} });
+    assert.equal(out.status(), 200);
+    await page.getByText("You’re no longer signed in here with that account.").waitFor();
+    await page.getByRole("link", { name: "Sign in here" }).waitFor();
+    let looks = 0;
+    page.on("request", request => { if (request.url().endsWith("/api/person-links")) looks++; });
+    await page.waitForTimeout(7_000);
+    assert.equal(looks, 0);
+  });
 }
 
 export async function provePersonLinks(sites: [Server,Server], dir: string) {
@@ -392,7 +483,7 @@ export async function provePersonLinks(sites: [Server,Server], dir: string) {
   } finally { await browser.close(); }
 }
 
-export const journeys = { "a late confirmation": proveLate, "companies with the same name": proveSameNames };
+export const journeys = { "a late confirmation": proveLate, "companies with the same name": proveSameNames, "companies that are left": proveLeft };
 export const devices = { computer: { viewport: { width: 1120, height: 900 } }, phone: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } };
 export async function proveJourney(sites: [Server, Server], dir: string, journey: keyof typeof journeys, device: keyof typeof devices) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });

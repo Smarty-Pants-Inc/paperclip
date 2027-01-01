@@ -40,3 +40,15 @@ export async function offline(site: { origin: string; http: import("node:http").
   try { await work(); }
   finally { await new Promise<void>(resolve => site.http.listen(Number(url.port),url.hostname,resolve)); }
 }
+
+/** This server takes a call of this kind about a company link, but the line breaks before its answer is through. */
+export function loseAnswers(site: { http: import("node:http").Server }, kind: string) {
+  let lost = 0;
+  const cut = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+    const statement = req.headers["paperclip-primary-agent-link-assertion"];
+    if (typeof statement !== "string" || JSON.parse(Buffer.from(statement.split(".")[1]!,"base64url").toString()).kind !== kind) return;
+    res.end = () => { lost++; req.socket.destroy(); return res; };
+  };
+  site.http.prependListener("request",cut);
+  return { lost:() => lost, off:() => { site.http.off("request",cut); } };
+}

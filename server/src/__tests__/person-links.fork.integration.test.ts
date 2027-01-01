@@ -10,7 +10,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { callersFor } from "./helpers/person-link-callers.js";
-import { agentLinksOf, makeRequest, offline } from "./helpers/person-link-requests.js";
+import { agentLinksOf, loseAnswers, makeRequest, offline } from "./helpers/person-link-requests.js";
 import { and, eq, sql } from "drizzle-orm";
 import { agentApiKeys, agentWakeupRequests, agents, authSessions, authUsers, boardApiKeys, heartbeatRuns, companyWorkloadIdentityKeys, issueComments, issues, primaryAgentLinkAuditEvents, primaryAgentLinkMessages, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles, personLinkAudit, personLinks, personLinkPins, personLinkSigningKeys, primaryAgentAccountLinks, primaryAgentLinks, primaryAgentLinkSigningKeys, startEmbeddedPostgresTestDatabase, userCompanyPreferences } from "@paperclipai/db";
 import { createApp } from "../app.js";
@@ -2577,18 +2577,6 @@ it("P45: a company link whose answer never came, or that ended, doesn't count; a
   expect(await standing(a)).toEqual(["linked",true,[true]]);
 },120_000);
 
-/** The other server takes a call of this kind, but the line breaks before its answer is through. */
-function loseAnswers(site: Site, kind: string) {
-  let lost = 0;
-  const cut = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
-    const statement = req.headers["paperclip-primary-agent-link-assertion"];
-    if (typeof statement !== "string" || JSON.parse(Buffer.from(statement.split(".")[1]!,"base64url").toString()).kind !== kind) return;
-    res.end = () => { lost++; req.socket.destroy(); return res; };
-  };
-  site.http.prependListener("request",cut);
-  return { lost:() => lost, off:() => { site.http.off("request",cut); } };
-}
-
 it("P48: after Unlink and a new round, both servers name a company whose code was taken but whose answer was lost, and either one can finish it", async () => {
   for (const codeFromTheLater of [true,false]) for (const finishedWhereTheCodeCameFrom of [true,false]) {
     const {a,b,left,right,id} = await linkedAccounts();
@@ -2648,7 +2636,7 @@ it("P48: a company link that carries an earlier Stop counts as linked on both se
 },240_000);
 
 // By hand, with PERSON_LINK_BROWSER=<video directory> and a built UI, like the paths before the first case.
-for (const device of ["computer","phone"] as const) for (const journey of ["a late confirmation","companies with the same name"] as const) {
+for (const device of ["computer","phone"] as const) for (const journey of ["a late confirmation","companies with the same name","companies that are left"] as const) {
   it.runIf(process.env.PERSON_LINK_BROWSER)("P46: in Chrome on a " + device + ": " + journey, async () => {
     const { proveJourney } = await import("./helpers/person-links-browser.js");
     await proveJourney([first,second],process.env.PERSON_LINK_BROWSER!,journey,device);
